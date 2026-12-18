@@ -73,7 +73,7 @@ impl WarmView {
     /// or None with no held link or a label this does not know: it says less
     /// rather than guess.
     pub fn route_kind(&self, key: &[u8; 32]) -> Option<&'static str> {
-        route_kind_of(self.link(key)?.route.as_deref()?)
+        crate::route_kind::RouteKind::parse(self.link(key)?.route.as_deref()?).map(crate::route_kind::RouteKind::word)
     }
 
     /// The held links as devices the one resolver may match a typed name
@@ -112,18 +112,6 @@ impl WarmView {
     /// Every key a link was held to.
     pub fn keys(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.links.iter().filter_map(|l| l.key.as_ref())
-    }
-}
-
-/// A route label as one of `lan`, `relay`, `direct`. The one place the
-/// daemon's free-text label is read.
-pub fn route_kind_of(label: &str) -> Option<&'static str> {
-    match label {
-        "lan" => Some("lan"),
-        "relay" | "relayed" => Some("relay"),
-        "holepunched" => Some("direct"),
-        r if r.starts_with("direct") => Some("direct"),
-        _ => None,
     }
 }
 
@@ -187,9 +175,8 @@ mod tests {
     #[test]
     fn a_failed_reply_holds_no_links_and_route_words_are_read_in_one_place() {
         assert_eq!(WarmView::parse(&json!({ "ok": false })), WarmView::default());
-        assert_eq!(route_kind_of("direct over eth0"), Some("direct"));
-        assert_eq!(route_kind_of("holepunched"), Some("direct"));
-        assert_eq!(route_kind_of("relay"), Some("relay"));
-        assert_eq!(route_kind_of("something-new"), None);
+        use crate::route_kind::RouteKind;
+        assert_eq!(RouteKind::parse("direct over eth0").map(RouteKind::word), Some("direct"));
+        assert_eq!(RouteKind::parse("something-new"), None);
     }
 }

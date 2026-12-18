@@ -590,7 +590,7 @@ pub const MAX_JOIN_KEY_BYTES: usize = 128;
 /// join: the engine's `until` for it. 0 when it has no end or cannot be read.
 fn key_member_until(dir: &std::path::Path, self_key: &[u8; 32]) -> u64 {
     use filament_peerloop::authkey_access::{self_membership, SelfMembership};
-    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return 0 };
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open_shared(dir) else { return 0 };
     let now = filament_peerloop::access_store::now_utc_secs();
     match self_membership(ps.store(), self_key, ps.local_state(), now) {
         Some(SelfMembership::Key(m)) if m.until > 0 && m.until < i64::MAX / 2 => m.until as u64,

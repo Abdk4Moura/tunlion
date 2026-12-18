@@ -2230,18 +2230,15 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 
 /// A key-joined device sees the mesh objects it needs, but never history, and
 /// of the auth-key records only the ones it redeemed: a record's public key
-/// is what finds the members answering for that key. A redemption goes with
-/// its key's record: its proof is checked against that record, so a member
-/// shown one without the other can never hold it, and what a member is shown
-/// must be what it can hold (its fingerprint confirms a change by equalling
-/// ours).
+/// is what finds the members answering for that key. Another key's
+/// redemption is then not shown either: its check needs that record
+/// ([`insert_needs`], applied to every scope by [`visible_set_at`]).
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
-    let redeemed_by_peer = |key_id: &KeyId| {
-        store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| matches!(&r.object, Object::Redeem { device, .. } if device == peer))
-    };
     match &s.object {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
-        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } => redeemed_by_peer(key_id),
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
+            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
+        }),
         _ => true,
     }
 }
@@ -2341,15 +2338,75 @@ pub fn classify_peer_scope(
     }
 }
 
-/// Sorted distinct hashes visible to `scope` at `now` (`0` skips retention cut).
-pub fn visible_hashes_at(store: &Store, scope: GossipPeerScope, now: u64) -> Vec<Hash> {
+/// The held objects one object's insert check needs first ([`Store::insert`]:
+/// `check_signer`), each a set of alternatives of which one is enough: an
+/// owner-signed kind needs the credential object (genesis or `cred_add`)
+/// that names its signer; a redemption needs its key's record (an auth key
+/// or an owned key), which its proof is checked against. Nothing else is
+/// checked against another object. `creds` and `records` index the store.
+fn insert_needs(
+    s: &Signed,
+    creds: &BTreeMap<&PublicKey, Vec<Hash>>,
+    records: &BTreeMap<KeyId, Vec<Hash>>,
+) -> Vec<Vec<Hash>> {
+    let mut needs = Vec::new();
+    match s.object.kind().signed_by() {
+        SignedBy::Owner => needs.push(creds.get(&s.signer).cloned().unwrap_or_default()),
+        SignedBy::Itself | SignedBy::Device | SignedBy::Either => {}
+    }
+    if let Object::Redeem { key_id, .. } = &s.object {
+        needs.push(records.get(key_id).cloned().unwrap_or_default());
+    }
+    needs
+}
+
+/// What a peer in `scope` is shown at `now` (`0` skips the retention cut):
+/// what the scope lets it see ([`object_visible_to_scope`]), and of that only
+/// what it can hold. An object is shown only with everything its insert check
+/// needs ([`insert_needs`]): a peer shown an object it must refuse can never
+/// reach our fingerprint, so anti-entropy goes round for ever and a change it
+/// applied is never confirmed by its fingerprint equalling ours.
+pub fn visible_set_at(store: &Store, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
     let retained = (scope == GossipPeerScope::OwnerEnrolled)
         .then(|| history_within_retention(store, now));
-    store
+    let mut creds: BTreeMap<&PublicKey, Vec<Hash>> = BTreeMap::new();
+    let mut records: BTreeMap<KeyId, Vec<Hash>> = BTreeMap::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => creds.entry(&cred.key).or_default().push(*h),
+            Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => records.entry(*key_id).or_default().push(*h),
+            _ => {}
+        }
+    }
+    let mut shown: BTreeSet<Hash> = store
         .iter()
         .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
         .map(|(h, _)| *h)
-        .collect()
+        .collect();
+    // To a fixed point: a credential hidden for want of its own signer's
+    // credential takes what it signed with it.
+    loop {
+        let unheld: Vec<Hash> = shown
+            .iter()
+            .filter(|h| {
+                store.get(h).is_some_and(|s| {
+                    insert_needs(s, &creds, &records).iter().any(|alts| !alts.iter().any(|a| shown.contains(a)))
+                })
+            })
+            .copied()
+            .collect();
+        if unheld.is_empty() {
+            return shown;
+        }
+        for h in unheld {
+            shown.remove(&h);
+        }
+    }
+}
+
+/// Sorted distinct hashes shown to `scope` at `now` ([`visible_set_at`]).
+pub fn visible_hashes_at(store: &Store, scope: GossipPeerScope, now: u64) -> Vec<Hash> {
+    visible_set_at(store, scope, now).into_iter().collect()
 }
 
 /// Sorted distinct hashes visible to `scope`.
@@ -2383,9 +2440,13 @@ pub enum GossipMsg {
         buckets: [Hash; gossip::BUCKETS],
         history_head: Option<Head>,
     },
+    /// This side's hashes in every listed bucket (sorted, distinct): all the
+    /// buckets that differ go in one message, so a reconciliation costs the
+    /// same few messages however many buckets differ. A bucket with more
+    /// hashes than a message holds is sent alone, in chunks.
     Hashes {
         root: Hash,
-        bucket: u8,
+        buckets: Vec<u8>,
         hashes: Vec<Hash>,
     },
     Want {
@@ -2448,10 +2509,13 @@ impl GossipMsg {
                 "buckets": buckets.iter().map(hash_id).collect::<Vec<_>>(),
                 "history_head": head_json(*history_head),
             }),
-            GossipMsg::Hashes { root, bucket, hashes } => json!({
+            GossipMsg::Hashes { root, buckets, hashes } => json!({
                 "type": GOSSIP_HASHES_TYPE,
                 "root": hash_id(root),
-                "bucket": bucket,
+                // The first bucket alone is what a reader of one bucket per
+                // message takes; it settles the rest on later rounds.
+                "bucket": buckets.first().copied().unwrap_or(0),
+                "buckets": buckets,
                 "hashes": hashes.iter().map(hash_id).collect::<Vec<_>>(),
             }),
             GossipMsg::Want { root, hashes } => json!({
@@ -2511,12 +2575,18 @@ impl GossipMsg {
                 Some(GossipMsg::Buckets { root, buckets, history_head })
             }
             GOSSIP_HASHES_TYPE => {
-                let b = v.get("bucket")?.as_u64()?;
-                if b >= gossip::BUCKETS as u64 {
+                let listed: Vec<u64> = match v.get("buckets") {
+                    Some(arr) => arr.as_array()?.iter().map(Value::as_u64).collect::<Option<_>>()?,
+                    None => vec![v.get("bucket")?.as_u64()?],
+                };
+                if listed.is_empty() || listed.len() > gossip::BUCKETS || listed.iter().any(|b| *b >= gossip::BUCKETS as u64) {
                     return None;
                 }
+                let mut buckets: Vec<u8> = listed.into_iter().map(|b| b as u8).collect();
+                buckets.sort_unstable();
+                buckets.dedup();
                 let hashes = parse_hashes(v.get("hashes")?)?;
-                Some(GossipMsg::Hashes { root, bucket: b as u8, hashes })
+                Some(GossipMsg::Hashes { root, buckets, hashes })
             }
             GOSSIP_WANT_TYPE => {
                 let hashes = parse_hashes(v.get("hashes")?)?;
@@ -2624,6 +2694,31 @@ fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
     }
 }
 
+/// The `Hashes` answer to the differing buckets: whole buckets packed into
+/// as few messages as hold them (one, unless the store is large), an empty
+/// bucket listed with no hashes so the peer sends what it holds there. A
+/// bucket larger than a message goes alone, in chunks.
+fn plan_hashes(root: Hash, visible: &[Hash], differing: &[usize], out: &mut Vec<GossipMsg>) {
+    let (mut buckets, mut hashes): (Vec<u8>, Vec<Hash>) = (Vec::new(), Vec::new());
+    for &b in differing {
+        let bh = bucket_hashes(visible, b);
+        if bh.len() > MAX_GOSSIP_HASHES_PER_MSG {
+            for chunk in bh.chunks(MAX_GOSSIP_HASHES_PER_MSG) {
+                out.push(GossipMsg::Hashes { root, buckets: vec![b as u8], hashes: chunk.to_vec() });
+            }
+            continue;
+        }
+        if hashes.len() + bh.len() > MAX_GOSSIP_HASHES_PER_MSG {
+            out.push(GossipMsg::Hashes { root, buckets: std::mem::take(&mut buckets), hashes: std::mem::take(&mut hashes) });
+        }
+        buckets.push(b as u8);
+        hashes.extend(bh);
+    }
+    if !buckets.is_empty() {
+        out.push(GossipMsg::Hashes { root, buckets, hashes });
+    }
+}
+
 fn chunk_hashes_want(root: Hash, hashes: Vec<Hash>, out: &mut Vec<GossipMsg>) {
     for chunk in hashes.chunks(MAX_GOSSIP_HASHES_PER_MSG) {
         out.push(GossipMsg::Want { root, hashes: chunk.to_vec() });
@@ -2671,63 +2766,35 @@ pub fn handle_gossip_msg(
             }
             let visible = visible_hashes_at(store, scope, now);
             let mine = gossip::buckets(&visible);
-            for b in gossip::differing(&mine, &theirs) {
-                let bh = bucket_hashes(&visible, b);
-                if bh.is_empty() {
-                    // Empty bucket still differs from non-empty peer bucket: send empty list
-                    // so the peer discovers what it has that we lack.
-                    step.outgoing.push(GossipMsg::Hashes {
-                        root,
-                        bucket: b as u8,
-                        hashes: Vec::new(),
-                    });
-                } else {
-                    for chunk in bh.chunks(MAX_GOSSIP_HASHES_PER_MSG) {
-                        step.outgoing.push(GossipMsg::Hashes {
-                            root,
-                            bucket: b as u8,
-                            hashes: chunk.to_vec(),
-                        });
-                    }
-                }
-            }
+            plan_hashes(root, &visible, &gossip::differing(&mine, &theirs), &mut step.outgoing);
         }
-        GossipMsg::Hashes { bucket, hashes, .. } => {
-            let mut their_hashes: Vec<Hash> = hashes
-                .into_iter()
-                .filter(|h| (h[0] >> 4) == bucket)
-                .collect();
+        GossipMsg::Hashes { buckets, hashes, .. } => {
+            let listed = |h: &Hash| buckets.contains(&(h[0] >> 4));
+            let mut their_hashes: Vec<Hash> = hashes.into_iter().filter(listed).collect();
             their_hashes.sort();
             their_hashes.dedup();
             step.peer_covers.bucket_hashes = their_hashes.clone();
 
             let visible = visible_hashes_at(store, scope, now);
-            let my_bucket = bucket_hashes(&visible, bucket as usize);
+            let my_bucket: Vec<Hash> = visible.iter().copied().filter(listed).collect();
             let need = gossip::missing(&my_bucket, &their_hashes);
             if !need.is_empty() {
                 chunk_hashes_want(root, need, &mut step.outgoing);
             }
+            // Only what the peer is shown: `my_bucket` is drawn from it.
             let they_need = gossip::missing(&their_hashes, &my_bucket);
             if !they_need.is_empty() {
-                let retained = (scope == GossipPeerScope::OwnerEnrolled)
-                    .then(|| history_within_retention(store, now));
-                let raws: Vec<Vec<u8>> = they_need
-                    .iter()
-                    .filter_map(|h| store.get(h).map(|s| (h, s)))
-                    .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
-                    .map(|(_, s)| s.encode())
-                    .collect();
+                let raws: Vec<Vec<u8>> = they_need.iter().filter_map(|h| store.get(h)).map(Signed::encode).collect();
                 chunk_objects(root, raws, &mut step.outgoing);
             }
         }
         GossipMsg::Want { hashes, .. } => {
-            let retained = (scope == GossipPeerScope::OwnerEnrolled)
-                .then(|| history_within_retention(store, now));
+            let shown = visible_set_at(store, scope, now);
             let raws: Vec<Vec<u8>> = hashes
                 .iter()
-                .filter_map(|h| store.get(h).map(|s| (h, s)))
-                .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
-                .map(|(_, s)| s.encode())
+                .filter(|h| shown.contains(*h))
+                .filter_map(|h| store.get(h))
+                .map(Signed::encode)
                 .collect();
             chunk_objects(root, raws, &mut step.outgoing);
         }
@@ -2750,20 +2817,19 @@ pub fn handle_gossip_msg(
                 .map(|(h, _)| *h)
                 .filter(|h| !before.contains(h))
                 .collect();
-            // A pushed membership object is answered with this store's
-            // fingerprint whether it was new here or already held (it came
-            // through another device first): the pusher reads "applied" from it.
+            // Objects applied here are answered with this store's
+            // fingerprint: the sender reads "applied" from it (a waiting
+            // `access-sync` confirms any change by it, an `expose`'s share as
+            // much as an enrolment), and equal fingerprints end the exchange.
+            // A pushed membership object is answered whether it was new here
+            // or already held (it came through another device first).
             let pushed_membership = objects
                 .iter()
                 .any(|raw| Signed::decode(raw).is_ok_and(|s| is_membership_object(&s.object)));
-            let inserted_membership = !matches!(scope, GossipPeerScope::Outsider(_))
-                && (pushed_membership
-                    || inserted.iter().any(|h| {
-                        store.get(h).is_some_and(|s| is_membership_object(&s.object))
-                    }));
+            let answer = !matches!(scope, GossipPeerScope::Outsider(_)) && (pushed_membership || !inserted.is_empty());
             step.inserted = inserted;
             step.refused = refused;
-            if inserted_membership {
+            if answer {
                 step.outgoing
                     .push(make_fingerprint_msg(store, self_key, scope, now));
             }
@@ -2823,7 +2889,7 @@ pub fn mesh_names_in(config_dir: &Path, now: u64) -> Vec<String> {
     if !PersistentAccessStore::exists(config_dir) {
         return Vec::new();
     }
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return Vec::new() };
+    let Ok(ps) = PersistentAccessStore::open_shared(config_dir) else { return Vec::new() };
     let label = mesh_label_of(ps.store());
     let alias = current_mesh_name(ps.store(), now).filter(|a| Some(a) != label.as_ref());
     label.into_iter().chain(alias).collect()
@@ -5648,6 +5714,44 @@ mod tests {
         assert_ne!(first.local_state().root_hash().unwrap(), third.local_state().root_hash().unwrap());
     }
 
+    /// A write by another handle (another process opens the same files) is seen
+    /// by the very next `open_shared`, for the object log and for `local.json`:
+    /// the shared read validates by the files' identity, so an append in place
+    /// (same inode, the log only longer) and a rewrite of the local state both
+    /// move it, with no wait and no hashing. Twenty appends, each read
+    /// straight after, none stale.
+    #[test]
+    fn a_write_by_another_handle_is_seen_by_the_next_shared_read() {
+        let dir = TempDir::new("shared-fresh");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let cred = |key| Credential { kind: CredKind::Phrase, key, label: "k".into(), held_on: None };
+        let mut other = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        other.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Genesis { cred: cred(phrase_pk.clone()) })).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 3600, until: None })).unwrap();
+
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let inode = file_ino(&log);
+        let enrols = |ps: &PersistentAccessStore| ps.store().of_kind(Kind::Enrol).count();
+        assert_eq!(enrols(&PersistentAccessStore::open_shared(dir.0.as_path()).unwrap()), 0);
+
+        for n in 1..=20usize {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+            assert_eq!(file_ino(&log), inode, "append {n}: the log was appended to in place, not replaced");
+            let seen = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+            assert_eq!(enrols(&seen), n, "append {n}: the shared read missed a write made just before it");
+        }
+
+        // local.json: a rewrite by another handle shows at once, in the same second.
+        let before = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
+        assert_eq!(before, None);
+        other.update_local_settings(|l| l.departed_at = Some(1234)).unwrap();
+        let after = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
+        assert_eq!(after, Some(1234), "a local-state write by another handle was not seen");
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -6600,6 +6704,158 @@ mod tests {
         let answer = held.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an already-held membership object is answered with the fingerprint");
         let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
         assert!(step.peer_covers.holds(&h_c));
+    }
+
+    /// What any peer is shown is what it can hold: for every scope, a store of
+    /// the same mesh holding only what it was shown accepts all of it. The
+    /// reference vectors hold every object kind (tunlion-objects
+    /// `every_kind_has_a_vector`), so a kind whose insert check needs another
+    /// object fails here until `insert_needs` names that object.
+    #[test]
+    fn every_object_shown_to_a_peer_is_one_it_can_hold() {
+        let d: Value = serde_json::from_str(include_str!("../../../proofs/object_vectors.json")).unwrap();
+        let root: Hash = hex::decode(d["owner_fp"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let raws: Vec<Vec<u8>> = d["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| hex::decode(o["bytes"].as_str().unwrap()).unwrap())
+            .collect();
+        let verifier = tunlion_objects::Ed25519;
+        let mut full = Store::new(root);
+        let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+        assert!(full.insert_many(&refs, &verifier).is_empty(), "the reference objects make one store");
+        for k in Kind::ALL {
+            assert!(full.of_kind(*k).next().is_some(), "the fixture holds a {}", k.name());
+        }
+        // Every device the objects name, as each kind of peer.
+        let mut devices: BTreeSet<DeviceKey> = BTreeSet::new();
+        for (_, s) in full.iter() {
+            devices.extend(s.signer.device_key());
+            match &s.object {
+                Object::Enrol { device, .. } | Object::Redeem { device, .. } | Object::Freeze { device } | Object::Remove { device } => {
+                    devices.insert(*device);
+                }
+                Object::Pair { subject, .. } => {
+                    devices.insert(*subject);
+                }
+                _ => {}
+            }
+        }
+        let mut scopes = vec![GossipPeerScope::OwnerEnrolled];
+        for dk in &devices {
+            scopes.push(GossipPeerScope::KeyJoined(*dk));
+            scopes.push(GossipPeerScope::Outsider(*dk));
+        }
+        for scope in scopes {
+            let shown = visible_set_at(&full, scope, 0);
+            let shown_raws: Vec<Vec<u8>> = shown.iter().map(|h| full.get(h).unwrap().encode()).collect();
+            let refs: Vec<&[u8]> = shown_raws.iter().map(Vec::as_slice).collect();
+            let mut peer = Store::new(root);
+            let refused: Vec<String> = peer
+                .insert_many(&refs, &verifier)
+                .into_iter()
+                .map(|(i, r)| format!("{} ({})", full.get(shown.iter().nth(i).unwrap()).unwrap().object.kind().name(), r.as_str()))
+                .collect();
+            assert!(refused.is_empty(), "{scope:?} is shown objects it must refuse: {refused:?}");
+        }
+    }
+
+    /// One mesh, its owner device and a member, each holding objects the other
+    /// lacks: the owner's grants, and the member's own device-signed grants and
+    /// publishes (what `expose` signs on a member). One exchange started by one
+    /// fingerprint leaves both with the same fingerprint, then stays quiet, and
+    /// takes a fixed number of messages however many buckets differ: the
+    /// per-link gossip budget (16 per 10 s, `allow_gossip_rate`) must hold a
+    /// whole reconciliation from each side with room for the next change.
+    #[test]
+    fn one_exchange_converges_owner_and_member_in_a_fixed_number_of_messages() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (b_kp, b_dev) = gen_ed25519();
+        let shared = [
+            sign_phrase(
+                &phrase,
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+            ),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }),
+        ];
+        let grant = |from: DeviceKey, target: Target| {
+            Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(from), verb: GrantVerb::Use(Verb::Shell), target, until: None })
+        };
+        // The owner's own changes the member has not heard of.
+        let owner_only: Vec<Signed> = (0..3u8)
+            .map(|i| sign_phrase(&phrase, grant([i + 1; 32], Target::Device(b_dev))))
+            .collect();
+        // The member's own device-layer objects, made while it was offline.
+        let mut member_only: Vec<Signed> = Vec::new();
+        for port in [39555u16, 39557, 39777, 39998, 40001, 40002] {
+            member_only.push(sign_ed(&b_kp, Object::Publish { service: format!("p{port}"), port }));
+            member_only.push(sign_ed(&b_kp, grant(a_dev, Target::Service(b_dev, format!("p{port}")))));
+        }
+        let open = |tag: &str, objs: &[&Signed]| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in objs {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let (_da, mut owner) = open("converge-owner", &shared.iter().chain(&owner_only).collect::<Vec<_>>());
+        let (_db, mut member) = open("converge-member", &shared.iter().chain(&member_only).collect::<Vec<_>>());
+        let now = 500;
+        let fp = |ps: &PersistentAccessStore, me: &DeviceKey, peer: &DeviceKey| {
+            let scope = classify_peer_scope(ps.store(), Some(me), ps.local_state(), peer, now);
+            make_fingerprint_msg(ps.store(), Some(me), scope, now)
+        };
+        let differing = {
+            let scope = GossipPeerScope::OwnerEnrolled;
+            gossip::differing(
+                &gossip::buckets(&visible_hashes_at(owner.store(), scope, now)),
+                &gossip::buckets(&visible_hashes_at(member.store(), scope, now)),
+            )
+            .len()
+        };
+        assert!(differing >= 6, "the fixture differs in many buckets ({differing})");
+
+        // The member's fingerprint reaches the owner; every reply is carried
+        // until neither side has anything to say.
+        let mut queue: std::collections::VecDeque<(bool, GossipMsg)> = [(true, fp(&member, &b_dev, &a_dev))].into();
+        let (mut to_owner, mut to_member) = (0usize, 0usize);
+        while let Some((for_owner, msg)) = queue.pop_front() {
+            assert!(to_owner + to_member < 200, "the exchange never ends");
+            // Over the wire, as the daemons carry it.
+            let msg = GossipMsg::from_json(&msg.to_json()).expect("every gossip message reads back");
+            let step = if for_owner {
+                to_owner += 1;
+                owner.apply_gossip_verified(Some(&a_dev), &b_dev, msg, now).unwrap().0
+            } else {
+                to_member += 1;
+                member.apply_gossip_verified(Some(&b_dev), &a_dev, msg, now).unwrap().0
+            };
+            assert!(step.refused.is_empty(), "nothing either side holds is refused: {:?}", step.refused);
+            queue.extend(step.outgoing.into_iter().map(|m| (!for_owner, m)));
+        }
+        assert_eq!(fp(&owner, &a_dev, &b_dev), fp(&member, &b_dev, &a_dev), "one exchange converges");
+        assert_eq!(owner.store().len(), shared.len() + owner_only.len() + member_only.len());
+        // fp, hashes, objects and the member's applied fingerprint to the
+        // owner; buckets, want, objects and the owner's applied fingerprint
+        // to the member.
+        assert!(
+            to_owner <= 4 && to_member <= 4,
+            "one reconciliation is a fixed few messages each way, not a round per differing bucket: \
+             {to_owner} messages to the owner, {to_member} to the member, {differing} buckets differed"
+        );
+        // And quiet after: either fingerprint is answered with nothing.
+        let (s, _, _) = owner.apply_gossip_verified(Some(&a_dev), &b_dev, fp(&member, &b_dev, &a_dev), now).unwrap();
+        assert!(s.outgoing.is_empty(), "a converged owner answers nothing: {:?}", s.outgoing);
+        let (s, _, _) = member.apply_gossip_verified(Some(&b_dev), &a_dev, fp(&owner, &a_dev, &b_dev), now).unwrap();
+        assert!(s.outgoing.is_empty(), "a converged member answers nothing: {:?}", s.outgoing);
     }
 
     /// One key, one relationship, for every way an `Enrol` becomes effective
@@ -7697,7 +7953,7 @@ mod tests {
                 &mut st,
                 Some(&a_dev),
                 GossipPeerScope::Outsider(outsider_dev),
-                GossipMsg::Hashes { root, bucket: b, hashes: Vec::new() },
+                GossipMsg::Hashes { root, buckets: vec![b], hashes: Vec::new() },
                 &OwnerVerifier::tunlion(),
                 100,
             );

@@ -24,6 +24,20 @@ use serde::{Deserialize, Serialize};
 /// does not understand instead of misreading it.
 pub const API_VERSION: u32 = 1;
 
+/// The route of a link as people read it, from its kind word (`lan`, `direct`,
+/// `relay`, as `devices --json` carries it): "local network", "direct",
+/// "relayed". `None` for a word it does not know, so a caller says only that
+/// the device is online. The one place these words are made: the tray, the
+/// popover and the window all ask here.
+pub fn route_shown(kind: &str) -> Option<&'static str> {
+    match kind {
+        "lan" | "local" | "local network" => Some("local network"),
+        "relay" | "relayed" => Some("relayed"),
+        "direct" => Some("direct"),
+        _ => None,
+    }
+}
+
 /// One ask that waits on this device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
@@ -375,4 +389,69 @@ pub struct DaemonInfo {
     pub supervised: Option<String>,
     /// The version it runs.
     pub version: String,
+}
+
+// ---------------------------------------------------------------------------
+// Version order. The one place a version string is read and ordered: `tunlion
+// update` asks it whether a release is newer, and the desktop compares the
+// app's bundled CLI with the installed one through the same type. It lives in
+// this file because this is the one file the desktop shares with the CLI.
+// `cli/src/version_order.rs` re-exports it and holds its tests; a guard
+// (`tests/cli_integration/one_version_order.rs`) fails when a second parser
+// appears.
+//
+// Order: `major.minor.patch`, then a release before any pre-release of the
+// same number (`0.9.4-beta.2` < `0.9.4`), then the pre-release NUMBER
+// (`beta.2` > `beta.1`; found live when `--beta` kept offering beta.1 to
+// beta.2). A `+build` suffix never counts.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    /// major, minor, patch.
+    pub core: (u64, u64, u64),
+    /// Release (`true`) sorts after every pre-release of its number.
+    release: bool,
+    /// The trailing number of the pre-release tag (`beta.2` is 2), 0 when none.
+    pre_num: u64,
+}
+
+impl Version {
+    /// A strict read: exactly `major.minor.patch`, an optional leading `v`, an
+    /// optional `-pre` and an optional `+build`. `None` for anything else.
+    pub fn parse(s: &str) -> Option<Version> {
+        let s = s.trim().trim_start_matches('v');
+        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some(_) => return None,
+            None => (s, None),
+        };
+        let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+        let core = (it.next()??, it.next()??, it.next()??);
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Version { core, release: pre.is_none(), pre_num: pre_number(pre) })
+    }
+
+    /// A tag from a release list: what is not a version reads as `0.0.0`, so a
+    /// stray tag is never "newer" than a real one.
+    pub fn lenient(s: &str) -> Version {
+        Version::parse(s).unwrap_or(Version { core: (0, 0, 0), release: false, pre_num: 0 })
+    }
+
+    pub fn is_pre(&self) -> bool {
+        !self.release
+    }
+
+    /// `0.9.4`, or `0.9.4-pre`, for logs.
+    pub fn short(&self) -> String {
+        let (a, b, c) = self.core;
+        format!("{a}.{b}.{c}{}", if self.is_pre() { "-pre" } else { "" })
+    }
+}
+
+fn pre_number(pre: Option<&str>) -> u64 {
+    pre.and_then(|p| p.rsplit('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }

@@ -94,7 +94,7 @@ pub fn on_ask(
 ) -> (Option<Value>, &'static str) {
     let Some(raw) = frame["ask"].as_str().and_then(|h| hex::decode(h).ok()) else { return (None, "malformed") };
     let Some(ask) = decode_ask(&raw, peer) else { return (None, "malformed") };
-    let Ok(ps) = PersistentAccessStore::open(dir) else { return (None, "no_mesh") };
+    let Ok(ps) = PersistentAccessStore::open_shared(dir) else { return (None, "no_mesh") };
     let (b, now) = bridged(ps.store(), Some(me), ps.local_state(), now_utc_secs());
     let engine = engine_of(&b, now);
     let Object::OwnerAsk { at, .. } = &ask.object else { return (None, "malformed") };
@@ -205,7 +205,7 @@ pub fn on_reply(dir: &Path, me: &DeviceKey, peer: &DeviceKey, frame: &Value) -> 
 /// verified by the fleet verifier (user verification required), on exactly the
 /// object asked for. Returns the approval as the book keeps it.
 pub fn check_approval(dir: &Path, me: &DeviceKey, peer: &DeviceKey, ask: &Signed, a: &Value) -> Option<String> {
-    let ps = PersistentAccessStore::open(dir).ok()?;
+    let ps = PersistentAccessStore::open_shared(dir).ok()?;
     let (b, now_e) = bridged(ps.store(), Some(me), ps.local_state(), now_utc_secs());
     let engine = engine_of(&b, now_e);
     let keys: Vec<PublicKey> = chip_keys(ps.store(), &engine).into_iter().filter(|(d, _)| d == peer).map(|(_, k)| k).collect();

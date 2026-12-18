@@ -32,6 +32,7 @@
 export TUNLION_AUTO_PROXY="${TUNLION_AUTO_PROXY:-0}"
 
 source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/records.sh"
 
 access_key() {
   python3 -c "import sys;print(open(sys.argv[1],'rb').read()[-32:].hex())" "$1/overlay.ed25519"
@@ -95,10 +96,22 @@ access_confirm() {
 # runs `join <code>` (lib/ceremony.sh). A device that holds a mesh of its own is
 # not joined by anyone: it is reset first, as its person would.
 access_make_device() {
-  local d=$1 s=$2 name
+  local d=$1 s=$2 name old="" label
   name=$(env TUNLION_CONFIG_DIR="$s" "$BIN" set name 2>/dev/null)
   if [ -d "$s/access" ] || [ -f "$s/identity/device-cert.json" ]; then
+    old=$(access_key "$s")
     env TUNLION_CONFIG_DIR="$s" "$BIN" reset --yes >/dev/null 2>&1 || { echo "access fixture: reset $s failed"; return 1; }
+  fi
+  # The reset took the device's old key. What the owner filed under that key
+  # (a pairing made before, or the device as it joined then) is forgotten
+  # there, as the re-link hint tells a person to, so the device the ceremony
+  # enrols takes its name instead of meeting a record that holds another key.
+  if [ -n "$old" ]; then
+    for label in $(store_labels_for_key "$d/devices.json" "$old"); do
+      access_owner_cmd env TUNLION_CONFIG_DIR="$d" "$BIN" devices forget "$label" -y \
+        || { echo "access fixture: forgetting $label (the old key of $s) on $d failed"; return 1; }
+    done
+    access_confirm "$d" || return 1
   fi
   # The device keeps the name its person gave it (reset clears it).
   [ -n "$name" ] && env TUNLION_CONFIG_DIR="$s" "$BIN" set name "$name" >/dev/null 2>&1

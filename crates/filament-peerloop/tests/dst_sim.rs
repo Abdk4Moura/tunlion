@@ -344,6 +344,41 @@ fn test_fleet_daemons_verify_each_others_hello() {
     assert!(verified >= 2, "no fleet-hello was verified");
 }
 
+/// A mesh member whose link drops is redialled, within a bound, once it can
+/// be reached again: "which peers this device keeps linked" includes its
+/// fleet members, whatever dial holds them. alpha and bravo are partitioned
+/// for a stretch long enough to retire their link, then healed; a fresh
+/// admission between them must follow the heal.
+#[test]
+fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
+    let heal_ms = 22_000u64;
+    let bound_ms = 15_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let out = SimWorld::run(cfg);
+    let admitted = |from: u64, to: u64| {
+        out.events
+            .iter()
+            .filter(|e| e.at_ms >= from && e.at_ms < to)
+            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
+            .count()
+    };
+    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
+    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
+    assert!(
+        admitted(heal_ms, heal_ms + bound_ms) > 0,
+        "the dropped member link was not redialled within {bound_ms} ms of the heal"
+    );
+}
+
 /// A slow disk makes a durable write ON the loop visible to the loop-budget
 /// oracle, and leaves an off-loop write alone: on clean main every periodic
 /// store write runs on a blocking thread, so a slow disk alone trips nothing
@@ -886,6 +921,59 @@ fn test_relay_establishes_under_direct_churn() {
     // needs sim mid-stream ack fidelity (sim channels queue unbounded and
     // mark done before acks; no mid-stream progress acks), tracked with
     // the simulator lane; the product proposal path is unit-pinned.
+}
+
+/// The direct data path goes dark while the heartbeat keeps answering: the
+/// link verdict stays Up, so only the stall ladder can see it. The session
+/// must still reach the peer over the relay and complete byte-exact, with
+/// both ends holding the direct link until the relay is proven and neither
+/// closing it alone. (CI relay upgrade gate: the relay was never built,
+/// then built and installed unproven on one end only.)
+#[test]
+fn test_relay_rescues_a_blackholed_direct_data_path() {
+    let mut cfg = fleet_config(2_026_122, vec![]);
+    cfg.duration_ms = 90_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 16 << 20,
+        ..Default::default()
+    }];
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: 11_000,
+        fault: Fault::BlackholeData {
+            a: "alpha".to_string(),
+            b: "bravo".to_string(),
+            active: true,
+        },
+    }];
+    cfg.inbox_tag = "data-blackhole".to_string();
+    let outcome = SimWorld::run(cfg);
+    let joined = outcome
+        .events
+        .iter()
+        .filter(|e| {
+            ["stall", "relay", "verified", "send", "big", "sim-send", "upgrade", "link verdict", "drop_link", "ESTABLISH"]
+                .iter()
+                .any(|k| e.message.contains(k))
+        })
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        outcome.budget_violations.is_empty(),
+        "budget violations: {:?}",
+        outcome.budget_violations
+    );
+    assert!(
+        joined.contains("transfer stalled, cutting over to the warm relay standby"),
+        "the black hole was never seen by the stall ladder; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "the transfer did not complete over the relay; events: {joined}"
+    );
 }
 
 /// Completion fidelity: a transfer whose link partitions mid-send must

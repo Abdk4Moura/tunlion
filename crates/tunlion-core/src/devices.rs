@@ -284,7 +284,7 @@ pub(crate) fn signed_name_of_self(dir: &std::path::Path) -> Option<String> {
     if !PersistentAccessStore::has_files(dir) {
         return None;
     }
-    let ps = PersistentAccessStore::open(dir).ok()?;
+    let ps = PersistentAccessStore::open_shared(dir).ok()?;
     let me = crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
         .and_then(|k| k.public_key_bytes().ok())?;
     owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).get(&me).cloned()
@@ -332,7 +332,7 @@ pub(crate) fn device_entries(
     use filament_peerloop::authkey_access::key_members;
     use filament_peerloop::device_name::{display_names, Membership, NameFacts};
     let records = store.devices_snapshot().map_err(crate::store_err)?;
-    let opened = PersistentAccessStore::has_files(dir).then(|| PersistentAccessStore::open(dir).ok()).flatten();
+    let opened = PersistentAccessStore::has_files(dir).then(|| PersistentAccessStore::open_shared(dir).ok()).flatten();
     let me = opened.as_ref().and_then(|_| {
         crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
             .and_then(|k| k.public_key_bytes().ok())
@@ -689,7 +689,7 @@ fn engine_access(
     use std::sync::Arc;
     let opened = Arc::new(
         PersistentAccessStore::has_files(dir)
-            .then(|| PersistentAccessStore::open(dir).ok())
+            .then(|| PersistentAccessStore::open_shared(dir).ok())
             .flatten(),
     );
     // Read the key only when there is a store to ask: inspection must never

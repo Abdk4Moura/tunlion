@@ -356,8 +356,8 @@ pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
     reason != Some(tunlion_access::Reason::Lockdown)
 }
 
-/// May an approval lift this refusal? OwnerShell is a primary device with no
-/// shell grant for the asker: an approval grants exactly that.
+/// A primary device's refusal (`OwnerShell`) is one too: a grant on that
+/// device lifts it, and an approval there is such a grant.
 pub fn askable(code: Code) -> bool {
     matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell)
 }
@@ -778,8 +778,6 @@ mod tests {
     #[test]
     fn only_causes_an_approval_lifts_are_askable() {
         for c in ALL {
-            // OwnerShell is a missing shell grant on a primary device: a grant
-            // (an approval) lifts it exactly as it lifts NotGranted.
             let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell);
             assert_eq!(askable(c), want, "{c:?}");
         }

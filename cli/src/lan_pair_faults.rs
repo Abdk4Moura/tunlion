@@ -377,7 +377,7 @@ async fn a_device_with_no_certificate_file_shows_its_key_and_is_introduced() {
         "the joiner recorded the key the host showed"
     );
     assert!(!crate::local_device_cert_path().exists(), "showing a key writes no certificate file");
-    let ps = filament_peerloop::access_store::PersistentAccessStore::open(cfg.path()).expect("the access store");
+    let ps = filament_peerloop::access_store::PersistentAccessStore::open_shared(cfg.path()).expect("the access store");
     let introduced = ps.store().iter().any(|(_, s)| {
         matches!(&s.object, tunlion_objects::Object::Pair { subject, .. } if *subject == host_pub)
     });

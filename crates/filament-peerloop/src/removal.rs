@@ -288,6 +288,20 @@ pub fn plan_forget_removed(record: &Value, owner: [u8; 32], now: u64) -> Removal
     plan
 }
 
+/// [`plan_forget_removed`] for a removed member that holds no record here (a
+/// member by its signed `Enrol` alone): `key`, the key its name resolves to,
+/// is refused for good under that name, and there is no record to drop. Pure.
+pub fn plan_forget_removed_key(name: &str, key: [u8; 32], owner: [u8; 32], now: u64) -> RemovalPlan {
+    let mut plan = plan_removal(&Value::Null, None, Some(owner), RemovalMode::Forget, now);
+    plan.name = name.to_string();
+    plan.device_key = Some(key);
+    plan.user_key = Some(owner);
+    plan.refused_until = Some(u64::MAX);
+    plan.write_key_block = true;
+    plan.remove_record = false;
+    plan
+}
+
 /// The Restore plan for a name whose record is already gone. Used by
 /// `promote <name>` after a forget: only the name is left, so the key block is
 /// matched by its recorded name. No record is created or restored.
@@ -1079,5 +1093,11 @@ mod forget_removed_tests {
         // A record with no key has nothing to block: refused, not a keyless block.
         let keyless = serde_json::json!({"label": "x", "secret": "s"});
         assert!(!plan_forget_removed(&keyless, owner, 100).write_key_block);
+        // A member with no record here: its key, by its name, refused for good,
+        // and no record to drop.
+        let plan = plan_forget_removed_key("spoke", key, owner, 100);
+        assert_eq!((plan.name.as_str(), plan.device_key, plan.user_key), ("spoke", Some(key), Some(owner)));
+        assert_eq!(plan.refused_until, Some(u64::MAX));
+        assert!(plan.write_key_block && !plan.remove_record);
     }
 }

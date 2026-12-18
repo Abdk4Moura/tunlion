@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
 mod stall;
@@ -1003,6 +1004,8 @@ pub struct Conn {
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
     pass_gap: heartbeat::PassGap,
+    /// The verdicts as the loop last said them, for sessions detached from it.
+    pub(crate) verdict_board: heartbeat::VerdictBoard,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1142,6 +1145,23 @@ impl Drop for StoreViewScope {
     fn drop(&mut self) {
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+}
+
+/// How a kept peer is held: a pairing by the pair dial, a mesh member by the
+/// fleet dial (see [`Conn::kept_warm_peers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmDial {
+    Pair,
+    Fleet,
+}
+
+/// One peer this device keeps linked, and the dial that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPeer {
+    pub name: String,
+    pub dial: WarmDial,
+    /// The pair secret of a pairing (None for a mesh member).
+    pub secret: Option<String>,
 }
 
 /// The device store facts `Conn` asks while it binds and adopts links (the
@@ -1577,6 +1597,7 @@ impl Conn {
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
+            verdict_board: VerdictBoard::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -1602,6 +1623,8 @@ impl Conn {
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
+                rescue_hold: SimHashMap::default(),
+                rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
@@ -1748,11 +1771,21 @@ impl Conn {
     /// (TUNLION_ADOPT_ACTIVE_MS); the 3 s default sits well above a healthy
     /// sub-100 ms inter-frame gap so a transient ICE blip can't masquerade as
     /// idle and let a spurious supersede through.
-    fn link_flowing(&self, pid: &str) -> bool {
-        let threshold = std::env::var("TUNLION_ADOPT_ACTIVE_MS")
+    /// A link whose data last moved within this bound is flowing. One rule
+    /// with the stall watchdog: the bound is the configured stall threshold,
+    /// so a link the watchdog has fired on is never also read as flowing.
+    /// (A fixed 3 s sat above `TUNLION_STALL_MS` values under it, and an end
+    /// whose ladder had fired discarded its own relay rescue as "the incumbent
+    /// is up".) `TUNLION_ADOPT_ACTIVE_MS` still overrides, for gates.
+    pub(super) fn flowing_bound_ms() -> u64 {
+        std::env::var("TUNLION_ADOPT_ACTIVE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(3000);
+            .unwrap_or_else(net::stall_ms)
+    }
+
+    fn link_flowing(&self, pid: &str) -> bool {
+        let threshold = Self::flowing_bound_ms();
         self.transport_of(pid)
             .map(|t| t.idle_ms() < threshold)
             .unwrap_or(false)
@@ -2634,6 +2667,15 @@ impl Conn {
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
         if cancel_builds {
+            // A real teardown ends any relay-rescue hold or standby for this
+            // pid: the displaced direct link closes with it (an install
+            // replaces through `cancel_builds = false` and sets its own).
+            if let Some(held) = self.resil.rescue_hold.remove(pid) {
+                close_dropped_link(held.link);
+            }
+            if let Some((parked, _)) = self.resil.rescue_parked.remove(pid) {
+                builds::discard_built(parked);
+            }
             let link_gen = self.links.get(pid).map(|l| l.generation);
             let newer_in_flight = link_gen.is_some_and(|g| {
                 self.builds
@@ -2788,6 +2830,40 @@ impl Conn {
         }
     }
 
+    /// The peers this device keeps linked, as ONE fact: its pairings plus the
+    /// members of its mesh it has a live admitted link to, each with the dial
+    /// that holds it. A pairing is held by the pair dial (warm-hold's own); a
+    /// member has no pair secret and is held by the fleet dial, which redials
+    /// on presence (`fleet_arm_allowed`). Warm-hold and the fleet redial both
+    /// read membership from here, so neither decides it alone. Sorted by name.
+    ///
+    /// A member with no live link yet is not listed: nothing here can know it
+    /// exists until the fleet channel shows it, and the fleet dial is what
+    /// brings it up.
+    pub fn kept_warm_peers(&self, devices: &[(String, String)]) -> Vec<KeptPeer> {
+        let mut kept: Vec<KeptPeer> = devices
+            .iter()
+            .map(|(n, sec)| KeptPeer { name: n.clone(), dial: WarmDial::Pair, secret: Some(sec.clone()) })
+            .collect();
+        for (pid, l) in &self.links {
+            if !l.fleet_admitted()
+                || !matches!(
+                    self.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
+            {
+                continue;
+            }
+            let name = l.verified_name.clone().unwrap_or_else(|| l.name.clone());
+            if kept.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            kept.push(KeptPeer { name, dial: WarmDial::Fleet, secret: None });
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        kept
+    }
+
     /// Check for warm peers that need connections and establish them.
     /// Called periodically from the daemon event loop. Returns the list of
     /// peers we attempted to connect to.
@@ -2857,6 +2933,13 @@ impl Conn {
         }
         // Drop peers that went offline (or fell over the warm-max recency cut)
         self.warm_hold.auto.retain(|name| current.contains(name));
+        // Members of the mesh are kept by the fleet dial, not this one: say so,
+        // so the log shows every peer this device keeps and how.
+        for k in self.kept_warm_peers(&devices) {
+            if k.dial == WarmDial::Fleet {
+                self.log.debug(&format!("warm-hold: member '{}' of the mesh, held by the fleet dial", k.name));
+            }
+        }
         let mut connected = Vec::new();
         let peers = self.warm_hold.peers_to_connect();
         // At most ONE peer per tick: each attempt may gather candidates, and
@@ -3511,7 +3594,10 @@ impl Conn {
     pub async fn apply_signal(&mut self, from: &str, data: Value) {
         let peer = match self.link(from).and_then(|l| l.peer.clone()) {
             Some(p) => p,
-            None => return,
+            None => {
+                self.log.debug(&format!("tunlion: SIGNAL-DROPPED peer={from}: no WebRTC peer on the link (offer={})", is_offer_data(&data)));
+                return;
+            }
         };
         // The initiator rebuilt its peer connection on the same sid (a
         // rotation): its offer carries a new `pc` tag. Applying it to the
@@ -3531,8 +3617,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
-            self.drop_link(from, DropReason::Replaced);
-            if let Err(e) = self.ensure_responder(from, &data).await {
+            if let Err(e) = self.replace_responder(from, &data).await {
                 self.log.trace(&format!("signal: fresh responder failed: {e} (recovering)"));
                 return;
             }
@@ -3551,8 +3636,7 @@ impl Conn {
         match peer.handle_signal(data).await {
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
-                self.drop_link(from, DropReason::Replaced);
-                if let Err(e) = self.ensure_responder(from, &offer).await {
+                if let Err(e) = self.replace_responder(from, &offer).await {
                     self.log.trace(&format!("signal: glare rebuild failed: {e} (recovering)"));
                     return;
                 }
@@ -3564,6 +3648,24 @@ impl Conn {
             }
             Err(e) => self.log.trace(&format!("signal failed to apply: {e} (recovering)")),
         }
+    }
+
+    /// Drop `from`'s link and build a responder for `offer` in its place. The
+    /// replacement stands for the link it replaces: what that one was bound to
+    /// (the pair secret a dial for a known device gave it) is carried over, or
+    /// the new link would never prove the device and whatever waited on the
+    /// device would wait for ever. Trust is never carried: the new link proves
+    /// itself.
+    async fn replace_responder(&mut self, from: &str, offer: &Value) -> Result<()> {
+        let bound = self.links.get(from).and_then(|l| l.expected_secret.clone());
+        self.drop_link(from, DropReason::Replaced);
+        self.ensure_responder(from, offer).await?;
+        if let (Some(bound), Some(link)) = (bound, self.links.get_mut(from)) {
+            if link.expected_secret.is_none() {
+                link.expected_secret = Some(bound);
+            }
+        }
+        Ok(())
     }
 
     /// The SDP tail every driver loop runs after `ensure_responder`: stage the
@@ -3608,7 +3710,31 @@ impl Conn {
                     .insert(from.to_string(), json!({ "id": from, "uid": uid }));
             }
         }
-        if self.links.contains_key(from) {
+        let is_offer = data["type"].as_str() == Some("description")
+            && data["description"]["type"].as_str() == Some("offer");
+        if let Some(link) = self.links.get(from) {
+            // The peer is building the relay beside a direct link of ours that
+            // has no WebRTC peer to answer with (its stall ladder fired before
+            // ours). Dropping the offer strands its relay: the offer is sent
+            // once per connection. Build the answering side beside the
+            // incumbent, the same make-before-break the escalating end runs;
+            // `deliver_sdp_signal` stages the offer into that build.
+            if is_offer && link.direct && link.peer.is_none() && !self.build_pending(from) {
+                let info = self
+                    .roster
+                    .get(from)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "id": from }));
+                self.log.debug(&format!(
+                    "tunlion: RELAY-OFFER-BESIDE-DIRECT peer={from}: building the answering relay link beside the direct link"
+                ));
+                // The peer committed to the relay for this pair: this end is
+                // committed too, so the install arms its upgrade prober and the
+                // pair can return to direct together (the escalating end does
+                // the same in `escalate_to_relay`).
+                self.resil.relay_committed.insert(from.to_string());
+                self.establish_relay_rescue(info, Some(true)).await?;
+            }
             return Ok(());
         }
         if data["type"].as_str() == Some("description")

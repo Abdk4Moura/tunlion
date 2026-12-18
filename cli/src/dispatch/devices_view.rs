@@ -276,7 +276,9 @@ fn taken_names() -> Vec<String> {
         .map(|k| k.name)
         .filter(|n| !filament_peerloop::device_ref::DeviceRef::is_key_name(n))
         .collect();
-    taken.push(crate::display_name());
+    // Naming this device makes no key: a look at the names (the error edge
+    // of a cancelled command runs this) never creates the device key.
+    taken.push(crate::display_name_of(crate::overlay::existing_pubkey_bytes().as_ref()));
     taken
 }
 

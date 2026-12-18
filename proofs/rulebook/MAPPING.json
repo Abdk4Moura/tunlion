@@ -576,7 +576,7 @@
       "second_sources": [
         {
           "surface": "crates",
-          "pattern": "queue_gossip_hello\\(",
+          "pattern": "queue_gossip_hello(_with)?\\(",
           "allow": [
             "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
             "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs"
@@ -726,7 +726,7 @@
       "says": "Which of two versions is newer (and which are prereleases): ONE order, for `update`, `which`, and the desktop's build check.",
       "model_gap": "versions are not part of the mesh model",
       "code": [
-        "cli/src/version_order.rs::lenient"
+        "cli/src/api_types.rs::lenient"
       ],
       "guard": "cli/tests/cli_integration/one_version_order.rs::only_version_order_parses_and_orders_versions",
       "second_sources": [

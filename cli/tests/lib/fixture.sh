@@ -375,3 +375,5 @@ sys.exit(0 if rows and all(r.get('tier')==sys.argv[2] for r in rows) else 1)
 
 # shellcheck source=cli/tests/lib/ceremony.sh
 source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
+# shellcheck source=cli/tests/lib/records.sh
+source "$(dirname "${BASH_SOURCE[0]}")/records.sh"

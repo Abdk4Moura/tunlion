@@ -54,7 +54,7 @@ pub fn probe_line(p: &Probe) -> String {
             addr,
             rtt_ms,
         } => {
-            let route = shown_route(route);
+            let route = filament_peerloop::route_kind::RouteKind::reach_words(route);
             let via = match (relayed, addr) {
                 (true, Some(a)) => format!("relay({a})"),
                 (true, None) => "relay".to_string(),
@@ -67,19 +67,6 @@ pub fn probe_line(p: &Probe) -> String {
             }
         }
         Probe::NoLink => "no warm link to this peer".to_string(),
-    }
-}
-
-/// The words a person reads for a link's route. The direct links carry internal
-/// labels (`direct-quic`, `holepunched`) that every other route surface already
-/// translates; `reach` printed them raw. `--json` keeps the token.
-fn shown_route(route: &str) -> String {
-    match route {
-        "direct-quic" => "direct".to_string(),
-        "holepunched" => "direct, hole-punched".to_string(),
-        // Local discovery: the link met with no server.
-        "lan" => "lan, direct".to_string(),
-        other => other.to_string(),
     }
 }
 
@@ -347,7 +334,7 @@ fn emit_probe(p: &Probe, json_out: bool) {
 
 /// A relay/TURN path (no direct line of sight), the only case we tint amber.
 fn is_relay(route: &str) -> bool {
-    filament_peerloop::daemon_ctl::is_relay_route(route)
+    filament_peerloop::route_kind::RouteKind::is_relay(route)
 }
 
 /// Compact the doctor's address class for the one-line ping ("private (RFC1918)"

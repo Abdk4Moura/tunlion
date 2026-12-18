@@ -86,9 +86,8 @@ pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
         }
     }
     let store = PersistentAccessStore::has_files(&dir)
-        .then(|| PersistentAccessStore::open(&dir).ok())
-        .flatten()
-        .map(Arc::new);
+        .then(|| PersistentAccessStore::open_shared(&dir).ok())
+        .flatten();
     // Stamped before the open could have raced a writer: a write that lands
     // while the store is read moves the stamp, and the next read opens again.
     *book = Some(Held { dir, stamp, store: store.clone() });

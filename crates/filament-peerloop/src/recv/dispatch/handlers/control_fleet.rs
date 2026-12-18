@@ -781,13 +781,13 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
-                        super::control_links::queue_gossip_hello_with(
-                            host,
-                            store_lane,
-                            access_cache,
-                            &pid,
-                            ok.device_pub,
-                        );
+                        // The access-store sync hello is not sent here: the
+                        // key this hello proved is now on the link, and
+                        // link_sync (phases/upkeep.rs::links_due_hello) sends
+                        // the one hello the link instance gets. A hello sent
+                        // on every verified fleet hello (a repeat hello on a
+                        // verified link too) started a second and third full
+                        // reconciliation of the same difference.
                     }
                     // Another owner's device that this device's access mesh
                     // counts (a key member, or the mesh's own devices seen

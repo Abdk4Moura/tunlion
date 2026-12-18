@@ -1024,6 +1024,37 @@ fn cert_only_sibling(pid: &str, name: &str, t: Arc<dyn Transport>) -> Link {
     l
 }
 
+/// "Which peers this device keeps linked" is one fact: pairings plus the
+/// members of its mesh, each with the dial that holds it (the pair dial for a
+/// pairing, the fleet dial, which redials on presence, for a member). A member
+/// with a live admitted link is in the set; warm-hold neither dials it nor
+/// closes its link, and a pairing keeps its pair dial.
+#[tokio::test]
+async fn kept_warm_peers_is_pairings_plus_live_mesh_members() {
+    let host = Arc::new(TestHost {
+        devices: vec![("paired".to_string(), "s3cret".to_string())],
+        ..Default::default()
+    });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let t = FakeQuic::live();
+    conn.links.insert("sid-m".into(), cert_only_sibling("sid-m", "member", t.clone()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let devices = conn.store_devices();
+    let kept = conn.kept_warm_peers(&devices);
+    assert_eq!(
+        kept,
+        vec![
+            KeptPeer { name: "member".into(), dial: WarmDial::Fleet, secret: None },
+            KeptPeer { name: "paired".into(), dial: WarmDial::Pair, secret: Some("s3cret".into()) },
+        ]
+    );
+    let dialled = conn.warm_hold_tick().await;
+    assert!(!dialled.contains(&"member".to_string()), "a member was pair-dialled");
+    assert!(conn.links.contains_key("sid-m"), "the member's link was closed");
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0);
+}
+
 /// The pair-link rule as every fleet arm site reads it, on real links: a
 /// pair link whose secret the store still holds blocks the arm; the same
 /// link after the device was forgotten (secret no longer held) does not;
@@ -3497,6 +3528,7 @@ fn build_state(generation: u32) -> BuildState {
         early_bytes: 0,
         events_rx: std::sync::Mutex::new(events_rx),
         binding: None,
+        beside_incumbent: false,
     }
 }
 
@@ -4341,6 +4373,40 @@ async fn relay_escalation_keeps_the_pair_binding() {
         conn.links.get(pid).and_then(|l| l.expected_secret.clone()),
         Some(("peer".to_string(), "secret".to_string())),
         "relay rebuild lost the target binding"
+    );
+}
+
+/// A direct link whose data path is frozen but whose heartbeat still answers
+/// is not retired by the stall ladder (the verdict gate refuses
+/// `StallTeardown` against Up). The relay escalation must then build its
+/// relay beside it: `relay_committed` plus the surviving incumbent used to
+/// make `prepare_build` return no plan, so the relay was never built and the
+/// transfer sat on the black-holed direct path (CI relay upgrade gate, RUN F).
+#[tokio::test(flavor = "current_thread")]
+async fn relay_escalation_builds_beside_a_frozen_heartbeat_live_direct_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-escalate-frozen";
+    let frozen = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", frozen);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: the frozen incumbent's verdict is Up"
+    );
+    assert!(!conn.link_flowing(pid), "premise: the incumbent's data is not flowing");
+    test_inline::set(false);
+    conn.escalate_to_relay(pid).await;
+    test_inline::set(true);
+    assert!(conn.links.contains_key(pid), "the gate must keep a heartbeat-live incumbent");
+    assert!(
+        conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
+        "no relay build was started beside the frozen direct link"
     );
 }
 
@@ -5601,6 +5667,90 @@ async fn an_offer_from_a_new_peer_connection_gets_a_fresh_responder() {
     assert_eq!(new.remote_pc().await, Some(2));
     let local = new.raw_pc().local_description().await.expect("answer");
     assert_eq!(local.sdp_type.to_string(), "answer");
+}
+
+/// A peer may rebuild its peer connection a few ms after its first offer (a
+/// browser closing and re-creating a link). The responder built for the newer
+/// offer stands in for the one it replaces, so what the first one was bound to
+/// (the pair secret a `send --to` dialled it with) is carried over; without it
+/// the new link never proves the device and the pending send waits for ever.
+#[tokio::test]
+async fn a_replaced_responder_keeps_the_binding_of_the_one_it_replaces() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rebuilt-quickly";
+    let first = offer_from(&conn, pid, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let bound = ("pwdev".to_string(), "secret-a".to_string());
+    conn.links.get_mut(pid).expect("first link").expected_secret = Some(bound.clone());
+
+    let second = offer_from(&conn, pid, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let link = &conn.links[pid];
+    assert_eq!(link.peer.as_ref().expect("fresh responder").remote_pc().await, Some(2));
+    assert_eq!(link.expected_secret.as_ref(), Some(&bound), "the replacing link lost the binding");
+}
+
+/// A real offerer (its own peer connection, real UDP on loopback) whose offer
+/// carries its gathered candidates, so the answer can connect to it.
+async fn live_offerer(conn: &Conn, pc: u32) -> (Arc<net::Peer>, mpsc::UnboundedReceiver<Ev>, Value) {
+    let (otx, orx) = mpsc::unbounded_channel();
+    let offerer = net::Peer::connect(
+        "sid-acceptor".to_string(),
+        "cli-l2-far".to_string(),
+        false,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        otx,
+        pc,
+    )
+    .await
+    .expect("local offerer");
+    let mut done = offerer.raw_pc().gathering_complete_promise().await;
+    tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("offerer gathered");
+    let ld = offerer.raw_pc().local_description().await.expect("offer");
+    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld } });
+    (offerer, orx, offer)
+}
+
+/// End to end over real loopback ICE and DTLS: a peer rebuilds its peer
+/// connection a few ms after its first offer. The responder built for the
+/// newer offer is the one that connects, and it holds the pair secret the
+/// dial for the known device bound, so the proof that follows can name the
+/// device. (The proof itself is the pair-proof ceremony, covered elsewhere.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_responder_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rebuilt-live";
+    let (first_offerer, _first_rx, first) = live_offerer(&conn, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let bound = ("pwdev".to_string(), "secret-a".to_string());
+    conn.links.get_mut(pid).expect("first link").expected_secret = Some(bound.clone());
+    drop(first_offerer); // the peer rebuilt: its first connection never answers
+
+    let (second_offerer, mut second_rx, second) = live_offerer(&conn, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let responder = conn.links[pid].peer.clone().expect("replacement responder");
+    assert_eq!(responder.remote_pc().await, Some(2));
+    let mut done = responder.raw_pc().gathering_complete_promise().await;
+    tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("responder gathered");
+    let answer = responder.raw_pc().local_description().await.expect("answer");
+    second_offerer
+        .handle_signal(json!({ "type": "description", "uid": "zz-me", "pc": 7, "description": answer }))
+        .await
+        .expect("answer applies");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(second_offerer.is_connected() && responder.is_connected()) {
+        let ev = tokio::time::timeout_at(deadline, second_rx.recv()).await.expect("never connected");
+        assert!(ev.is_some(), "the offerer's event stream ended before it connected");
+    }
+    assert_eq!(
+        conn.links[pid].expected_secret.as_ref(),
+        Some(&bound),
+        "the connected replacement does not hold the binding the dial gave its predecessor"
+    );
 }
 
 /// The DoS guard: a link that is SERVING bytes is never torn down for an
@@ -10469,6 +10619,7 @@ async fn drop_of_older_link_keeps_newer_in_flight_build() {
             early_bytes: 0,
             events_rx: std::sync::Mutex::new(rx),
             binding: None,
+            beside_incumbent: false,
         },
     );
     conn.drop_link(pid, DropReason::VerdictDown);
@@ -10703,6 +10854,63 @@ async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
     assert!(relay_ready, "rollback did not re-announce the relay link");
 }
 
+/// Install a locally built candidate for `pid` over whatever link is there;
+/// true when it took the slot.
+async fn install_candidate_over(
+    conn: &mut Conn,
+    pid: &str,
+    generation: u32,
+    replace: Replace,
+) -> bool {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    conn.builds.builds.insert(
+        pid.to_string(),
+        super::builds::BuildState {
+            generation,
+            cancel: Arc::new(super::builds::BuildCancel::new()),
+            handle: tokio::spawn(async {}),
+            started: Instant::now(),
+            signals: std::collections::VecDeque::new(),
+            signal_bytes: 0,
+            early: std::collections::VecDeque::new(),
+            early_bytes: 0,
+            events_rx: std::sync::Mutex::new(rx),
+            binding: None,
+            beside_incumbent: false,
+        },
+    );
+    conn.builds.current_intent.insert(pid.to_string(), generation);
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        generation,
+    )
+    .await
+    .expect("local candidate");
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace,
+        caller: std::panic::Location::caller(),
+        prior_generation: Some(7),
+    });
+    let _ = tx;
+    conn.links.get(pid).is_some_and(|l| l.source == source)
+}
+
 /// Install guard vs a frozen incumbent: a candidate build must not be
 /// discarded merely because the incumbent's heartbeat verdict is Up when
 /// its DATA path is frozen (idle past the flowing bound). That discard
@@ -10712,60 +10920,6 @@ async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
 /// the protection.
 #[tokio::test]
 async fn install_guard_discards_only_a_flowing_incumbent() {
-    async fn install_over(
-        conn: &mut Conn,
-        pid: &str,
-        generation: u32,
-        replace: Replace,
-    ) -> bool {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
-        conn.builds.builds.insert(
-            pid.to_string(),
-            super::builds::BuildState {
-                generation,
-                cancel: Arc::new(super::builds::BuildCancel::new()),
-                handle: tokio::spawn(async {}),
-                started: Instant::now(),
-                signals: std::collections::VecDeque::new(),
-                signal_bytes: 0,
-                early: std::collections::VecDeque::new(),
-                early_bytes: 0,
-                events_rx: std::sync::Mutex::new(rx),
-                binding: None,
-            },
-        );
-        conn.builds.current_intent.insert(pid.to_string(), generation);
-        let peer = net::Peer::connect(
-            pid.to_string(),
-            conn.my_uid.clone(),
-            true,
-            Vec::new(),
-            false,
-            conn.sio.clone(),
-            conn.tx.clone(),
-            generation,
-        )
-        .await
-        .expect("local candidate");
-        let source = peer.source();
-        conn.apply_built_peer(BuiltPeer {
-            peer_id: pid.to_string(),
-            generation,
-            source,
-            peer,
-            info: json!({ "id": pid, "name": "peer" }),
-            name: "peer".to_string(),
-            uid: None,
-            carried_secret: None,
-            active_on_apply: false,
-            replace,
-            caller: std::panic::Location::caller(),
-            prior_generation: Some(7),
-        });
-        let _ = tx;
-        conn.links.get(pid).is_some_and(|l| l.source == source)
-    }
-
     // Frozen incumbent: verdict Up (heartbeat acks flow) but data idle.
     {
         let (mut conn, _far, _rx) = test_conn().await;
@@ -10785,7 +10939,7 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
         );
         assert!(!conn.link_flowing(pid), "premise: incumbent not flowing");
         assert!(
-            install_over(&mut conn, pid, 8, Replace::NeverLive).await,
+            install_candidate_over(&mut conn, pid, 8, Replace::NeverLive).await,
             "candidate discarded over a frozen Up incumbent (relay rescue blocked)"
         );
     }
@@ -10808,10 +10962,205 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
         );
         assert!(conn.link_flowing(pid), "premise: incumbent flowing");
         assert!(
-            !install_over(&mut conn, pid, 8, Replace::NeverLive).await,
+            !install_candidate_over(&mut conn, pid, 8, Replace::NeverLive).await,
             "candidate replaced a flowing Up incumbent"
         );
     }
+}
+
+/// "Flowing" is one rule with the stall watchdog: the bound is the configured
+/// stall threshold. A fixed 3 s sat above `TUNLION_STALL_MS` values under it
+/// (the relay upgrade gate runs at 1.5 s), so an end whose ladder had fired
+/// still read its incumbent as flowing and discarded its own relay rescue.
+#[tokio::test]
+async fn the_flowing_bound_is_the_stall_threshold() {
+    let stall = net::stall_ms();
+    assert_eq!(Conn::flowing_bound_ms(), stall, "premise: no TUNLION_ADOPT_ACTIVE_MS in tests");
+    for (idle, flowing) in [(stall - 1, true), (stall, false), (stall + 1, false)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-bound";
+        let transport = FakeQuic::with(idle, None, true, false, false);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", transport));
+        assert_eq!(conn.link_flowing(pid), flowing, "idle {idle} ms against a {stall} ms stall threshold");
+    }
+}
+
+/// The relay offer reaches the end that still holds the direct link before
+/// that end's own relay build lands, and the offer is sent once per
+/// connection. A signal for a relay rescue built beside a direct incumbent
+/// stages into the build (`deliver_sdp_signal` asks `build_pending`, and the
+/// incumbent's transport must not make the build look absent); beside any
+/// other build it does not.
+#[tokio::test]
+async fn a_signal_stages_into_a_relay_rescue_built_beside_a_direct_link() {
+    for (beside, staged) in [(true, true), (false, false)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-stage";
+        let t = FakeQuic::with(100, None, true, false, false);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", t));
+        let mut state = build_state(3);
+        state.beside_incumbent = beside;
+        conn.builds.builds.insert(pid.into(), state);
+        assert_eq!(conn.build_pending(pid), staged, "beside_incumbent={beside}");
+    }
+}
+
+/// The flowing bound is the stall threshold for every caller, the room digest's
+/// deferred-leave reap included: a link silent for LESS than the threshold is
+/// still flowing (its deferred leave waits), a link silent past it is reaped.
+#[tokio::test]
+async fn a_deferred_leave_is_reaped_past_the_stall_threshold_only() {
+    let stall = net::stall_ms();
+    for (idle, reaped) in [(stall - 1, false), (stall + 1, true)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-deferred-bound";
+        conn.links.insert(pid.into(), relay_link(pid, "peer", "peer", FakeQuic::flowing()));
+        assert!(!conn.on_peer_left(&json!({ "id": pid })));
+        assert!(conn.digest.deferred_left.contains_key(pid), "premise: leave deferred");
+        conn.links.get_mut(pid).unwrap().transport = Some(FakeQuic::with_activity(idle, None));
+        conn.reap_deferred();
+        assert_eq!(
+            !conn.digest.deferred_left.contains_key(pid),
+            reaped,
+            "idle {idle} ms against a {stall} ms stall threshold"
+        );
+    }
+}
+
+/// A real teardown ends a relay-rescue hold for its pid: the displaced direct
+/// link closes with it instead of outliving a peer that left.
+#[tokio::test]
+async fn a_teardown_releases_the_rescue_hold() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-hold-teardown";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    assert!(conn.resil.rescue_hold.contains_key(pid), "premise: displaced link held");
+    conn.drop_link(pid, DropReason::Refused);
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived the teardown");
+}
+
+/// A peer's relay offer never displaces a link THIS end sees flowing. The
+/// rescue candidate is built and parked as a standby; it installs only once
+/// this end's own verdict (the same flowing bound the stall watchdog uses)
+/// says the data path is stalled, and is discarded after the hold bound.
+#[tokio::test]
+async fn a_peers_rescue_never_displaces_a_link_this_end_sees_flowing() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-flowing";
+    let flowing = FakeQuic::with(0, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_flowing(pid), "premise: the direct link flows");
+
+    // The peer's rescue arrives: direct stays, the candidate waits.
+    assert!(
+        !install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
+        "a rescue candidate displaced a link this end sees flowing"
+    );
+    assert!(conn.links[pid].direct, "direct was displaced");
+    assert!(conn.resil.rescue_parked.contains_key(pid), "the candidate was not kept as a standby");
+    assert!(conn.builds.builds.contains_key(pid), "the build must stay pending so signals stage into it");
+
+    // Still flowing: settle changes nothing.
+    conn.settle_rescue_holds();
+    assert!(conn.links[pid].direct);
+    assert!(conn.resil.rescue_parked.contains_key(pid));
+
+    // The data path stalls on this end too: the standby installs.
+    let stalled = FakeQuic::with(25_000, None, true, false, false);
+    conn.links.get_mut(pid).unwrap().transport = Some(stalled);
+    assert!(!conn.link_flowing(pid), "premise: this end now sees the path stalled");
+    conn.settle_rescue_holds();
+    assert!(!conn.links[pid].direct, "the parked relay did not install once this end saw the stall");
+    assert!(!conn.resil.rescue_parked.contains_key(pid));
+}
+
+/// A parked rescue that this end never agrees with is discarded at the bound.
+#[tokio::test]
+async fn a_parked_rescue_is_discarded_at_the_hold_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-parked-bound";
+    let flowing = FakeQuic::with(0, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    let bound = Conn::rescue_hold_bound();
+    conn.resil.rescue_parked.get_mut(pid).unwrap().1 =
+        Instant::now().checked_sub(bound).expect("clock");
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_parked.contains_key(pid), "the standby outlived its bound");
+    assert!(!conn.builds.builds.contains_key(pid), "the build state was left behind");
+    assert!(conn.links[pid].direct, "direct must stay");
+}
+
+/// A relay rescue installed over a direct link keeps that link open until the
+/// relay link is Up: this end must not close the direct path alone, or the
+/// peer sees a lost connection before its own ladder has cut over and never
+/// answers the relay (CI relay upgrade gate, RUN F). After the bound it
+/// closes either way.
+#[tokio::test]
+async fn a_relay_rescue_holds_the_displaced_direct_link_until_the_relay_is_up() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-hold";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged.clone());
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(
+        install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
+        "the rescue candidate did not install over the wedged incumbent"
+    );
+    assert!(conn.resil.rescue_hold.contains_key(pid), "the displaced direct link was not held");
+    assert!(!conn.links[pid].direct, "the relay link took the slot");
+    assert_eq!(wedged.closes.load(Ordering::Relaxed), 0, "the displaced direct link was closed at install");
+
+    // The relay is not up and the bound has not passed: still held.
+    conn.settle_rescue_holds();
+    assert!(conn.resil.rescue_hold.contains_key(pid), "released before the relay was up");
+
+    // The relay link goes Up: the displaced link is released.
+    let mut relay_up = direct_link(pid, "peer", "peer", FakeQuic::with(0, None, true, false, false));
+    relay_up.direct = false;
+    relay_up.generation = 9;
+    conn.links.insert(pid.into(), relay_up);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: the relay link's verdict is Up"
+    );
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "not released once the relay was up");
+}
+
+/// The hold ends at its bound even when the relay never comes up.
+#[tokio::test]
+async fn a_relay_rescue_hold_ends_at_its_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-bound";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    let bound = Conn::rescue_hold_bound();
+    conn.resil.rescue_hold.get_mut(pid).unwrap().since =
+        Instant::now().checked_sub(bound).expect("clock");
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived its bound");
 }
 
 /// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)

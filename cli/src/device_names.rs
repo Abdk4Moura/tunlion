@@ -290,10 +290,28 @@ pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> 
     let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
         owner_taken_names(ps.store(), me.as_ref(), ps.local_state(), now).into_iter().collect()
     };
-    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
-        return got.unwrap_or_default();
+    let mut taken = match crate::listing_snapshot::with_active_access(read) {
+        Some(got) => got.unwrap_or_default(),
+        None => crate::access_book::read_active(read).unwrap_or_default(),
+    };
+    // A pairing record bound to a key holds its label for that key: a new
+    // device (a reset one re-joining under its old name included) is named
+    // apart from it, or its record would collide with the old key's.
+    if let Ok(records) = crate::devices_store::store().devices_snapshot() {
+        add_record_names(&mut taken, &records);
     }
-    crate::access_book::read_active(read).unwrap_or_default()
+    taken
+}
+
+/// Add every record's label, under the key it is bound to, to `taken`; a
+/// key the access store already names keeps that name. Pure.
+pub(crate) fn add_record_names(taken: &mut std::collections::HashMap<[u8; 32], String>, records: &[serde_json::Value]) {
+    use filament_peerloop::recv::store::{record_key, record_label};
+    for r in records {
+        if let (Some(label), Some(key)) = (record_label(r), record_key(r)) {
+            taken.entry(key).or_insert_with(|| label.to_string());
+        }
+    }
 }
 
 /// The `Enrol` the owner signs for `device`: with the name the owner confirmed
@@ -386,7 +404,7 @@ pub(crate) fn owner_enrol_end_here(peer: &[u8; 32]) -> Option<u64> {
     if !PersistentAccessStore::exists(&dir) {
         return None;
     }
-    PersistentAccessStore::open(&dir).ok().and_then(|ps| read(&ps))
+    PersistentAccessStore::open_shared(&dir).ok().and_then(|ps| read(&ps))
 }
 
 /// Every device this machine knows: each stored record (with or without a
@@ -495,7 +513,22 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     // What the daemon was refused is part of why a device is not found: kept for
     // the unknown-device answer (`identity_state::require_known_device`).
     let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());
+    // The names the verb's device was resolved with are the names it is shown
+    // with ([`known_shown`]).
+    let _ = LINKS.set(warm.clone());
     warm
+}
+
+/// What the daemon's links called their devices when this command resolved
+/// its device names ([`links_for`]).
+static LINKS: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+
+/// The device list every sentence and result names devices from: the same
+/// labelled list a typed name was resolved against, so an address (the key
+/// name a request goes under) is shown as the name it was resolved from,
+/// a member known only by its key included.
+pub(crate) fn known_shown() -> Vec<Known> {
+    known_labelled(LINKS.get().and_then(|w| w.as_ref()))
 }
 
 /// The refusals the daemon held when this command started (name, reason, when).
@@ -585,9 +618,9 @@ pub(crate) fn named_for_display(text: &str, known: &[Known]) -> String {
     out
 }
 
-/// [`address_shown_in`] over this device's own list.
+/// [`address_shown_in`] over the list names were resolved against ([`known_shown`]).
 pub(crate) fn address_shown(address: &str) -> String {
-    address_shown_in(address, &known_devices())
+    address_shown_in(address, &known_shown())
 }
 
 /// The device key a record holds in its certificate, if it has one. A record
@@ -1423,5 +1456,32 @@ mod own_cut_tests {
         assert_eq!(own_cut_refusal(&exec_to("alpha"), None), None);
         let status = crate::Cli::try_parse_from(["tunlion", "status"]).unwrap().cmd.unwrap();
         assert_eq!(own_cut_refusal(&status, frozen), None);
+    }
+}
+
+#[cfg(test)]
+mod record_names_tests {
+    use super::{add_record_names, enrol_named_among};
+    use serde_json::json;
+
+    /// A reset device re-joining under its old name, while a pairing record
+    /// still holds that name for the old key, is named apart from it: the
+    /// record for the new key cannot collide with the old one.
+    #[test]
+    fn a_name_a_pairing_holds_for_another_key_is_taken() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let records = vec![json!({"label": "boxa", "secret": "s", "deviceKey": hex::encode(old)})];
+        let mut taken = std::collections::HashMap::new();
+        add_record_names(&mut taken, &records);
+        let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
+        let obj = enrol_named_among(&mut among, new, None, "boxa");
+        assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n != "boxa"), "{obj:?}");
+        // The same key keeps its own name (its pairing is retired, not clashed with).
+        let obj = enrol_named_among(&mut among, old, None, "boxa");
+        assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n == "boxa"), "{obj:?}");
+        // An unbound record (no key yet) holds no name for anyone.
+        let mut taken = std::collections::HashMap::new();
+        add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})]);
+        assert!(taken.is_empty());
     }
 }

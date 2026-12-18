@@ -817,7 +817,7 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
         return kind.code();
     }
     // Requests go by key; every sentence names the device.
-    let known = crate::device_names::known_devices();
+    let known = crate::device_names::known_shown();
     let shown = |t: String| crate::device_names::named_for_display(&t, &known);
     let raw = format!("{e:#}");
     let line = one_line(e).map(|l| shown(l.to_string()));

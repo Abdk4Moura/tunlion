@@ -578,12 +578,49 @@ fn wait_for_line(log: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration)
     }
 }
 
-/// Block until A's daemon holds the link to 'test-b' (its warm-hold line), up
-/// to `timeout`. The link is the event the old fixed waits stood for.
+/// Block until a daemon log shows ANY of `needles`, up to `timeout`.
+fn wait_for_any(log: &Arc<Mutex<Vec<String>>>, needles: &[String], timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut gate = LOG_ARRIVED.0.lock().unwrap();
+    loop {
+        if log
+            .lock()
+            .map(|lines| lines.iter().any(|l| needles.iter().any(|n| l.contains(n.as_str()))))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        gate = LOG_ARRIVED.1.wait_timeout(gate, left).unwrap().0;
+    }
+}
+
+/// Block until a daemon holds a link to `peer`, up to `timeout`. A device the
+/// owner's mesh enrols is reached as a member (one key, one relationship: a
+/// pairing bound to an enrolled key is retired), so the link shows as the
+/// mesh's own "fleet device '<peer>' joined the mesh"; a device that is only
+/// paired shows the warm-hold lines. Either is the link the old fixed waits
+/// stood for.
+fn wait_peer_linked(log: &Arc<Mutex<Vec<String>>>, peer: &str, timeout: Duration) -> bool {
+    wait_for_any(
+        log,
+        &[
+            format!("warm-hold: established connection to '{peer}'"),
+            format!("warm-hold: skip '{peer}'"),
+            format!("fleet device '{peer}' joined the mesh"),
+            format!("warm-hold: member '{peer}' of the mesh"),
+        ],
+        timeout,
+    )
+}
+
+/// Block until A's daemon holds the link to 'test-b', up to `timeout`.
 fn wait_linked(log_a: &Arc<Mutex<Vec<String>>>, timeout: Duration) {
     assert!(
-        wait_for_line(log_a, "warm-hold: established connection to 'test-b'", timeout)
-            || wait_for_line(log_a, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        wait_peer_linked(log_a, "test-b", timeout),
         "A's daemon held no link to 'test-b' within {timeout:?}"
     );
 }
@@ -1204,8 +1241,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     h.daemon_b_log = log_b;
     // Ready when A holds the link to B (a log event), not after a fixed wait.
     assert!(
-        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
-            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(90)),
         "A's daemon held no link to 'test-b' within 90s"
     );
 
@@ -1295,8 +1331,7 @@ fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, v
     h.daemon_b = Some(daemon_b);
     h.daemon_b_log = log_b;
     assert!(
-        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
-            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(90)),
         "A's daemon held no link to 'test-b' within 90s"
     );
 }
@@ -1497,8 +1532,7 @@ fn a_renamed_paired_device_still_receives_a_send() {
     h.daemon_b = Some(daemon_b);
     h.daemon_b_log = log_b;
     assert!(
-        wait_for_line(&h.daemon_b_log, "established connection to 'test-a'", Duration::from_secs(90))
-            || wait_for_line(&h.daemon_b_log, "warm-hold: skip 'test-a'", Duration::from_secs(0)),
+        wait_peer_linked(&h.daemon_b_log, "test-a", Duration::from_secs(90)),
         "B's daemon held no link to 'test-a' within 90s:\n{}",
         h.daemon_b_log.lock().unwrap().join("\n")
     );
@@ -1968,13 +2002,13 @@ fn pty_one_shot_exec_smoke() {
         // 2s devices_load scan. No restart needed (proven by #41).
         // Poll deterministically for the discovery message instead of a fixed sleep.
         eprintln!("pty_one_shot_exec_smoke: waiting for live-pairing discovery...");
-        let discovered = wait_for_line(
+        let discovered = wait_for_any(
             &h.daemon_a_log,
-            "known device 'test-b' appeared",
+            &["known device 'test-b' appeared".to_string(), "fleet device 'test-b' joined the mesh".to_string()],
             Duration::from_secs(30),
-        ) || wait_for_line(
+        ) || wait_for_any(
             &h.daemon_b_log,
-            "known device 'test-a' appeared",
+            &["known device 'test-a' appeared".to_string(), "fleet device 'test-a' joined the mesh".to_string()],
             Duration::from_secs(0),
         );
         assert!(
@@ -2299,15 +2333,7 @@ fn warm_all_makes_first_contact_warm() {
     // Also check for "skip" (link already alive within grace) which means
     // the warm path is usable.
     eprintln!("warm_all: waiting for warm-hold to establish the link...");
-    let link_held = wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: established connection to 'test-b'",
-        Duration::from_secs(60),
-    ) || wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: skip 'test-b'",
-        Duration::from_secs(0),
-    );
+    let link_held = wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(60));
     assert!(
         link_held,
         "warm-hold did not establish a link to 'test-b' within 60s — \
@@ -2496,15 +2522,7 @@ fn warm_one_shot_pty_reuse() {
     h.daemon_b_log = log_b;
 
     // Wait for warm link to be established (deterministic poll).
-    let warm_ready = wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: established connection to 'test-b'",
-        Duration::from_secs(40),
-    ) || wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: skip 'test-b'",
-        Duration::from_secs(0),
-    );
+    let warm_ready = wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(40));
     assert!(
         warm_ready,
         "warm link to 'test-b' was not established within 40s"
@@ -2844,15 +2862,7 @@ fn warm_one_shot_pty_instant_eof() {
     // fixed sleep). The warm-hold loop prints "established connection" when a
     // new link comes up, or "skip ... (link alive, within grace)" when the
     // link is already up. Either means the warm path is usable.
-    let warm_ready = wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: established connection to 'test-b'",
-        Duration::from_secs(40),
-    ) || wait_for_line(
-        &h.daemon_a_log,
-        "warm-hold: skip 'test-b'",
-        Duration::from_secs(0),
-    );
+    let warm_ready = wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(40));
     assert!(
         warm_ready,
         "warm link to 'test-b' was not established within 40s after daemon restart"
