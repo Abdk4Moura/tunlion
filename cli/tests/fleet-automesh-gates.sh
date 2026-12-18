@@ -297,18 +297,26 @@ else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired
 # holds the fleet's rendezvous secret. Its hello does not chain to this owner,
 # so a sibling it meets there refuses it and drops the link (a paired link
 # from another owner is left alone instead: direct-flap and lan-discovery).
+# The hello's certificate is valid for ITS owner, so the refusal is the
+# unknown-key one (recv::fleet::UNKNOWN_KEY_REFUSAL): it names the key the
+# hello proved on the link, and that key must be mallory's own device key.
 mkdir -p "$WORK/mallory" "$WORK/home-mallory" "$WORK/mallory-drop"
 as_node mallory setup --posture files --primary-device --name mallory --phrase-out "$WORK/mallory.rec" --yes >"$WORK/mallory-init.log" 2>&1
 cp "$WORK/bravo/fleet.rv" "$WORK/mallory/fleet.rv" 2>/dev/null
+mkey=$(access_key "$WORK/mallory" 2>/dev/null | head -c 16)
 up_node mallory
-if wait_log "$WORK/up-bravo.log" "fleet-hello from .* rejected: device cert chains to a different user key" 40 \
-   || wait_log "$WORK/up-charlie.log" "fleet-hello from .* rejected: device cert chains to a different user key" 5; then
-  who=bravo; grep -qE "fleet-hello from .* rejected: device cert chains" "$WORK/up-bravo.log" || who=charlie
-  mpid=$(grep -oE "fleet-hello from [A-Za-z0-9_-]+ rejected: device cert chains" "$WORK/up-$who.log" | head -1 | awk '{print $3}')
-  if grep -qE "drop_link\($mpid\) ordered by .*control_fleet" "$WORK/up-$who.log" && ! grep -q "fleet device 'mallory'" "$WORK/up-$who.log"; then
-    ok "gateU6: an impostor's hello on the fleet channel is refused and its link dropped ($who)"
-  else bad "gateU6: the impostor's link to $who was not dropped"; grep -E "$mpid" "$WORK/up-$who.log" | tail -5; fi
-else bad "gateU6: no sibling evaluated the impostor's hello"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
+u6_refused="fleet-hello from [A-Za-z0-9_-]+ refused: unknown key, waiting for its enrolment \(device $mkey\)"
+if [ -n "$mkey" ] && { wait_log "$WORK/up-bravo.log" "$u6_refused" 40 \
+   || wait_log "$WORK/up-charlie.log" "$u6_refused" 5; }; then
+  who=bravo; grep -qE "$u6_refused" "$WORK/up-bravo.log" || who=charlie
+  mpid=$(grep -oE "$u6_refused" "$WORK/up-$who.log" | head -1 | awk '{print $3}')
+  if grep -qE "fleet pid=$mpid .* step=dropped reason=unknown-key .*dev=$mkey" "$WORK/up-$who.log" \
+     && grep -qE "drop_link\($mpid\) ordered by .*control_fleet" "$WORK/up-$who.log" \
+     && ! grep -q "fleet device 'mallory'" "$WORK/up-bravo.log" "$WORK/up-charlie.log" \
+     && ! grep -qE "fleet pid=$mpid .* step=(verified|admitted)" "$WORK/up-bravo.log" "$WORK/up-charlie.log"; then
+    ok "gateU6: an impostor's hello on the fleet channel is refused for its unknown key ($mkey) and its link dropped ($who)"
+  else bad "gateU6: the impostor's link to $who was not refused and dropped, or a sibling admitted it"; grep -E "$mpid" "$WORK/up-$who.log" | grep -E "fleet|drop_link" | tail -5; fi
+else bad "gateU6: no sibling evaluated the impostor's hello (mallory's device key: '${mkey:-unread}')"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
 kill "$PID_mallory" 2>/dev/null
 
 # A sibling link adopted onto direct starts its identity over and loses its
