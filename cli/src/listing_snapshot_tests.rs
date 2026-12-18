@@ -201,6 +201,31 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     assert_eq!(crate::access_book::reads_in_thread() - asked, 0, "a command the daemon answered asked for the access store");
 }
 
+/// The daemon's answers are computed once per change of the store's
+/// decisions: the History record each served command appends is not one, so
+/// the next command's answers are the ones already computed. They were
+/// computed again for every command (each appended a record), a full engine
+/// build per question on the daemon of every warm exec.
+#[test]
+fn an_audit_record_does_not_make_the_daemon_compute_its_answers_again() {
+    let _cfg = crate::tests::scratch_config_dir("daemon-view-audit");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let first = crate::daemon_view::View::compute().expect("answers");
+    let computed = crate::daemon_view::views_computed_in_thread();
+    let me = crate::overlay::existing_pubkey_bytes().unwrap();
+    let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+    let device = filament_peerloop::recv::store::DeviceStore::open(&dir);
+    ps.append_history(&me, crate::identity::now_secs(), [7u8; 32], "shell", "allowed", |m| {
+        device.overlay_key().sign(m).unwrap().to_vec()
+    })
+    .unwrap()
+    .expect("a history record was appended");
+    let again = crate::daemon_view::View::compute().expect("answers");
+    assert_eq!(again, first, "the answers are the same");
+    assert_eq!(crate::daemon_view::views_computed_in_thread() - computed, 0, "an audit record made the daemon compute its answers again");
+}
+
 /// A name a removed device held is free for a new device; a frozen device's is
 /// not. The names the CLI shows and resolves still include the removed one's
 /// (a verb naming it says why it is out).

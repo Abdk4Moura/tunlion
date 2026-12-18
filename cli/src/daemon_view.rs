@@ -57,10 +57,33 @@ impl View {
     /// The answers over this process's own store (the daemon's). `None` when
     /// this device has no key or no active access store: nothing to answer.
     pub(crate) fn compute() -> Option<View> {
+        use filament_peerloop::access_store::PersistentAccessStore;
         let me = crate::overlay::existing_pubkey_bytes()?;
-        if !filament_peerloop::access_store::PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        let dir = crate::settings::config_dir();
+        if !PersistentAccessStore::exists(&dir) {
             return None;
         }
+        // Computed once per change of what it is drawn from: the store's
+        // decisions (an audit record appended for every served command is
+        // not one), the device records and this device's key; and judged
+        // again at least every few seconds, as a standing is judged at a time.
+        type Key = ([u8; 32], tunlion_objects::Hash, Option<filament_peerloop::recv::store::StatePrint>);
+        static LAST: std::sync::Mutex<Option<(Key, std::time::Instant, View)>> = std::sync::Mutex::new(None);
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+        let decisions = PersistentAccessStore::open_shared(&dir).ok()?.decision_print();
+        let key: Key = (me, decisions, filament_peerloop::recv::store::DeviceStore::open(&dir).records_print());
+        if let Some((seen, at, view)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *seen == key && at.elapsed() < FRESH {
+                return Some(view.clone());
+            }
+        }
+        VIEWS_COMPUTED.with(|n| n.set(n.get() + 1));
+        let view = Self::computed(me)?;
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, std::time::Instant::now(), view.clone()));
+        Some(view)
+    }
+
+    fn computed(me: [u8; 32]) -> Option<View> {
         let records = crate::access_book::records();
         let given_names = crate::device_names::given_names_here();
         let enrolled_members = crate::device_names::enrolled_members_here();
@@ -148,6 +171,16 @@ impl View {
 }
 
 static VIEW: OnceLock<View> = OnceLock::new();
+
+thread_local! {
+    static VIEWS_COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many views the calling thread computed rather than remembered.
+#[cfg(test)]
+pub(crate) fn views_computed_in_thread() -> u64 {
+    VIEWS_COMPUTED.with(|n| n.get())
+}
 
 #[cfg(test)]
 thread_local! {
