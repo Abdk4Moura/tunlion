@@ -15,6 +15,9 @@
 //! facts do not hold is a miss: it is counted, remembered for the next
 //! refresh, and read from disk as before, so nothing is wrong, only reported.
 //!
+//! This is a switch by TASK, not by call (`read_state_bytes` is the same
+//! function everywhere): see `a_task_the_loop_spawns_reads_the_disk`.
+//!
 //! Only the loop's task sees the facts: a task it spawns (the store lane's
 //! jobs, the CLI's own commands) does not inherit a task-local, and reads the
 //! disk.
@@ -247,5 +250,32 @@ mod tests {
         assert_eq!(other, Some(rv('c')), "another task's write reached the loop before a refresh");
         facts.refresh();
         assert_eq!(scope(facts.clone(), async { store.fleet_rv() }).await, Some(rv('d')));
+    }
+
+    /// The switch is by task, not by thread or call: a task the loop spawns
+    /// does not inherit the facts and reads the disk, so a job on the store
+    /// lane sees the files as they are.
+    #[tokio::test]
+    async fn a_task_the_loop_spawns_reads_the_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        put(&dir.path().join("fleet.rv"), &rv('a'));
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        put(&dir.path().join("fleet.rv"), &rv('b'));
+
+        let (on_loop, spawned, blocking) = scope(facts.clone(), async {
+            let s = store.clone();
+            let spawned = tokio::spawn(async move { s.fleet_rv() }).await.unwrap();
+            let s = store.clone();
+            let blocking = tokio::task::spawn_blocking(move || s.fleet_rv()).await.unwrap();
+            (store.fleet_rv(), spawned, blocking)
+        })
+        .await;
+        assert_eq!(on_loop, Some(rv('a')), "the loop's own task reads its facts");
+        assert_eq!(spawned, Some(rv('b')), "a spawned task read the loop's facts, not the disk");
+        assert_eq!(blocking, Some(rv('b')), "a blocking job read the loop's facts, not the disk");
+        assert_eq!(facts.misses(), 0);
     }
 }
