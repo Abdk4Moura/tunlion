@@ -58,6 +58,7 @@ impl RouteKind {
             "holepunched" => "direct, hole-punched".to_string(),
             // Local discovery: the link met with no server.
             "lan" => "lan, direct".to_string(),
+            // A relayed QUIC link: `relay via <relay>[ over <leg>]`.
             other => other.to_string(),
         }
     }
@@ -82,11 +83,27 @@ mod tests {
             ("holepunched", Some("direct")),
             ("relay", Some("relay")),
             ("relayed", Some("relay")),
+            ("relay via tunlion", Some("relay")),
+            ("relay via cloudflare over tls", Some("relay")),
             ("unknown", None),
             ("", None),
         ] {
             assert_eq!(RouteKind::parse(label).map(RouteKind::word), want, "{label:?}");
         }
         assert!(RouteKind::is_relay("relayed") && !RouteKind::is_relay("direct over lo"));
+    }
+
+    /// A relayed QUIC link reads like any other route: the kind is relay, and
+    /// `reach` names the relay, and the leg when it is a stream.
+    #[test]
+    fn a_relayed_quic_link_names_its_relay_and_leg() {
+        assert_eq!(RouteKind::reach_words("relay via tunlion"), "relay (tunlion)");
+        assert_eq!(RouteKind::reach_words("relay via cloudflare over tcp"), "relay (cloudflare, over tcp)");
+        assert_eq!(RouteKind::reach_words("relay via tunlion over tls"), "relay (tunlion, over tls)");
+        assert_eq!(RouteKind::reach_words("relay"), "relay");
+        for leg in ["", " over tcp", " over tls"] {
+            let label = format!("relay via tunlion{leg}");
+            assert_eq!(RouteKind::parse(&label).map(RouteKind::shown), Some("relayed"));
+        }
     }
 }

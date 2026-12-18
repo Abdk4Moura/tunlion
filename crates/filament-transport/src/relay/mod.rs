@@ -14,11 +14,15 @@
 //!   in-process `turn::server` (the gate) and against our coturn and Cloudflare
 //!   (the live check, an ignored test fed from a credentials file).
 
+pub mod path;
 pub mod probe;
+pub mod servers;
 pub mod socket;
 pub mod turn_client;
 
 #[cfg(test)]
 mod socket_tests;
+#[cfg(test)]
+mod race_tests;
 #[cfg(test)]
 mod tests;

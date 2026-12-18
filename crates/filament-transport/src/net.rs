@@ -152,6 +152,14 @@ fn is_keepalive(v: &Value) -> bool {
 /// this returned "relay", so the banner it promises on every relayed transfer
 /// never printed once.
 pub const ROUTE_RELAY: &str = "relay";
+
+/// Is `label` a route through a TURN relay: the WebRTC labels (`relay`,
+/// `relayed`), or a relayed QUIC link's (`relay via <relay>[ over <leg>]`,
+/// `relay::servers::route_label`)? The one reading of a relay label in this
+/// crate; peerloop's `RouteKind` reads labels the same way.
+pub fn is_relay_route(label: &str) -> bool {
+    label == ROUTE_RELAY || label == "relayed" || label.starts_with("relay via ")
+}
 /// A link whose path could not be read (its ICE pair was not available in
 /// time). Shown as is: never mapped to relay or to direct.
 pub const ROUTE_UNKNOWN: &str = "unknown";
@@ -894,6 +902,12 @@ pub trait Transport: Send + Sync {
     /// path is the ICE-selected candidate pair, not one UDP 5-tuple).
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         None
+    }
+    /// Does this transport ride a TURN relay? A relayed QUIC link says so
+    /// here (its socket is an allocation); a WebRTC link's relay is read from
+    /// its ICE pair instead (`describe_path`).
+    fn relayed(&self) -> bool {
+        false
     }
     /// The underlying QUIC connection, when this transport has one.
     ///
@@ -2908,6 +2922,7 @@ pub async fn describe_path(t: &dyn Transport, peer: Option<&Peer>) -> PathInfo {
     } else if peer.is_some() {
         info.key_exchange = Some(WEBRTC_KEY_EXCHANGE.to_string());
     }
+    info.relay = t.relayed();
     if let Some(ra) = t.remote_addr() {
         info.remote = Some(ra.to_string());
         info.class = Some(crate::hooks::ip_class(ra.ip()));

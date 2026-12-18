@@ -513,6 +513,9 @@ thread_local! {
 
 pub struct DirectTransport {
     conn: quinn::Connection,
+    /// The connection rides a TURN allocation (a relayed QUIC link); set by
+    /// the race from its route label (`net::is_relay_route`).
+    relayed: std::sync::atomic::AtomicBool,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
@@ -1072,6 +1075,10 @@ impl Transport for DirectTransport {
         })
     }
 
+    fn relayed(&self) -> bool {
+        self.relayed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         // The actual UDP 5-tuple this direct link is pinned to (post hole-punch
         // this is the punched peer address, like what `tailscale ping` prints).
@@ -1485,6 +1492,7 @@ pub fn make_transport_unread(
     );
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
         conn,
+        relayed: std::sync::atomic::AtomicBool::new(false),
         datagrams: std::sync::OnceLock::new(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
@@ -2133,7 +2141,7 @@ pub async fn race_connect_answered(
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));
     // Unread: the caller announces it (DirectReady) and only then does the
     // reader start, so no frame from the peer can be queued ahead of it.
-    Some(make_transport_unread(
+    let unread = make_transport_unread(
         peer_id,
         conn,
         send,
@@ -2143,7 +2151,13 @@ pub async fn race_connect_answered(
         Some(ep_for_transport),
         true,
         Some(attempt),
-    ))
+    );
+    if crate::net::is_relay_route(route) {
+        if let Some(d) = unread.transport.as_any().downcast_ref::<DirectTransport>() {
+            d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Some(unread)
 }
 
 #[cfg(test)]

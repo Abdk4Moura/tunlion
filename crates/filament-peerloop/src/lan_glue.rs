@@ -80,6 +80,7 @@ impl Conn {
                 racing: true,
                 endpoint: None,
                 punch_sock: None,
+                relay: None,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),

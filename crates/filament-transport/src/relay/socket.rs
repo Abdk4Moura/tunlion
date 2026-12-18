@@ -115,6 +115,8 @@ pub struct RelaySocket {
     control: mpsc::UnboundedSender<Cmd>,
     lost: AtomicBool,
     why: Mutex<Option<String>>,
+    /// A TCP or TLS leg's stream bridge, kept alive as long as the socket.
+    bridges: Mutex<Option<Arc<crate::turn_bridge::TurnBridges>>>,
 }
 
 impl fmt::Debug for RelaySocket {
@@ -150,6 +152,7 @@ impl RelaySocket {
             control: tx,
             lost: AtomicBool::new(false),
             why: Mutex::new(None),
+            bridges: Mutex::new(None),
         });
         tokio::spawn(control(
             Arc::downgrade(&sock),
@@ -158,6 +161,12 @@ impl RelaySocket {
             allocation.lifetime,
         ));
         Ok(sock)
+    }
+
+    /// Keep the stream bridge this allocation rides (a TCP or TLS leg) alive
+    /// as long as the socket.
+    pub fn hold(&self, bridges: Arc<crate::turn_bridge::TurnBridges>) {
+        *self.bridges.lock().expect("bridges") = Some(bridges);
     }
 
     /// Our relayed address: what peers send to.
@@ -513,9 +522,10 @@ async fn control(
                         let _ = done.send(refresh_once(&s, &mut session, lifetime).await);
                     }
                     Cmd::Release(done) => {
+                        // Lost from the moment it is given up, answered or not.
+                        s.mark_lost("released".into());
                         let attrs: Vec<Box<dyn Setter + Send>> = vec![Box::new(Lifetime(Duration::ZERO))];
                         let r = transact(&s, &mut session, METHOD_REFRESH, attrs).await;
-                        s.mark_lost("released".into());
                         let _ = done.send(r.map(|_| ()));
                         return;
                     }

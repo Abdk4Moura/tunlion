@@ -278,6 +278,10 @@ pub struct DirectPending {
     /// expiry, replacement) must also stop that task; otherwise it keeps
     /// advertising a direct dial we have already abandoned for several seconds.
     pub cancel: Arc<AtomicBool>,
+    /// rung-3: our TURN allocation, advertised in the offer as a `relay`
+    /// candidate (docs/design/quic-over-turn.md 4.4). Raced relay to relay
+    /// only if rung-1 and rung-2 fail; released when it is not used.
+    pub relay: Option<filament_transport::relay::path::RelayPath>,
 }
 
 /// A transport-offer held until its peer has a pending or a link:
@@ -349,6 +353,10 @@ const DIRECT_GATHER_GRACE: Duration = Duration::from_secs(10);
 /// handshake slack, or the reaper would race WebRTC against an in-flight punch
 /// and the route would be a coin flip. Flag-gated, so rung-1-only timing is
 /// byte-identical.
+/// rung-3's share of the ladder: the relayed race's own budget plus the
+/// channel binding and handshake slack over a TURN round trip.
+pub(super) const RELAY_RUNG_BUDGET: Duration = Duration::from_secs(direct::DIRECT_BUDGET.as_secs() + 4);
+
 pub(super) fn direct_ladder_budget() -> Duration {
     if holepunch::holepunch_enabled() {
         direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(3)
@@ -397,6 +405,29 @@ pub struct DirectGathered {
     /// rung-2 (TUNLION_HOLEPUNCH): the STUN'd raw socket and its srflx.
     pub punch_sock: Option<std::net::UdpSocket>,
     pub my_srflx: Option<std::net::SocketAddr>,
+    /// rung-3: the allocation advertised in the offer.
+    pub relay: Option<filament_transport::relay::path::RelayPath>,
+}
+
+/// How long the offer waits for our relay allocation beyond the candidates:
+/// a UDP allocation is two round trips to the TURN server, a TCP leg starts
+/// at 1.5 s and a TLS leg at 3 s (`relay::path`). Only when a relay-to-relay
+/// server is configured; past this the offer goes without a relay candidate.
+pub(super) const RELAY_OFFER_WAIT: Duration = Duration::from_millis(4500);
+
+/// The `relay` candidate in a transport-offer's `addrs`: a JSON entry, like
+/// the same-machine `tcp-localhost` one, so rung-1 (which dials only
+/// `ip:port` entries) never dials it from a plain socket.
+pub(super) fn relay_candidate(path: &filament_transport::relay::path::RelayPath) -> String {
+    json!({ "type": "relay", "addr": path.relayed().to_string(), "via": path.route_label() }).to_string()
+}
+
+/// The peer's relayed address from its offer's `relay` candidate.
+pub(super) fn peer_relay_addr(cands: &[String]) -> Option<std::net::SocketAddr> {
+    cands.iter().find_map(|c| {
+        let v: Value = serde_json::from_str(c).ok()?;
+        (v["type"] == "relay").then(|| v["addr"].as_str()?.parse().ok()).flatten()
+    })
 }
 
 /// Everything `gather_and_offer` needs, owned, so it runs off the loop.
@@ -416,6 +447,9 @@ struct GatherJob {
     cancel: Arc<AtomicBool>,
     done: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
     wake: mpsc::UnboundedSender<Ev>,
+    /// rung-3: the TURN servers a relay-to-relay pair may use
+    /// (`relay::servers::relay_to_relay_servers`); empty for no relay rung.
+    relay_servers: Vec<filament_transport::relay::servers::RelayServer>,
 }
 
 /// Gather a direct attempt's candidates, report them to the loop, then send
@@ -438,6 +472,7 @@ async fn gather_and_offer(job: GatherJob) {
         cancel,
         done,
         wake,
+        relay_servers,
     } = job;
     // #1 (parallelism): gather the host/public candidates (incl. the
     // /api/whoami HTTP) and the rung-2 STUN srflx CONCURRENTLY. Both are
@@ -458,7 +493,19 @@ async fn gather_and_offer(job: GatherJob) {
     // yet). The offer carries that value to the peer so the PEER's race can
     // dial it and, if it never answers, name it at ITS fallback decision.
     // No second copy of the rule exists to desynchronize.
-    let (cands, server_public, srflx) = match local_cands {
+    // rung-3: our TURN allocation, gathered beside the candidates and bounded
+    // so a slow or unreachable relay never holds the offer past
+    // RELAY_OFFER_WAIT.
+    let relay_fut = async {
+        if relay_servers.is_empty() {
+            return None;
+        }
+        tokio::time::timeout(RELAY_OFFER_WAIT, filament_transport::relay::path::allocate_first(relay_servers))
+            .await
+            .ok()
+            .flatten()
+    };
+    let ((cands, server_public, srflx), relay) = tokio::join!(async { match local_cands {
         Some(cands) => (cands, None, None),
         None => {
             let srflx_fut = async {
@@ -476,7 +523,11 @@ async fn gather_and_offer(job: GatherJob) {
                 tokio::join!(direct::gather_candidates(&context, &server, port), srflx_fut);
             (cands, server_public, srflx)
         }
-    };
+    } }, relay_fut);
+    let mut cands = cands;
+    if let Some(path) = &relay {
+        cands.push(relay_candidate(path));
+    }
     let (punch_sock, my_srflx) = match srflx {
         Some((sock, srflx)) => (Some(sock), Some(srflx)),
         None => (None, None),
@@ -486,7 +537,7 @@ async fn gather_and_offer(job: GatherJob) {
     // budget when that answer is raced.
     done.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(DirectGathered { pid: pid.clone(), attempt, punch_sock, my_srflx });
+        .push(DirectGathered { pid: pid.clone(), attempt, punch_sock, my_srflx, relay });
     let _ = wake.send(Ev::BuildWake);
     if cancel.load(Ordering::Relaxed) {
         return;
@@ -1312,6 +1363,32 @@ impl Conn {
     /// a healthy link alone too: dropping it is what broke
     /// `warm_all_makes_first_contact_warm`, because warm-hold's whole job is to
     /// have a link already up when first contact arrives.
+    /// rung-3's servers for a new direct attempt: the relay-to-relay capable
+    /// servers of the cached `/api/config` (`relay::servers`, the one place
+    /// that orders them). None for a same-machine peer, under `--no-relay`,
+    /// or in the simulator. A cold cache gives none this attempt and is
+    /// refreshed off the loop for the next.
+    fn relay_servers_for(&self, is_local: bool) -> Vec<filament_transport::relay::servers::RelayServer> {
+        if is_local || self.host.relay_forbidden() || !is_local {
+            return Vec::new();
+        }
+        #[cfg(feature = "sim")]
+        if self.transport_context.direct_backend().is_some() {
+            return Vec::new();
+        }
+        let cached = super::builds::lock_ice(&self.builds.ice_cache).cfg.clone();
+        match cached {
+            Some((_, cfg)) => {
+                use filament_transport::relay::servers::{relay_servers, relay_to_relay_servers};
+                relay_to_relay_servers(&relay_servers(&cfg.ice_servers))
+            }
+            None => {
+                self.refresh_ice_config_off_loop();
+                Vec::new()
+            }
+        }
+    }
+
     pub(super) async fn start_direct_inner(
         &mut self,
         pid: &str,
@@ -1607,6 +1684,7 @@ impl Conn {
                 answered: Arc::new(AtomicBool::new(false)),
                 probe,
                 cancel: cancel_emitter.clone(),
+                relay: None,
             },
         );
         self.direct.direct_gathering
@@ -1629,6 +1707,7 @@ impl Conn {
             cancel: cancel_emitter,
             done: self.direct.direct_gathered.clone(),
             wake: self.tx.clone(),
+            relay_servers: self.relay_servers_for(is_local),
         }));
     }
 
@@ -1639,7 +1718,7 @@ impl Conn {
     /// replaced or retired meanwhile changes nothing; the peer offer it held
     /// is kept for the next attempt, as an offer with no pending always is.
     pub(super) fn apply_direct_gathered(&mut self, done: DirectGathered) {
-        let DirectGathered { pid, attempt, punch_sock, my_srflx } = done;
+        let DirectGathered { pid, attempt, punch_sock, my_srflx, relay } = done;
         let stashed = match self.direct.direct_gathering.get(&pid) {
             Some(g) if g.attempt == attempt => {
                 self.direct.direct_gathering.remove(&pid).and_then(|g| g.offer)
@@ -1658,7 +1737,10 @@ impl Conn {
         };
         p.punch_sock = punch_sock;
         p.my_srflx = my_srflx;
-        p.deadline = Instant::now() + direct_ladder_budget();
+        // rung-3 runs after rung-1 and rung-2, so its budget is added on.
+        let relay_budget = if relay.is_some() { RELAY_RUNG_BUDGET } else { Duration::ZERO };
+        p.relay = relay;
+        p.deadline = Instant::now() + direct_ladder_budget() + relay_budget;
         // Bug 2: replay a transport-offer that was buffered while we had no
         // DirectPending (the sender re-dialed after a mid-transfer death), or
         // one that arrived while this attempt was gathering.
@@ -1757,6 +1839,9 @@ impl Conn {
         let standby = is_probe || (p.ephemeral && self.promote.entries.contains_key(pid));
         // rung-2: hand the punch socket + peer's srflx to the chained ladder.
         let punch_sock = p.punch_sock.take();
+        // rung-3: our allocation and the peer's relayed address.
+        let my_relay = p.relay.take();
+        let peer_relay = peer_relay_addr(&peer_cands);
         let peer_srflx_addr = peer_srflx
             .as_deref()
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
@@ -1873,6 +1958,33 @@ impl Conn {
                         t.announce(&tx, |t| mk(pid_s, t, "holepunched"));
                         return;
                     }
+                }
+            }
+            // rung-3: the same QUIC race relay to relay, when both ends hold an
+            // allocation on a server that forwards to itself. `my_relay`
+            // dropped unused (a lower rung won, or the peer had none)
+            // releases its allocation.
+            if let (Some(path), Some(peer_relayed)) = (my_relay, peer_relay) {
+                let label = path.route_label();
+                log.trace(&format!("tunlion: direct rungs failed, racing over {label} to {peer_relayed}"));
+                if let Some(t) = path
+                    .race(
+                        &context,
+                        peer_relayed,
+                        &secret,
+                        pid_s.clone(),
+                        attempt,
+                        my_uid,
+                        peer_uid,
+                        my_id,
+                        tx.clone(),
+                        exchange,
+                        server_public_dialed,
+                    )
+                    .await
+                {
+                    t.announce(&tx, |t| mk(pid_s, t, label));
+                    return;
                 }
             }
             // On None the per-tick reaper handles the WebRTC fallback at deadline.

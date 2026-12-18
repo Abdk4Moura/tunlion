@@ -163,10 +163,17 @@ pub(crate) struct GateView {
     /// The link settled on a pair that does not ride a bridge
     /// ([`TurnBridges::settle`]): nothing more is allocated through them.
     pub settled: bool,
+    /// The caller orders the legs itself ([`TurnBridges::caller_orders`]): a
+    /// relayed QUIC link starts each leg when it wants it, with no ICE agent
+    /// gathering beside it to wait for.
+    pub caller_orders: bool,
 }
 
 pub(crate) fn gate(kind: StreamKind, v: &GateView) -> Gate {
-    if v.udp_relay || v.settled {
+    if v.settled {
+        return Gate::Suppress;
+    }
+    if v.udp_relay {
         return Gate::Suppress;
     }
     if v.elapsed < v.udp_wait {
@@ -198,6 +205,7 @@ struct GateState {
     tcp_relay: bool,
     tcp_failed: HashSet<Upstream>,
     settled: bool,
+    caller_orders: bool,
 }
 
 struct Shared {
@@ -221,6 +229,7 @@ impl Shared {
             tcp_upstreams: self.tcp_upstreams,
             tcp_failed: st.tcp_failed.len(),
             settled: st.settled,
+            caller_orders: st.caller_orders,
         }
     }
 
@@ -280,6 +289,13 @@ impl TurnBridges {
     /// costs one socket and lets the restart gather the rest at once.
     pub fn settle(&self) {
         self.shared.state.lock().unwrap().settled = true;
+        self.shared.bump();
+    }
+
+    /// The caller decides when each leg starts (a relayed QUIC link's
+    /// `relay::path`): every bridge proceeds at once.
+    pub fn caller_orders(&self) {
+        self.shared.state.lock().unwrap().caller_orders = true;
         self.shared.bump();
     }
 

@@ -1624,6 +1624,7 @@ fn with_link_observations<R>(
                 v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
             },
             direct: l.direct,
+            route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
             idle_ms: if conn.link_liveness(pid).answering() {
                 0
             } else {
