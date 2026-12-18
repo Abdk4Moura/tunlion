@@ -244,6 +244,11 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/l2/ssh.rs", "pub async fn ssh_cmd("),
     ("cli/src/l2/ssh.rs", "pub(crate) async fn ensure_peer_bootstrap("),
     ("cli/src/l2/ssh.rs", "pub(crate) async fn rebootstrap_peer("),
+    ("cli/src/send_cmd.rs", "pub(crate) async fn send_cmd("),
+    ("cli/src/send_cmd/wording.rs", "pub(crate) fn unreachable_from_here_message("),
+    ("cli/src/send_cmd/wording.rs", "pub(crate) fn offline_message_with("),
+    ("cli/src/send_cmd/wording.rs", "pub(crate) fn final_refusal_remedy("),
+    ("cli/src/send_cmd/wording.rs", "pub(crate) fn unrecognized_message("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through

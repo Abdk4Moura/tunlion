@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn offline_unconfirmed_and_missing_input_have_their_codes() {
-        let off = exit_codes::err(ExitKind::Unreachable, crate::send_cmd::offline_message("laptop", std::time::Duration::from_secs(10)));
+        let off = exit_codes::err(ExitKind::Unreachable, crate::send_cmd::offline_message(&crate::device_names::DeviceAddr::new("laptop"), std::time::Duration::from_secs(10)));
         let v = result_object(&[], Some("laptop"), &Err(off));
         assert_eq!(v["error"]["exit"], json!(6));
         assert!(v["error"]["message"].as_str().unwrap().contains("offline"));

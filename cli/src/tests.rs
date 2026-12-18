@@ -4760,7 +4760,7 @@ fn a_send_that_saw_the_peer_blames_the_path_not_the_peer() {
 
 #[test]
 fn a_send_that_never_reached_the_server_blames_this_machine() {
-    let m = crate::send_cmd::unreachable_from_here_message("bravo");
+    let m = crate::send_cmd::unreachable_from_here_message(&crate::device_names::DeviceAddr::new("bravo"));
     assert!(m.contains("can't reach the tunlion server from this machine"), "{m}");
     assert!(m.contains("network connection") && m.contains("`tunlion doctor`"), "{m}");
     // Never the reset advice: the device may be perfectly healthy.

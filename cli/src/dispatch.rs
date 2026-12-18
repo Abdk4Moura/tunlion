@@ -688,7 +688,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     code || word.is_some(),
                     word,
                     room,
-                    to,
+                    to.map(crate::device_names::DeviceAddr::new),
                     name,
                     relay,
                     remember,

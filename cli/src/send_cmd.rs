@@ -197,12 +197,16 @@ pub(crate) async fn send_cmd(
     mut use_code: bool,
     mut word: Option<String>,
     room: Option<String>,
-    mut to: Option<String>,
+    to: Option<crate::device_names::DeviceAddr>,
     name: Option<String>,
     relay: bool,
     remember: Option<String>,
     timeout: Option<u64>,
 ) -> Result<()> {
+    // The device enters as a DeviceAddr; the transfer machinery below still
+    // carries its address as a string (l2's internals are converted last),
+    // and every sentence it builds names the device through a DeviceAddr.
+    let mut to: Option<String> = to.map(|a| a.address_form().to_string());
     let opened_flow = interactive_allowed()
         && (paths.is_empty() || (!use_code && to.is_none()) || interactive_requested());
 
@@ -1528,14 +1532,14 @@ pub(crate) async fn send_cmd(
                 // presence: the failure is ours. The chaos fuzzer found the old
                 // text telling an offline laptop to forget a healthy device.
                 if lan_offline {
-                    return Err(exit_codes::err(ExitKind::Network, unreachable_from_here_message(n)));
+                    return Err(exit_codes::err(ExitKind::Network, unreachable_from_here_message(&crate::device_names::DeviceAddr::new(n))));
                 }
                 let names: Vec<String> = crate::devices_store::paired_labels();
                 let successor =
                     crate::reset_hints::successor_of(n, names.iter().map(String::as_str));
                 return Err(exit_codes::err(
                     ExitKind::Unreachable,
-                    offline_message_with(n, after, successor.as_deref()),
+                    offline_message_with(&crate::device_names::DeviceAddr::new(n), after, successor.as_deref()),
                 ));
             }
         }
@@ -2249,7 +2253,7 @@ pub(crate) async fn send_cmd(
                             let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
                             return Err(exit_codes::err(
                                 ExitKind::Denied,
-                                unrecognized_message(n, data["reason"].as_str()),
+                                unrecognized_message(&crate::device_names::DeviceAddr::new(n), data["reason"].as_str()),
                             ));
                         }
                     }
@@ -3404,7 +3408,7 @@ pub(crate) async fn send_cmd(
                     let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
                     return Err(exit_codes::err(
                         ExitKind::Denied,
-                        unrecognized_message(&n, v["reason"].as_str()),
+                        unrecognized_message(&crate::device_names::DeviceAddr::new(n.as_str()), v["reason"].as_str()),
                     ));
                 }
                 // C27: their verdict on our identity proof. false = they have
@@ -3441,7 +3445,7 @@ pub(crate) async fn send_cmd(
                                 let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
                                 return Err(exit_codes::err(
                                     ExitKind::Denied,
-                                    unrecognized_message(n, None),
+                                    unrecognized_message(&crate::device_names::DeviceAddr::new(n), None),
                                 ));
                             }
                         }
@@ -3662,7 +3666,7 @@ pub(crate) async fn send_cmd(
                                 // for this cause, once per send.
                                 if !remedy_said {
                                     if let Some(peer) = known_target.as_ref().map(|(n, _)| n.clone()) {
-                                        if let Some(text) = final_refusal_remedy(&peer, v["reason"].as_str().and_then(crate::refusal::Code::from_wire), &why) {
+                                        if let Some(text) = final_refusal_remedy(&crate::device_names::DeviceAddr::new(peer.as_str()), v["reason"].as_str().and_then(crate::refusal::Code::from_wire), &why) {
                                             ui::critical(&text);
                                             remedy_said = true;
                                         }

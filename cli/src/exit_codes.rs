@@ -998,7 +998,7 @@ mod tests {
     /// exit code does not depend on the wording.
     #[test]
     fn offline_is_6_and_unconfirmed_delivery_is_8() {
-        let off = err(ExitKind::Unreachable, crate::send_cmd::offline_message("laptop", std::time::Duration::from_secs(10)));
+        let off = err(ExitKind::Unreachable, crate::send_cmd::offline_message(&crate::device_names::DeviceAddr::new("laptop"), std::time::Duration::from_secs(10)));
         assert_eq!(classify(&off).code(), 6);
         let unconfirmed = err(
             ExitKind::Partial,
