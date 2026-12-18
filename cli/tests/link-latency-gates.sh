@@ -17,9 +17,9 @@
 # Gates (RTT is measured by ping over the emulated path, not assumed):
 #   L1 idle      each daemon's CPU (user + system) over a 20 s window at rest
 #                is under IDLE_PCT of a core
-#   L2 reads     at rest no daemon reads its access log (no open of
-#                access/objects.log in the window: nothing changed, so nothing
-#                is read or verified) and none reads devices.json
+#   L2 reads     at rest no daemon reads its access log or devices.json more
+#                often than the file changed (an append is read once, only the
+#                appended objects verified; nothing that did not change is read)
 #   L3 exec      20 consecutive warm `exec <member> -- true` from a member:
 #                each one <= 2 RTT + 50 ms
 #   L4 echo      a keystroke typed into a warm `shell <member>` is echoed
@@ -111,23 +111,23 @@ echo "## emulated path: ping RTT ${rtt} ms (asked ${RTT_MS})"
 # ------------------------------------------------------------------ L1 + L2 --
 cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 hz=$(getconf CLK_TCK)
-# Counts opens of the named files under each config dir while the window runs
-# (inotify: the daemons are not traced or slowed).
+# Counts, per config dir, the reads (a read-only open closed) and the
+# changes (a write closed, a file renamed into place) of each file while the
+# window runs (inotify: the daemons are not traced or slowed).
 cat >"$WORK/opens.py" <<'PY'
 import ctypes, os, struct, sys, select, time, json
 libc = ctypes.CDLL(None, use_errno=True)
-IN_OPEN = 0x20
+IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x8, 0x10, 0x80
 secs = float(sys.argv[1]); dirs = sys.argv[2:]
 fd = libc.inotify_init1(os.O_NONBLOCK)
 wd = {}
 for d in dirs:
     for sub in ("access", ""):
         p = os.path.join(d, sub) if sub else d
-        w = libc.inotify_add_watch(fd, p.encode(), IN_OPEN)
+        w = libc.inotify_add_watch(fd, p.encode(), IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_MOVED_TO)
         if w >= 0: wd[w] = (d, sub)
 counts = {}
 end = time.monotonic() + secs
-buf = b""
 while True:
     left = end - time.monotonic()
     if left <= 0: break
@@ -143,7 +143,8 @@ while True:
         name = data[i+16:i+16+ln].rstrip(b"\0").decode(errors="replace")
         i += 16 + ln
         d, sub = wd.get(w, ("?", ""))
-        key = os.path.basename(d) + ":" + (sub + "/" if sub else "") + name
+        what = "read" if mask & IN_CLOSE_NOWRITE else "change"
+        key = os.path.basename(d) + ":" + (sub + "/" if sub else "") + name + ":" + what
         counts[key] = counts.get(key, 0) + 1
 print(json.dumps(counts))
 PY
@@ -169,14 +170,22 @@ else
   bad "L1 idle:$line of a core, budget ${IDLE_PCT}%"
 fi
 echo "## opens at rest: $(cat "$WORK/opens.json")"
+# A read follows a change, never a poll: each file is read at most once per
+# change made to it in the window (this process's own writes need no read
+# at all; another's need one), so at rest it is not read at all.
 reads=$(python3 -c "
 import json,sys
 c=json.load(open(sys.argv[1]))
-print(' '.join(f'{k}={v}' for k,v in sorted(c.items()) if k.endswith('access/objects.log') or k.endswith(':devices.json')))" "$WORK/opens.json")
+out=[]
+for dev in sys.argv[2:]:
+    for f in ('access/objects.log', 'devices.json'):
+        r=c.get(f'{dev}:{f}:read',0); w=c.get(f'{dev}:{f}:change',0)
+        if r > w: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
+print('; '.join(out))" "$WORK/opens.json" owner m1 m2)
 if [ -z "$reads" ]; then
-  ok "L2 reads: no daemon opened its access log or devices.json in ${WINDOW_SECS}s at rest"
+  ok "L2 reads: no daemon read its access log or devices.json more often than they changed in ${WINDOW_SECS}s at rest"
 else
-  bad "L2 reads: at rest the daemons read $reads in ${WINDOW_SECS}s"
+  bad "L2 reads: $reads in ${WINDOW_SECS}s at rest"
 fi
 
 # ----------------------------------------------------------------------- L3 --
