@@ -514,7 +514,9 @@ thread_local! {
 pub struct DirectTransport {
     conn: quinn::Connection,
     /// The connection rides a TURN allocation (a relayed QUIC link); set by
-    /// the race from its route label (`net::is_relay_route`).
+    /// the race that made it over a relay (`UnreadTransport::mark_relayed`),
+    /// never read back from its route label (peerloop's `RouteKind` is the
+    /// one reader of labels).
     relayed: std::sync::atomic::AtomicBool,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
@@ -1377,6 +1379,14 @@ impl UnreadTransport {
     }
 
     /// The transport, for callers that must inspect it before announcing.
+    /// Mark a link the race made over a TURN allocation as relayed
+    /// (`Transport::relayed`).
+    pub fn mark_relayed(&self) {
+        if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
+            d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn transport(&self) -> &Arc<dyn Transport> {
         &self.transport
     }
@@ -2141,7 +2151,7 @@ pub async fn race_connect_answered(
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));
     // Unread: the caller announces it (DirectReady) and only then does the
     // reader start, so no frame from the peer can be queued ahead of it.
-    let unread = make_transport_unread(
+    Some(make_transport_unread(
         peer_id,
         conn,
         send,
@@ -2151,13 +2161,7 @@ pub async fn race_connect_answered(
         Some(ep_for_transport),
         true,
         Some(attempt),
-    );
-    if crate::net::is_relay_route(route) {
-        if let Some(d) = unread.transport.as_any().downcast_ref::<DirectTransport>() {
-            d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    Some(unread)
+    ))
 }
 
 #[cfg(test)]

@@ -153,13 +153,6 @@ fn is_keepalive(v: &Value) -> bool {
 /// never printed once.
 pub const ROUTE_RELAY: &str = "relay";
 
-/// Is `label` a route through a TURN relay: the WebRTC labels (`relay`,
-/// `relayed`), or a relayed QUIC link's (`relay via <relay>[ over <leg>]`,
-/// `relay::servers::route_label`)? The one reading of a relay label in this
-/// crate; peerloop's `RouteKind` reads labels the same way.
-pub fn is_relay_route(label: &str) -> bool {
-    label == ROUTE_RELAY || label == "relayed" || label.starts_with("relay via ")
-}
 /// A link whose path could not be read (its ICE pair was not available in
 /// time). Shown as is: never mapped to relay or to direct.
 pub const ROUTE_UNKNOWN: &str = "unknown";

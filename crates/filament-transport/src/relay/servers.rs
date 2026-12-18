@@ -125,8 +125,8 @@ impl RelayServer {
     }
 }
 
-/// THE route label of a relayed QUIC link (`crate::net::is_relay_route` reads
-/// it; `RouteKind` in peerloop turns it into words).
+/// THE route label of a relayed QUIC link (`RouteKind` in peerloop reads it
+/// and turns it into words).
 pub fn route_label(name: RelayName, leg: Leg) -> &'static str {
     match (name, leg) {
         (RelayName::Tunlion, Leg::Udp) => "relay via tunlion",
@@ -261,15 +261,4 @@ mod tests {
         assert!(relay_to_relay_servers(&all).is_empty());
     }
 
-    #[test]
-    fn every_route_label_is_a_relay_route() {
-        for name in [RelayName::Tunlion, RelayName::Cloudflare] {
-            for leg in [Leg::Udp, Leg::Tcp, Leg::Tls] {
-                assert!(crate::net::is_relay_route(route_label(name, leg)));
-            }
-        }
-        assert!(crate::net::is_relay_route(crate::net::ROUTE_RELAY));
-        assert!(!crate::net::is_relay_route("direct-quic"));
-        assert!(!crate::net::is_relay_route("relayed-ish"));
-    }
 }

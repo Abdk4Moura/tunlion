@@ -20,7 +20,9 @@ impl RouteKind {
     pub fn parse(label: &str) -> Option<RouteKind> {
         match label {
             "lan" => Some(RouteKind::Lan),
-            l if filament_transport::net::is_relay_route(l) => Some(RouteKind::Relay),
+            "relay" | "relayed" => Some(RouteKind::Relay),
+            // A relayed QUIC link (`relay::servers::route_label`).
+            l if l.starts_with("relay via ") => Some(RouteKind::Relay),
             "holepunched" => Some(RouteKind::Direct),
             l if l.starts_with("lan (") => Some(RouteKind::Lan),
             l if l.starts_with("direct") => Some(RouteKind::Direct),
@@ -97,6 +99,20 @@ mod tests {
             assert_eq!(RouteKind::parse(label).map(RouteKind::word), want, "{label:?}");
         }
         assert!(RouteKind::is_relay("relayed") && !RouteKind::is_relay("direct over lo"));
+        assert!(!RouteKind::is_relay("relayed-ish"));
+    }
+
+    /// Every label a relayed QUIC link can carry reads as relay here, the
+    /// one reader of route labels.
+    #[test]
+    fn every_relayed_quic_label_is_a_relay_route() {
+        use filament_transport::relay::servers::{route_label, Leg, RelayName};
+        for name in [RelayName::Tunlion, RelayName::Cloudflare] {
+            for leg in [Leg::Udp, Leg::Tcp, Leg::Tls] {
+                assert!(RouteKind::is_relay(route_label(name, leg)), "{}", route_label(name, leg));
+            }
+        }
+        assert!(RouteKind::is_relay(filament_transport::net::ROUTE_RELAY));
     }
 
     /// A relayed QUIC link reads like any other route: the kind is relay, and

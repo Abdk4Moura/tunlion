@@ -123,6 +123,7 @@ impl RelayPath {
             answered,
         )
         .await
+        .inspect(|t| t.mark_relayed())
     }
 }
 
