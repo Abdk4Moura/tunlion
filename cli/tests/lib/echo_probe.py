@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Keystroke echo probe for the link-latency gates (L4).
 
     python3 echo_probe.py N COMMAND...
