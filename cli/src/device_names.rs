@@ -1458,7 +1458,22 @@ pub(crate) fn shown(name: &str) -> String {
     if !filament_peerloop::device_ref::DeviceRef::is_key_name(name) {
         return name.to_string();
     }
-    shown_in(name, &given_names_here())
+    // The name the device list gives the address (`known_shown`: a pairing's
+    // record name, a member's label, the owner's signed name), else the
+    // owner's signed name for the key. Given names alone are not the whole
+    // list: a device this one knows by its pairing or its label has no signed
+    // name, and the forward lines named it by its key (forward-refusal gates
+    // E and F, "ca97221c8a8375d5e8eb:39998 refused").
+    shown_known(name, &known_shown(), &given_names_here())
+}
+
+/// [`shown`] over the device list and the given names. Pure.
+pub(crate) fn shown_known(name: &str, known: &[Known], given: &std::collections::HashMap<[u8; 32], String>) -> String {
+    let listed = address_shown_in(name, known);
+    if listed != name {
+        return listed;
+    }
+    shown_in(name, given)
 }
 
 /// The address a verb was handed for a device: its key name for a member,
@@ -1514,6 +1529,20 @@ pub(crate) fn shown_in(name: &str, given: &std::collections::HashMap<[u8; 32], S
 #[cfg(test)]
 mod shown_tests {
     use super::*;
+
+    /// A device known by its pairing or label (no signed name) is shown by
+    /// that name, not its key: the device list is the first source.
+    #[test]
+    fn a_device_known_by_its_listing_is_shown_by_that_name_not_its_key() {
+        let key = [0xca; 32];
+        let kn = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let known = vec![Known { name: "bravo".into(), key: Some(key), addr: Some(kn.clone()), is_self: false }];
+        let none = std::collections::HashMap::new();
+        assert_eq!(shown_known(&kn, &known, &none), "bravo", "listed by its pairing name");
+        let given: std::collections::HashMap<[u8; 32], String> = [(key, "studio".to_string())].into();
+        assert_eq!(shown_known(&kn, &[], &given), "studio", "else the owner's signed name");
+        assert_eq!(shown_known(&kn, &[], &none), kn, "else the key name, as it is");
+    }
 
     /// No screen prints a key name for a device that has a signed name.
     #[test]
