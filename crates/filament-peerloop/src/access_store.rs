@@ -4172,6 +4172,10 @@ impl PersistentAccessStore {
     /// modification time of the log, its generation and the local state, and the
     /// active marker), never by hashing.
     pub fn open_shared(config_dir: &Path) -> Result<Arc<PersistentAccessStore>> {
+        // The daemon's loop reads its facts, never the disk (recv/store/loop_facts.rs).
+        if let Some(held) = crate::recv::store::loop_facts::serve_store(config_dir) {
+            return Ok(held);
+        }
         type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

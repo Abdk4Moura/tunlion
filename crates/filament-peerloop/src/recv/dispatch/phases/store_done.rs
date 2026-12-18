@@ -3,7 +3,33 @@
 
 use super::*;
 
+/// How often the loop's store facts are rebuilt. A rebuild with no change is a
+/// few stats; this bounds how stale a change made by another process (the
+/// CLI) can be on the loop.
+const FACTS_EVERY: Duration = Duration::from_secs(1);
+
 impl RecvLoop<'_> {
+    /// Queue the rebuild of the loop's store facts on the store lane, no more
+    /// often than `FACTS_EVERY` (budget phase `facts`).
+    pub(in crate::recv::dispatch) fn facts_refresh(&mut self) {
+        let RecvLoop {
+            ref loop_facts,
+            ref mut loop_budget,
+            reads: StoreReads { ref store_lane, .. },
+            ticks: Ticks { ref mut facts_read, .. },
+            ..
+        } = *self;
+        loop_budget.enter("facts");
+        if facts_read.is_none_or(|t| t.elapsed() >= FACTS_EVERY) {
+            *facts_read = Some(Instant::now());
+            let facts = loop_facts.clone();
+            store_lane.write("loop facts", move || {
+                facts.refresh();
+                StoreDone::FactsRefreshed
+            });
+        }
+    }
+
     /// What the store lanes finished, applied in order (budget phase
     /// `store-lane`).
     pub(in crate::recv::dispatch) async fn store_lane(&mut self) -> Result<()> {
@@ -95,6 +121,7 @@ impl RecvLoop<'_> {
                 ref mut lan_round_planning,
                 ref mut lan_beacon_planning,
                 ref mut arm_gate_read,
+                ref mut facts_read,
                 ..
             },
             ..
@@ -629,6 +656,10 @@ impl RecvLoop<'_> {
                             l.query_soon();
                         }
                     }
+                }
+                StoreDone::FactsRefreshed => {
+                    // The cadence runs from when the rebuild came back.
+                    *facts_read = Some(Instant::now());
                 }
                 StoreDone::ArmGateRead { channel, armed } => {
                     // The cadence runs from when the read came back.
@@ -1166,6 +1197,10 @@ impl RecvLoop<'_> {
                     mesh_channel: new_mesh,
                     lapsed_devices,
                 } => {
+                    // The store changed under this process (the CLI's access-sync):
+                    // the loop's facts are rebuilt on the next pass, not within
+                    // `FACTS_EVERY`.
+                    *facts_read = None;
                     sync_access_channels(
                         sess,
                         sio,

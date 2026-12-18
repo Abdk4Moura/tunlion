@@ -1466,6 +1466,7 @@ async fn recv_run(
     // stops blocking the next one after LAN_PLAN_STALE.
     let lan_round_planning: Option<Instant> = None;
     let arm_gate_read: Option<Instant> = None;
+    let facts_read: Option<Instant> = None;
     let lan_beacon_planning: HashMap<String, Instant> = HashMap::new();
     // Whether the delisted-sibling store problem was already said (once per
     // episode, not every sweep).
@@ -1564,9 +1565,20 @@ async fn recv_run(
     // name (recv::loop_budget). Empty and free in a production build.
     let loop_budget = test_hooks::LoopBudget::new(daemon);
 
+    // The store facts the loop reads: what a pass needs of the store, read
+    // here once and rebuilt on the store lane (recv/store/loop_facts.rs).
+    let loop_facts = crate::recv::store::loop_facts::LoopFacts::new();
+    loop_facts.want_files(ports.store.read_snapshot_paths());
+    if !host.config_dir().as_os_str().is_empty() {
+        loop_facts.want_store(&host.config_dir());
+        loop_facts.want_files(crate::owner_authority::AUTHORITY_FILES.iter().map(|f| host.config_dir().join(f)));
+    }
+    loop_facts.refresh();
+
     let mut run = RecvLoop {
         log,
         host,
+        loop_facts: loop_facts.clone(),
         ports,
         cleanup: LoopCleanup {
             tasks: &mut cleanup.tasks,
@@ -1758,6 +1770,7 @@ async fn recv_run(
             lan_state_job,
             lan_round_planning,
             arm_gate_read,
+            facts_read,
             lan_beacon_planning,
             last_renewal_check,
             last_route_reconcile,
@@ -1768,11 +1781,14 @@ async fn recv_run(
             settle_ticks,
         },
     };
-    loop {
-        if let Step::Exit = run.pass().await? {
-            return Ok(());
+    crate::recv::store::loop_facts::scope(loop_facts, async move {
+        loop {
+            if let Step::Exit = run.pass().await? {
+                return Ok(());
+            }
         }
-    }
+    })
+    .await
 }
 
 const OVERLAY_DIAL_BOUND: Duration = Duration::from_secs(3);

@@ -73,13 +73,11 @@ impl RevocationStore {
                 Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ()),
             };
         }
-        match std::fs::metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(()),
-            Ok(_) => {}
+        match super::read_state_text(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(()),
+            Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ()),
         }
-        let raw = std::fs::read_to_string(&path).map_err(|_| ())?;
-        serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ())
     }
 
     /// Is this device key revoked by the separate key list, at `now`?
