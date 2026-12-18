@@ -146,10 +146,7 @@ impl RecvLoop<'_> {
                     let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !matches!(
-                            conn.link_liveness(pid),
-                            crate::link_manager::liveness::Liveness::Up { .. }
-                        ) {
+                        if !conn.link_liveness(pid).answering() {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);
@@ -324,10 +321,7 @@ impl RecvLoop<'_> {
                     }
                     for frame in &depart_frames {
                         for (pid, l) in &conn.links {
-                            if !matches!(
-                                conn.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Up { .. }
-                            ) {
+                            if !conn.link_liveness(pid).answering() {
                                 continue;
                             }
                             let Some(t) = l.transport.as_ref() else {

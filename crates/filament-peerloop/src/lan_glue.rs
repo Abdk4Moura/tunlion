@@ -118,10 +118,7 @@ impl Conn {
                     .lan_binding
                     .as_ref()
                     .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
-                && matches!(
-                    self.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && self.link_liveness(pid).answering()
         })
     }
 
@@ -399,10 +396,7 @@ pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]
         .filter(|(pid, l)| {
             l.direct_route == lan::ROUTE_LAN
                 && l.fleet_admitted_key().as_ref() == Some(device_pub)
-                && matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && conn.link_liveness(pid).answering()
         })
         .map(|(p, _)| (p.clone(), conn.lan_dialed.contains(p)))
         .collect();
@@ -434,10 +428,7 @@ pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
             l.direct_route != lan::ROUTE_LAN
                 && l.lan_binding.is_none()
                 && hello_identity(l).is_some()
-                && matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && conn.link_liveness(pid).answering()
         })
         .filter_map(|(_, l)| {
             let t = l.transport.as_ref()?;

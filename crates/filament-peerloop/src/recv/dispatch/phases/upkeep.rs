@@ -123,10 +123,7 @@ impl RecvLoop<'_> {
                 // At the manager's Up verdict only: identity proven and
                 // heartbeat answering on this generation.
                 .filter(|(pid, _)| {
-                    matches!(
-                        conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    conn.link_liveness(pid).answering()
                 })
                 // Only under a proved name: a name a peer gave itself must
                 // not keep another device's record "last seen".
@@ -370,10 +367,7 @@ impl RecvLoop<'_> {
                 .links
                 .keys()
                 .filter(|pid| {
-                    matches!(
-                        conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    conn.link_liveness(pid).answering()
                 })
                 .cloned()
                 .collect();
@@ -422,10 +416,7 @@ impl RecvLoop<'_> {
             .map(|(pid, l)| LinkSeen {
                 pid: pid.clone(),
                 transport_id: l.transport_id,
-                up: matches!(
-                    self.conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                ),
+                up: self.conn.link_liveness(pid).answering(),
                 peer_key: self.gossip_peer_key(pid),
             })
             .collect();
@@ -486,10 +477,7 @@ impl RecvLoop<'_> {
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
-            if !matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ) {
+            if !conn.link_liveness(pid).answering() {
                 continue;
             }
             let dk = crate::access_gate::peer_device_key(l);
@@ -889,10 +877,7 @@ impl RecvLoop<'_> {
             fleet_arm_owed.iter().map(|(p, a)| (p.clone(), a.clone())).collect();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         for (pid, arm) in owed {
-            let link_live = matches!(
-                conn.link_liveness(&pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            );
+            let link_live = conn.link_liveness(&pid).answering();
             match owed_arm_step(
                 fleet_arm_at.get(&pid).copied(),
                 now,
@@ -1204,8 +1189,7 @@ impl RecvLoop<'_> {
                     };
                     let (transport_id, transport, verified_name, verdict) = bound;
                     match verdict {
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                            if l3_bound.get(&pid) != Some(&transport_id) =>
+                        v if v.answering() && l3_bound.get(&pid) != Some(&transport_id) =>
                         {
                             let (Some(ann), Some(t)) =
                                 (l3_seen.get(&pid).cloned(), transport)
@@ -1329,10 +1313,7 @@ impl RecvLoop<'_> {
             .filter(|(pid, l)| {
                 self.fleet.fleet_verified.contains(*pid)
                     && l.fleet_admitted()
-                    && matches!(
-                        self.conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    && self.conn.link_liveness(pid).answering()
             })
             .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
             .collect();

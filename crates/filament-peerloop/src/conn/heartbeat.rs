@@ -246,7 +246,7 @@ impl Conn {
     /// Up verdict, never a probe of this caller's own: a connected transport
     /// whose peer's loop wedged would still accept a control ping.
     pub fn link_answers(&self, pid: &str) -> bool {
-        matches!(self.link_liveness(pid), Liveness::Up { .. })
+        self.link_liveness(pid).answering()
     }
 
     /// Every link's verdict now (for the planes that carry traffic over a

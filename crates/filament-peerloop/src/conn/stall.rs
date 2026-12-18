@@ -1378,10 +1378,7 @@ fn release_retiring(retiring: RetiringLink) {
         // they belong to is gone.
         let parked: Vec<String> = self.resil.rescue_parked.keys().cloned().collect();
         for pid in parked {
-            let still_flowing = matches!(
-                self.link_liveness(&pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ) && self.link_flowing(&pid);
+            let still_flowing = self.link_liveness(&pid).answering() && self.link_flowing(&pid);
             let expired = self
                 .resil
                 .rescue_parked
@@ -1408,10 +1405,7 @@ fn release_retiring(retiring: RetiringLink) {
         let pids: Vec<String> = self.resil.rescue_hold.keys().cloned().collect();
         for pid in pids {
             let relay_up = self.links.get(&pid).is_some_and(|l| !l.direct)
-                && matches!(
-                    self.link_liveness(&pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                );
+                && self.link_liveness(&pid).answering();
             let expired = self
                 .resil
                 .rescue_hold
@@ -1481,10 +1475,7 @@ fn release_retiring(retiring: RetiringLink) {
         // record on this pair-trusted transport), and verdict Up additionally
         // requires fresh heartbeat ACKs on the new transport.
         let identity_present = self.authenticated_device_key(pid).is_some();
-        let up = matches!(
-            self.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        );
+        let up = self.link_liveness(pid).answering();
         if !(identity_present && up) {
             if let Some(u) = self.resil.upgrade_probe.get_mut(pid) {
                 u.retiring = Some(retiring);
