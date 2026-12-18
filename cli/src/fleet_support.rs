@@ -212,9 +212,9 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
 /// its record goes and its key is refused for good
 /// (`removal::plan_forget_removed`).
 pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<ForgetOutcome> {
-    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_none() {
+    let Some(key) = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name) else {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
-    }
+    };
     // Read the record once: its name is presentation, its certificate's device
     // key is the identity the removal service will block and de-grant. A
     // record whose certificate cannot be parsed has no identity to key the
@@ -224,12 +224,21 @@ pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<Fo
         .devices_records()
         .into_iter()
         .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
+    let owner = fleet::my_owner_pub();
     let Some(record) = record else {
-        anyhow::bail!("no device named '{name}', see `tunlion devices`");
+        // One of the owner's devices that is a member by its signed Enrol
+        // alone holds no pairing record here (one key, one relationship): the
+        // key its name resolves to is still refused for good. There is no
+        // record to drop.
+        let (true, Some(owner)) = (removed, owner) else {
+            anyhow::bail!("no device named '{name}', see `tunlion devices`");
+        };
+        store.apply_removal(&removal::plan_forget_removed_key(name, key, owner, now))?;
+        filament_transport::lan::LanStore::new(&crate::settings::config_dir()).forget(name);
+        return Ok(ForgetOutcome { name: name.to_string(), verdict: ForgetVerdict::Removed });
     };
     let cert = filament_peerloop::recv::store::record_cert(&record);
     let was_revoked = crate::device_view::record_is_revoked(&record);
-    let owner = fleet::my_owner_pub();
     let plan = match (removed, owner) {
         (true, Some(owner)) => removal::plan_forget_removed(&record, owner, now),
         _ => removal::plan_removal(&record, cert.as_ref(), owner, RemovalMode::Forget, now),

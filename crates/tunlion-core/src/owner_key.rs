@@ -1887,6 +1887,20 @@ mod tests {
         assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
         assert_eq!(owner_pub(dir.path()), Some(dev_pub));
         assert!(load_owner_device_signer(dir.path()).is_ok());
+        // The daemon asks these on every loop pass: over an unchanged store
+        // they read nothing and verify nothing (one verified read answers
+        // them all; before, each call re-read and re-verified the whole log).
+        let verified = filament_peerloop::access_store::objects_verified_in_process();
+        for _ in 0..20 {
+            assert_eq!(owner_pub(dir.path()), Some(dev_pub));
+            assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
+            assert!(load_owner_device_signer(dir.path()).is_ok());
+        }
+        assert_eq!(
+            filament_peerloop::access_store::objects_verified_in_process() - verified,
+            0,
+            "owner authority re-verified an unchanged store"
+        );
 
         // Touch ID Passkey `held_on` this device is live in the registry.
         let ps = PersistentAccessStore::open(dir.path()).unwrap();

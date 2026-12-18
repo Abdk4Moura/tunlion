@@ -691,6 +691,37 @@ async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
     assert!(!crate::conn::proof_in_flight(&conn, now), "its key is known: nothing in flight");
 }
 
+/// A live link whose key is proven but whose `caps` (what says it is the
+/// device's daemon) has not arrived yet is also a request in flight: the
+/// verdict is Up before the caps lands, and a request by key in between
+/// found "no link". The client is told to ask again, until the link is old
+/// enough that it is plainly no daemon.
+#[tokio::test]
+async fn a_fresh_proven_link_whose_caps_has_not_arrived_is_in_flight() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "caps-pending";
+    let mut link = direct_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(crate::access_gate::peer_device_key(&conn.links[pid]).is_some(), "the key is proven");
+    assert!(crate::conn::proof_in_flight(&conn, now), "proven, caps not yet here: in flight");
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    assert!(!crate::conn::proof_in_flight(&conn, now), "the caps arrived: nothing in flight");
+    conn.links.get_mut(pid).unwrap().peer_daemon = false;
+    assert!(
+        !crate::conn::proof_in_flight(&conn, now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1)),
+        "no caps for longer than the bound: it is no daemon link"
+    );
+}
+
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
 /// that had proven a device key, or held sibling or owner standing, keeps
 /// none of it when the LAN binding no longer resolves, and a LAN pair is
@@ -1022,6 +1053,37 @@ fn cert_only_sibling(pid: &str, name: &str, t: Arc<dyn Transport>) -> Link {
     l.verified_name = Some(name.to_string());
     l.admit_fleet([1u8; 32], [2u8; 32], u64::MAX);
     l
+}
+
+/// "Which peers this device keeps linked" is one fact: pairings plus the
+/// members of its mesh, each with the dial that holds it (the pair dial for a
+/// pairing, the fleet dial, which redials on presence, for a member). A member
+/// with a live admitted link is in the set; warm-hold neither dials it nor
+/// closes its link, and a pairing keeps its pair dial.
+#[tokio::test]
+async fn kept_warm_peers_is_pairings_plus_live_mesh_members() {
+    let host = Arc::new(TestHost {
+        devices: vec![("paired".to_string(), "s3cret".to_string())],
+        ..Default::default()
+    });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let t = FakeQuic::live();
+    conn.links.insert("sid-m".into(), cert_only_sibling("sid-m", "member", t.clone()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let devices = conn.store_devices();
+    let kept = conn.kept_warm_peers(&devices);
+    assert_eq!(
+        kept,
+        vec![
+            KeptPeer { name: "member".into(), dial: WarmDial::Fleet, secret: None },
+            KeptPeer { name: "paired".into(), dial: WarmDial::Pair, secret: Some("s3cret".into()) },
+        ]
+    );
+    let dialled = conn.warm_hold_tick().await;
+    assert!(!dialled.contains(&"member".to_string()), "a member was pair-dialled");
+    assert!(conn.links.contains_key("sid-m"), "the member's link was closed");
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0);
 }
 
 /// The pair-link rule as every fleet arm site reads it, on real links: a
@@ -11504,4 +11566,66 @@ async fn the_daemons_loop_pass_stamps_every_links_transport() {
     // And the overlay plane is told which links are Up on that same pass: it
     // keeps no liveness of its own.
     assert!(pass.contains("note_link_verdicts(self.conn.link_verdicts())"), "the loop no longer tells the overlay which links are Up");
+}
+
+/// Which link carries a device's overlay route is ONE decision
+/// (`link_manager::route_link`), planned again on a verdict change: two Up
+/// links to one device whose bindings are both recorded (one link's announce
+/// was refused as a stale sequence; its binding still verified on its own
+/// channel) carry the route on route_link's answer, whichever announce won;
+/// that link goes Down and the route follows to the other one (mesh-matrix
+/// fleet_mixed, step 10 restart a).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn the_overlay_route_rides_route_links_answer_and_follows_it_down() {
+    use crate::recv::l3_route::{plan, RouteState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let mut lan = direct_link("lan-1", "studio", "someone@studio", FakeQuic::flowing());
+    lan.established_at = Some(Instant::now() - Duration::from_secs(5));
+    let quic_t = FakeQuic::flowing();
+    let mut quic = direct_link("q-1", "studio", "someone@studio", quic_t.clone());
+    quic.established_at = Some(Instant::now() - Duration::from_secs(60));
+    for l in [&mut lan, &mut quic] {
+        l.announced_device_pub = Some(key);
+    }
+    conn.links.insert("lan-1".into(), lan);
+    conn.links.insert("q-1".into(), quic);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    // lan-1's announce was the one accepted, and the route rode it; q-1's was
+    // refused for its sequence, and only its binding was recorded.
+    let bound: std::collections::HashMap<String, [u8; 32]> =
+        [("lan-1".to_string(), key), ("q-1".to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    let installed = |st: &mut RouteState, conn: &Conn| {
+        let moves = plan(conn, &bound, st);
+        let pids: Vec<String> = moves.iter().map(|m| m.pid.clone()).collect();
+        for m in &moves {
+            st.installed(m);
+        }
+        pids
+    };
+
+    assert_eq!(l3_route_link(&conn, &key, &|p| bound.get(p).copied()).as_deref(), Some("q-1"));
+    assert_eq!(installed(&mut st, &conn), vec!["q-1".to_string()], "the route sits on route_link's answer");
+    assert_eq!(st.routed(&key), Some("q-1"));
+    assert!(installed(&mut st, &conn).is_empty(), "nothing changed: nothing moves");
+
+    // That link goes Down: the verdict change routes the device again.
+    quic_t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(l3_route_link(&conn, &key, &|p| bound.get(p).copied()).as_deref(), Some("lan-1"));
+    let moved = plan(&conn, &bound, &mut st);
+    assert_eq!(moved.iter().map(|m| (m.pid.as_str(), m.from.as_deref())).collect::<Vec<_>>(), vec![("lan-1", Some("q-1"))]);
+    for m in &moved {
+        st.installed(m);
+    }
+    assert_eq!(st.routed(&key), Some("lan-1"), "the route followed to the live link");
+
+    // The link leaves altogether: still on the live one, nothing to move.
+    conn.drop_link("q-1", DropReason::VerdictDown);
+    assert!(installed(&mut st, &conn).is_empty());
+    assert_eq!(st.routed(&key), Some("lan-1"));
 }

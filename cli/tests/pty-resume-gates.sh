@@ -5,9 +5,12 @@
 #
 #   TUNLION_BIN=/path/to/tunlion ./pty-resume-gates.sh
 #
-# The link is broken by SIGSTOPping the CLIENT past the direct link's idle
-# timeout (21 s): the acceptor sees the link die and detaches the session, the
-# client sees its own transport dead on SIGCONT and reattaches. The remote
+# Each device runs its own daemon (the product topology: a member is never
+# dialed cold, its shells ride the link its daemon holds). The link is broken
+# by SIGSTOPping bravo's DAEMON past the direct link's idle timeout (21 s): the
+# acceptor sees the link die and detaches the session; on SIGCONT the daemon
+# finds its link dead, the client's bridge ends without an exit, and the client
+# reattaches over the daemon's new link. The remote
 # command prints a numbered tick every second, so "intact" is checkable: every
 # tick from 1 to the last one appears, in order, exactly once.
 #
@@ -44,6 +47,9 @@ init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
 enroll_delegate charlie --allow shell
+start_member "$WORK/bravo" bravo
+BRAVO_UP_PID=$MEMBER_UP_PID
+start_member "$WORK/charlie" charlie
 
 # Run `tunlion shell alpha -- <cmd>` for device $1 on a real terminal (the
 # resuming path needs one), recording the terminal to $2 and the CLIENT's pid
@@ -61,11 +67,11 @@ tty_shell() {
   FIX_PIDS+=("$(cat "$out.pid" 2>/dev/null)")
 }
 
-# Stop and continue the CLIENT. util-linux `script` mirrors a stopped child by
-# stopping itself, and then nobody would copy the client's output to the file,
-# so it is continued too.
-client_stop() { kill -STOP "$(cat "$1.pid")"; }
-client_cont() { kill -CONT "$(cat "$1.pid")" "$(cat "$1.spid")" 2>/dev/null; }
+# Break and restore bravo's link: stop its daemon (the process that holds the
+# link) past the idle timeout, then continue it. Stopping the client would
+# break nothing: it holds no link, only a socket to its daemon.
+link_stop() { kill -STOP "$BRAVO_UP_PID"; }
+link_cont() { kill -CONT "$BRAVO_UP_PID"; }
 
 wait_for() {  # $1 = seconds, $2 = file, $3 = extended regex
   local i
@@ -84,11 +90,11 @@ if ! wait_for 30 "$WORK/r.tty" 'TICK-5'; then
   tail -c 600 "$WORK/r.tty"
   declare_known_red_summary; exit 1
 fi
-client_stop "$WORK/r.tty"
+link_stop
 stopped_at=$(grep -oE 'TICK-[0-9]+' "$WORK/r.tty" | tail -1 | cut -d- -f2)
-echo "## client stopped after TICK-$stopped_at; holding ${DETACH_WAIT}s"
+echo "## bravo's daemon stopped after TICK-$stopped_at; holding ${DETACH_WAIT}s"
 sleep "$DETACH_WAIT"
-client_cont "$WORK/r.tty"
+link_cont
 target=$((stopped_at + DETACH_WAIT + 10))
 if wait_for 60 "$WORK/r.tty" "TICK-$target\b"; then
   ok "R1: the shell survived the link replacement (TICK-$target arrived after it)"
@@ -130,7 +136,7 @@ XPID=$(cat "$WORK/x.tty.pid")
 # setup failure, not a pass.
 for _ in $(seq 1 30); do [ -s "$WORK/beat-x" ] && break; sleep 1; done
 [ -s "$WORK/beat-x" ] || fixture_die "X1: setup: bravo's named shell never started (no beat within 30s)"
-client_stop "$WORK/x.tty"
+link_stop
 sleep "$DETACH_WAIT"
 out=$(fs_bounded 45 env TUNLION_SHELL_SESSION=shared TUNLION_CONFIG_DIR="$WORK/charlie" \
   "$BIN" --server "$SERVER" shell alpha -- 'echo CHARLIE-RAN')
@@ -147,14 +153,18 @@ if [ "$age" -le 4 ]; then
 else
   bad "X2: bravo's detached shell stopped (beat ${age}s old)"
 fi
-client_cont "$WORK/x.tty"; kill "$XPID" 2>/dev/null
+link_cont; kill "$XPID" 2>/dev/null
+# The daemon found its link dead on SIGCONT; V opens a new shell, which needs
+# the link back (a member has no other way to alpha).
+access_link_up "$WORK/bravo" "$DA" || fixture_die "V1: setup: bravo's daemon never linked to alpha again"
 
 # ===================================================================== V1/V2 ==
 say "V1/V2"
 tty_shell bravo "$WORK/v.tty" "while :; do date +%s > $WORK/beat-v; sleep 1; done"
 VPID=$(cat "$WORK/v.tty.pid")
 for i in $(seq 1 30); do [ -s "$WORK/beat-v" ] && break; sleep 1; done
-client_stop "$WORK/v.tty"
+[ -s "$WORK/beat-v" ] || fixture_die "V1: setup: bravo's shell never started (no beat within 30s)"
+link_stop
 sleep "$DETACH_WAIT"
 age=$(file_age "$WORK/beat-v")
 if [ "$age" -le 4 ]; then
@@ -174,7 +184,7 @@ elif [ "$age" -ge 5 ]; then
 else
   bad "V2: the revoked device's detached shell is still running ${GRACE}s after the revoke"
 fi
-client_cont "$WORK/v.tty"; kill "$VPID" 2>/dev/null
+link_cont; kill "$VPID" 2>/dev/null
 
 echo
 echo "==========================================="

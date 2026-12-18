@@ -580,12 +580,17 @@ fn wait_for_line(log: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration)
 
 /// Block until a daemon log shows ANY of `needles`, up to `timeout`.
 fn wait_for_any(log: &Arc<Mutex<Vec<String>>>, needles: &[String], timeout: Duration) -> bool {
+    wait_for_matching_line(log, |l: &str| needles.iter().any(|n| l.contains(n.as_str())), timeout)
+}
+
+/// Block until a log line satisfies `found`, up to `timeout`.
+fn wait_for_matching_line(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) -> bool, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let mut gate = LOG_ARRIVED.0.lock().unwrap();
     loop {
         if log
             .lock()
-            .map(|lines| lines.iter().any(|l| needles.iter().any(|n| l.contains(n.as_str()))))
+            .map(|lines| lines.iter().any(|l| found(l)))
             .unwrap_or(false)
         {
             return true;
@@ -605,13 +610,19 @@ fn wait_for_any(log: &Arc<Mutex<Vec<String>>>, needles: &[String], timeout: Dura
 /// paired shows the warm-hold lines. Either is the link the old fixed waits
 /// stood for.
 fn wait_peer_linked(log: &Arc<Mutex<Vec<String>>>, peer: &str, timeout: Duration) -> bool {
-    wait_for_any(
+    // A member's link is held once its verdict is Up (an answered heartbeat on
+    // a proven key): "joined the mesh" is logged at the fleet hello, while the
+    // verdict is still Proving, and a warm command issued then finds no held
+    // link. A paired device shows the warm-hold lines.
+    let up = format!("name=\"{peer}\"");
+    let warm = [
+        format!("warm-hold: established connection to '{peer}'"),
+        format!("warm-hold: skip '{peer}'"),
+        format!("warm-hold: member '{peer}' of the mesh"),
+    ];
+    wait_for_matching_line(
         log,
-        &[
-            format!("warm-hold: established connection to '{peer}'"),
-            format!("warm-hold: skip '{peer}'"),
-            format!("fleet device '{peer}' joined the mesh"),
-        ],
+        |l: &str| warm.iter().any(|n| l.contains(n.as_str())) || (l.contains("link verdict") && l.contains("-> Up (") && l.contains(&up)),
         timeout,
     )
 }

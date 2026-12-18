@@ -70,6 +70,7 @@ bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
 
 pids=()
 a_pid= b_pid=
+a_log= b_log=
 cleanup() {
   for p in "$a_pid" "$b_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
@@ -110,7 +111,7 @@ start_daemon() {
     TUNLION_DIRECT_COOLDOWN_MS=$COOLDOWN_MS \
     TUNLION_TRANSPORTS=direct,relay \
     "$BIN" up --dir "$3" --server "$SERVER" > >(python3 -u "$WORK/stamp.py" >>"$4") 2>&1 &
-  case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
+  case "$2" in boxa) a_pid=$! a_log=$4 ;; boxb) b_pid=$! b_log=$4 ;; esac
   local i
   for i in $(seq 1 20); do
     [ -S "$1/control.sock" ] && break
@@ -127,6 +128,8 @@ stop_daemon() {
   case "$1" in boxa) a_pid= ;; boxb) b_pid= ;; esac
   if [ "$rc" -ne 143 ]; then
     echo "FAIL: $1 did not shut down cleanly (exit $rc); work: $WORK"
+    local lg; case "$1" in boxa) lg=$a_log ;; boxb) lg=$b_log ;; esac
+    echo "  $1's log, last 40 lines:"; tail -40 "$lg" 2>&1 | cut -c1-240
     exit 1
   fi
 }
@@ -151,6 +154,7 @@ import json, socket, sys, time
 sock_path, out_path, secs, b_dir = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
 b_key = open(b_dir + "/overlay.ed25519", "rb").read()[-32:].hex()
 end = time.time() + secs
+seen = set()
 with open(out_path, "w") as out:
     while time.time() < end:
         flags = "err"
@@ -169,8 +173,14 @@ with open(out_path, "w") as out:
             links = [l for l in json.loads(buf.decode()).get("links", [])
                      if l.get("key") == b_key]
             flags = ",".join("d" if l.get("direct") else "w" for l in links) or "-"
-        except Exception:
+        except Exception as e:
             flags = "err"
+            # Why a sample failed, once per kind, for the gate's failure report.
+            kind = type(e).__name__ + ": " + str(e)[:120]
+            if kind not in seen:
+                seen.add(kind)
+                with open(out_path + ".errs", "a") as f:
+                    f.write(f"{time.time():.3f} {kind}\n")
         out.write(f"{time.time():.3f} {flags}\n")
         out.flush()
         time.sleep(0.5)
@@ -289,6 +299,11 @@ if [ "$T_COOL" != "0" ] && [ "$samples_in" -ge 40 ] && [ "$direct_in" -eq 0 ] &&
   ok "F3 no-direct: $samples_in samples inside the cooldown, none with a direct link to boxb, no control-socket error"
 else
   bad "F3 no-direct: $direct_in of $samples_in samples inside the cooldown had a direct link to boxb, $errs_in control-socket errors"
+  if [ "$errs_in" -ne 0 ]; then
+    echo "  sample errors (first of each kind):"; cat "$WORK/linksA.txt.errs" 2>/dev/null | head -5
+    echo "  A's control socket: $(ls -l "$DA/control.sock" 2>&1 | cut -c1-80); daemon alive: $(kill -0 "$a_pid" 2>&1 && echo yes || echo no)"
+    echo "  A's log, last 25 lines:"; tail -25 "$WORK/upA.log" | cut -c1-220
+  fi
 fi
 
 # --- F4: back to direct only after the cooldown, through the verify window ------

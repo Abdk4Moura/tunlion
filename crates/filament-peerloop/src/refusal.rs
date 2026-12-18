@@ -356,8 +356,10 @@ pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
     reason != Some(tunlion_access::Reason::Lockdown)
 }
 
+/// A primary device's refusal (`OwnerShell`) is one too: a grant on that
+/// device lifts it, and an approval there is such a grant.
 pub fn askable(code: Code) -> bool {
-    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
+    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell)
 }
 
 /// What an open frame asks for (`"ask": <seconds>` or `"ask": "never"`),
@@ -489,7 +491,15 @@ impl Refusal {
         // (#881). The engine names the end (`Engine::ended_at`).
         if let (false, tunlion_access::Reason::NoGrant | tunlion_access::Reason::OwnerShell, Some(at)) = (v.allowed, v.reason, v.ended) {
             let mut r = Refusal::new(Code::NotGranted, as_name);
-            r.reason = owner_grant_ended_reason(what, at);
+            // The grant that ended: the ask's own, or the one it rested on (a
+            // loopback forward rests on shell), so the remedy asks for it.
+            let action = match v.ended_on {
+                Some(tunlion_access::Verb::Shell) => "shell",
+                Some(tunlion_access::Verb::Files) => "files",
+                Some(tunlion_access::Verb::Folders) => "folders",
+                None => what,
+            };
+            r.reason = owner_grant_ended_reason(action, at);
             r.ended_at = Some(at);
             return r;
         }
@@ -640,12 +650,13 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 13] = [
+    const ALL: [Code; 14] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
         Code::Revoked,
         Code::CertRevoked,
+        Code::OwnerShell,
         Code::Ceiling,
         Code::UserDropUnavailable,
         Code::Account,
@@ -767,7 +778,7 @@ mod tests {
     #[test]
     fn only_causes_an_approval_lifts_are_askable() {
         for c in ALL {
-            let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked);
+            let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell);
             assert_eq!(askable(c), want, "{c:?}");
         }
     }
@@ -811,6 +822,10 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
         assert_eq!(r(Reason::OwnerShell).code, Code::OwnerShell);
+        // A primary device with no shell grant is lifted by the grant an
+        // approval makes there, so its refusal is askable, as it was while it
+        // traveled as `NotGranted`.
+        assert!(askable(Code::OwnerShell));
         assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
         // Lockdown files no request, by either path: no card, no request.
         assert!(!askable(Code::Lockdown));
@@ -874,6 +889,15 @@ mod ended_verdict_tests {
         let r = Refusal::from_verdict(v, "shell", Some("bravo".into()));
         assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
         assert_eq!(r.code, Code::NotGranted);
+        // A forward that rode the shell grant names the shell grant that
+        // ended, not a "forward" grant nobody can give.
+        let v = crate::access_gate::Verdict {
+            ended: Some(at),
+            ended_on: Some(tunlion_access::Verb::Shell),
+            ..crate::access_gate::Verdict::refused(Reason::OwnerShell)
+        };
+        let r = Refusal::from_verdict(v, "forward", Some("bravo".into()));
+        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
         // A non-NoGrant refusal ignores a stray end.
         let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
         assert_eq!(grant_ended_from_reason(&Refusal::from_verdict(v, "shell", None).reason), None);

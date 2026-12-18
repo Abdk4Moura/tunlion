@@ -289,8 +289,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Whether `seq` from `pubkey` would be accepted, without recording it.
     async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
-    /// Attach a verified peer to the overlay.
-    async fn add_peer(
+    /// Attach a verified link of a peer to the overlay (its datagram pump and
+    /// gate entry), without routing to it.
+    async fn attach_peer(
         &self,
         pid: &str,
         who: &str,
@@ -299,6 +300,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
+    /// Point the peer's host routes at link `pid`: called only with
+    /// `link_manager::route_link`'s answer (`recv::l3_route`).
+    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>);
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

@@ -274,6 +274,9 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// Which link each device's host route rides (`recv::l3_route`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_route: crate::recv::l3_route::RouteState,
     /// The announce sequence last judged again for a peer that was no member
     /// when it announced (`l3_rejudge`).
     #[cfg(feature = "mesh")]
@@ -311,6 +314,9 @@ pub(super) struct Ticks {
     pub(super) sweep_job: Option<tokio::task::JoinHandle<usize>>,
     pub(super) lan_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) lan_round_planning: Option<Instant>,
+    /// When the arm gate's last read was queued (or came back): the next one
+    /// waits out `ARM_GATE_EVERY`. `None` before the first.
+    pub(super) arm_gate_read: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
@@ -388,6 +394,7 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        self.conn.verdict_board.publish(self.conn.link_verdicts());
         if let Some(l3) = self.mesh.l3.as_ref() {
             l3.note_link_verdicts(self.conn.link_verdicts());
         }
@@ -399,6 +406,9 @@ impl RecvLoop<'_> {
                 ));
             }
         }
+        // A verdict changed: the device whose route rode that link is
+        // routed again by the one decision (recv/l3_route.rs).
+        self.l3_routes().await;
         let retired_any = !intents.is_empty();
         for intent in intents {
             // Pending-switch pids are owned by the prober tick's finish
@@ -432,6 +442,7 @@ impl RecvLoop<'_> {
         };
         let (ev, ready_view) = self.admit_event(ev, from_ready, ready_view);
         self.store_lane().await?;
+        self.l3_routes().await;
         self.ctl_ready().await;
         self.parked_opens().await;
         self.session_tick().await?;
@@ -443,7 +454,25 @@ impl RecvLoop<'_> {
         step!(self.exit_checks().await?);
         let Some((ev, event_source)) = ev else { return Ok(Step::NextPass) };
         self.fleet_gates().await?;
-        self.handle(ev, event_source, ready_view).await
+        let step = self.handle(ev, event_source, ready_view).await;
+        self.l3_routes().await;
+        step
+    }
+
+    /// Route each bound device over `link_manager::route_link`'s answer, when a
+    /// verdict, a link or a binding changed (`recv::l3_route::derive`).
+    async fn l3_routes(&mut self) {
+        #[cfg(feature = "mesh")]
+        if let Some(m) = self.mesh.l3.as_ref() {
+            crate::recv::l3_route::derive(
+                &self.conn,
+                m.as_ref(),
+                &self.mesh.l3_verified,
+                &mut self.mesh.l3_route,
+                self.log.as_ref(),
+            )
+            .await;
+        }
     }
 
     /// The periodic upkeep, in its order (phases/upkeep.rs).

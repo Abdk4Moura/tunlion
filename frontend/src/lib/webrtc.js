@@ -10,6 +10,7 @@
 //   complete     -> done; a receive transfer also carries { url, blob }
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
+import { routeOfCandidateTypes } from './routeKind.js'
 import { log } from './log.js'
 import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
@@ -717,9 +718,7 @@ export class PeerLink {
       if (!selected) return null
       const lt = cands[selected.localCandidateId]?.candidateType
       const rt = cands[selected.remoteCandidateId]?.candidateType
-      if (lt === 'relay' || rt === 'relay') return 'relayed'
-      if (lt === 'host' && rt === 'host') return 'local'
-      return 'direct'
+      return routeOfCandidateTypes(lt, rt)
     } catch {
       return null // getStats unsupported
     }
@@ -1617,8 +1616,8 @@ export class PeerLink {
   // teardown (this._liveness.reset()), and flags the ?test=freezepty seam via
   // this._liveness.markFrozenForTest() from sendPtyInput.
 
-  close() {
-    linkdiag.record('action', { what: 'close', route: this.route || null }, this._diagMeta())
+  close(reason = 'unspecified') {
+    linkdiag.record('action', { what: 'close', reason, route: this.route || null }, this._diagMeta())
     this._diag?.stop() // P5/diag: stop the getStats poll
     clearInterval(this._stateTimer)
     clearInterval(this._stallTimer) // P0: disarm the in-flight stall watchdog
@@ -1627,7 +1626,7 @@ export class PeerLink {
     this._closed = true
     // Who closed this link: the one question a duplicate or vanished link
     // raises. Debug level, so it costs nothing unless the log is turned up.
-    log.debug('rtc: link closed', String(this.id).slice(-6), String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at /, '')).join(' < '))
+    log.debug('rtc: link closed', String(this.id).slice(-6), 'reason=' + reason)
     try { this.onClose(this.fingerprints()) } catch {}
     clearTimeout(this._dcTimer)
     clearTimeout(this._watchdog)

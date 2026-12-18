@@ -566,12 +566,40 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
     }
 }
 
-/// [`key_member_unreachable`] with what the daemon holds now: no daemon, or a
-/// daemon with no link to it.
-pub(crate) async fn key_member_unreachable_now(peer: &str) -> String {
+/// The refusal `peer` gave this device that the daemon holds: the peer's last
+/// word once it cut this device (a revoke, a freeze, a removal), which no cold
+/// attempt could hear again. None when the daemon holds none for it.
+pub(crate) async fn held_refusal(peer: &str) -> Option<filament_peerloop::refusal::Refused> {
+    let warm = crate::ctl::try_list_warm().await;
+    crate::daemon_health::refusal_from(warm.as_ref(), peer, crate::device_names::key_called(peer).as_ref())
+}
+
+/// [`key_member_unreachable`] with what the daemon holds now (no daemon, or a
+/// daemon with no link to it), and the kind its cause has: a peer that
+/// REFUSED this device is a refusal (denied, 4), the
+/// same answer the open would have given; no daemon or no link is
+/// unreachable (6).
+pub(crate) async fn key_member_error_now(peer: &str) -> (crate::exit_codes::ExitKind, String) {
     let warm = crate::ctl::try_list_warm().await;
     let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
-    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default(), &cause)
+    let refused = crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default();
+    (key_member_error_kind(&refused), key_member_unreachable(peer, &refused, &cause))
+}
+
+/// Denied when the daemon holds a refusal from the peer, else unreachable.
+/// Pure.
+pub(crate) fn key_member_error_kind(refused: &[(String, String, u64)]) -> crate::exit_codes::ExitKind {
+    if refused.is_empty() {
+        crate::exit_codes::ExitKind::Unreachable
+    } else {
+        crate::exit_codes::ExitKind::Denied
+    }
+}
+
+/// [`key_member_error_now`] as the error a verb returns.
+pub(crate) async fn key_member_err_now(peer: &str) -> anyhow::Error {
+    let (kind, text) = key_member_error_now(peer).await;
+    crate::exit_codes::err(kind, text)
 }
 
 /// The ICE route of the last WebRTC link this process brought up, per peer
@@ -662,10 +690,7 @@ async fn bring_up_to_known_in_span(
     // reached over the link its own daemon holds (`member_stream`). Before the
     // fleet fallback below, which would meet it on the fleet channel.
     if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name)) {
-        return Err(crate::exit_codes::err(
-            crate::exit_codes::ExitKind::Unreachable,
-            key_member_unreachable_now(peer_name).await,
-        ));
+        return Err(key_member_err_now(peer_name).await);
     }
     let (secret, fleet_mode) = match pairing
     {
@@ -704,10 +729,7 @@ async fn bring_up_to_known_in_span(
                 None => match (crate::fleet_indexed_name(peer_name), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
                     _ if crate::device_names::is_key_member_only(peer_name) => {
-                        return Err(crate::exit_codes::err(
-                            crate::exit_codes::ExitKind::Unreachable,
-                            key_member_unreachable_now(peer_name).await,
-                        ))
+                        return Err(key_member_err_now(peer_name).await)
                     }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)"
@@ -1872,6 +1894,13 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<(String, Option<String>)> {
     let reason = refused.reason.as_str();
     let code = refused.code?;
+    // Access that reached its end: ask again for the grant that ended (a
+    // forward to a port nothing published rode the shell grant), never a
+    // connect grant it never had.
+    if let Some((action, _)) = filament_peerloop::refusal::grant_ended_from_reason(reason) {
+        let (text, ask) = crate::refusal::ended_remedy("forward", peer, &action);
+        return Some((text, Some(ask)));
+    }
     // A forward asks to connect, never for a shell: a missing grant is the
     // port's (connect) remedy, not the shell one.
     let code = match code {
@@ -2627,7 +2656,7 @@ pub async fn forward_cmd(
                     forward_ready_word(rport, target)
                 ),
                 // NOT reached. Saying "ready" here was a claim nothing backed.
-                None => crate::forward_view::listening_no_link_line(lport, peer, rport),
+                None => crate::forward_view::listening_no_link_line(lport, &shown, rport),
             });
         } else {
             crate::ui::critical(&header);
@@ -2641,7 +2670,7 @@ pub async fn forward_cmd(
         tokio::spawn(async move { watch_daemon_link(act, linked.is_some(), probe.is_some(), cold).await });
         None
     } else {
-        crate::ui::status(&format!("tunlion: bringing up the link to {peer} ..."));
+        crate::ui::status(&format!("tunlion: bringing up the link to {shown} ..."));
         let (tx, mut rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
         {
             let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
@@ -2675,7 +2704,7 @@ pub async fn forward_cmd(
                 };
                 if view.lines() {
                     crate::ui::critical(&format!(
-                        "tunlion: {}. {ready} Run `tunlion up` here to avoid a separate presence on {peer}.",
+                        "tunlion: {}. {ready} Run `tunlion up` here to avoid a separate presence on {shown}.",
                         forward_ready_word(rport, target)
                     ));
                 } else {
@@ -2695,7 +2724,7 @@ pub async fn forward_cmd(
                 let secs = cold_link_bound().as_secs();
                 view.unreachable(
                     &format!(
-                        "tunlion: cannot reach {peer} yet (no link within {secs}s); listening on localhost:{lport} anyway, closing connections at once until {peer} is back"
+                        "tunlion: cannot reach {shown} yet (no link within {secs}s); listening on localhost:{lport} anyway, closing connections at once until {shown} is back"
                     ),
                     &format!("no link within {secs}s"),
                 );
@@ -2808,7 +2837,20 @@ pub async fn forward_cmd(
                     drop(sock);
                     continue;
                 }
-                Err(_) => {}
+                Err(_) => {
+                    // A peer that cut this device (revoke, freeze, removal) told
+                    // the daemon why, typed, as it dropped the link: that is its
+                    // answer, and policy ends the forward exactly as a refused
+                    // connection does. The cold fallback below cannot hear it
+                    // again: a device the owner made has no pairing to dial with,
+                    // and the peer refuses this device on any link.
+                    if let Some(refused) = held_refusal(peer).await.filter(|r| r.code.is_some()) {
+                        activity.view.conn_tried();
+                        activity.refused_once(&refused);
+                        drop(sock);
+                        continue;
+                    }
+                }
             }
             // Warm miss (the daemon has no live link to the peer right now): fall
             // through to a cold link instead of dropping the connection. The cold
@@ -3087,13 +3129,15 @@ mod cold_dial_tests {
 
 #[cfg(test)]
 mod key_member_unreachable_tests {
-    use super::{key_member_unreachable, member_cause};
+    use super::{key_member_error_kind, key_member_unreachable, member_cause};
 
     /// A removed device used to be told "check that `tunlion up` runs" for a
     /// link that was refused on purpose. The daemon holds the refusal; the
     /// sentence is that refusal.
     #[test]
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
+        assert_eq!(key_member_error_kind(&[("mac".into(), "device revoked".into(), 7)]), crate::exit_codes::ExitKind::Denied);
+        assert_eq!(key_member_error_kind(&[]), crate::exit_codes::ExitKind::Unreachable);
         let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");

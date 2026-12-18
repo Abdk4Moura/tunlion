@@ -177,6 +177,17 @@
       ]
     },
     {
+      "path": "cli/tests/link-latency-gates.sh",
+      "disposition": "required",
+      "entrypoint": "sudo TUNLION_BIN=target/debug/tunlion bash cli/tests/link-latency-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",
@@ -1537,6 +1548,14 @@
       "disposition": "support",
       "invoked_by": [
         "cli/tests/queue-asks-phone.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/lib/records.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh",
+        "cli/tests/lib/fixture.sh"
       ]
     },
     {

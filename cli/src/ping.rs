@@ -54,7 +54,7 @@ pub fn probe_line(p: &Probe) -> String {
             addr,
             rtt_ms,
         } => {
-            let route = shown_route(route);
+            let route = filament_peerloop::route_kind::RouteKind::reach_words(route);
             let via = match (relayed, addr) {
                 (true, Some(a)) => format!("relay({a})"),
                 (true, None) => "relay".to_string(),
@@ -67,19 +67,6 @@ pub fn probe_line(p: &Probe) -> String {
             }
         }
         Probe::NoLink => "no warm link to this peer".to_string(),
-    }
-}
-
-/// The words a person reads for a link's route. The direct links carry internal
-/// labels (`direct-quic`, `holepunched`) that every other route surface already
-/// translates; `reach` printed them raw. `--json` keeps the token.
-fn shown_route(route: &str) -> String {
-    match route {
-        "direct-quic" => "direct".to_string(),
-        "holepunched" => "direct, hole-punched".to_string(),
-        // Local discovery: the link met with no server.
-        "lan" => "lan, direct".to_string(),
-        other => other.to_string(),
     }
 }
 
@@ -347,7 +334,7 @@ fn emit_probe(p: &Probe, json_out: bool) {
 
 /// A relay/TURN path (no direct line of sight), the only case we tint amber.
 fn is_relay(route: &str) -> bool {
-    filament_peerloop::daemon_ctl::is_relay_route(route)
+    filament_peerloop::route_kind::RouteKind::is_relay(route)
 }
 
 /// Compact the doctor's address class for the one-line ping ("private (RFC1918)"
@@ -395,10 +382,18 @@ fn print_warm_line(v: &Value) {
     }
 
     if let Some(name) = verified {
-        line.push_str(&format!("   {}", ui::paint(Tone::Ok, &format!("✓ {name}"))));
+        line.push_str(&format!("   {}", ui::paint(Tone::Ok, &verified_mark(name, &crate::device_names::given_names_here()))));
     }
     line.push_str(&format!("   {}", ui::paint(Tone::Brand, "⚡ warm")));
     ui::critical(&line);
+}
+
+/// The verified-name mark of a warm line. The daemon names a link by the
+/// name its record carries, which for a device with no pairing name is its key
+/// name; the screen shows the name the owner gave it ([`device_names::shown_in`]).
+/// Pure over the given names.
+fn verified_mark(name: &str, given: &std::collections::HashMap<[u8; 32], String>) -> String {
+    format!("✓ {}", crate::device_names::shown_in(name, given))
 }
 
 fn print_warm_verdict(peer: &str, v: &Value) {
@@ -703,6 +698,15 @@ pub(crate) fn unreachable_hint(peer: &str, failed_phase: Option<crate::diag::Pha
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_warm_line_names_the_device_by_its_given_name_not_its_key() {
+        let key = [0x3d; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let given: std::collections::HashMap<[u8; 32], String> = [(key, "dovm".to_string())].into();
+        assert_eq!(super::verified_mark(&key_name, &given), "✓ dovm");
+        assert_eq!(super::verified_mark("laptop", &given), "✓ laptop", "a name is shown as it is");
+    }
+
     use super::*;
 
     #[test]

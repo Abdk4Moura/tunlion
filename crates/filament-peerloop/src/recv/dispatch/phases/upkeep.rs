@@ -1141,6 +1141,8 @@ impl RecvLoop<'_> {
                 #[cfg(feature = "mesh")]
                 ref mut l3_bound,
                 #[cfg(feature = "mesh")]
+                ref mut l3_route,
+                #[cfg(feature = "mesh")]
                 ref mut l3_status,
                 #[cfg(feature = "mesh")]
                 ref mut l3_status_json,
@@ -1180,9 +1182,10 @@ impl RecvLoop<'_> {
                     }
                 }
                 // Rebind verified peers to their current Up generation:
-                // the route table and datagram pump follow the link state,
-                // so a replacement transport takes over without waiting
-                // for a fresh announce and without a daemon restart. A
+                // the datagram pump follows the link state (and the route
+                // follows `route_link`, recv/l3_route.rs), so a replacement
+                // transport takes over without waiting for a fresh announce
+                // and without a daemon restart. A
                 // peer whose link left Up asks for its redial here too
                 // (the route-miss reaction), coalesced by the dial paths.
                 let verified: Vec<(String, [u8; 32])> =
@@ -1218,7 +1221,7 @@ impl RecvLoop<'_> {
                                 let name =
                                     crate::mesh::l3_peer_name(verified_name.as_deref(), &pubkey);
                                 let v4 = ann.addr_v4();
-                                m.add_peer(
+                                m.attach_peer(
                                     &pid,
                                     &name,
                                     ip.into(),
@@ -1228,6 +1231,9 @@ impl RecvLoop<'_> {
                                 )
                                 .await;
                                 l3_bound.insert(pid.clone(), transport_id);
+                                // A new generation of a bound link: its pump is
+                                // attached; the route is route_link's answer.
+                                l3_route.binding_changed();
                                 log.say_folded(&format!(
                                     "  {} L3 peer {name} rebound to the live link",
                                     log.paint(Tone::Ok, log.glyph_ok())

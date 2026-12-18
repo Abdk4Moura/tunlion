@@ -96,9 +96,17 @@ if [ "$(uname -s)" != "Linux" ]; then
   echo "SKIP gateR: account switching is unix only"
 elif [ "$(id -u)" != "0" ] && ! sudo -n true 2>/dev/null; then
   echo "SKIP gateR: needs root or passwordless sudo"
-elif ! sudo -n -u nobody test -x "$BIN" 2>/dev/null && [ "$(id -u)" != "0" ]; then
-  echo "SKIP gateR: nobody cannot run $BIN"
 else
+  # Another account runs this binary here (R3), so nobody must be able to
+  # reach it. A build under a private home (a CI runner's /home/runner is
+  # 0750) is not reachable: the gate runs its own copy from $WORK (0755)
+  # rather than skipping the arm, so all of R runs.
+  if ! sudo -n -u nobody test -x "$BIN" 2>/dev/null; then
+    mkdir -p "$WORK/bin" && chmod 755 "$WORK/bin" && cp "$BIN" "$WORK/bin/tunlion" && chmod 755 "$WORK/bin/tunlion" \
+      || { echo "setup: could not copy $BIN where nobody can run it"; exit 2; }
+    BIN="$WORK/bin/tunlion"
+    sudo -n -u nobody test -x "$BIN" || { echo "setup: nobody cannot run $BIN even from $WORK"; exit 2; }
+  fi
   if [ "$(id -u)" = "0" ]; then AS_ROOT=(); else AS_ROOT=(sudo -n); fi
   DR="$WORK/Broot"; RHOME="$WORK/Broot-home"; RDROP="$WORK/Broot-drop"; RRT="$WORK/rt"
   start_root_acceptor() {
@@ -130,7 +138,9 @@ else
   run_exec "nobody@boxb" -- /bin/sh -c 'printf "%s %s" "$(id -un)" "$(id -u)"'
   WANT="nobody $(id -u nobody)"
   if [ "$RC" = "0" ] && [ "$OUT" = "$WANT" ]; then ok "R2: nobody@boxb ran as nobody (id matches)"; else bad "R2: rc=$RC out='$OUT' (wanted '$WANT')"; fi
-  grep -q "login: .* as nobody on " "$WORK/upR.log" && ok "R2: the login is logged once with the caller's key" || bad "R2: no login line in upR.log"
+  # A detached daemon logs to its own daemon.log (upR.log holds only what
+  # `up --detach` printed), and that file is root's.
+  "${AS_ROOT[@]}" grep -q "login: $KEYA as nobody on " "$DR/daemon.log" && ok "R2: the login is logged once with the caller's key" || bad "R2: no login line in $DR/daemon.log"
 
   # R3: the read-only socket, from another local account.
   RD=$(sudo -n -u nobody env RUNTIME_DIRECTORY="$RRT" "$BIN" devices --json 2>&1 | head -c 400)

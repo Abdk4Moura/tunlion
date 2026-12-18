@@ -142,7 +142,7 @@ mod tests {
     use super::*;
 
     fn allow() -> Verdict {
-        Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None }
+        Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None }
     }
     fn refuse(r: Reason) -> Verdict {
         Verdict::refused(r)

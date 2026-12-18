@@ -251,6 +251,7 @@ pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, 
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
 mod access_book;
+mod daemon_view;
 mod listing_snapshot;
 mod names_doctor;
 use platform::install_system_service;
@@ -1187,6 +1188,7 @@ pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
 }
 
 fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
+    let _open = ui::PromptOpen::new();
     match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
         codeentry::LineAnswer::Line(line) => {
             // A hidden answer is a secret: the untrimmed copy is wiped too.
@@ -1285,17 +1287,28 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
     }
 }
 
-/// Does what `r.peer` already holds here settle the ask? Reads the device
-/// store (any route a grant arrived by is in it).
+/// Does what the asker already holds here settle the ask? The device key the
+/// request names (the key that asked), else its name. Reads the device store
+/// (any route a grant arrived by is in it).
 pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
-    filament_peerloop::consent::ask_covered(r, access_held_until(&r.peer, &r.capability, now), now)
+    let held = match r.device_key() {
+        Some(key) => access_held_until_key(key, &r.capability, now),
+        None => access_held_until(&r.peer, &r.capability, now),
+    };
+    filament_peerloop::consent::ask_covered(r, held, now)
 }
 
 /// What the device named `name` holds here for `capability` (the request
 /// queue's word) right now, as the access engine answers it: `None` when
 /// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
+/// The name reaches a key through the one resolver; a device the owner made
+/// holds no pairing certificate, so the key is not read from one.
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
-    let subject = crate::device_names::cert_named(name)?.device_pub;
+    access_held_until_key(crate::device_names::key_called(name)?, capability, now)
+}
+
+/// [`access_held_until`] for the device with key `subject`.
+pub(crate) fn access_held_until_key(subject: [u8; 32], capability: &str, now: u64) -> Option<Option<u64>> {
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
     // A listing answers every device from one read of the access store.
     if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
@@ -1488,6 +1501,13 @@ pub(crate) fn warm_device_route(value: Option<&Value>, key: Option<[u8; 32]>) ->
 /// than guess.
 pub(crate) fn warm_route_kind(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<&'static str> {
     filament_peerloop::warm_view::WarmView::parse(value?).route_kind(&key?)
+}
+
+/// The words for [`warm_route_kind`]'s route ("local network", "direct",
+/// "relayed"), for `devices --json`: the desktop shows these and computes
+/// none of its own.
+pub(crate) fn warm_route_shown(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<&'static str> {
+    filament_peerloop::warm_view::WarmView::parse(value?).route_shown(&key?)
 }
 
 fn pending_request_count(value: Option<&Value>) -> usize {

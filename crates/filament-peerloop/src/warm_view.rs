@@ -73,7 +73,13 @@ impl WarmView {
     /// or None with no held link or a label this does not know: it says less
     /// rather than guess.
     pub fn route_kind(&self, key: &[u8; 32]) -> Option<&'static str> {
-        route_kind_of(self.link(key)?.route.as_deref()?)
+        crate::route_kind::RouteKind::parse(self.link(key)?.route.as_deref()?).map(crate::route_kind::RouteKind::word)
+    }
+
+    /// The words for the same link's route ("local network", "direct",
+    /// "relayed"): what every surface shows, said here once.
+    pub fn route_shown(&self, key: &[u8; 32]) -> Option<&'static str> {
+        crate::route_kind::RouteKind::parse(self.link(key)?.route.as_deref()?).map(crate::route_kind::RouteKind::shown)
     }
 
     /// The held links as devices the one resolver may match a typed name
@@ -115,18 +121,6 @@ impl WarmView {
     }
 }
 
-/// A route label as one of `lan`, `relay`, `direct`. The one place the
-/// daemon's free-text label is read.
-pub fn route_kind_of(label: &str) -> Option<&'static str> {
-    match label {
-        "lan" => Some("lan"),
-        "relay" | "relayed" => Some("relay"),
-        "holepunched" => Some("direct"),
-        r if r.starts_with("direct") => Some("direct"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,7 +142,9 @@ mod tests {
         assert!(w.online(&key(1)));
         assert!(!w.online(&key(2)), "a same-named device with no link is offline");
         assert_eq!(w.route_kind(&key(1)), Some("relay"));
+        assert_eq!(w.route_shown(&key(1)), Some("relayed"), "the words go out with the kind; no surface makes its own");
         assert_eq!(w.route_kind(&key(2)), None);
+        assert_eq!(w.route_shown(&key(2)), None);
     }
 
     /// A key arriving in capitals, or a name differing in case, is not a
@@ -159,6 +155,7 @@ mod tests {
         let w = WarmView::parse(&upper);
         assert!(w.online(&key(0xab)));
         assert_eq!(w.route_kind(&key(0xab)), Some("lan"));
+        assert_eq!(w.route_shown(&key(0xab)), Some("local network"));
     }
 
     /// A link that proved no key is shown by name and matches no device.
@@ -187,9 +184,8 @@ mod tests {
     #[test]
     fn a_failed_reply_holds_no_links_and_route_words_are_read_in_one_place() {
         assert_eq!(WarmView::parse(&json!({ "ok": false })), WarmView::default());
-        assert_eq!(route_kind_of("direct over eth0"), Some("direct"));
-        assert_eq!(route_kind_of("holepunched"), Some("direct"));
-        assert_eq!(route_kind_of("relay"), Some("relay"));
-        assert_eq!(route_kind_of("something-new"), None);
+        use crate::route_kind::RouteKind;
+        assert_eq!(RouteKind::parse("direct over eth0").map(RouteKind::word), Some("direct"));
+        assert_eq!(RouteKind::parse("something-new"), None);
     }
 }

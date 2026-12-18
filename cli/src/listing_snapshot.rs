@@ -146,7 +146,10 @@ pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
 pub(crate) fn device_records() -> Vec<Value> {
     match current() {
         Some(snap) => snap.records().0.clone(),
-        None => crate::access_book::records(),
+        None => match crate::daemon_view::get() {
+            Some(view) => view.records.clone(),
+            None => crate::access_book::records(),
+        },
     }
 }
 

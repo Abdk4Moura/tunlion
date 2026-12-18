@@ -57,15 +57,14 @@ class Dev:
 class LocalMesh:
     mode = "userspace"
 
-    def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None):
+    def __init__(self, tunlion, backend_python=None, backend_dir=None):
         self.bin = tunlion
         # The previous build (the last release, or the parent commit): a device
         # starts on it when the journey says so, and `upgrade` moves it to `bin`.
         self.prev_bin = os.environ.get("RULEBOOK_PREVIOUS_BIN")
         self.py = backend_python or os.environ.get("RULEBOOK_BACKEND_PY")
         self.backend_dir = backend_dir or os.environ.get("RULEBOOK_BACKEND_DIR")
-        self.port = port or int(os.environ.get("RULEBOOK_PORT", "18590"))
-        self.server = f"http://127.0.0.1:{self.port}"
+        self.port = None        # taken at each start: a backend of its own, never a port another one is closing
         self.root = None
         self.devs = {}
         self.backend = None
@@ -137,12 +136,22 @@ class LocalMesh:
             return {}
 
     # ---------------------------------------------------------------- lifecycle
-    def start(self, labels, previous=()):
+    host = "127.0.0.1"
+
+    @property
+    def server(self):
+        return f"http://{self.host}:{self.port}"
+
+    def _take_port(self):
+        """A port nobody serves, asked of the kernel: each backend has its own,
+        so a start never waits on the socket a stopped backend is closing."""
         import socket
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
-                raise RuntimeError(f"port {self.port} is already served: a leaked backend would split the "
-                                   "mesh between two servers")
+        with socket.socket() as s:
+            s.bind(("0.0.0.0", 0))
+            self.port = s.getsockname()[1]
+
+    def start(self, labels, previous=()):
+        self._take_port()
         self.root = tempfile.mkdtemp(prefix="rulebook.")
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):
@@ -354,7 +363,7 @@ class LocalMesh:
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
-        tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["token"]
+        tok = self._token_of(rc, out)
         env = self.daemon_env(j)
         env["TUNLION_JOIN_KEY"] = tok
         r = subprocess.run(self.prefix(j) + [self.bin_of(j), "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
@@ -362,6 +371,17 @@ class LocalMesh:
         assert r.returncode == 0, r.stdout + r.stderr
         self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
         self._serve_web(j)
+
+    @staticmethod
+    def _token_of(rc, out):
+        """The token `join-key create --json` printed. A create that made none
+        is the product's answer: report its words, never a missing key."""
+        try:
+            tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0].get("token")
+        except ValueError:
+            tok = None
+        assert tok, f"join-key create made no token (exit {rc}): {out[-400:]}"
+        return tok
 
     def _phrase(self, st):
         for l in st.labels:
@@ -412,6 +432,24 @@ class LocalMesh:
             return self.devs[d].current_name
         return self._name_seen(viewer, d)
 
+    @classmethod
+    def _drive_owner_screen(cls, fd, final, bound):
+        """Read an owner screen to its one final question. A screen that lists
+        items the removed device added asks `keep? [y/N]` for each keepable one
+        first; a person takes the default (Enter), and so does this. Returns
+        (match of `final` or None, everything read)."""
+        end, seen = time.time() + bound, ""
+        item = r"keep\? \[y/N\]"
+        while time.time() < end:
+            got, buf = cls._read_until(fd, rf"{final}|{item}", max(0.3, end - time.time()))
+            seen += buf
+            if not got:
+                return None, seen
+            if re.search(final, got.group(0)):
+                return got, seen
+            cls._answer(fd, "")
+        return None, seen
+
     def _ceremony(self, owner, argv, question, what):
         """An owner action as a person does it on a primary: at a terminal,
         the screen, `y` to the ONE question, and the owner key signs (no
@@ -419,7 +457,7 @@ class LocalMesh:
         confirm` (F35), so the oracle drives the terminal ceremony the product
         has, and asserts it asks nothing else."""
         pid, fd = self._pty(owner, argv)
-        got, buf = self._read_until(fd, question, 60)
+        got, buf = self._drive_owner_screen(fd, question, 60)
         assert got, f"{what} never asked: " + buf[-300:]
         self._answer(fd, "y")
         got, buf = self._read_until(fd, r"Sign with", 6)

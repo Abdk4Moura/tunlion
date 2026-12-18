@@ -106,6 +106,10 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
             json!({
                 "name": n,
                 "tier": tier_word(*tier),
+                // How it is a member: the same decision as the tier its text
+                // row files under (`device_view::membership_by`), so the JSON
+                // and the text never disagree on whose device this is.
+                "membership": { "by": crate::device_view::membership_by(*tier) },
                 "ephemeral": ephemeral,
                 // A fleet sibling has no pair secret, so no pair channel.
                 "channel": s.as_deref().map_or(Value::Null, |s| json!(channel_of(s))),
@@ -132,6 +136,8 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
                 "route": crate::warm_route_kind(warm, *key),
+                // The same route in the words every surface shows.
+                "routeShown": crate::warm_route_shown(warm, *key),
                 // What this own device last said of its lockdown (true,
                 // false, or null when it said nothing): information only.
                 "lockdown": crate::sibling_lockdown(warm, n),
@@ -163,12 +169,12 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
         let device = DeviceRef::resolve(k, &labels);
         row["key"] = json!(device.key_hex());
         row["keyName"] = json!(device.key_name);
-        row["membership"] = json!({ "by": "owner" });
         // The host is the row's own name (the owner-signed one), the label
         // the zone serves; its key name is only the fallback label.
         row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
         row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
         row["route"] = json!(crate::warm_route_kind(warm, Some(device.key)));
+        row["routeShown"] = json!(crate::warm_route_shown(warm, Some(device.key)));
         row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
     }
     // The owner's signed name is the device's name, even where its pairing
@@ -215,7 +221,13 @@ mod row_fields_tests {
     #[test]
     fn every_row_carries_the_full_field_set() {
         let a = [7u8; 32];
-        let mut paired = json!({ "name": "pixel", "tier": "paired", "address": "", "online": true });
+        let mut paired = json!({
+            "name": "pixel",
+            "tier": "paired",
+            "address": "",
+            "online": true,
+            "membership": { "by": crate::device_view::membership_by(crate::fleet_ui::devices::DeviceTier::Paired) },
+        });
         complete_row(&mut paired, Some(a));
         for f in ROW_FIELDS {
             assert!(paired.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {paired}");
@@ -237,7 +249,8 @@ pub(crate) const ROW_FIELDS: [&str; 5] = ["name", "key", "keyName", "address", "
 
 /// Fill what a row lacks from the device key its name resolves to. A row built
 /// from a pair record had no `key` while a roster-only row had one: two
-/// builders, two field sets. Pure.
+/// builders, two field sets. Its `membership` is the builder's (see the end).
+/// Pure.
 pub(crate) fn complete_row(row: &mut Value, key: Option<DeviceKey>) {
     let Some(key) = key else { return };
     let missing = |row: &Value, f: &str| row.get(f).is_none_or(|v| v.is_null() || v == "");
@@ -250,9 +263,10 @@ pub(crate) fn complete_row(row: &mut Value, key: Option<DeviceKey>) {
     if missing(row, "address") {
         row["address"] = json!(filament_overlay::addr_from_pubkey(&key).to_string());
     }
-    if missing(row, "membership") {
-        row["membership"] = json!({ "by": "pair" });
-    }
+    // `membership` is not filled here: every builder sets it, a stored or
+    // enrolled device's from its tier (`device_view::membership_by`), a key
+    // member's as "key". A default here was a second producer of "whose
+    // device is this", and said "pair" for the owner's own devices.
 }
 
 /// The overlay address a listed device has: derived from its device key by
@@ -276,7 +290,9 @@ fn taken_names() -> Vec<String> {
         .map(|k| k.name)
         .filter(|n| !filament_peerloop::device_ref::DeviceRef::is_key_name(n))
         .collect();
-    taken.push(crate::display_name());
+    // Naming this device makes no key: a look at the names (the error edge
+    // of a cancelled command runs this) never creates the device key.
+    taken.push(crate::display_name_of(crate::overlay::existing_pubkey_bytes().as_ref()));
     taken
 }
 

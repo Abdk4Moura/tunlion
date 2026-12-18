@@ -1195,12 +1195,22 @@ pub fn problem(headline: &str, detail: &str, steps: &[String]) {
 /// worked but left the thing it was aimed at in place must say so, or the
 /// operator loses nothing without being told (#244).
 pub fn caution(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to actually remove it:", steps);
+}
+
+/// The same block for a ceremony that stopped short of what was asked (a pairing
+/// that did not become one of your devices): the steps finish it.
+pub fn unfinished(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to finish it:", steps);
+}
+
+fn shortfall(headline: &str, detail: Option<&str>, steps_heading: &str, steps: &[String]) {
     critical(&format!("{} {}", paint(Tone::Warn, glyph_warn()), paint(Tone::Bold, headline)));
     if let Some(d) = detail.filter(|d| !d.is_empty()) {
         critical(&format!("  {d}"));
     }
     if !steps.is_empty() {
-        critical(&format!("  {}", paint(Tone::Dim, "to actually remove it:")));
+        critical(&format!("  {}", paint(Tone::Dim, steps_heading)));
         for s in steps {
             critical(&format!("    {} {s}", paint(Tone::Brand, "•")));
         }
@@ -1238,6 +1248,93 @@ pub fn status(line: &str) {
         }
     }
     paint_live(line);
+}
+
+// ------------------------------------------------------- ceremony progress --
+// The one place a ceremony says what it is waiting for. A prompt that is open
+// owns the screen (nothing is printed under "Add it? [y/N]:"); on a live
+// terminal the line is one line updated in place; off a terminal each change
+// is one line and a repeat is none; and the line is taken down when the
+// ceremony's outcome is decided.
+
+/// What `progress` does with a line. Pure, so every combination is tested.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum ProgressStep {
+    Skip,
+    Replace,
+    Print,
+}
+
+pub(crate) fn progress_decision(live: bool, prompt_open: bool, last: Option<&str>, line: &str) -> ProgressStep {
+    if prompt_open || last == Some(line) {
+        ProgressStep::Skip
+    } else if live {
+        ProgressStep::Replace
+    } else {
+        ProgressStep::Print
+    }
+}
+
+static PROMPTS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PROGRESS_LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn prompt_is_open() -> bool {
+    PROMPTS_OPEN.load(Ordering::Acquire) > 0
+}
+
+/// Held for as long as a question waits for its answer.
+pub(crate) struct PromptOpen;
+
+impl PromptOpen {
+    pub(crate) fn new() -> Self {
+        PROMPTS_OPEN.fetch_add(1, Ordering::AcqRel);
+        PromptOpen
+    }
+}
+
+impl Drop for PromptOpen {
+    fn drop(&mut self) {
+        PROMPTS_OPEN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The line clipped to leave the last column free: a line that wraps is cleared
+/// by its last row only.
+pub(crate) fn progress_fit(line: &str, width: usize) -> String {
+    crate::codeentry::fit(line, width.saturating_sub(1))
+}
+
+/// Say what a ceremony is waiting for (plain text; it is dimmed here). See the
+/// block comment above.
+pub(crate) fn progress(text: &str) {
+    let line = paint(Tone::Dim, &progress_fit(text, crate::codeentry::term_width()));
+    let line = line.as_str();
+    let Ok(mut last) = PROGRESS_LAST.lock() else { return };
+    let live = caps().live && caps().tty && std::io::stdout().is_terminal();
+    match progress_decision(live, prompt_is_open(), last.as_deref(), line) {
+        ProgressStep::Skip => return,
+        ProgressStep::Replace => status(line),
+        ProgressStep::Print => say(line),
+    }
+    *last = Some(line.to_string());
+}
+
+/// Takes the progress line down however the ceremony ends.
+pub(crate) struct ProgressScope;
+
+impl Drop for ProgressScope {
+    fn drop(&mut self) {
+        progress_end();
+    }
+}
+
+/// The ceremony is decided: take the progress line down.
+pub(crate) fn progress_end() {
+    if let Ok(mut last) = PROGRESS_LAST.lock() {
+        if last.take().is_some() {
+            clear_live();
+        }
+    }
 }
 
 /// How long a wait is allowed to stay silent before a transient line appears.
@@ -1912,6 +2009,53 @@ mod transfer_units {
         assert_eq!(crate::human(1024 * 1024), "1.0 MiB");
         assert_eq!(crate::human(5 * 1024 * 1024 * 1024), "5.0 GiB");
         assert_eq!(crate::human(2 * 1024u64.pow(4)), "2.0 TiB");
+    }
+}
+
+#[cfg(test)]
+mod progress_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_progress_line_is_never_printed_while_a_prompt_is_open() {
+        // Owner-run defect 3: "waiting for ..." landed under "Add it? [y/N]:".
+        for live in [true, false] {
+            assert_eq!(progress_decision(live, true, None, "waiting"), ProgressStep::Skip);
+            assert_eq!(progress_decision(live, true, Some("old"), "waiting"), ProgressStep::Skip);
+        }
+    }
+
+    #[test]
+    fn a_live_terminal_updates_the_one_line_in_place() {
+        assert_eq!(progress_decision(true, false, None, "waiting"), ProgressStep::Replace);
+        assert_eq!(progress_decision(true, false, Some("waiting"), "still waiting"), ProgressStep::Replace);
+    }
+
+    #[test]
+    fn off_a_terminal_each_change_is_one_line_and_a_repeat_is_none() {
+        assert_eq!(progress_decision(false, false, None, "waiting"), ProgressStep::Print);
+        assert_eq!(progress_decision(false, false, Some("waiting"), "waiting"), ProgressStep::Skip);
+        assert_eq!(progress_decision(false, false, Some("waiting"), "still waiting"), ProgressStep::Print);
+    }
+
+    #[test]
+    fn a_progress_line_never_wraps() {
+        // Captured in tmux, 55 columns: the 72-column line wrapped, the in-place
+        // clear took only the last row, and the first row stayed on screen.
+        let line = "  \u{b7} waiting for owner-host to confirm this is one of its owner's devices";
+        let fitted = progress_fit(line, 55);
+        assert!(fitted.chars().count() < 55, "{fitted}");
+        assert!(fitted.ends_with('\u{2026}'));
+        assert_eq!(progress_fit(line, 200), line, "a wide terminal keeps the whole line");
+    }
+
+    #[test]
+    fn an_open_prompt_is_counted_and_closes_with_its_guard() {
+        assert!(!prompt_is_open());
+        let g = PromptOpen::new();
+        assert!(prompt_is_open());
+        drop(g);
+        assert!(!prompt_is_open());
     }
 }
 

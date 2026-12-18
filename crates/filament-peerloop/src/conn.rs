@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
 mod stall;
@@ -1003,6 +1004,11 @@ pub struct Conn {
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
     pass_gap: heartbeat::PassGap,
+    /// The verdicts as the loop last said them, for sessions detached from it.
+    pub(crate) verdict_board: heartbeat::VerdictBoard,
+    /// Moves whenever a link's verdict changes or a link leaves: what the
+    /// overlay route ([`Conn::l3_route_link`]) is derived again on.
+    link_epoch: u64,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1066,10 +1072,12 @@ pub struct Conn {
     /// ChannelReady). On deadline expiry with no DirectReady the entry is
     /// dropped and the normal WebRTC `establish` runs; the fallback is unchanged.
     pub direct_pending: SimHashMap<String, DirectPending>,
-    /// Links the link key exchange refused, by the peer's name (or uid, or
-    /// sid when it has neither): the reason and when (unix seconds). `status`
-    /// shows them until the peer links again.
-    pub refused: SimHashMap<String, (String, u64)>,
+    /// Links the peer refused, by the peer's name (or uid, or sid when it
+    /// has neither): what it said, when, its typed code and the refusing
+    /// device's key ([`HeldRefusal`]). `status` shows them until the peer
+    /// links again, and a member's verb reads its peer's here (it has no cold
+    /// path that could hear the refusal itself).
+    pub refused: SimHashMap<String, HeldRefusal>,
     pub direct: DirectRaceState,
     pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
@@ -1142,6 +1150,23 @@ impl Drop for StoreViewScope {
     }
 }
 
+/// How a kept peer is held: a pairing by the pair dial, a mesh member by the
+/// fleet dial (see [`Conn::kept_warm_peers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmDial {
+    Pair,
+    Fleet,
+}
+
+/// One peer this device keeps linked, and the dial that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPeer {
+    pub name: String,
+    pub dial: WarmDial,
+    /// The pair secret of a pairing (None for a mesh member).
+    pub secret: Option<String>,
+}
+
 /// The device store facts `Conn` asks while it binds and adopts links (the
 /// paired devices, which of them have a revoked record, whether this device
 /// holds a fleet secret), read in one go off the loop. A daemon loop that
@@ -1209,6 +1234,15 @@ impl StoreView {
 }
 
 impl Conn {
+    /// Moves whenever a link's verdict changes or a link leaves.
+    pub fn link_epoch(&self) -> u64 {
+        self.link_epoch
+    }
+
+    pub(crate) fn bump_link_epoch(&mut self) {
+        self.link_epoch += 1;
+    }
+
     /// Handle what follows against `view` until the returned scope is
     /// dropped. One scope at a time: a view is never stacked on another.
     pub fn scope_store_view(&self, view: Option<Arc<StoreView>>) -> StoreViewScope {
@@ -1285,11 +1319,15 @@ pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving 
 /// the links.
 pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
     conn.links.values().any(|l| {
-        l.peer_daemon
-            && l.transport.as_ref().is_some_and(|t| t.is_alive())
-            && l.identity_state != filament_cap::capability::IdentityState::Resolved
-            && crate::access_gate::peer_device_key(l).is_none()
-            && l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT)
+        let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
+        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
+        let key_known = crate::access_gate::peer_device_key(l).is_some();
+        // Either its key is still being proven, or its key is proven and the
+        // `caps` that says it is the device's daemon has not arrived (the
+        // verdict is Up before it does).
+        let proving = l.peer_daemon && l.identity_state != filament_cap::capability::IdentityState::Resolved && !key_known;
+        let caps_pending = !l.peer_daemon && key_known;
+        (proving || caps_pending) && alive && fresh
     })
 }
 
@@ -1470,6 +1508,13 @@ pub fn link_reaches_in(
     })
 }
 
+/// The link that carries device `key`'s overlay host route now
+/// ([`crate::link_manager::route_link`] over every link as placement observes
+/// it); `bound` is each link's verified announce binding.
+pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    with_link_observations(conn, &[], &|_| false, |links| crate::link_manager::route_link(key, links, bound))
+}
+
 /// Observe every link once, as placement sees it, and hand the observations
 /// to `f`.
 fn with_link_observations<R>(
@@ -1575,6 +1620,8 @@ impl Conn {
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
+            verdict_board: VerdictBoard::default(),
+            link_epoch: 0,
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -2711,6 +2758,9 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if old.is_some() {
+            self.link_epoch += 1;
+        }
         if let Some(l) = old.as_ref() {
             // Every link leaves through here, so this is the one place a
             // close says why.
@@ -2807,6 +2857,40 @@ impl Conn {
         }
     }
 
+    /// The peers this device keeps linked, as ONE fact: its pairings plus the
+    /// members of its mesh it has a live admitted link to, each with the dial
+    /// that holds it. A pairing is held by the pair dial (warm-hold's own); a
+    /// member has no pair secret and is held by the fleet dial, which redials
+    /// on presence (`fleet_arm_allowed`). Warm-hold and the fleet redial both
+    /// read membership from here, so neither decides it alone. Sorted by name.
+    ///
+    /// A member with no live link yet is not listed: nothing here can know it
+    /// exists until the fleet channel shows it, and the fleet dial is what
+    /// brings it up.
+    pub fn kept_warm_peers(&self, devices: &[(String, String)]) -> Vec<KeptPeer> {
+        let mut kept: Vec<KeptPeer> = devices
+            .iter()
+            .map(|(n, sec)| KeptPeer { name: n.clone(), dial: WarmDial::Pair, secret: Some(sec.clone()) })
+            .collect();
+        for (pid, l) in &self.links {
+            if !l.fleet_admitted()
+                || !matches!(
+                    self.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
+            {
+                continue;
+            }
+            let name = l.verified_name.clone().unwrap_or_else(|| l.name.clone());
+            if kept.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            kept.push(KeptPeer { name, dial: WarmDial::Fleet, secret: None });
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        kept
+    }
+
     /// Check for warm peers that need connections and establish them.
     /// Called periodically from the daemon event loop. Returns the list of
     /// peers we attempted to connect to.
@@ -2876,6 +2960,13 @@ impl Conn {
         }
         // Drop peers that went offline (or fell over the warm-max recency cut)
         self.warm_hold.auto.retain(|name| current.contains(name));
+        // Members of the mesh are kept by the fleet dial, not this one: say so,
+        // so the log shows every peer this device keeps and how.
+        for k in self.kept_warm_peers(&devices) {
+            if k.dial == WarmDial::Fleet {
+                self.log.debug(&format!("warm-hold: member '{}' of the mesh, held by the fleet dial", k.name));
+            }
+        }
         let mut connected = Vec::new();
         let peers = self.warm_hold.peers_to_connect();
         // At most ONE peer per tick: each attempt may gather candidates, and
@@ -3119,7 +3210,8 @@ impl Conn {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                record_refusal(&mut self.refused, name, why, now);
+                let key = crate::access_gate::peer_device_key(l).map(hex::encode);
+                record_refusal(&mut self.refused, name, HeldRefusal { why, at: now, code: None, key });
             }
         }
         // C26: collect the announcement, print after the borrow ends so the
@@ -4066,12 +4158,24 @@ pub fn refused_name(l: &Link, pid: &str) -> String {
 /// How many refused links `status` keeps: the most recent ones.
 pub const REFUSED_KEEP: usize = 16;
 
+/// A refusal a peer gave this device: its words, when (unix seconds), the
+/// typed code its frame carried (a link-revoked frame carries one; a refused
+/// key exchange does not), and the refusing device's key when its link had
+/// proved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRefusal {
+    pub why: String,
+    pub at: u64,
+    pub code: Option<crate::refusal::Code>,
+    pub key: Option<String>,
+}
+
 /// Record a refusal, keeping only the [`REFUSED_KEEP`] most recent, so a peer
 /// that re-dials under fresh session ids cannot grow the list. Pure.
-pub fn record_refusal(map: &mut SimHashMap<String, (String, u64)>, name: String, why: String, at: u64) {
-    map.insert(name, (why, at));
+pub fn record_refusal(map: &mut SimHashMap<String, HeldRefusal>, name: String, held: HeldRefusal) {
+    map.insert(name, held);
     while map.len() > REFUSED_KEEP {
-        let oldest = map.iter().min_by(|a, b| a.1 .1.cmp(&b.1 .1).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
+        let oldest = map.iter().min_by(|a, b| a.1.at.cmp(&b.1.at).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
                 map.remove(&k);
@@ -4089,7 +4193,7 @@ mod refused_record_tests {
     fn the_refused_list_keeps_only_the_most_recent() {
         let mut m = SimHashMap::default();
         for i in 0..(REFUSED_KEEP as u64 + 10) {
-            record_refusal(&mut m, format!("sid-{i} (unverified)"), "why".into(), i);
+            record_refusal(&mut m, format!("sid-{i} (unverified)"), HeldRefusal { why: "why".into(), at: i, code: None, key: None });
         }
         assert_eq!(m.len(), REFUSED_KEEP);
         assert!(!m.contains_key("sid-0 (unverified)"), "the oldest went first");

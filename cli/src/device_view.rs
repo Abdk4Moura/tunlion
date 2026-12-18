@@ -340,6 +340,39 @@ pub(crate) fn tier_for(
     }
 }
 
+/// Whether a device the owner enrolled is "your device" in this device's
+/// listing. A device the owner removed is no longer in the mesh, and what its
+/// store still holds of the owner's roster is not authoritative: it lists no
+/// owner's device as a member. Pure.
+pub(crate) fn owner_enrolled_in_list(enrolled_in_store: bool, removed_here: bool) -> bool {
+    enrolled_in_store && !removed_here
+}
+
+/// Whether a stored record still gets a row on a device the owner removed:
+/// a pairing (it holds a pair secret) stays a pairing; a record that is only
+/// a sibling of the owner's mesh (no secret) is not shown. Pure.
+pub(crate) fn record_row_shown(removed_here: bool, has_pair_secret: bool) -> bool {
+    !removed_here || has_pair_secret
+}
+
+/// How a listed device is a member here, as `devices --json` says it
+/// (`membership.by`): the SAME decision as the tier its text row files under,
+/// read from that tier and from nothing else. FLEET ("your devices") is the
+/// store's owner Enrol ([`tier_for`]), so it is "owner"; every other tier of a
+/// stored device is "pair". A key member's row says "key" and is built apart
+/// (`devices_view::key_member_row`). The xats bus trusts only "owner": a row
+/// filed under FLEET in the text while the JSON said "pair" took the owner's
+/// own devices off the bus. Pure.
+pub(crate) fn membership_by(tier: fleet_ui::devices::DeviceTier) -> &'static str {
+    match tier {
+        fleet_ui::devices::DeviceTier::Fleet => "owner",
+        fleet_ui::devices::DeviceTier::External
+        | fleet_ui::devices::DeviceTier::NeedsReview
+        | fleet_ui::devices::DeviceTier::Paired
+        | fleet_ui::devices::DeviceTier::Ephemeral => "pair",
+    }
+}
+
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
@@ -398,6 +431,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let config_dir = crate::settings::config_dir();
     let access_store = crate::access_book::current();
     let self_dev = crate::overlay::existing_pubkey_bytes();
+    // Told by the owner it was removed: the roster it still holds is not a
+    // mesh it is in (`own_standing_here` is the one reading of that).
+    let removed_here = crate::device_names::own_standing_here().is_some_and(|(state, _)| state == "removed");
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The device key each record names, by the one resolver: a record made
     // by a code ceremony holds no certificate, so the key is not read from one.
@@ -422,17 +458,22 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     // Iterate the RAW records, not devices_load(): that helper requires a pair
     // secret, and a fleet sibling is indexed without one, so listing through it
     // would hide exactly the devices this surface exists to show.
-    records
+    let rows = records
         .iter()
+        .filter(|r| record_row_shown(removed_here, r["secret"].as_str().is_some_and(|s| !s.is_empty())))
         .filter_map(|r| filament_peerloop::recv::store::record_label(&r).map(|n| (n.to_string(), r)))
         .map(|(name, own_record)| {
             let cert = filament_peerloop::recv::store::record_cert(own_record);
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
-            let device_key = cert.as_ref().map(|c| c.device_pub).or_else(|| key_of.get(&name).copied());
+            let device_key = cert
+                .as_ref()
+                .map(|c| c.device_pub)
+                .or_else(|| filament_peerloop::recv::store::record_key(own_record))
+                .or_else(|| key_of.get(&name).copied());
             let owner_enrolled = device_key.is_some_and(|k| {
-                access_store.as_ref().is_some_and(|ps| {
+                access_store.as_ref().is_some_and(|ps| owner_enrolled_in_list(true, removed_here) && {
                     filament_peerloop::access_store::is_owner_enrolled(
                         ps.store(),
                         self_dev.as_ref(),
@@ -448,7 +489,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 list_tier(cert.as_ref(), same_owner.is_some(), owner_enrolled, invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm, cert.as_ref().map(|c| c.device_pub));
+            let online = presence(warm, device_key);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -533,7 +574,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .filter(|(text, _)| !verdict.as_ref().is_some_and(|v| text.starts_with(v.word)))
                 .map(|(text, tone)| ui::paint(tone, &text))
                 .unwrap_or_default();
-            fleet_ui::devices::DeviceEntry {
+            let entry = fleet_ui::devices::DeviceEntry {
                 key: cert.as_ref().map(|c| c.device_pub),
                 name: name.clone(),
                 tier,
@@ -542,17 +583,20 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // `warm` is None and the row omits the status instead of
                 // rendering "offline" for every device always (`presence`).
                 online,
-                route: crate::warm_device_route(warm, cert.as_ref().map(|c| c.device_pub)),
+                route: crate::warm_device_route(warm, device_key),
                 verdict,
                 detail,
                 countdown,
                 last_seen,
-            }
+            };
+            (entry, device_key)
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .chain(enrolled_entries(&records, warm, now))
-        .collect()
+        .collect::<Vec<_>>();
+    // The key each record's row is about, a certless pairing's too: the
+    // enrolled rows below list only the devices none of them claims.
+    let listed: Vec<[u8; 32]> = rows.iter().filter_map(|(_, k)| *k).collect();
+    let enrolled = if removed_here { Vec::new() } else { enrolled_entries(&records, &listed, warm, now) };
+    rows.into_iter().map(|(e, _)| e).chain(enrolled).collect()
 }
 
 /// Rows for the owner's devices known only by their signed `Enrol` here (no
@@ -563,11 +607,12 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 /// by its key name.
 fn enrolled_entries(
     records: &[Value],
+    listed: &[[u8; 32]],
     warm: Option<&Value>,
     now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
     let enrolled = crate::device_names::enrolled_members_here();
-    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records);
+    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, listed);
     let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
     unlisted
         .into_iter()
@@ -640,6 +685,27 @@ mod span_tests {
         assert_eq!(remaining_span(3600 * 5 - 1), "5h");
         assert_eq!(remaining_span(61), "2m");
         assert_eq!(remaining_span(59), "59s");
+    }
+}
+
+#[cfg(test)]
+mod removed_here_tests {
+    use super::{list_tier, owner_enrolled_in_list, record_row_shown};
+    use crate::fleet_ui::devices::DeviceTier;
+
+    /// A device the owner removed lists no owner's device under FLEET (the
+    /// same tier decision `devices --json` reads through `membership_by`), and
+    /// keeps only its pairings.
+    #[test]
+    fn a_removed_device_lists_no_fleet_rows_and_keeps_its_pairings() {
+        let owner = [7u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        let enrolled = owner_enrolled_in_list(true, true);
+        assert_ne!(list_tier(Some(&cert), true, enrolled, false), DeviceTier::Fleet, "removed: no FLEET row");
+        assert_eq!(list_tier(Some(&cert), true, owner_enrolled_in_list(true, false), false), DeviceTier::Fleet, "in the mesh: FLEET");
+        assert!(!record_row_shown(true, false), "a sibling record with no pair secret is not shown once removed");
+        assert!(record_row_shown(true, true), "a pairing stays a pairing");
+        assert!(record_row_shown(false, false), "in the mesh: every record is shown");
     }
 }
 

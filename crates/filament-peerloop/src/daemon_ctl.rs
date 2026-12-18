@@ -72,7 +72,7 @@ pub fn warm_reach(v: &Value) -> WarmReach {
     let route = v["route"].as_str().unwrap_or("?").to_string();
     let path = &v["path"];
     WarmReach {
-        relayed: is_relay_route(&route) || path["relay"].as_bool().unwrap_or(false),
+        relayed: crate::route_kind::RouteKind::is_relay(&route) || path["relay"].as_bool().unwrap_or(false),
         route,
         addr: path["remote"]
             .as_str()
@@ -80,11 +80,6 @@ pub fn warm_reach(v: &Value) -> WarmReach {
             .map(str::to_string),
         rtt_ms: v["rtt_ms"].as_u64(),
     }
-}
-
-/// Is `route` the label of a relayed path? Pure.
-pub fn is_relay_route(route: &str) -> bool {
-    matches!(route, "relay" | "relayed")
 }
 
 /// Answer a `tunlion reach`: report the daemon's warm link to `peer` (route,
@@ -272,7 +267,10 @@ pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> Str
 /// Reading a link's selected ICE pair is local state, not a peer round trip,
 /// but it is bounded, not instant, so the routes are read and the reply sent
 /// from a task: the event loop only takes the snapshot.
-pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
+/// `view`: the host's answers about this device's access store for the
+/// command that asked (the CLI's `daemon_view`), computed off the event loop
+/// beside the route reads and sent as `view`; `None` sends none.
+pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListWarmView>) {
     let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
@@ -327,6 +325,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     // link (the client gives up after a second).
     tokio::spawn(async move {
         let (mut links, facts): (Vec<Value>, Vec<RouteFacts>) = held.into_iter().unzip();
+        // Store work: on a blocking thread, never the event loop or a worker
+        // the transports run on.
+        let view = view.map(tokio::task::spawn_blocking);
         let mut reads = tokio::task::JoinSet::new();
         for (i, f) in facts.into_iter().enumerate() {
             reads.spawn(async move { (i, link_route(f).await) });
@@ -342,16 +343,24 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // Diagnostics: inbound opens whose sid was in this end's half (a link
         // whose two ends did not take opposite sid roles). Accepted, counted.
         let our_half_sid_opens = crate::l2::our_half_sid_opens();
-        req.reply(&json!({
+        let mut reply = json!({
             "ok": true,
             "links": links,
             "refused": refused,
             "sibling_lockdown": sibling_lockdown,
             "our_half_sid_opens": our_half_sid_opens,
-        }))
-        .await;
+        });
+        if let Some(view) = view {
+            if let Ok(Some(v)) = view.await {
+                reply["view"] = v;
+            }
+        }
+        req.reply(&reply).await;
     });
 }
+
+/// What a host answers about this device's access store with `list-warm`.
+pub type ListWarmView = Box<dyn FnOnce() -> Option<Value> + Send + 'static>;
 
 /// The name `list-warm` lists a link under: the petname a link PROVED,
 /// whether by pair proof (`trusted`, which may hold no device key) or by
@@ -523,6 +532,50 @@ pub fn warm_pty_ended_by_exit(reason_recorded: bool, link_alive: bool) -> bool {
     !reason_recorded && link_alive
 }
 
+/// Warm PTY bridges that have not yet recorded how they ended, by session.
+/// The client learns its stream ended (EOF) from the bridge's writer, BEFORE
+/// the bridge records the peer's reason: a one-shot that asked in that gap
+/// read "nothing recorded" as a clean exit, exit 0 for a session lockdown or
+/// a revoke had cut (the 20 ms watcher only narrowed the gap).
+static WARM_PTY_BRIDGES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+> = std::sync::OnceLock::new();
+
+fn warm_pty_bridges() -> std::sync::MutexGuard<'static, HashMap<String, tokio::sync::watch::Receiver<bool>>> {
+    WARM_PTY_BRIDGES
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// A bridge for `session` starts: until it ends, its end is unsettled.
+pub fn begin_warm_pty_bridge(session: &str) -> tokio::sync::watch::Sender<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    warm_pty_bridges().insert(session.to_string(), rx);
+    tx
+}
+
+/// The bridge recorded its end: answer every question waiting on it, and
+/// drop the slot unless a newer bridge for the session owns it.
+pub fn end_warm_pty_bridge(session: &str, bridge: tokio::sync::watch::Sender<bool>) {
+    let _ = bridge.send(true);
+    let mut m = warm_pty_bridges();
+    if m.get(session).is_some_and(|rx| rx.same_channel(&bridge.subscribe())) {
+        m.remove(session);
+    }
+}
+
+/// How `session` ended, once its bridge has recorded it. A bridge whose task
+/// ended without saying (its sender dropped) settles too: nothing is waited
+/// on forever.
+pub async fn settled_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
+    let pending = warm_pty_bridges().get(session).cloned();
+    if let Some(mut rx) = pending {
+        let _ = rx.wait_for(|done| *done).await;
+    }
+    take_warm_pty_end(session)
+}
+
 pub fn take_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
     let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     reasons
@@ -656,10 +709,7 @@ pub async fn handle_warm_open(
         conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
     // Reuse the SAME per-peer mux the event loop routes inbound L2 frames to.
-    let mux = l2_muxes
-        .entry(pid.clone())
-        .or_insert_with(|| crate::l2::Mux::new(t, conn.host.clone()))
-        .clone();
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
     let tx = tx.clone();
     let log = conn.log.clone();
     // SELF-HEALING warm-reuse: VERIFY the held link still delivers BEFORE committing
@@ -732,10 +782,7 @@ pub async fn handle_warm_stream(
         return;
     };
     log_warm_pick(conn, &peer, &pid);
-    let mux = l2_muxes
-        .entry(pid.clone())
-        .or_insert_with(|| crate::l2::Mux::new(t, conn.host.clone()))
-        .clone();
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
     let tx = tx.clone();
     let log = conn.log.clone();
     tokio::spawn(async move {
@@ -822,10 +869,12 @@ pub async fn handle_warm_pty(
         ask,
         keep,
         account,
+        resume_from,
     } = &req.kind
     else {
         return;
     };
+    let resume_from = *resume_from;
     let (peer, session, cols, rows, term, cmd, ask, keep, account) = (
         peer.clone(),
         session.clone(),
@@ -842,23 +891,20 @@ pub async fn handle_warm_pty(
         req.reject("no warm link to that peer").await;
         return;
     };
-    let mux = l2_muxes
-        .entry(pid.clone())
-        .or_insert_with(|| crate::l2::Mux::new(t, conn.host.clone()))
-        .clone();
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
     let warm_ptys = warm_ptys.clone();
     let tx = tx.clone();
     let log = conn.log.clone();
     let verify = crate::l2::warm_verify_window();
     // SELF-HEALING warm pty, same shape as handle_warm_open: VERIFY the held link
-    // delivers (the shell prompt / replayed buffer, sent unprompted, is the first
-    // frame) BEFORE recording the session and accepting the terminal. On a zombie
+    // delivers (the acceptor's pty-open-ack, or output if it comes first)
+    // BEFORE recording the session and accepting the terminal. On a zombie
     // link we DROP it and REJECT, so the client falls straight through to a cold
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).
     tokio::spawn(async move {
         let verdict =
-            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, account.as_deref(), verify)
+            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, account.as_deref(), resume_from, verify)
                 .await;
         if !warm_pty_keeps_link(&verdict) {
             let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
@@ -868,6 +914,10 @@ pub async fn handle_warm_pty(
                 // A new bridge owns this session's reason slot: never let a
                 // previous run's scoped close answer a later clean exit.
                 let _ = take_warm_pty_end(&session);
+                // Until this bridge has recorded how it ended, a question
+                // about this session waits for that answer (see
+                // `settled_warm_pty_end`).
+                let bridge = begin_warm_pty_bridge(&session);
                 if let Ok(mut m) = warm_ptys.lock() {
                     m.insert(session.clone(), (pid, sid));
                 }
@@ -960,9 +1010,6 @@ pub async fn handle_warm_pty(
                         send_pty_hangup(&ended, &session, &log, &peer).await;
                     }
                 }
-                if let Some(close) = &end.close {
-                    let _ = ended.transport().send_control(close).await;
-                }
                 watcher.abort();
                 let reason = ended.take_close_err(sid).await;
                 let recorded = reason.is_some();
@@ -973,6 +1020,14 @@ pub async fn handle_warm_pty(
                 }
                 if !hung_up && warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
                     record_warm_pty_exit(&session);
+                }
+                // The end is recorded: a client that saw its EOF and asked how
+                // the session ended gets this answer now, never the empty one
+                // it got when it asked before the bridge recorded. Our own
+                // l2-close goes after, since it can stall on a dying link.
+                end_warm_pty_bridge(&session, bridge);
+                if let Some(close) = &end.close {
+                    let _ = ended.transport().send_control(close).await;
                 }
                 // Bridge ended (shell exit / client gone / link drop): drop our
                 // entry, but only if it is still ours (a reconnect may have
@@ -1086,16 +1141,54 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
     let control::ReqKind::WarmPtyReason { session } = &req.kind else {
         return;
     };
-    match take_warm_pty_end(session) {
-        Some(reason) if reason.reason == WARM_PTY_EXITED => {
-            req.reply(&json!({ "ok": true, "exited": true })).await
+    let session = session.clone();
+    // Answered off the event loop: the answer may wait for the bridge to
+    // record its end, and the bridge needs the loop to get there.
+    tokio::spawn(async move {
+        match settled_warm_pty_end(&session).await {
+            Some(reason) if reason.reason == WARM_PTY_EXITED => {
+                req.reply(&json!({ "ok": true, "exited": true })).await
+            }
+            Some(reason) => {
+                let mut reply = json!({ "ok": true, "reason": reason.reason });
+                reason.annotate(&mut reply);
+                req.reply(&reply).await
+            }
+            None => req.reply(&json!({ "ok": true })).await,
         }
-        Some(reason) => {
-            let mut reply = json!({ "ok": true, "reason": reason.reason });
-            reason.annotate(&mut reply);
-            req.reply(&reply).await
-        }
-        None => req.reply(&json!({ "ok": true })).await,
+    });
+}
+
+#[cfg(test)]
+mod warm_pty_end_tests {
+    use super::*;
+
+    /// The 1-in-6 lockdown false success: the one-shot client saw its EOF
+    /// and asked how the session ended before the bridge recorded the
+    /// peer's reason, read "nothing" as a clean exit and exited 0. A
+    /// question asked in that gap now waits for the bridge's record.
+    #[tokio::test]
+    async fn a_question_asked_before_the_bridge_recorded_gets_the_reason() {
+        let session = "f1b-gap";
+        let bridge = begin_warm_pty_bridge(session);
+        let asked = tokio::spawn(async move { settled_warm_pty_end(session).await });
+        // The client asked first; the bridge records after.
+        tokio::task::yield_now().await;
+        assert!(!asked.is_finished(), "answered before the bridge recorded anything");
+        record_warm_pty_end(session, crate::refusal::Refused::plain("lockdown is on"));
+        end_warm_pty_bridge(session, bridge);
+        let got = asked.await.expect("the question ends");
+        assert_eq!(got.map(|r| r.reason).as_deref(), Some("lockdown is on"));
+        // Settled: a later question waits on nothing.
+        assert!(settled_warm_pty_end(session).await.is_none());
+    }
+
+    /// A bridge whose task is gone without recording settles the question.
+    #[tokio::test]
+    async fn a_bridge_that_vanished_does_not_hold_the_question() {
+        let session = "f1b-vanished";
+        drop(begin_warm_pty_bridge(session));
+        assert!(settled_warm_pty_end(session).await.is_none());
     }
 }
 
@@ -1167,16 +1260,25 @@ mod liveness_tests {
 /// The refused links `status` shows: every recorded refusal whose peer is not
 /// linked now, sorted by name. Pure.
 pub fn refused_json<'a>(
-    refused: &crate::sim_rt::SimHashMap<String, (String, u64)>,
+    refused: &crate::sim_rt::SimHashMap<String, crate::conn::HeldRefusal>,
     linked: impl Iterator<Item = &'a str>,
 ) -> Value {
     let linked: std::collections::HashSet<&str> = linked.collect();
-    let mut out: Vec<(&String, &(String, u64))> =
+    let mut out: Vec<(&String, &crate::conn::HeldRefusal)> =
         refused.iter().filter(|(name, _)| !linked.contains(name.as_str())).collect();
     out.sort_by(|a, b| a.0.cmp(b.0));
     Value::Array(
         out.into_iter()
-            .map(|(name, (reason, at))| json!({ "name": name, "reason": reason, "at": at }))
+            .map(|(name, h)| {
+                let mut v = json!({ "name": name, "reason": h.why, "at": h.at });
+                if let Some(code) = h.code {
+                    v["code"] = json!(code.as_wire());
+                }
+                if let Some(key) = &h.key {
+                    v["key"] = json!(key);
+                }
+                v
+            })
             .collect(),
     )
 }
@@ -1188,14 +1290,23 @@ mod refused_tests {
     #[test]
     fn a_refused_peer_is_listed_with_its_reason_until_it_links_again() {
         let mut refused = crate::sim_rt::SimHashMap::default();
-        refused.insert("old-laptop".to_string(), ("the other device did not run it".to_string(), 7));
-        refused.insert("phone".to_string(), ("no answer".to_string(), 9));
+        let held = |why: &str, at, code, key: Option<&str>| crate::conn::HeldRefusal {
+            why: why.to_string(),
+            at,
+            code,
+            key: key.map(str::to_string),
+        };
+        refused.insert("old-laptop".to_string(), held("the other device did not run it", 7, None, None));
+        refused.insert(
+            "phone".to_string(),
+            held("device revoked", 9, Some(crate::refusal::Code::CertRevoked), Some("ab12")),
+        );
         let v = refused_json(&refused, ["laptop"].into_iter());
         assert_eq!(
             v,
             json!([
                 { "name": "old-laptop", "reason": "the other device did not run it", "at": 7 },
-                { "name": "phone", "reason": "no answer", "at": 9 },
+                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12" },
             ])
         );
         let v = refused_json(&refused, ["phone"].into_iter());

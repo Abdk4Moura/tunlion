@@ -931,6 +931,114 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `devices --json` says how each device is a member (`membership.by`), and
+/// the xats bus trusts only "owner". The text files the owner's devices under
+/// FLEET by the store's Enrol; the JSON said "pair" for every one of them that
+/// also had a pairing record (the re-keyed `{label, deviceKey, secret}` or an
+/// old certificate record), so mac, pop-os and build-1 fell off the bus while
+/// they still read FLEET in the text. Each row's `membership.by` is the text
+/// row's tier through `device_view::membership_by`, whichever record it came
+/// from.
+#[test]
+fn devices_json_membership_is_the_text_tier_for_an_enrolled_device_with_a_pairing_record() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let _cfg = scratch_config_dir("devices-json-membership");
+    let dir = crate::settings::config_dir();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    // Enrolled, with a re-keyed pairing record (no certificate).
+    let mac = [0x51; 32];
+    // Enrolled, with an old record that holds a certificate.
+    let popos = [0x52; 32];
+    // Enrolled, no record at all.
+    let enrolled_only = [0x53; 32];
+    // Paired only: never enrolled.
+    let pixel = [0x54; 32];
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    let now = crate::identity::now_secs();
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+            Object::Enrol { device: mac, until: None, name: Some("mac".into()) },
+            Object::Enrol { device: popos, until: None, name: Some("pop-os".into()) },
+            Object::Enrol { device: enrolled_only, until: None, name: Some("spare".into()) },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(now).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    let records = json!([
+        { LABEL_FIELD: "mac", "deviceKey": hex::encode(mac), "secret": "a".repeat(64) },
+        {
+            LABEL_FIELD: "pop-os", "deviceKey": hex::encode(popos), "secret": "b".repeat(64),
+            "deviceCert": {
+                "devicePub": hex::encode(popos), "userPub": hex::encode([0xee; 32]),
+                "issued": now - 1000, "expires": now + 86_400, "sig": hex::encode([0u8; 64]),
+            },
+        },
+        { LABEL_FIELD: "pixel", "deviceKey": hex::encode(pixel), "secret": "c".repeat(64) },
+    ]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+
+    let entries = crate::device_view::device_entries(None);
+    let rows = crate::dispatch::devices_json_rows_from(None);
+    assert!(rows.len() >= entries.len(), "a row per text entry: {rows:#?}");
+    // One decision: each JSON row's tier and membership are its text row's.
+    for (entry, row) in entries.iter().zip(&rows) {
+        assert_eq!(row["tier"], json!(crate::dispatch::devices_view::tier_word(entry.tier)), "{row}");
+        assert_eq!(row["membership"]["by"], json!(crate::device_view::membership_by(entry.tier)), "{row}");
+    }
+    let by_key = |k: [u8; 32]| {
+        rows.iter()
+            .find(|r| r["key"] == json!(hex::encode(k)))
+            .unwrap_or_else(|| panic!("no row for {}: {rows:#?}", hex::encode(k)))
+    };
+    for (what, k) in [("re-keyed pairing record", mac), ("certificate record", popos), ("no record", enrolled_only)] {
+        let r = by_key(k);
+        assert_eq!(r["tier"], json!("FLEET"), "an enrolled device with {what} is FLEET: {r}");
+        assert_eq!(r["membership"]["by"], json!("owner"), "an enrolled device with {what} is the owner's: {r}");
+    }
+    let r = by_key(pixel);
+    assert_ne!(r["tier"], json!("FLEET"), "{r}");
+    assert_eq!(r["membership"]["by"], json!("pair"), "a device only paired is not the owner's: {r}");
+    for r in &rows {
+        for f in crate::dispatch::devices_view::ROW_FIELDS {
+            assert!(r.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {r}");
+        }
+    }
+}
+
+/// Guard: `membership.by` of a stored or enrolled device has one producer,
+/// `device_view::membership_by` over the text tier. A second producer (a
+/// literal "owner" or "pair" written into a row) is how the JSON came to say
+/// "pair" for devices the text filed under FLEET.
+#[test]
+fn devices_json_membership_has_one_producer() {
+    let src = tunlion_source_scan::production(&tunlion_source_scan::read(format!(
+        "{}/src/dispatch/devices_view.rs",
+        env!("CARGO_MANIFEST_DIR")
+    )));
+    for literal in ["\"by\": \"owner\"", "\"by\": \"pair\""] {
+        assert!(!src.contains(literal), "devices_view.rs writes {literal} itself; read it from device_view::membership_by(tier)");
+    }
+    assert!(
+        src.contains("\"membership\": { \"by\": crate::device_view::membership_by(*tier) }"),
+        "the row's membership is read from its text tier"
+    );
+}
+
 #[test]
 fn device_names_resolve_forgivingly_against_the_real_store() {
     // Owner report: `add "home box"` stored a name with a space, and `homebox`
@@ -5834,6 +5942,11 @@ fn the_cli_reads_one_link_per_key_never_per_name() {
     assert_eq!(warm_route_kind(v, Some(key(2))), Some("lan"));
     assert_eq!(warm_route_kind(v, Some(key(3))), None);
     assert_eq!(warm_route_kind(v, None), None, "no key matches no link");
+    // The words travel with the kind in `devices --json` (`routeShown`): the
+    // desktop shows them and makes none.
+    assert_eq!(warm_route_shown(v, Some(key(1))), Some("relayed"));
+    assert_eq!(warm_route_shown(v, Some(key(2))), Some("local network"));
+    assert_eq!(warm_route_shown(v, Some(key(3))), None);
     assert_eq!(warm_device_route(v, Some(key(2))).as_deref(), Some("lan"));
     assert_eq!(warm_device_route(v, Some(key(1))), None, "the human row calls out only lan");
     assert_eq!(crate::device_view::presence(v, Some(key(1))), Some(true));

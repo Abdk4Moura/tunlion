@@ -2160,3 +2160,73 @@ mod enrolled_keys_are_not_paired {
         assert!(store.pairing_for_key(&other).is_some(), "a device the mesh does not enrol is paired as before");
     }
 }
+
+/// One read per change: the device records are read from disk once while
+/// the file is unchanged, however often they are asked for, and a write (a
+/// rename, as every writer makes) is read at the next ask. The daemon asked
+/// for them about 110 times a second at rest and opened the file each time.
+#[test]
+fn device_records_are_read_once_per_change() {
+    let dir = std::env::temp_dir().join(format!("fil-state-once-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"}]"#).unwrap();
+    let store = DeviceStore::open(&dir);
+    assert_eq!(store.devices_records().len(), 1);
+    let reads = state_reads_in_thread();
+    for _ in 0..100 {
+        assert_eq!(store.devices_records().len(), 1);
+        assert!(store.format_refusal().is_none());
+        let _ = store.pending_records();
+        let _ = store.devices_snapshot().unwrap();
+    }
+    assert_eq!(state_reads_in_thread() - reads, 0, "unchanged device records were read again");
+    // This process's own write is handed to the reader: nothing is read back.
+    store
+        .with_devices_mut(|arr| {
+            arr.push(json!({"label": "b", "secret": "s-b"}));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.devices_records().len(), 2, "a write is seen by the next read");
+    assert_eq!(state_reads_in_thread() - reads, 0, "this process's own write was read back");
+    // Another process's write (a rename this process did not make) is read once.
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"},{"label":"b","secret":"s-b"},{"label":"c","secret":"s-c"}]"#).unwrap();
+    for _ in 0..20 {
+        assert_eq!(store.devices_records().len(), 3, "another writer's change is seen");
+    }
+    assert_eq!(state_reads_in_thread() - reads, 2, "one read of the records and one of the format marker, for the one change");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The liveness stamp is soft state: a device seen every few seconds does not
+/// rewrite (and fsync) devices.json every few seconds. A stamp moves on disk
+/// at most once per `LIVENESS_PERSIST_SECS`; an address change is written at
+/// once.
+#[cfg(unix)]
+#[test]
+fn a_liveness_touch_rewrites_the_records_at_most_once_per_period() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = std::env::temp_dir().join(format!("fil-touch-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"}]"#).unwrap();
+    let store = DeviceStore::open(&dir);
+    let ino = || std::fs::metadata(dir.join(DEVICES_FILE)).unwrap().ino();
+    let t0 = 1_800_000_000u64;
+    store.devices_touch_at("a", None, None, t0).unwrap();
+    let first = ino();
+    for beat in 1..=5u64 {
+        store.devices_touch_at("a", None, None, t0 + beat * 5).unwrap();
+    }
+    assert_eq!(ino(), first, "a beat within the period rewrote the records");
+    store.devices_touch_at("a", None, None, t0 + 40).unwrap();
+    assert_ne!(ino(), first, "a stamp older than the period is written");
+    let now_ino = ino();
+    store.devices_touch_at("a", Some("fd00::1".parse().unwrap()), None, t0 + 41).unwrap();
+    assert_ne!(ino(), now_ino, "an address change is written at once");
+    // A device with an offline budget is judged on its stamp: every beat.
+    write_devices_json(&dir, r#"[{"label":"r","secret":"s-r","principalMaxOffline":10}]"#).unwrap();
+    store.devices_touch_at("r", None, None, t0).unwrap();
+    store.devices_touch_at("r", None, None, t0 + 5).unwrap();
+    assert_eq!(store.devices_info("r").unwrap().0, t0 + 5, "a budgeted device's stamp moves with every beat");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -52,6 +52,11 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     if let Some(what) = not_a_config_dir(&cfg, crate::platform::Paths::home_dir_known().as_deref()) {
         bail!("refusing to reset: the config dir is {what} ({}). Check TUNLION_CONFIG_DIR.", cfg.display());
     }
+    // A device holding an owner credential of its own leaves it listed in the
+    // mesh when it resets: asked before the state is gone, said after.
+    let leaves_credential = filament_peerloop::owner_authority::owner_authority(&cfg)
+        == filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice;
+    let own_name = leaves_credential.then(crate::display_name);
     let mut wiped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
@@ -88,6 +93,9 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
         ui::say("  nothing to wipe / no local tunlion state found");
     } else {
         ui::say("  this machine is now a clean slate (`tunlion setup` to start over)");
+    }
+    if let Some(name) = own_name {
+        ui::say(&format!("  {}", filament_pair::pair_words::reset_credential_stays_listed(&name)));
     }
     Ok(())
 }

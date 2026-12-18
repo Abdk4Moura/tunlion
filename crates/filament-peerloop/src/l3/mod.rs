@@ -887,15 +887,33 @@ impl L3 {
         filament_overlay::seq_is_fresh(self.seen_seq.lock().await.get(pubkey).copied(), seq)
     }
 
-    /// Attach a VERIFIED peer to the overlay: route its overlay addresses (already
-    /// checked to match the announcing key + link, see main.rs) to `t`, keyed by
-    /// `pid` so a link drop can retract them, and register `petname` for MagicDNS.
-    /// `peer_ip` is the v6 ULA (always); `peer_ip_v4` is the peer's v4 address in
-    /// dual-stack mode (both derive from the same verified key). Both families point
-    /// at ONE transport with ONE datagram pump. Aborts any prior pump for this pid,
-    /// so a repair/supersede never leaks the old reader or its connection (fix #2).
-    /// Skips links that can't carry datagrams.
+    /// [`L3::attach_peer`] then [`L3::route_host`] on the same link: a test
+    /// fixture. The daemon attaches each bound link and routes only the one
+    /// `link_manager::route_link` names.
+    #[cfg(test)]
     pub async fn add_peer(
+        &self,
+        pid: &str,
+        petname: &str,
+        peer_ip: IpAddr,
+        peer_ip_v4: Option<IpAddr>,
+        device_key: Option<[u8; 32]>,
+        t: Arc<dyn Transport>,
+    ) {
+        self.attach_peer(pid, petname, peer_ip, peer_ip_v4, device_key, t.clone()).await;
+        self.route_host(pid, peer_ip, peer_ip_v4, t).await;
+    }
+
+    /// Attach a VERIFIED link of a peer to the overlay, without routing to it:
+    /// its datagrams reach the TUN through the inbound gate (ONE pump per link),
+    /// its overlay addresses are recorded under `pid` so a link drop can retract
+    /// them, and `petname` is registered for MagicDNS. `peer_ip` is the v6 ULA
+    /// (always); `peer_ip_v4` is the peer's v4 address in dual-stack mode (both
+    /// derive from the same verified key). Aborts any prior pump for this pid,
+    /// so a repair/supersede never leaks the old reader or its connection (fix
+    /// #2). Skips links that can't carry datagrams. Which link the host route
+    /// rides is [`L3::route_host`]'s, decided by `link_manager::route_link`.
+    pub async fn attach_peer(
         &self,
         pid: &str,
         petname: &str,
@@ -979,10 +997,19 @@ impl L3 {
         if let Some(old) = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle()) {
             old.abort(); // stop the superseded pump now
         }
-        // Install/replace every route for this peer, all pointing at the fresh transport.
+    }
+
+    /// Point the peer's host routes (`peer_ip`, and `peer_ip_v4` in dual-stack)
+    /// at link `pid`'s transport. THE one place a host route is installed or
+    /// moved; the receive loop calls it only with `link_manager::route_link`'s
+    /// answer (guarded in `recv::l3_route`).
+    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, peer_ip_v4: Option<IpAddr>, t: Arc<dyn Transport>) {
+        if !t.supports_datagrams() || peer_ip == IpAddr::V6(dns::RESPONDER_V6) {
+            return;
+        }
         let mut map = self.routes.lock().await;
-        for ip in &ips {
-            map.insert_host(*ip, t.clone(), pid);
+        for ip in std::iter::once(peer_ip).chain(peer_ip_v4) {
+            map.insert_host(ip, t.clone(), pid);
         }
     }
 
@@ -1377,7 +1404,7 @@ impl MeshTunnel for L3 {
     async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::seq_is_fresh(self, pubkey, seq).await
     }
-    async fn add_peer(
+    async fn attach_peer(
         &self,
         pid: &str,
         who: &str,
@@ -1386,7 +1413,10 @@ impl MeshTunnel for L3 {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
-        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
+        L3::attach_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
+    }
+    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>) {
+        L3::route_host(self, pid, v6, v4.map(IpAddr::V4), t).await
     }
     fn access_report(&self) -> serde_json::Value {
         self.gate.report()

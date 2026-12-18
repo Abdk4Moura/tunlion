@@ -177,17 +177,43 @@ else
   bad "S3: concurrent warm sends (rc=$ra,$rb)"
 fi
 
+# $1 the send's --json stdout, $2 the file's size, $3 seconds: return once the
+# send reports a progress event part way (0 < bytes < size), read as the
+# lines arrive under one deadline (no poll). Exit 1 if it never does.
+mid_transfer() {
+  local out=$1 total=$2 secs=$3 line tfd tpid rc=1
+  exec {tfd}< <(exec timeout "$secs" tail -n +1 -F "$out" 2>/dev/null)
+  tpid=$!
+  while IFS= read -r line <&"$tfd"; do
+    if [[ $line == *'"event":"progress"'* && $line =~ \"bytes\":([0-9]+) ]] \
+       && [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[1]}" -lt "$total" ]; then
+      rc=0; break
+    fi
+  done
+  kill "$tpid" 2>/dev/null; exec {tfd}<&-
+  return $rc
+}
+# The first progress event is not time based: the stream ticks the bar every
+# 8 chunks (crates/filament-peerloop/src/send/stream.rs, `chunk_idx % 8`), so
+# on the warm link (1 MiB chunks) the first event says 8 MiB, about 8 s in at
+# TUNLION_TEST_TRANSFER_STALL_MS=60 (60 ms per 64 KiB, about 1.07 MB/s).
+# S4 ends the send at the kill, so its file only has to outlast that event.
+MID_SIZE=200000000
+# S6 must also FINISH the file inside the send's own `timeout 120`, after the
+# kill, the dead-link verdict (about 11-14 s) and the repair. At 1.07 MB/s
+# 200 MB is about 190 s of streaming, so S6 on MID_SIZE could only end in
+# rc 124 (fresh-mesh 1a5aff55/62cb6b59: 115 MiB landed when timeout fired).
+# 24 MiB: the event at 8 MiB is a third of the way, and the whole send is
+# about 45 s.
+S6_SIZE=25165824
+
 # ===================================================================== S6 ======
 say "S6: the receiver restarts mid-transfer"
-head -c 4000000 /dev/urandom >"$WORK/s6.bin"
-( TUNLION_TEST_TRANSFER_STALL_MS=60 timeout 120 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v send "$WORK/s6.bin" --to boxb \
-    >/dev/null 2>"$WORK/s6.err" </dev/null; echo $? >"$WORK/s6.rc" ) &
+head -c "$S6_SIZE" /dev/urandom >"$WORK/s6.bin"
+( TUNLION_TEST_TRANSFER_STALL_MS=60 timeout 120 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v send "$WORK/s6.bin" --to boxb --json \
+    >"$WORK/s6.json" 2>"$WORK/s6.err" </dev/null; echo $? >"$WORK/s6.rc" ) &
 P6=$!
-for _ in $(seq 1 50); do
-  grep -q "$WARM" "$WORK/s6.err" 2>/dev/null && [ -f "$WORK/Bdrop/s6.bin.part" ] && break
-  sleep 0.1
-done
-sleep 1
+mid_transfer "$WORK/s6.json" "$S6_SIZE" 60 || echo "## the send reported no progress part way"
 echo "## killing boxb's daemon with $(stat -c %s "$WORK/Bdrop/s6.bin.part" 2>/dev/null || echo '?') bytes in its partial"
 kill -9 "$BPID" 2>/dev/null
 sleep 1
@@ -207,18 +233,13 @@ else
 fi
 
 # ===================================================================== S4 ======
-# Slowed so the transfer is still riding the warm link when A's daemon dies:
-# 4 MiB at about 60 ms per 64 KiB is about 4 s of streaming.
+# A's daemon dies while the send reports it part way (mid_transfer).
 say "S4: the warm link dies mid-transfer"
-head -c 4000000 /dev/urandom >"$WORK/s4.bin"
+head -c "$MID_SIZE" /dev/urandom >"$WORK/s4.bin"
 ( TUNLION_TEST_TRANSFER_STALL_MS=60 timeout 120 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v send "$WORK/s4.bin" --to boxb --json \
     >"$WORK/s4.json" 2>"$WORK/s4.err" </dev/null; echo $? >"$WORK/s4.rc" ) &
 P4=$!
-for _ in $(seq 1 50); do
-  grep -q "$WARM" "$WORK/s4.err" 2>/dev/null && [ -f "$WORK/Bdrop/s4.bin.part" ] && break
-  sleep 0.1
-done
-sleep 1
+mid_transfer "$WORK/s4.json" "$MID_SIZE" 60 || echo "## the send reported no progress part way"
 echo "## killing A's daemon with $(stat -c %s "$WORK/Bdrop/s4.bin.part" 2>/dev/null || echo '?') bytes in boxb's partial"
 kill -9 "$APID" 2>/dev/null
 wait "$P4"
@@ -230,7 +251,7 @@ if [ "$rc" != 0 ] && ! cmp -s "$WORK/Bdrop/s4.bin" "$WORK/s4.bin" \
 then
   ok "S4: the warm link died mid-transfer; a member has no link of its own, so the send ended with the member reason and landed no whole file"
 else
-  echo "-- s4.json --"; cat "$WORK/s4.json"; echo "-- s4.err --"; tail -40 "$WORK/s4.err"
+  echo "-- s4.json --"; tail -3 "$WORK/s4.json"; echo "-- s4.err --"; tail -40 "$WORK/s4.err"
   echo "-- upB.log --"; tail -30 "$WORK/upB.log"
   ls -la "$WORK/Bdrop"
   bad "S4: warm link death mid-transfer (rc=$rc)"

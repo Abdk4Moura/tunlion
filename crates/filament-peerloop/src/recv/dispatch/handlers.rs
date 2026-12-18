@@ -9,7 +9,7 @@ mod control;
 mod control_files;
 pub(super) mod control_fleet;
 #[cfg(feature = "mesh")]
-pub(in crate::recv::dispatch) use control_fleet::record_verified_announce_if;
+pub(in crate::recv::dispatch) use control_fleet::{record_binding_of_admitted_key, record_verified_announce_if};
 pub(in crate::recv::dispatch) use control_links::{gossip_worth_sending, note_gossip_sent};
 mod control_identity;
 mod control_links;

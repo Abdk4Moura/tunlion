@@ -4501,6 +4501,7 @@ dependencies = [
 name = "tunlion-source-guards"
 version = "0.0.0"
 dependencies = [
+ "filament-pair",
  "proc-macro2",
  "tunlion-source-scan",
 ]

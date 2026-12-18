@@ -30,11 +30,16 @@ pub struct Verdict {
     /// ended (UTC seconds), so the refusal says it ended rather than that
     /// there never was any. `None` otherwise.
     pub ended: Option<u64>,
+    /// With `ended`: the verb of the grant that ended, when the ask rested on
+    /// a verb's grant other than its own (a forward to a loopback port nothing
+    /// published rides the shell grant). The refusal names that grant, so its
+    /// remedy is that grant's. `None` otherwise.
+    pub ended_on: Option<tunlion_access::Verb>,
 }
 
 impl Verdict {
     pub fn refused(reason: Reason) -> Self {
-        Verdict { allowed: false, reason, until: None, ended: None }
+        Verdict { allowed: false, reason, until: None, ended: None, ended_on: None }
     }
 
     /// The refusal as one plain sentence for the initiator. Pure.
@@ -729,7 +734,11 @@ pub fn with_decider<R>(
             .then(|| engine.ended_at(&me, &them, ask))
             .flatten()
             .map(|t| t.max(0) as u64);
-        Verdict { allowed, reason, until, ended }
+        let ended_on = ended.and_then(|_| match engine.basis(&me, &them, ask) {
+            Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
+            _ => None,
+        });
+        Verdict { allowed, reason, until, ended, ended_on }
     })
 }
 
@@ -1022,7 +1031,14 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    let snap = if admission && !cache.lock_free(&dir) {
+    // A write this process holds the store for that changes no decision (a
+    // history record, a liveness stamp) is not a writer whose outcome is
+    // missing: no other writer can hold the lock meanwhile, and everything
+    // written before it was published when it reloaded. The admission
+    // decides on the published decisions instead of waiting behind it.
+    let snap = if cache.soft_write_in_flight() && access_store::access_lock_held_here() {
+        cache.decision_snapshot(&dir).or_else(|| cache.published_decision())
+    } else if admission && !cache.lock_free(&dir) {
         None
     } else {
         cache.decision_snapshot(&dir)
@@ -1621,7 +1637,7 @@ mod tests {
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None });
         assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
         assert!(!m.ask(&use_ask(Verb::Files)).allowed);
     }
@@ -1982,7 +1998,7 @@ mod tests {
         let end = now() + 3600;
         m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
         m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: Some(end) });
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None, ended_on: None });
     }
 
     #[test]
@@ -2067,6 +2083,33 @@ mod tests {
         drop(held);
         assert!(decide_for_recheck(&host, &cache, Some([1; 32]), &use_ask(Verb::Shell)).is_some(), "an answer once the lock is free");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write this process makes that changes no decision (the history
+    /// record of an exec it admitted, the liveness stamps) holds the store's
+    /// lock with an fsync; the next exec-open's admission must not wait
+    /// behind it. It waited up to `DECISION_WAIT`, which was every outlier of
+    /// a warm exec on a busy disk (40-200 ms fsyncs in front of the spawn).
+    #[test]
+    fn an_admission_does_not_wait_behind_a_write_that_changes_no_decision() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x41; 32];
+        const PEER: [u8; 32] = [0x42; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        assert!(decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed, "granted");
+        // The lane holds the lock for a history record.
+        let soft = cache.soft_write();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let at = std::time::Instant::now();
+        let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+        let took = at.elapsed();
+        drop(held);
+        drop(soft);
+        assert!(v.allowed, "admitted on the published decisions");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} behind a write that changes nothing");
     }
 
     #[test]

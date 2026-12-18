@@ -75,6 +75,12 @@ pub use records::{
 
 /// The device store's file name, relative to the root.
 pub const DEVICES_FILE: &str = "devices.json";
+/// How often a liveness stamp (a record's `lastSeen`, the access store's
+/// `last_heard` and `seen`) moves on disk at most. They are soft state:
+/// losing the last period of them to a crash changes nothing a decision or a
+/// person relies on, and writing them with every beat put an fsync in front
+/// of every command the device served.
+pub const LIVENESS_PERSIST_SECS: u64 = 30;
 /// Marks a `devices.json` written once pairings were keyed by device key.
 const FORMAT_FILE: &str = "devices.format";
 const FORMAT_CURRENT: &str = "pairings-by-key-1";
@@ -179,8 +185,8 @@ impl OverlayKey {
     /// lands create-if-absent and every caller returns the bytes actually
     /// on disk, so an enrolment can never name a key a racing mint replaced.
     pub fn load_pkcs8(&self) -> Result<Vec<u8>> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(bytes),
+        match read_state_bytes(&self.path) {
+            Ok(bytes) => Ok(bytes.as_ref().clone()),
             Err(_) if KEY_MINT_FORBIDDEN.load(std::sync::atomic::Ordering::Relaxed) => {
                 anyhow::bail!("this device has no key yet; `tunlion setup` or `tunlion join` makes it")
             }
@@ -353,7 +359,10 @@ enum JsonArrayBackup {
 
 fn read_json_array_checked(path: &Path, label: &str) -> Result<Vec<Value>> {
     crate::test_hooks::trace_store_read("read_json_array_checked");
-    match std::fs::read_to_string(path) {
+    // Through the one reader, never a thread's snapshot: a writer calls this
+    // under the file's lock, where the file's identity is exact (every writer
+    // replaces it by a rename under that lock).
+    match read_state_text(path) {
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|e| CorruptStore::new(path.to_path_buf(), e.to_string()).into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -565,9 +574,95 @@ fn snapshot_read(path: &Path) -> Option<io::Result<String>> {
     })
 }
 
-/// Read a store file: from the snapshot in force on this thread, else the disk.
+/// Read a store file: from the snapshot in force on this thread, else the
+/// process's one reader of that file ([`read_state_bytes`]).
 pub(crate) fn read_store_text(path: &Path) -> io::Result<String> {
-    snapshot_read(path).unwrap_or_else(|| std::fs::read_to_string(path))
+    snapshot_read(path).unwrap_or_else(|| read_state_text(path))
+}
+
+// How many times this thread has opened a state file to read it (a miss in
+// `read_state_bytes`): what a guard counts to hold readers to one read per
+// change.
+thread_local! {
+    static STATE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The state-file reads the calling thread has made from disk.
+pub fn state_reads_in_thread() -> u64 {
+    STATE_READS.with(|n| n.get())
+}
+
+/// The one reader of a state file (`devices.json`, `devices.format`, the
+/// device key, the config, the fleet secret, the certificate) for every
+/// reader in this process: the bytes as last read, handed out while the
+/// file's identity (inode, length, modification time; one stat) is
+/// unchanged, and read again only after a change. Every writer of these
+/// files replaces them by an atomic rename, so a write is always a new
+/// inode. The daemon's loop and store lane ask for these files many times a
+/// second; each used to open and parse the file again (dovm: devices.json
+/// about 110 times a second at rest).
+pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
+    let meta = std::fs::metadata(path)?;
+    let print = state_print(&meta);
+    {
+        let guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, bytes)) = guard.as_ref().and_then(|m| m.get(path)) {
+            if *seen == print {
+                return Ok(bytes.clone());
+            }
+        }
+    }
+    STATE_READS.with(|n| n.set(n.get() + 1));
+    let bytes = Arc::new(std::fs::read(path)?);
+    // Keyed by what was stat'ed BEFORE the read: a write between the two is
+    // a new inode, seen by the next call's stat and read then.
+    state_cache_insert(path, print, bytes.clone());
+    Ok(bytes)
+}
+
+/// A state file's identity as the one reader keys it.
+pub type StatePrint = (u64, u64, u64, Option<SystemTime>);
+static STATE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (StatePrint, Arc<Vec<u8>>)>>> =
+    std::sync::Mutex::new(None);
+
+/// A state file's identity: device, inode, length, modification time.
+fn state_print(meta: &std::fs::Metadata) -> StatePrint {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    // Elsewhere the length and modification time alone: a write there is a
+    // rename as well, which sets a new modification time.
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    (dev, ino, meta.len(), meta.modified().ok())
+}
+
+fn state_cache_insert(path: &Path, print: StatePrint, bytes: Arc<Vec<u8>>) {
+    let mut guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= 1024 && !map.contains_key(path) {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (print, bytes));
+}
+
+/// Tell the one reader what this process just wrote to `path` (by an atomic
+/// replace, under the file's lock): the next read is answered from it, keyed
+/// on the new file's identity, instead of reading the file back.
+pub(crate) fn note_state_written(path: &Path, bytes: Vec<u8>) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() == bytes.len() as u64 {
+            state_cache_insert(path, state_print(&meta), Arc::new(bytes));
+        }
+    }
+}
+
+/// [`read_state_bytes`] as text.
+pub(crate) fn read_state_text(path: &Path) -> io::Result<String> {
+    let bytes = read_state_bytes(path)?;
+    String::from_utf8(bytes.as_ref().clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 #[derive(Clone, Debug)]
@@ -621,6 +716,12 @@ impl DeviceStore {
         OverlayKey::in_dir(&self.root)
     }
 
+    /// The identity of the device records file (`None`: absent), for a
+    /// reader that remembers an answer drawn from them.
+    pub fn records_print(&self) -> Option<StatePrint> {
+        std::fs::metadata(self.devices_path()).ok().map(|m| state_print(&m))
+    }
+
     pub fn devices_path(&self) -> PathBuf {
         self.root.join(DEVICES_FILE)
     }
@@ -632,7 +733,7 @@ impl DeviceStore {
     pub fn revocation_snapshot(&self) -> Option<(String, String)> {
         crate::test_hooks::trace_store_read("revocation_snapshot");
         let read_or_empty = |path: &Path| -> Option<String> {
-            match std::fs::read_to_string(path) {
+            match read_state_text(path) {
                 Ok(content) => Some(content),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
                 Err(_) => None,
@@ -758,8 +859,11 @@ pub(super) fn with_json_array_mut_at<T>(
     } else {
         Vec::new()
     };
+    let before = arr.clone();
     let (out, changed) = f(&mut arr)?;
-    if changed {
+    // Written only when the records differ from what is on disk: a rewrite
+    // of the same content is a new file to every reader that watches it.
+    if changed && arr != before {
         match backup {
             JsonArrayBackup::Plain => keep_backup(path),
             JsonArrayBackup::Devices => {
@@ -774,8 +878,13 @@ pub(super) fn with_json_array_mut_at<T>(
                 }
             }
         }
-        secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
+        let text = serde_json::to_string_pretty(&arr)?;
+        secret_write::SecretFile::write_str(path, &text)
             .with_context(|| format!("atomic write {label}"))?;
+        // The writer is a reader too: what it wrote is what the next read
+        // would find, so the one reader holds it now instead of reading it
+        // back.
+        note_state_written(path, text.into_bytes());
     }
     Ok(out)
 }
@@ -792,9 +901,9 @@ impl DeviceStore {
     /// matched devices by name: one sentence naming the way back. `None` for a
     /// fresh store, a current one, or one with no records.
     pub fn format_refusal(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.devices_path()).ok()?;
+        let raw = read_store_text(&self.devices_path()).ok()?;
         let has_records = serde_json::from_str::<Vec<Value>>(&raw).is_ok_and(|a| !a.is_empty());
-        let marked = std::fs::read_to_string(self.root.join(FORMAT_FILE)).is_ok_and(|m| m.trim() == FORMAT_CURRENT);
+        let marked = read_store_text(&self.root.join(FORMAT_FILE)).is_ok_and(|m| m.trim() == FORMAT_CURRENT);
         (has_records && !marked).then(|| {
             "This device's pairings were saved by an older tunlion that matched devices by name, so they are not read: run `tunlion add` to pair each device again.".to_string()
         })
@@ -860,7 +969,14 @@ impl DeviceStore {
         if self.format_refusal().is_some() {
             return Ok(Vec::new());
         }
-        read_json_array_checked(&self.devices_path(), "devices.json")
+        let path = self.devices_path();
+        crate::test_hooks::trace_store_read("read_json_array_checked");
+        match read_store_text(&path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|e| CorruptStore::new(path.clone(), e.to_string()).into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(anyhow::anyhow!("read devices.json: {e}")),
+        }
     }
 
     /// The protocol rendezvous derivation shared by pairing and fleet. Pure.
@@ -914,7 +1030,7 @@ impl DeviceStore {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
-                std::fs::read_to_string(&path)
+                read_state_text(&path)
             }
         };
         let records = raw
@@ -1118,7 +1234,7 @@ impl DeviceStore {
                 // No device file: no records to refuse by; the store answers.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("[]".to_string()),
                 Err(_) => return true,
-                Ok(_) => std::fs::read_to_string(&p),
+                Ok(_) => read_state_text(&p),
             },
         };
         let raw = match read {
@@ -1339,7 +1455,18 @@ impl DeviceStore {
         self.with_devices_mut(|arr| {
             for d in arr.iter_mut() {
                 if record_label(&d) == Some(name) {
-                    d["lastSeen"] = json!(now);
+                    // Soft state: the stamp moves on disk once per period,
+                    // not with every beat (an unchanged record is not
+                    // written at all: `with_json_array_mut_at`). Except for
+                    // a device with an offline budget: its `lastSeen` is
+                    // what the budget is judged on, a decision, kept with
+                    // every observation.
+                    let budgeted = d["principalMaxOffline"].as_u64().is_some();
+                    let stale = budgeted
+                        || d["lastSeen"].as_u64().is_none_or(|seen| now >= seen.saturating_add(LIVENESS_PERSIST_SECS));
+                    if stale {
+                        d["lastSeen"] = json!(now);
+                    }
                     if let Some(v6) = v6 {
                         d["overlayV6"] = json!(v6.to_string());
                     }
@@ -1559,7 +1686,18 @@ impl DeviceStore {
     /// `device` is what the owner-proof offer for your own devices reads.
     /// Bind the record an enrolling ceremony stored to the key it enrolled
     /// (`records::bind_enrolled_key`).
+    ///
+    /// A device enrolled again with its own key already held a record bound
+    /// to that key, so storing the ceremony's secret on it was the binding:
+    /// the key being a member, that write retired the pairing (one key, one
+    /// relationship), as binding a fresh record retires it. Nothing is left to
+    /// bind then, and that is the outcome, not a missing record.
     pub fn devices_bind_enrolled_key(&self, name: &str, secret: &str, key: &[u8; 32]) -> Result<()> {
+        let now = now_secs();
+        let held = self.devices_records().iter().any(|d| record_label(d) == Some(name));
+        if !held && self.this_device_is_member(now) && self.mesh_standing(key, now) == crate::access_store::Standing::InMesh {
+            return Ok(());
+        }
         self.with_devices_mut(|arr| records::bind_enrolled_key(arr, name, secret, key))
     }
 
@@ -2072,7 +2210,9 @@ fn pairing_bindings(arr: &[Value]) -> Vec<([u8; 32], String)> {
 pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let dir = dir.as_ref();
     create_private_dir_all(dir)?;
-    std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
+    let marker = dir.join(format!("{FORMAT_FILE}.fixture.{}", std::process::id()));
+    std::fs::write(&marker, FORMAT_CURRENT)?;
+    std::fs::rename(&marker, dir.join(FORMAT_FILE))?;
     // A fixture that names a record's certificate gets the `deviceKey` the
     // store would have written beside it, and a record named the old way gets
     // its `label`; the store itself reads only those.
@@ -2098,7 +2238,11 @@ pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
             data = serde_json::to_vec_pretty(&records).unwrap_or(data);
         }
     }
-    std::fs::write(dir.join(DEVICES_FILE), data)
+    // Replaced by a rename, as every writer of the store does: readers see a
+    // write as a new file (`read_state_bytes`).
+    let tmp = dir.join(format!("{DEVICES_FILE}.fixture.{}", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, dir.join(DEVICES_FILE))
 }
 
 /// A device key a pairing is bound to. There is no public constructor: a

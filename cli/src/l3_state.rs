@@ -45,8 +45,10 @@ pub fn write(status: &L3Status) {
     // cannot leave a `ready` record that readers still trust. The daemon loop
     // rewrites this every ~1s while the endpoint is live.
     v.insert("updatedAt".into(), json!(now_secs()));
+    // A record of this boot's daemon (its pid, a freshness stamp): replaced
+    // atomically, never forced to disk once a second.
     if let Err(e) =
-        crate::platform::SecretFile::write_str(&state_path(), &Value::Object(v).to_string())
+        crate::platform::SecretFile::write_for_this_boot(&state_path(), Value::Object(v).to_string().as_bytes())
     {
         crate::ui::debug(&format!("tunlion: could not record the L3 state: {e}"));
     }

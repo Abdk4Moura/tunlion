@@ -1465,6 +1465,7 @@ async fn recv_run(
     // when each was queued. A plan that never came back (its job panicked)
     // stops blocking the next one after LAN_PLAN_STALE.
     let lan_round_planning: Option<Instant> = None;
+    let arm_gate_read: Option<Instant> = None;
     let lan_beacon_planning: HashMap<String, Instant> = HashMap::new();
     // Whether the delisted-sibling store problem was already said (once per
     // episode, not every sweep).
@@ -1729,6 +1730,8 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_bound: HashMap::new(),
             #[cfg(feature = "mesh")]
+            l3_route: Default::default(),
+            #[cfg(feature = "mesh")]
             l3_rejudged: HashMap::new(),
             #[cfg(feature = "mesh")]
             l3_status,
@@ -1760,6 +1763,7 @@ async fn recv_run(
             sweep_job,
             lan_state_job,
             lan_round_planning,
+            arm_gate_read,
             lan_beacon_planning,
             last_renewal_check,
             last_route_reconcile,

@@ -188,6 +188,36 @@ class FleetHistories(unittest.TestCase):
             m.apply(s, "grant", {"a": "a", "b": "b"})
         self.assertEqual(m.expect(m.apply(s, "remove", {"d": "b"}))["exec"]["a>b"], "revoked")
 
+    def test_a_device_outside_the_mesh_does_not_know_a_removed_peer(self):
+        # mesh-matrix fuzz (root, 1) seq 4 step 5: setup b, code_join c, remove c,
+        # exec a>c. `a` never joined: it holds no record of c, so its exec says
+        # "not-member", not "revoked".
+        s = m.apply(m.apply(self.fleet(["a", "b", "c"]), "setup", {"d": "b"}), "code_join", {"d": "c"})
+        s = m.apply(s, "remove", {"d": "c"})
+        self.assertEqual(m.expect(s)["exec"]["a>c"], "not-member")
+        self.assertEqual(m.expect(s)["exec"]["b>c"], "revoked", "the owner that cut it knows it is removed")
+
+    def test_a_reset_group_member_leaves_no_name_behind(self):
+        # mesh-matrix fuzz (root, 1) step 5: setup a, group_join c, reset_device c,
+        # owned_join c. The group member's earlier self never held a signed name,
+        # so the replacement is listed by its plain name, not `name-<key>`.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c")
+
+    def test_a_reset_named_member_still_leaves_its_name_behind(self):
+        # Its earlier self holds dev-c: an owned key cannot be signed for that
+        # name (join-key create refuses it, mesh-matrix fuzz seeds 2570 and
+        # 1611), and a code join is listed under the suffixed name.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("reset_device", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        with self.assertRaises(m.Refused):
+            m.apply(s, "owned_join", {"d": "c"})
+        s = m.apply(s, "code_join", {"d": "c"})
+        self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c" + m.NAME_SUFFIX)
+
     def test_the_oracle_flags_an_owner_action_the_core_does_not_offer(self):
         bad = oracle.compare(self.delegated(), {"owner_actions": {"b": ["remove", "rename"]}})
         self.assertEqual([b["what"] for b in bad], ["owner_actions b"])

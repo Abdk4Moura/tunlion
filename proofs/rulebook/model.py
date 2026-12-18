@@ -265,13 +265,15 @@ def r_heal(s):
 
 
 def r_reset_device(s, d):
+    # Only a device that held a signed name leaves it behind; a group-key member
+    # called itself whatever it liked and no owner signed one.
     _need(s.d(d).hist != FRESH, f"{d} has nothing to reset")
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=True)),
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=s.d(d).hist != GROUP)),
                    grants=g, knows=knows, met=met)
 
 
@@ -547,8 +549,13 @@ def expect(s: State) -> dict:
 
 def _why(s, a, b, need_grant):
     """The outcome of an action from a to b, with the real reason."""
-    if s.d(a).hist == REVOKED or s.d(b).hist == REVOKED:
+    # A device is told it was removed (its own standing). A removed PEER is
+    # known as removed only to a device of the mesh that cut it; one outside
+    # the mesh holds no record of it, so it answers "not-member".
+    if s.d(a).hist == REVOKED or (s.d(b).hist == REVOKED and is_member(s, a)):
         return "revoked"
+    if s.d(b).hist == REVOKED:
+        return "not-member"
     # A delegated device holds its own grant toward the device that invited it
     # and nothing toward anyone else: to every other device it is no member.
     held = lambda x, other: is_member(s, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)

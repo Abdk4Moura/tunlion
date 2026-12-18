@@ -16,7 +16,7 @@ use anyhow::Result;
 use filament_peerloop::access_store::{
     AddedItem, PersistentAccessStore, added_by_device, device_id, effective_now, freezes_of, hash_id, now_utc_secs,
 };
-use filament_peerloop::owner_plan::{needs_rank2, removal_items, removal_objects};
+use filament_peerloop::owner_plan::{needs_rank2, removal_items, removal_objects, retired_credentials};
 use filament_peerloop::authkey_access::{AuthKeySummary, list_auth_keys};
 use serde_json::json;
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
@@ -339,7 +339,8 @@ pub(crate) async fn remove_cmd(
             keeps[idx] = a;
         }
     }
-    let objects = removal_objects(dev, &plan, &keeps);
+    let retired = retired_credentials(&ps, &me, &dev);
+    let objects = removal_objects(dev, &retired, &plan, &keeps);
     let item_json: Vec<_> = plan
         .iter()
         .zip(&keeps)

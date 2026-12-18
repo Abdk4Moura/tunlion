@@ -27,7 +27,11 @@ pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
 }
 
 pub(crate) async fn list_warm(conn: &Conn, req: Req) {
-    filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await
+    // The command that asked resolves its device by this reply: the daemon's
+    // answers about the access store go with it (daemon_view.rs).
+    let view: filament_peerloop::daemon_ctl::ListWarmView =
+        Box::new(|| crate::daemon_view::View::compute().map(|v| v.to_json()));
+    filament_peerloop::daemon_ctl::handle_list_warm(conn, req, Some(view)).await
 }
 
 // The mount handlers answer on every target: the sshfs mount daemon where it

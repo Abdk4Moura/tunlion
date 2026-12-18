@@ -5,6 +5,7 @@
 //! the local owner-device signer" goes through this module.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use tunlion_objects::DeviceKey;
 use tunlion_access::Engine;
@@ -92,12 +93,18 @@ fn is_rooted(ps: &PersistentAccessStore) -> bool {
     ps.store().of_kind(Kind::Genesis).next().is_some()
 }
 
-/// The store in `dir` opened, `None` when it holds no store files.
-fn open_any(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+/// The store in `dir`, `None` when it holds no store files. Every question
+/// this module answers is a READ, so it reads through the process's one
+/// verified read (`open_shared`): handed out from memory while the store's
+/// files are unchanged, and after a change only the appended objects are
+/// verified. The daemon asks these on every loop pass (the arm gate, the
+/// overlay's role, the device records); a full open per call re-read and
+/// re-verified the whole object log each time, which was the idle spin.
+fn open_any(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
     if !PersistentAccessStore::has_files(dir) {
         return Ok(None);
     }
-    let ps = PersistentAccessStore::open(dir).map_err(|e| {
+    let ps = PersistentAccessStore::open_shared(dir).map_err(|e| {
         OwnerSignerError::Io(format!(
             "the access store in {} could not be opened: {e:#}",
             dir.display()
@@ -106,8 +113,8 @@ fn open_any(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerErro
     Ok(Some(ps))
 }
 
-fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
-    Ok(open_any(dir)?.filter(is_rooted))
+fn open_rooted(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
+    Ok(open_any(dir)?.filter(|ps| is_rooted(ps)))
 }
 
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
@@ -176,15 +183,84 @@ pub fn is_proven_absent(path: &Path) -> bool {
 /// a proven blank state.
 pub fn owner_authority(dir: &Path) -> OwnerAuthority {
     match open_any(dir) {
-        Ok(opened) => owner_authority_in(dir, opened.as_ref()),
+        Ok(opened) => owner_authority_in(dir, opened.as_deref()),
         Err(_) => OwnerAuthority::None,
     }
+}
+
+/// What an answer of this module was computed from: the store's objects and
+/// local state, and the files beside it that decide whether a credential is
+/// held here (the device key, the signer and passkey files, the device
+/// records that name a holder elsewhere).
+#[derive(Clone, PartialEq)]
+struct AnswerInputs {
+    log: (Option<u64>, u64, u64),
+    local: crate::access_store::LocalState,
+    files: Vec<Option<(u64, Option<std::time::SystemTime>, Option<u64>)>>,
+    records: Option<crate::recv::store::StatePrint>,
+}
+
+impl AnswerInputs {
+    fn of(dir: &Path, ps: &PersistentAccessStore) -> Self {
+        let print = |path: std::path::PathBuf| {
+            let meta = std::fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            let ino = Some(std::os::unix::fs::MetadataExt::ino(&meta));
+            #[cfg(not(unix))]
+            let ino = None;
+            Some((meta.len(), meta.modified().ok(), ino))
+        };
+        let store = DeviceStore::open(dir);
+        let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(dir.join(f))).collect();
+        files.push(print(store.overlay_key().path().to_path_buf()));
+        AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files, records: store.records_print() }
+    }
+}
+
+/// How long an answer stands without its inputs changing: a credential's
+/// liveness is judged at a time, so the answer is judged again at least
+/// this often.
+const ANSWER_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+type Answers<T> = std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (AnswerInputs, std::time::Instant, T)>>>;
+
+/// The answer `compute` gives for this store and these files, computed once
+/// per change of them (or per [`ANSWER_FRESH`]). The daemon asks the owner's
+/// authority and key many times a second (the device records, the pending
+/// channels, the overlay's role); each answer built the access engine over
+/// the whole store again.
+fn remembered<T: Clone>(answers: &'static Answers<T>, dir: &Path, ps: &PersistentAccessStore, compute: impl FnOnce() -> T) -> T {
+    let inputs = AnswerInputs::of(dir, ps);
+    {
+        let guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, at, answer)) = guard.as_ref().and_then(|m| m.get(dir)) {
+            if *seen == inputs && at.elapsed() < ANSWER_FRESH {
+                return answer.clone();
+            }
+        }
+    }
+    let answer = compute();
+    let mut guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= 128 && !map.contains_key(dir) {
+        map.clear();
+    }
+    map.insert(dir.to_path_buf(), (inputs, std::time::Instant::now(), answer.clone()));
+    answer
 }
 
 /// [`owner_authority`] over the access store the caller already opened
 /// (`None`: this device holds no store files). A caller that asks several
 /// questions of one store opens it once.
 pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
+    static ANSWERS: Answers<OwnerAuthority> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_authority_computed(dir, opened)),
+        None => owner_authority_computed(dir, opened),
+    }
+}
+
+fn owner_authority_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
     let store = DeviceStore::open(dir);
     let ps = match opened.filter(|ps| is_rooted(ps)) {
         Some(ps) => ps,
@@ -260,13 +336,29 @@ pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) ->
 
 /// The mesh owner public key when this device holds live owner authority
 /// (`OwnerDevice` or `PasskeyHere`).
+///
+/// The daemon asks this on every pass of its event loop (the enrolment
+/// channel's arm gate, the overlay's names), so it reads through the
+/// process's one verified read (`open_shared`): handed out from memory while
+/// the store's files are unchanged, it takes no lock then. A full open took
+/// the store's lock with no bound on every pass, and another process holding
+/// that lock (a CLI command, a stopped process) stopped the loop for as long
+/// as it held it.
 pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
     let opened = open_any(dir).ok()?;
-    owner_pub_in(dir, opened.as_ref())
+    owner_pub_in(dir, opened.as_deref())
 }
 
 /// [`owner_pub`] over the access store the caller already opened.
 pub fn owner_pub_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
+    static ANSWERS: Answers<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_pub_computed(dir, opened)),
+        None => owner_pub_computed(dir, opened),
+    }
+}
+
+fn owner_pub_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
     use ring::signature::KeyPair as _;
     match owner_authority_in(dir, opened) {
         OwnerAuthority::OwnerDevice => {

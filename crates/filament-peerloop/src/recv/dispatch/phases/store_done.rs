@@ -91,11 +91,14 @@ impl RecvLoop<'_> {
                 ref mut l3_seen,
                 #[cfg(feature = "mesh")]
                 ref mut l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 ..
             },
             ticks: Ticks {
                 ref mut lan_round_planning,
                 ref mut lan_beacon_planning,
+                ref mut arm_gate_read,
                 ..
             },
             ..
@@ -202,9 +205,20 @@ impl RecvLoop<'_> {
                                 // address rollback (see `accept_seq`).
                                 if !l3.accept_seq(&ann.pubkey, ann.seq).await {
                                     log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(ann.seq).log_text(&pid));
+                                    // Stale for the sequence, still this link's own
+                                    // proof of a key admitted on another link: its
+                                    // binding is recorded (the route is route_link's).
+                                    if super::super::handlers::record_binding_of_admitted_key(
+                                        l3_verified, &pid, &ann, &cb,
+                                    ) {
+                                        let v4 = ann.addr_v4();
+                                        l3.attach_peer(&pid, &l3_name, ip.into(), Some(v4), Some(ann.pubkey), transport.clone())
+                                            .await;
+                                        l3_route.binding_changed();
+                                    }
                                     continue;
                                 }
-                                l3.add_peer(
+                                l3.attach_peer(
                                     &pid,
                                     &l3_name,
                                     ip.into(),
@@ -221,6 +235,7 @@ impl RecvLoop<'_> {
                                     true,
                                 ) {
                                     conn.note_announced_key(&pid, ann.pubkey);
+                                    l3_route.binding_changed();
                                 }
                                 log.say_folded(&format!(
                                     "  {} L3 peer {l3_name} ({ip} / {v4})",
@@ -386,12 +401,14 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        let held: Vec<(String, Option<[u8; 32]>, bool)> = conn
+                        let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
                             .links
                             .iter()
-                            .map(|(sid, l)| (sid.clone(), l.swept_key(), l.peer_daemon))
+                            .map(|(sid, l)| {
+                                (sid.clone(), l.swept_key(), l.peer_daemon, l.direct_route == filament_transport::lan::ROUTE_LAN)
+                            })
                             .collect();
-                        for old in crate::recv::identity::superseded_daemon_links(&held, &pid, &cert.device_pub) {
+                        for old in crate::recv::identity::superseded_daemon_links_lan(&held, &pid, &cert.device_pub) {
                             log.debug(&format!(
                                 "  {pid} proved the device {old} was: retiring the earlier daemon link"
                             ));
@@ -628,6 +645,24 @@ impl RecvLoop<'_> {
                     if beacon.is_none() && offline && missing > 0 {
                         if let Some(l) = conn.lan.as_ref() {
                             l.query_soon();
+                        }
+                    }
+                }
+                StoreDone::ArmGateRead { channel, armed } => {
+                    // The cadence runs from when the read came back.
+                    *arm_gate_read = Some(Instant::now());
+                    // Channel-based (not room) because the server supports one
+                    // room per socket. At the FRONT: appended after 64+ device
+                    // channels it would be cut by the server's channel cap on
+                    // every re-sync.
+                    if let Some(ek) = channel {
+                        let subscribed = sess.channels.contains(&ek);
+                        if armed && !subscribed {
+                            sess.prioritize_channel(ek.clone());
+                            let _ = sio.emit("subscribe", json!({ "channels": [ek] })).await;
+                        } else if !armed && subscribed {
+                            sess.channels.retain(|c| c != &ek);
+                            let _ = sio.emit("channel-goodbye", json!({ "channels": [ek] })).await;
                         }
                     }
                 }
