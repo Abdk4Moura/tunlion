@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 
 pub async fn backup_cmd(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     source: &str,
     dest: &str,
     excludes: Vec<String>,
@@ -30,7 +30,7 @@ pub async fn backup_cmd(
         return Err(crate::exit_codes::exit_with(1));
     }
 
-    let info = crate::l2::ensure_peer_bootstrap(server, &crate::device_names::DeviceAddr::new(peer), relay).await?;
+    let info = crate::l2::ensure_peer_bootstrap(server, peer, relay).await?;
 
     // Build rsync command. Use -e to specify the remote shell.
     // For L3 direct: rsync -e "ssh <opts>" source login@<device>.<mesh>:dest
@@ -49,7 +49,7 @@ pub async fn backup_cmd(
     }
 
     // Build the ssh command for rsync -e.
-    let peer_name = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
+    let peer_name = crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names());
     let mut ssh_cmd = crate::platform::command("ssh");
     for opt in crate::l2::NO_PROMPT_SSH_OPTS {
         ssh_cmd.arg("-o").arg(opt);
@@ -96,7 +96,7 @@ pub async fn backup_cmd(
     cmd.arg(source);
     cmd.arg(format!("{dest_token}:{dest}"));
 
-    crate::render::backup_starting(source, peer, dest);
+    crate::render::backup_starting(source, peer.address_form(), dest);
     let status = crate::l2::status_watching_auth(&mut cmd);
     match status {
         Ok(s) if s.code == 0 => {
@@ -107,8 +107,8 @@ pub async fn backup_cmd(
             let code = s.code;
             if code == 255 && info.took_fast_path && !s.auth_refused {
                 // Retry with fresh bootstrap.
-                crate::render::reauthenticating(peer);
-                let retry = crate::l2::rebootstrap_peer(server, &crate::device_names::DeviceAddr::new(peer), relay).await?;
+                crate::render::reauthenticating(peer.address_form());
+                let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");
                 if dry_run { cmd.arg("--dry-run"); }
@@ -147,12 +147,12 @@ pub async fn backup_cmd(
                 cmd.arg(source).arg(format!("{dest_token}:{dest}"));
                 let s = crate::l2::status_watching_auth(&mut cmd)?;
                 if s.auth_refused {
-                    crate::render::line(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
+                    crate::render::line(&crate::l2::own_key_refusal(peer));
                 }
                 return Err(crate::exit_codes::exit_with(s.code));
             }
             if s.auth_refused {
-                crate::render::line(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
+                crate::render::line(&crate::l2::own_key_refusal(peer));
             }
             bail!("rsync exited with code {code}");
         }

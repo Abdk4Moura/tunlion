@@ -2274,7 +2274,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } => {
             require_known_device(&peer)?;
             backup::backup_cmd(
-                &server, &peer, &source, &dest, exclude, dry_run, delete, options, relay,
+                &server, &crate::device_names::DeviceAddr::new(peer.as_str()), &source, &dest, exclude, dry_run, delete, options, relay,
             )
             .await
         }

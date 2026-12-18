@@ -257,6 +257,7 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/l2.rs", "pub async fn mount_cmd("),
     ("cli/src/mount.rs", "pub async fn mount_cmd("),
     ("cli/src/sync_cmd.rs", "pub(crate) async fn run("),
+    ("cli/src/backup.rs", "pub async fn backup_cmd("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through
