@@ -860,7 +860,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     crate::refusal::word(&device)
                 );
             }
-            crate::lockdown_off::run_remote(&device, ui_caps.json || cli.json).await
+            crate::lockdown_off::run_remote(&crate::device_names::DeviceAddr::new(device.as_str()), ui_caps.json || cli.json).await
         }
         Cmd::Set {
             key,
