@@ -67,7 +67,7 @@ impl SecretFile {
         if let Some(parent) = path.parent() {
             create_private_dir_all(parent)?;
         }
-        let temp = Self::write_temp(path, data)?;
+        let temp = Self::write_temp(path, data, true)?;
         match std::fs::hard_link(&temp, path) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&temp);
@@ -111,7 +111,7 @@ impl SecretFile {
     /// Uniqueness is load-bearing: temp names keyed on pid alone collide
     /// for concurrent writers in one process, whose renames then steal
     /// each other's temp and fail.
-    fn write_temp(path: &Path, data: &[u8]) -> io::Result<std::path::PathBuf> {
+    fn write_temp(path: &Path, data: &[u8], durable: bool) -> io::Result<std::path::PathBuf> {
         static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
         let nanos = std::time::SystemTime::now()
@@ -138,7 +138,10 @@ impl SecretFile {
         }
         let written = opts.open(&temp).and_then(|mut f| {
             f.write_all(data)?;
-            f.sync_all()
+            if durable {
+                f.sync_all()?;
+            }
+            Ok(())
         });
         match written {
             Ok(()) => Ok(temp),
@@ -153,7 +156,29 @@ impl SecretFile {
     /// This prevents data loss on ENOSPC/crash - either old file or new file,
     /// never a truncated/empty file.
     fn write_raw(path: &Path, data: &[u8]) -> io::Result<()> {
-        let temp = Self::write_temp(path, data)?;
+        Self::replace(path, data, true)
+    }
+
+    /// Write a record whose meaning ends with this boot, readable only by the
+    /// current user: replaced atomically (a reader sees the old file or the
+    /// new one, never a torn one, and a process killed at any point leaves
+    /// one of the two), but not forced to the disk. A crash of the machine
+    /// can lose the latest write, and the record then names nothing anyway.
+    /// What the daemon writes on the path of a command it serves (the
+    /// process groups it is serving) goes here: an fsync on a busy disk took
+    /// tens to hundreds of milliseconds, and every command waited for it.
+    pub fn write_for_this_boot(path: impl AsRef<Path>, data: &[u8]) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        SecretFile::replace(path, data, false)?;
+        SecretFile::restrict(path)
+    }
+
+    fn replace(path: &Path, data: &[u8], durable: bool) -> io::Result<()> {
+        let temp = Self::write_temp(path, data, durable)?;
+        let done = |path: &Path| if durable { Self::fsync_parent(path) } else { Ok(()) };
         // Atomic rename over original.
         //
         // WINDOWS NEEDS A RETRY and POSIX does not. On POSIX rename(2) onto an
@@ -169,13 +194,13 @@ impl SecretFile {
         // Bounded and short: five attempts over ~100ms, then surface the real
         // error. This never loops on POSIX because the first attempt succeeds.
         let mut last = match std::fs::rename(&temp, path) {
-            Ok(()) => return Self::fsync_parent(path),
+            Ok(()) => return done(path),
             Err(e) => e,
         };
         for backoff_ms in [5u64, 10, 25, 50] {
             std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
             match std::fs::rename(&temp, path) {
-                Ok(()) => return Self::fsync_parent(path),
+                Ok(()) => return done(path),
                 Err(e) => last = e,
             }
         }
