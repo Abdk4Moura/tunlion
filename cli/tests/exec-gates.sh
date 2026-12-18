@@ -767,13 +767,19 @@ grep -q "riding the local daemon's warm link" "$WORK/W4probe.err" || echo "## th
     /bin/sh -c 'echo START; sleep 8; echo DONE' >"$WORK/WK.out" 2>"$WORK/WK.err" </dev/null
   echo $? >"$WORK/WK.rc" ) &
 CPID=$!
-sleep 2
+# Mid-exec means after the command's first output: the kill waits for START
+# (the read returns on the byte, lib/ceremony.sh), not a fixed 2 s that a
+# loaded box can spend before the command has even started.
+started=0; _ceremony_wait "$WORK/WK.out" "START" 20 && started=1
 APID=$(cat "$DA/up.pid" 2>/dev/null || true)
 kill -9 "$APID" 2>/dev/null
 wait "$CPID" 2>/dev/null
 rcK=$(cat "$WORK/WK.rc" 2>/dev/null || echo missing)
-echo "## (daemon killed mid-exec pid=$APID) rc=$rcK out='$(cat "$WORK/WK.out")'"
-if [ "$rcK" != "0" ] && grep -q START "$WORK/WK.out" && ! grep -q DONE "$WORK/WK.out"; then
+echo "## (daemon killed mid-exec pid=$APID, started=$started) rc=$rcK out='$(cat "$WORK/WK.out")'"
+if [ "$started" != 1 ]; then
+  echo "-- WK.err --"; cat "$WORK/WK.err"
+  bad "gateW4: the warm exec never printed START, so daemon death mid-exec was not exercised (rc=$rcK)"
+elif [ "$rcK" != "0" ] && grep -q START "$WORK/WK.out" && ! grep -q DONE "$WORK/WK.out"; then
   ok "gateW4: daemon death mid-exec failed loudly and the command was never replayed (rc=$rcK)"
 else
   echo "-- WK.err --"; cat "$WORK/WK.err"
