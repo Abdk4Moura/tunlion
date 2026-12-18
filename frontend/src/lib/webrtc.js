@@ -49,6 +49,7 @@ import {
   decideOnEnd,
   decideAckFallback,
   sendsToResume,
+  CompletedReceives,
 } from '../net/protocol/transfer.js'
 export { decideAckFallback }
 // RESILIENCE layer: the timer-owning idle-shell (PTY) liveness controller.
@@ -448,6 +449,7 @@ export class PeerLink {
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
     this._outgoingFiles = new Map() // id -> { file, sid } streaming on THIS link
     this._incomingBySid = new Map() // sid -> transferId (chunk routing, #4)
+    this._completed = new CompletedReceives() // finalized receives, so a re-probe's file-end can be re-acked
     this._nextSid = 1 // channel-local stream id assigned per transfer
     this._drainWaiters = [] // backpressure waiters fed by one shared onbufferedamountlow
     this._closed = false // guards late callbacks after teardown (#3)
@@ -1197,7 +1199,13 @@ export class PeerLink {
       case CTRL.END: {
         const id = this._incomingBySid.get(msg.sid)
         const entry = id && this.stores.partials.get(id)
-        if (!entry) return
+        if (!entry) {
+          // Already finalized: this is the sender's re-probe after a lost
+          // delivery-ack. Say "delivered" again; nothing else changes.
+          const done = this._completed.idFor(msg.sid)
+          if (done) this._control(deliveryAckMsg(done, msg.sid))
+          return
+        }
         // A file-end is a verdict only when the bytes say so (decideOnEnd): a
         // stale one from a re-requested stream is ignored, and a short one asks
         // for the rest without spending a verify attempt.
@@ -1286,6 +1294,7 @@ export class PeerLink {
   async _finishReceive(id, entry, sid) {
     const t = this.transfers.get(id)
     const finalize = (blob) => {
+      this._completed.record(sid, id)
       this._incomingBySid.delete(sid)
       this.stores.partials.delete(id)
       this._update(t, { status: 'complete', progress: 1, blob, url: URL.createObjectURL(blob) })

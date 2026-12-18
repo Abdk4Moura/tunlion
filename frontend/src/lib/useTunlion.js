@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
-import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey } from './signalReady.js'
+import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey, setupRetryDelayMs } from './signalReady.js'
 import { createSession } from './session.js'
 import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
 import { api } from './api.js'
@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -100,6 +100,8 @@ export function useTunlion() {
   // that needs the channel (claim, create, room switch) waits on it; nothing
   // that a person started may find sigRef empty and silently do nothing.
   const gateRef = useRef(null)
+  const setupFailuresRef = useRef(0) // failed signalling setups on this mount (bounded self-retry)
+  const setupRetryTimerRef = useRef(null)
   if (!gateRef.current) gateRef.current = signalGate()
   const createWaitRef = useRef(null) // an early create in flight (one code per burst of clicks)
   // What an action that got no channel within its budget says: reload when
@@ -909,8 +911,16 @@ export function useTunlion() {
           pakeLeftRef.current = gone
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
         }
+        const leaver = linksRef.current.get(id)
+        if (decideOnPeerLeft(leaver) === 'keep') {
+          // Signalling and the data channel are independent: the link carries on
+          // and ends by its own liveness if the peer is really gone.
+          log.debug('rtc: signalling says the peer left but its data link is live, keeping it', id.slice(-6))
+          tel('peer-left-kept', { peer: id.slice(-6) })
+          return
+        }
         provenRef.current.delete(id)
-        linksRef.current.get(id)?.close('peer-left')
+        leaver?.close('peer-left')
         linksRef.current.delete(id)
         removePeer(id)
         setPendingKeeps((prev) => prev.filter((k) => k.peerId !== id)) // moot now (C27)
@@ -1125,12 +1135,27 @@ export function useTunlion() {
         // a second channel on this page would fight the first.
         if (run.built) gateRef.current.setSetup(null)
         gateRef.current.setupFailed(e)
+        // Nobody may be acting on this page (a room URL opened and left), so a
+        // failed first fetch (a network change, a server restart) is retried by
+        // the page itself, bounded. A run that already built its channel is
+        // final: only a reload helps.
+        const wait = run.built ? null : setupRetryDelayMs(setupFailuresRef.current++)
+        if (wait != null) {
+          log.info('signalling setup will be retried in', wait, 'ms')
+          setupRetryTimerRef.current = setTimeout(() => {
+            setupRetryTimerRef.current = null
+            if (!cancelled) gateRef.current.current() // a failed latch is replaced and the setup re-run
+          }, wait)
+        }
       })
     }
     gateRef.current.setSetup(runSetup)
     runSetup()
     return () => {
       cancelled = true
+      clearTimeout(setupRetryTimerRef.current)
+      setupRetryTimerRef.current = null
+      setupFailuresRef.current = 0
       sessionRef.current?.stop() // clear the 5s loop (HMR/unmount leak otherwise)
       if (pakeTickRef.current) clearInterval(pakeTickRef.current)
       pakeTickRef.current = null

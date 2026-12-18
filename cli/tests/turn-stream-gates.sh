@@ -408,7 +408,9 @@ restart_cell() {
   PAY="$pay"; PAYHASH="$hash"
   local forced probed regather builds
   forced=$(grep -c '^\[pw\] forced restartIce at' "$EVID/$cell-browser.log")
-  probed=$(grep -c 'upgrade probe: restartIce' "$EVID/$cell-browser.log")
+  # Only restarts BEFORE the transfer completes count as "under the transfer": the
+  # prober rightly fires once the link goes idle after the file is in.
+  probed=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep -c 'upgrade probe: restartIce')
   # Connected once, then a gathering round: the CLI's agent took a restart.
   regather=$(sed -n '/\[pc-state\] .* -> connected/,$p' "$EVID/$cell-send.err" | grep -c '\[ice-gathering\] state=gathering')
   builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
