@@ -19,6 +19,11 @@
 //                      after a gap or a short file-end. Logged as
 //                      "[pw] forced resume at <pct>% from <bytes>".
 // TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
+// TSG_STATS=1          once a second, each live link's ICE state from getStats():
+//                      the selected pair (its candidates and bytes each way,
+//                      consent requests and responses) and every data
+//                      channel's bytes and bufferedAmount, as "[stats ...]"
+//                      lines, so a stall names the layer that stopped.
 const { chromium } = require('playwright');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -67,6 +72,39 @@ async function serveDist(context, origin, dist) {
     .waitFor({ timeout: 300000 })
     .then(() => { relayBadge = true; console.log('[pw] relay badge visible'); })
     .catch(() => {});
+
+  if (process.env.TSG_STATS) {
+    const dump = async () => {
+      const lines = await page.evaluate(async () => {
+        const out = [];
+        for (const [id, l] of window.__tunlionTestLinks?.entries() || []) {
+          const pc = l.pc;
+          if (!pc) continue;
+          const rep = await pc.getStats();
+          const by = new Map();
+          rep.forEach((r) => by.set(r.id, r));
+          let sel = null;
+          rep.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) sel = by.get(r.selectedCandidatePairId); });
+          const c = (x) => x ? `${x.candidateType}/${x.relayProtocol || x.protocol}:${x.address}:${x.port}` : '-';
+          let s = `${String(id).slice(0, 8)} ice=${pc.iceConnectionState} pc=${pc.connectionState} sig=${pc.signalingState}`;
+          if (sel) {
+            s += ` pair=${c(by.get(sel.localCandidateId))}>${c(by.get(sel.remoteCandidateId))} st=${sel.state}`
+              + ` tx=${sel.bytesSent} rx=${sel.bytesReceived} rxAgeMs=${sel.lastPacketReceivedTimestamp ? Math.round(Date.now() - sel.lastPacketReceivedTimestamp) : '-'}`
+              + ` req=${sel.requestsSent}/${sel.responsesReceived} inreq=${sel.requestsReceived}/${sel.responsesSent} consent=${sel.consentRequestsSent ?? '-'}`;
+          } else s += ' pair=none';
+          rep.forEach((r) => {
+            if (r.type === 'data-channel') s += ` dc[${r.label}:${r.state}]=tx${r.bytesSent}/rx${r.bytesReceived}`;
+          });
+          if (typeof l.channel?.bufferedAmount === 'number') s += ` buf=${l.channel.bufferedAmount}`;
+          out.push(s);
+        }
+        return out;
+      }).catch(() => []);
+      const t = new Date().toISOString().slice(11, 23);
+      for (const l of lines) console.log(`[stats ${t}] ${l}`);
+    };
+    setInterval(() => { dump(); }, 1000).unref();
+  }
 
   const accept = page.getByRole('button', { name: /^accept$/i }).first();
   await accept.waitFor({ timeout: 120000 });

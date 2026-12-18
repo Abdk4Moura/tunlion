@@ -280,6 +280,11 @@ wait_bounded() {
   kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
 }
 
+# Each line of the sender's log carries the wall-clock time it was written
+# (UTC, ms), so its events line up with the browser's timestamped console.
+stamp() { python3 -uc 'import sys,datetime
+for l in sys.stdin: sys.stdout.write(datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:12]+" "+l)'; }
+
 # send_in_ns LOGPREFIX ROOM [extra env/args...]: run the sender inside the ns
 # as this user (never root: HOME and config are the scratch identity).
 send_in_ns() {
@@ -288,8 +293,9 @@ send_in_ns() {
   while [ $# -gt 0 ]; do case "$1" in *=*) envs+=("$1") ;; *) args+=("$1") ;; esac; shift; done
   nsx sudo -n -u "$ME" env HOME="$S" TUNLION_CONFIG_DIR="$S" TUNLION_NONINTERACTIVE=1 "${envs[@]}" \
     "$BIN" --server "$SERVER" send "$PAY" --room "$room" --timeout 90 -vv "${args[@]}" \
-    </dev/null >"$log.out" 2>"$log.err"
+    </dev/null >"$log.out" 2> >(stamp >"$log.err")
   local rc=$?
+  wait $! 2>/dev/null
   # wall-clock evidence: when the sender started and ended, so a red names the side that was late
   echo "sender_start=$t0 sender_end=$(date +%s) rc=$rc" >"$log.times"
   return $rc
@@ -341,7 +347,7 @@ browser_cell() {
   say "$cell: CLI (ns, $mode) -> Chromium (host)"
   firewall "$mode"
   local room="tsg-$cell-$RANDOM$RANDOM"
-  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_FORCE_RESUME="$resume" TSG_BROWSER_TRACE="${force:+1}${resume:+1}" \
+  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_FORCE_RESUME="$resume" TSG_BROWSER_TRACE="${force:+1}${resume:+1}" TSG_STATS="${force:+1}${resume:+1}" \
       node turn-stream-browser.cjs "$APP/rooms/$room$query" "$WORK/dl-$cell" ) \
     >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
