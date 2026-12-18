@@ -300,10 +300,13 @@ fi
 # facts; the command returns only after the daemon's facts hold its change.
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err" \
   || fixture_die "setup: m1 is not admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
-# The owner's own change on its own device: nothing to confirm, and nothing
-# in the fixture that asks the daemon anything before the exec.
-env TUNLION_CONFIG_DIR="$DA" "$BIN" freeze "$(access_key "$WORK/m1")" --json >"$WORK/freeze.log" 2>&1 \
-  || fixture_die "setup: the freeze failed: $(tail -3 "$WORK/freeze.log")"
+# The owner freezes m1 at the prompt on its own device (confirmed, and signed
+# by the command itself with the owner key the device holds), and nothing in
+# the fixture asks the daemon anything before the exec.
+echo '[{"expect": "Freeze m1 now\\? \\[y/N\\]", "send": "y\r"}]' >"$WORK/freeze.steps"
+env TUNLION_CONFIG_DIR="$DA" python3 "$HERE/lib/pty_steps.py" "$WORK/freeze.log" "$WORK/freeze.steps" -- \
+  "$BIN" freeze "$(access_key "$WORK/m1")" >/dev/null 2>&1 \
+  || fixture_die "setup: the freeze at the prompt failed: $(tail -c 600 "$WORK/freeze.log")"
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-after.err"; rc=$?
 if [ "$rc" != 0 ] && [ "$rc" != 124 ]; then
   ok "L7 refused: an exec right after the freeze returned was refused (exit $rc)"

@@ -64,6 +64,14 @@ impl LoopFacts {
         self.stores.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf());
     }
 
+    /// Hold the access store under this config directory, and answer the
+    /// admissions this process makes for it from these facts, on any task
+    /// (`decision_store`): the daemon's one way to decide.
+    pub fn serve_decisions(self: &Arc<Self>, dir: &Path) {
+        self.want_store(dir);
+        DECIDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), Arc::downgrade(self));
+    }
+
     /// Read everything wanted, through the process's readers, and publish it.
     /// Blocking: call it off the loop. With nothing changed since the last
     /// refresh it is a few stats.
@@ -214,6 +222,22 @@ pub(crate) fn serve_bytes(path: &Path) -> Option<io::Result<Arc<Vec<u8>>>> {
 /// when the facts hold none for it.
 pub(crate) fn serve_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
     LOOP_FACTS.try_with(|f| f.store(dir)).ok().flatten()
+}
+
+/// The loops that answer this process's admissions, by config directory
+/// (`LoopFacts::serve_decisions`).
+static DECIDERS: Mutex<std::collections::BTreeMap<PathBuf, std::sync::Weak<LoopFacts>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The access store an admission for `dir` decides over: the facts of the
+/// loop that serves `dir`'s decisions, from any task. `None` with no such
+/// loop running (a CLI command, a test), or before its first refresh.
+pub(crate) fn decision_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    if let Some(ps) = serve_store(dir) {
+        return Some(ps);
+    }
+    let facts = DECIDERS.lock().unwrap_or_else(|e| e.into_inner()).get(dir).and_then(|w| w.upgrade())?;
+    facts.current().access.get(dir).cloned().flatten()
 }
 
 #[cfg(test)]

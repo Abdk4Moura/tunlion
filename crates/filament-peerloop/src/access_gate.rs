@@ -2120,6 +2120,33 @@ mod tests {
         assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
     }
 
+    /// An admission made off the loop on the daemon (the exec-open and
+    /// pty-open of a warm link are decided on their own tasks) decides over
+    /// the same facts and does not wait for the store either. It waited up
+    /// to `DECISION_WAIT` behind the history record of the exec before it.
+    #[tokio::test]
+    async fn an_admission_off_the_loop_on_the_daemon_does_not_wait_for_the_store() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x43; 32];
+        const PEER: [u8; 32] = [0x44; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let at = std::time::Instant::now();
+        let v = tokio::task::spawn_blocking(move || decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)))
+            .await
+            .unwrap();
+        let took = at.elapsed();
+        drop(held);
+        assert!(v.allowed, "admitted over the daemon's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
+    }
+
     #[test]
     fn no_store_refuses() {
         // A host with no access store (NoHost has no config dir) refuses a

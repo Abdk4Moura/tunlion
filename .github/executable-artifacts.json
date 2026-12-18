@@ -1566,6 +1566,7 @@
       "path": "cli/tests/lib/pty_steps.py",
       "disposition": "support",
       "invoked_by": [
+        "cli/tests/link-latency-gates.sh",
         "cli/tests/queue-asks-phone.sh"
       ]
     },
