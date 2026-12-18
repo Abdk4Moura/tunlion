@@ -3436,8 +3436,8 @@ mod hint_quoting_tests {
         let n = "Alice's iPad";
         let w = crate::refusal::word(n);
         let lines = [
-            crate::reset_hints::offline_hint(n, None),
-            crate::reset_hints::offline_hint(n, Some("Alice's iPad 2")),
+            crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new(n), None),
+            crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new(n), Some("Alice's iPad 2")),
             crate::reset_hints::name_taken_note(n, None),
             crate::enrollment::renamed_note("Alice's Mac", "alice-s-mac-2").unwrap_or_default(),
         ];

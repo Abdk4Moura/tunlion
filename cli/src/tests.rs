@@ -4823,7 +4823,7 @@ fn a_detached_up_never_follows_its_own_log() {
 fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
     let _cfg = crate::tests::scratch_config_dir("a_local_ceiling_refusal_says_it_was_deci");
     let caps = vec!["transfer".to_string(), "mount".to_string()];
-    let m = crate::identity_state::ceiling_refusal_here("exec", "bravo", "shell", &caps);
+    let m = crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new("bravo"), "shell", &caps);
     assert!(
         m.starts_with("exec refused here, before contacting bravo"),
         "{m}"
@@ -4843,7 +4843,7 @@ fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
     );
     let mount = crate::identity_state::ceiling_refusal_here(
         "mount",
-        "bravo",
+        &crate::device_names::DeviceAddr::new("bravo"),
         "mount",
         &["transfer".to_string()],
     );
@@ -4853,7 +4853,7 @@ fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
 #[test]
 fn the_reenrolment_advice_is_complete_and_keeps_the_ceiling() {
     let s = crate::identity_state::reenrol_steps(
-        "delta",
+        &crate::device_names::DeviceAddr::new("delta"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],
@@ -4874,7 +4874,7 @@ fn the_reenrolment_advice_is_complete_and_keeps_the_ceiling() {
     assert!(at("devices forget") < at("add --for") && at("add --for") < at("reset -y"));
     assert!(at("reset -y") < at("join --invite-file"));
     // A capability already in the ceiling is not listed twice.
-    let again = crate::identity_state::reenrol_steps("d", "o", "mount", &["mount".to_string()]);
+    let again = crate::identity_state::reenrol_steps(&crate::device_names::DeviceAddr::new("d"), "o", "mount", &["mount".to_string()]);
     assert!(again.contains("--allow mount --out"), "{again}");
 }
 
@@ -4983,7 +4983,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
 
     // send/doctor to the stale name, with a successor: forget, then rename.
     let (dir, now, old, new) = fixture("succ");
-    let hint = crate::reset_hints::offline_hint("p9-b", Some("p9-b-2"));
+    let hint = crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), Some("p9-b-2"));
     let steps = crate::reset_hints::hint_commands(&hint);
     assert!(steps.len() >= 2, "{hint}");
     for step in &steps {
@@ -5005,7 +5005,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
     // No successor yet, and `add <name>` on a taken name: the forget each
     // starts with succeeds and frees the name.
     for hint in [
-        crate::reset_hints::offline_hint("p9-b", None),
+        crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), None),
         crate::reset_hints::name_taken_note("p9-b", Some("1m ago")),
     ] {
         let (dir, now, old, _) = fixture("free");
@@ -5067,7 +5067,7 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
         Some("p9-b"),
     );
     let grant = crate::identity_state::reenrol_steps(
-        "p9-b",
+        &crate::device_names::DeviceAddr::new("p9-b"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],
@@ -5176,7 +5176,7 @@ fn a_join_filed_under_another_name_says_so() {
 fn every_reenrolment_command_runs_in_a_script_as_printed() {
     use clap::Parser;
     let s = crate::identity_state::reenrol_steps(
-        "delta",
+        &crate::device_names::DeviceAddr::new("delta"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],

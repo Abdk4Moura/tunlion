@@ -543,16 +543,16 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
 /// first: an unreachable device and a device that REFUSED this one are different
 /// problems, and "check that `tunlion up` runs" sends the person the wrong way.
 /// Pure.
-pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)], cause: &str) -> String {
+pub(crate) fn key_member_unreachable(peer: &crate::device_names::DeviceAddr, refused: &[(String, String, u64)], cause: &str) -> String {
     if let Some((by, why, _)) = refused.first() {
         return format!(
             "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'",
-            peer = crate::device_names::shown(&peer)
+            peer = peer.shown()
         );
     }
     format!(
         "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)",
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     )
 }
 
@@ -571,9 +571,9 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
 /// The refusal `peer` gave this device that the daemon holds: the peer's last
 /// word once it cut this device (a revoke, a freeze, a removal), which no cold
 /// attempt could hear again. None when the daemon holds none for it.
-pub(crate) async fn held_refusal(peer: &str) -> Option<filament_peerloop::refusal::Refused> {
+pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Option<filament_peerloop::refusal::Refused> {
     let warm = crate::ctl::try_list_warm().await;
-    crate::daemon_health::refusal_from(warm.as_ref(), peer, crate::device_names::key_called(peer).as_ref())
+    crate::daemon_health::refusal_from(warm.as_ref(), peer.address_form(), crate::device_names::key_called(peer.address_form()).as_ref())
 }
 
 /// [`key_member_unreachable`] with what the daemon holds now (no daemon, or a
@@ -581,7 +581,7 @@ pub(crate) async fn held_refusal(peer: &str) -> Option<filament_peerloop::refusa
 /// REFUSED this device is a refusal (denied, 4), the
 /// same answer the open would have given; no daemon or no link is
 /// unreachable (6).
-pub(crate) async fn key_member_error_now(peer: &str) -> (crate::exit_codes::ExitKind, String) {
+pub(crate) async fn key_member_error_now(peer: &crate::device_names::DeviceAddr) -> (crate::exit_codes::ExitKind, String) {
     let warm = crate::ctl::try_list_warm().await;
     let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
     let refused = crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default();
@@ -599,7 +599,7 @@ pub(crate) fn key_member_error_kind(refused: &[(String, String, u64)]) -> crate:
 }
 
 /// [`key_member_error_now`] as the error a verb returns.
-pub(crate) async fn key_member_err_now(peer: &str) -> anyhow::Error {
+pub(crate) async fn key_member_err_now(peer: &crate::device_names::DeviceAddr) -> anyhow::Error {
     let (kind, text) = key_member_error_now(peer).await;
     crate::exit_codes::err(kind, text)
 }
@@ -692,7 +692,7 @@ async fn bring_up_to_known_in_span(
     // reached over the link its own daemon holds (`member_stream`). Before the
     // fleet fallback below, which would meet it on the fleet channel.
     if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name)) {
-        return Err(key_member_err_now(peer_name).await);
+        return Err(key_member_err_now(&crate::device_names::DeviceAddr::new(peer_name)).await);
     }
     let (secret, fleet_mode) = match pairing
     {
@@ -731,7 +731,7 @@ async fn bring_up_to_known_in_span(
                 None => match (crate::fleet_indexed_name(peer_name), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
                     _ if crate::device_names::is_key_member_only(peer_name) => {
-                        return Err(key_member_err_now(peer_name).await)
+                        return Err(key_member_err_now(&crate::device_names::DeviceAddr::new(peer_name)).await)
                     }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)",
@@ -892,7 +892,7 @@ async fn bring_up_to_known_in_span(
     // `forward` reports its link in its own view, so it skips the opening
     // line; it keeps the heartbeat and the offline hint below.
     if !silent && role != "exec" && role != "forward" {
-        crate::render::l2_opening(role, peer_name);
+        crate::render::l2_opening(role, &crate::device_names::DeviceAddr::new(peer_name));
     }
 
     // Presence re-subscribe cadence: while we have NOT yet discovered a candidate
@@ -1057,7 +1057,7 @@ async fn bring_up_to_known_in_span(
                 } else if role != "doctor" && !silent {
                     // A reconnect is silent at every level: the terminal is
                     // the remote display (see terminal.rs PtyOutcome::Dropped).
-                    crate::render::l2_still_reaching(peer_name, connect_started.elapsed().as_secs());
+                    crate::render::l2_still_reaching(&crate::device_names::DeviceAddr::new(peer_name), connect_started.elapsed().as_secs());
                 }
                 continue;
             }
@@ -2061,12 +2061,12 @@ async fn pump_stdio_over(sock: tunlion_client::ControlStream) -> Result<()> {
 /// `netcat`; also an ssh ProxyCommand for an overlay-exposed sshd). Goes through the
 /// local daemon, which resolves the peer to its verified overlay address and dials
 /// it, so it works from a userspace node with no kernel route.
-pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
-    match crate::ctl::try_dial(peer, port).await {
+pub async fn dial_cmd(peer: &crate::device_names::DeviceAddr, port: u16) -> Result<()> {
+    match crate::ctl::try_dial(peer.address_form(), port).await {
         Some(sock) => pump_stdio_over(sock).await,
         None => bail!(
             "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)",
-            peer = crate::device_names::shown(&peer)
+            peer = peer.shown()
         ),
     }
 }
@@ -2544,7 +2544,7 @@ async fn mount_member(peer: &crate::device_names::DeviceAddr, root: &str) -> Res
         Opened::Refused(refused) => Err(anyhow!(crate::refusal::bare("mount", &refused.reason))),
         Opened::NoPath(why) => Err(crate::exit_codes::err(
             crate::exit_codes::ExitKind::Unreachable,
-            key_member_unreachable(peer.address_form(), &[], &member_cause(&why)),
+            key_member_unreachable(&crate::device_names::DeviceAddr::new(peer.address_form()), &[], &member_cause(&why)),
         )),
     }
 }
@@ -2615,8 +2615,8 @@ pub async fn forward_cmd(
     // the device's key); what the forward SAYS names the device by its name,
     // through the one display edge.
     let shown = peer.shown();
-    let view = ForwardView::new(lport, &shown, rport, mode);
-    let ready = crate::forward_view::ready_sentence(lport, &shown, rport, crate::forward_view::this_machine());
+    let view = ForwardView::new(lport, &crate::device_names::DeviceAddr::new(shown.as_str()), rport, mode);
+    let ready = crate::forward_view::ready_sentence(lport, &crate::device_names::DeviceAddr::new(shown.as_str()), rport, crate::forward_view::this_machine());
     // The panel's header line, printed once above it (and again after a resize
     // clears the screen). It names the address only: the panel carries state.
     let header = format!("tunlion: {ready}");
@@ -2675,7 +2675,7 @@ pub async fn forward_cmd(
                     forward_ready_word(rport, target)
                 ),
                 // NOT reached. Saying "ready" here was a claim nothing backed.
-                None => crate::forward_view::listening_no_link_line(lport, &shown, rport),
+                None => crate::forward_view::listening_no_link_line(lport, &crate::device_names::DeviceAddr::new(shown.as_str()), rport),
             });
         } else {
             crate::ui::critical(&header);
@@ -2863,7 +2863,7 @@ pub async fn forward_cmd(
                     // connection does. The cold fallback below cannot hear it
                     // again: a device the owner made has no pairing to dial with,
                     // and the peer refuses this device on any link.
-                    if let Some(refused) = held_refusal(peer.address_form()).await.filter(|r| r.code.is_some()) {
+                    if let Some(refused) = held_refusal(&crate::device_names::DeviceAddr::new(peer.address_form())).await.filter(|r| r.code.is_some()) {
                         activity.view.conn_tried();
                         activity.refused_once(&refused);
                         drop(sock);
@@ -3158,7 +3158,7 @@ mod key_member_unreachable_tests {
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
         assert_eq!(key_member_error_kind(&[("mac".into(), "device revoked".into(), 7)]), crate::exit_codes::ExitKind::Denied);
         assert_eq!(key_member_error_kind(&[]), crate::exit_codes::ExitKind::Unreachable);
-        let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
+        let said = key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
     }
@@ -3172,12 +3172,12 @@ mod key_member_unreachable_tests {
             member_cause("no warm link to that peer"),
             member_cause("warm link unresponsive"),
         ] {
-            let said = key_member_unreachable("dovm", &[], &cause);
+            let said = key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[], &cause);
             assert!(said.contains(&cause), "{said}");
         }
         assert_eq!(member_cause("no daemon answers here"), "no daemon is running here");
         assert_eq!(member_cause("no warm link to that peer"), "the daemon holds no link to it");
-        assert!(!key_member_unreachable("dovm", &[], &member_cause("no daemon answers here")).contains("holds none now"));
+        assert!(!key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[], &member_cause("no daemon answers here")).contains("holds none now"));
     }
 }
 
@@ -3451,7 +3451,7 @@ mod forward_refusal_tests {
     #[test]
     fn only_a_policy_refusal_signals_the_accept_loop() {
         let _config = crate::tests::scratch_config_dir("only_a_policy_refusal_signals_the_accept_loop");
-        let view = crate::forward_view::ForwardView::new(8000, "bravo", 8000, crate::forward_view::Mode::Lines);
+        let view = crate::forward_view::ForwardView::new(8000, &crate::device_names::DeviceAddr::new("bravo"), 8000, crate::forward_view::Mode::Lines);
         let (act, mut rx) = ForwardActivity::new(&crate::device_names::DeviceAddr::new("bravo"), 8000, view);
         act.refused_once(&filament_peerloop::refusal::Refused::plain("Connection refused (os error 111)"));
         act.refused_once(&filament_peerloop::refusal::Refused::plain("too many streams"));

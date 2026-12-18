@@ -374,7 +374,7 @@ where
             _ = tokio::time::sleep(POLL) => {}
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
-                crate::render::access_stopped_waiting(id, &addr.shown());
+                crate::render::access_stopped_waiting(id, &addr);
                 return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }

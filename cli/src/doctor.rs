@@ -70,7 +70,7 @@ async fn probe_mode(
     match crate::ping::how_reached(device, relay).await {
         crate::ping::Reached::Daemon(v) => return daemon_link_mode(device, &shown, v, runs, json_out).await,
         crate::ping::Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(device.address_form()).await;
+            let (kind, why) = crate::l2::key_member_error_now(&crate::device_names::DeviceAddr::new(device.address_form())).await;
             let why = crate::ping::shown_text(&why);
             if json_out {
                 ui::json_out(&json!({
@@ -277,23 +277,23 @@ fn probe_progress_line(shown: &str, secs: u64) -> String {
 /// machine that was running fine.
 fn print_reset_hint(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
     let names: Vec<String> = crate::devices_store::paired_labels();
-    if let Some(hint) = reset_hint_for(device.address_form(), o, &names, own) {
+    if let Some(hint) = reset_hint_for(&crate::device_names::DeviceAddr::new(device.address_form()), o, &names, own) {
         ui::say(&format!("  {}", crate::ping::shown_text(&hint)));
     }
 }
 
 /// Pure half of `print_reset_hint`: the hint when the probe died before the
 /// device appeared (signaling up, presence never satisfied), else None.
-fn reset_hint_for(device: &str, o: &crate::l2::ProbeOutcome, names: &[String], own: Option<crate::ping::OwnLink>) -> Option<String> {
+fn reset_hint_for(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, names: &[String], own: Option<crate::ping::OwnLink>) -> Option<String> {
     if o.established || o.failed_phase != Some(Phase::Presence) {
         return None;
     }
     // Our own link to the server was over budget: the peer may be fine, and
     // the reset advice (forget, re-pair) would delete a healthy pairing.
     if let Some(own) = own.or_else(|| crate::ping::slow_own_link(o)) {
-        return Some(crate::ping::own_link_hint(device, own));
+        return Some(crate::ping::own_link_hint(device.address_form(), own));
     }
-    let successor = crate::reset_hints::successor_of(device, names.iter().map(String::as_str));
+    let successor = crate::reset_hints::successor_of(device.address_form(), names.iter().map(String::as_str));
     Some(crate::reset_hints::offline_hint(device, successor.as_deref()))
 }
 
@@ -1334,13 +1334,13 @@ mod tests {
     fn a_presence_failure_carries_the_reset_hint() {
         let names = vec!["p9-b".to_string(), "p9-b-2".to_string()];
         let o = offline("establishment timed out after 30s");
-        let hint = reset_hint_for("p9-b", &o, &names, None).expect("presence failure hints");
+        let hint = reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &o, &names, None).expect("presence failure hints");
         assert!(hint.contains("p9-b-2") && hint.contains("tunlion devices forget p9-b"), "{hint}");
-        let alone = reset_hint_for("p9-b", &o, &["p9-b".to_string()], None).unwrap();
+        let alone = reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &o, &["p9-b".to_string()], None).unwrap();
         assert!(alone.contains("reset"), "{alone}");
         let mut later = offline("l2 open refused");
         later.failed_phase = Some(Phase::L2Open);
-        assert_eq!(reset_hint_for("p9-b", &later, &names, None), None);
+        assert_eq!(reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &later, &names, None), None);
         assert!(probe_progress_line("p9-b", 30).contains("30s"));
     }
 

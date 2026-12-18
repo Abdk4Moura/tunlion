@@ -69,7 +69,7 @@ mod imp {
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
     fn warm_link_died(peer: &crate::device_names::DeviceAddr, ends_at: Option<u64>, cause: Option<&str>) -> anyhow::Error {
         let said = filament_peerloop::link_end::warm_link_died("during exec", cause);
-        crate::identity_flow::link_died_error(peer.address_form(), &format!("during exec ({said})"), ends_at)
+        crate::identity_flow::link_died_error(&crate::device_names::DeviceAddr::new(peer.address_form()), &format!("during exec ({said})"), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from

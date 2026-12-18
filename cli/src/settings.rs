@@ -921,11 +921,11 @@ pub struct Change {
     pub daemon: bool,
 }
 
-fn require_peer_known(device: &str) -> Result<()> {
-    if crate::device_names::pairing_key_for(device).is_some() {
+fn require_peer_known(device: &crate::device_names::DeviceAddr) -> Result<()> {
+    if crate::device_names::pairing_key_for(device.address_form()).is_some() {
         Ok(())
     } else {
-        bail!("no device named '{device}' (see `tunlion devices`)", device = crate::device_names::shown(&device))
+        bail!("no device named '{device}' (see `tunlion devices`)", device = device.shown())
     }
 }
 
@@ -968,7 +968,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         if s.scope == ScopeKind::GlobalOnly {
             bail!("'{}' is global-only; drop --peer", s.key);
         }
-        require_peer_known(p)?;
+        require_peer_known(&crate::device_names::DeviceAddr::new(p))?;
     }
     let new = canonicalize(s, value)?;
     if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
@@ -1247,7 +1247,7 @@ pub async fn run_set(
             }
             let strength_note = if s.key == "prefer" && hard { " (hard)" } else { "" };
             for p in peers {
-                require_peer_known(p)?;
+                require_peer_known(&crate::device_names::DeviceAddr::new(p.as_str()))?;
             }
             // Targets: no --peer = the single global scope; else one per device.
             let targets: Vec<Option<&str>> = if peers.is_empty() {

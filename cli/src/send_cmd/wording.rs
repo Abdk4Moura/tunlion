@@ -28,7 +28,7 @@ pub(crate) fn offline_message_with(peer: &crate::device_names::DeviceAddr, after
         "{peer} is offline: it did not appear on the tunlion server within {}s. \
          Is `tunlion up` running there? {} Nothing was sent.",
         after.as_secs(),
-        crate::reset_hints::offline_hint(peer.address_form(), successor),
+        crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new(peer.address_form()), successor),
         peer = peer.shown()
     )
 }

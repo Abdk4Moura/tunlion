@@ -55,8 +55,8 @@ pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
 
 /// What the approval approves, as the Touch ID prompt and the phrase prompt
 /// name it. Pure.
-pub(crate) fn approves(device: &str) -> String {
-    format!("turn lockdown off on {device}", device = crate::device_names::shown(&device))
+pub(crate) fn approves(device: &crate::device_names::DeviceAddr) -> String {
+    format!("turn lockdown off on {device}", device = device.shown())
 }
 
 /// An approval as sent to the daemon: the signer's key, its signature over
@@ -188,7 +188,7 @@ pub(crate) fn take_after_check(
 /// started cannot pass for something else.
 fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str, at_terminal: bool) -> Result<(PublicKey, Vec<u8>)> {
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    let what = approves(target);
+    let what = approves(&crate::device_names::DeviceAddr::new(target));
     dispatch_approval(
         at_terminal,
         touch_id_here(dir),
@@ -339,7 +339,7 @@ fn approve(
     };
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let touch_id = touch_id_here(dir);
-    let what = approves(target);
+    let what = approves(&crate::device_names::DeviceAddr::new(target));
     let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
     // This device's own check of the phone's approval (defence in depth).
     let vet = crate::owner_proof::phone_vet(dir, crate::overlay::overlay_pubkey_bytes().ok(), &verifier, &payload);
@@ -453,7 +453,7 @@ pub(crate) async fn run_remote(device: &crate::device_names::DeviceAddr, json_ou
         crate::ui::json_out(&done_json(Some(device.address_form())));
         return Ok(());
     }
-    crate::render::lockdown_device_off(device.address_form());
+    crate::render::lockdown_device_off(&crate::device_names::DeviceAddr::new(device.address_form()));
     Ok(())
 }
 
@@ -711,7 +711,7 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "ok\nturn lockdown off on x", "x\u{202e}", &"a".repeat(64)] {
             assert_eq!(prompt_name(bad), None, "{bad:?}");
         }
-        assert_eq!(approves(crate::forward_view::this_machine()), format!("turn lockdown off on {}", crate::forward_view::this_machine()));
+        assert_eq!(approves(&crate::device_names::DeviceAddr::new(crate::forward_view::this_machine())), format!("turn lockdown off on {}", crate::forward_view::this_machine()));
     }
 
     /// A served session is refused before any prompt.
@@ -833,6 +833,6 @@ mod tests {
             prompt_line(true),
             "Turning lockdown off needs your approval. Touch ID to continue, Esc to cancel."
         );
-        assert_eq!(approves("desk"), "turn lockdown off on desk");
+        assert_eq!(approves(&crate::device_names::DeviceAddr::new("desk")), "turn lockdown off on desk");
     }
 }

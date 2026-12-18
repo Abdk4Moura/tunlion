@@ -201,7 +201,7 @@ pub(crate) fn resolve_mount_plan(
     // ceiling (an owner device or a plain pair) is not restricted here.
     if let Some(caps) = principal_ceiling_for(&peer) {
         if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "mount") {
-            bail!("{}", crate::identity_state::ceiling_refusal_here("mount", &peer, "mount", &caps));
+            bail!("{}", crate::identity_state::ceiling_refusal_here("mount", &crate::device_names::DeviceAddr::new(peer.as_str()), "mount", &caps));
         }
     }
     let remote = match remote {

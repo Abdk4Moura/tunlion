@@ -273,6 +273,14 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/pair_cmd.rs", "pub(crate) fn enrolled_final_line("),
     ("cli/src/fleet_ui/pair_ui.rs", "pub fn render_same_person_banner("),
     ("cli/src/fleet_ui/requests.rs", "pub fn render_approve_success("),
+    ("cli/src/render.rs", "pub(crate) fn l2_opening("),
+    ("cli/src/render.rs", "pub(crate) fn ping_header("),
+    ("cli/src/forward_view.rs", "pub(crate) fn summary_line("),
+    ("cli/src/identity_flow.rs", "pub(crate) fn link_died_error("),
+    ("cli/src/identity_state.rs", "pub(crate) fn ceiling_refusal_here("),
+    ("cli/src/reset_hints.rs", "pub(crate) fn offline_hint("),
+    ("cli/src/l2.rs", "pub(crate) fn key_member_unreachable("),
+    ("cli/src/l2.rs", "pub async fn dial_cmd("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through
