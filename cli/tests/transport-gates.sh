@@ -11,8 +11,15 @@
 #   2. NEGATIVE auth   : a peer with the WRONG pair secret cannot establish —
 #                       the keying-material MAC fails, peer rejected, ZERO bytes
 #                       (and the WebRTC fallback also can't auto-accept it).
-#   3. fallback        : direct blocked (TUNLION_DIRECT_TEST_BLOCK=1) → WebRTC
+#   3. fallback        : direct blocked (TUNLION_DIRECT_TEST_BLOCK=1) and
+#                       hole-punching off (TUNLION_HOLEPUNCH=0) → WebRTC
 #                       fallback still completes the transfer with the flag ON.
+#                       Before hole-punching was on by default the block alone
+#                       made every QUIC path fail; now the punched path, raced
+#                       beside rung 1, would win on a host whose STUN view
+#                       reaches itself, so the gate turns it off to keep testing
+#                       the fallback it exists for (relay-quic-gates P1 covers
+#                       the punched path).
 #
 # Port 8098 ONLY for the fixture backend. Run from cli/:
 #   ./tests/transport-gates.sh
@@ -176,11 +183,11 @@ fi
 # ===========================================================================
 say "GATE 3: fallback — direct blocked (flag ON) -> WebRTC still transfers"
 DG3="$WORK/g3drop"; mkdir -p "$DG3"
-TUNLION_CONFIG_DIR="$DB" TUNLION_DIRECT_TEST_BLOCK=1 timeout 90 \
+TUNLION_CONFIG_DIR="$DB" TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0 timeout 90 \
   "$BIN" up --dir "$DG3" --server "$SERVER" >"$WORK/g3-up.log" 2>&1 &
 UP=$!; pids+=($UP); sleep 3
 G3=0
-TUNLION_CONFIG_DIR="$DA" TUNLION_DIRECT_TEST_BLOCK=1 timeout 75 \
+TUNLION_CONFIG_DIR="$DA" TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0 timeout 75 \
   "$BIN" send "$BIG" --to boxb --server "$SERVER" >"$WORK/g3-send.log" 2>&1 || G3=1
 sleep 1; kill $UP 2>/dev/null; wait $UP 2>/dev/null
 GOT3="$DG3/big.bin"

@@ -3,7 +3,6 @@ use super::{
     Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
 };
 use crate::handoff::{self, HandoffTransport};
-use crate::holepunch;
 use crate::sim_rt::SimHashMap;
 use filament_transport::clock::Instant;
 use filament_transport::direct;
@@ -409,12 +408,9 @@ impl Conn {
         let log = self.log.clone();
         let who = pid.to_string();
         // Longer than the follower's own race can run, so it has always answered
-        // (moved or declined) before this gives up and withdraws the ask.
-        let backstop = if holepunch::holepunch_enabled() {
-            direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(5)
-        } else {
-            direct::DIRECT_BUDGET + Duration::from_secs(2)
-        };
+        // (moved or declined) before this gives up and withdraws the ask. The
+        // hole-punch races inside that budget (`direct_ladder_budget`).
+        let backstop = super::direct::direct_ladder_budget() + Duration::from_secs(2);
         tokio::spawn(async move {
             let ask = handoff::message(handoff::PATH_PROMOTE);
             let stay = handoff::message(handoff::PATH_STAY);

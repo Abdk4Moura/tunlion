@@ -23,11 +23,14 @@ KNOWN_RED_ALLOW=()
 for n in alpha bravo; do mkdir -p "$WORK/home-$n" "$WORK/$n-drop"; done
 export HOME="$WORK/home-alpha"
 
+# The direct-QUIC race loses: rung 1 blocked and hole-punching off (on by
+# default, it races beside rung 1 and would win where STUN sees this host).
 up_with_hold() { # dir log extra env...
   local dir="$1" log="$2"; shift 2
   env HOME="$WORK/home-$(basename "$dir")" TUNLION_CONFIG_DIR="$dir" \
     TUNLION_L2=1 TUNLION_LOG=debug \
     TUNLION_DIRECT_TEST_BLOCK=1 \
+    TUNLION_HOLEPUNCH=0 \
     TUNLION_TEST_BUILD_HOLD_MS="$HOLD_MS" \
     "$@" \
     "$BIN" --server "$SERVER" up --dir "$WORK/$(basename "$dir")-drop" >"$log" 2>&1 &

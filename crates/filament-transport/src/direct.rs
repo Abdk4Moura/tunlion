@@ -1705,17 +1705,18 @@ fn preferred_grace(rtt: std::time::Duration) -> std::time::Duration {
 }
 
 /// The kind of path a connection in the race runs over, best first: rung 1's
-/// candidates from the shared endpoint; one end's plain socket to the other's
-/// relayed address (half relay, one TURN hop, the only shape a relay that
-/// cannot forward between its own allocations carries); relay to relay (two
-/// hops) (design 4.1, 4.4). A direct path ranks above a relayed one, as it
-/// does for links (peerloop's `path_rank`; its guard test ties the two
-/// orders).
+/// candidates from the shared endpoint; a hole-punched socket (rung 2, a
+/// direct path too); one end's plain socket to the other's relayed address
+/// (half relay, one TURN hop, the only shape a relay that cannot forward
+/// between its own allocations carries); relay to relay (two hops) (design
+/// 4.1, 4.4, 8.10). A direct path ranks above a relayed one, as it does for
+/// links (peerloop's `path_rank`; its guard test ties the two orders).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RacePath {
     Direct = 0,
-    HalfRelay = 1,
-    RelayToRelay = 2,
+    Punched = 1,
+    HalfRelay = 2,
+    RelayToRelay = 3,
 }
 
 impl RacePath {

@@ -1445,6 +1445,7 @@ mod path_rank_tests {
         use filament_transport::direct::{race_rank, RacePath};
         let cases = [
             ("direct-quic", RacePath::Direct),
+            ("holepunched", RacePath::Punched),
             ("relay via cloudflare", RacePath::HalfRelay),
             ("relay via tunlion", RacePath::RelayToRelay),
         ];

@@ -351,18 +351,12 @@ const DIRECT_GATHER_GRACE: Duration = Duration::from_secs(10);
 
 /// The direct ladder's budget, counted from the moment our transport-offer
 /// goes out. The WebRTC fallback reaper (`expired_direct`) fires at its end.
-/// rung-1's race always burns the full DIRECT_BUDGET when it can't win (its
-/// acceptor future never self-completes), so with hole-punch enabled the
-/// deadline MUST cover the WHOLE ladder, rung-1 budget + punch budget + QUIC
-/// handshake slack, or the reaper would race WebRTC against an in-flight punch
-/// and the route would be a coin flip. Flag-gated, so rung-1-only timing is
-/// byte-identical.
+/// The hole-punch and the relay race beside rung 1 in one race bounded by
+/// `DIRECT_BUDGET` (extended only on a path that answered, which the reaper
+/// waits for through `answered`), so the ladder is that one budget. It was
+/// `DIRECT_BUDGET + PUNCH_BUDGET + 3 s` while the punch ran after rung 1.
 pub(super) fn direct_ladder_budget() -> Duration {
-    if holepunch::holepunch_enabled() {
-        direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(3)
-    } else {
-        direct::DIRECT_BUDGET
-    }
+    direct::DIRECT_BUDGET
 }
 
 /// How long past its deadline the fallback reaper waits for a rung-1 race
@@ -474,7 +468,19 @@ struct GatherJob {
     /// Its allocation, if ready, rides the first offer; otherwise a re-emit
     /// carries it once it is (trickle). The offer never waits for it.
     relay_pool: Option<filament_transport::relay::pool::RelayPool>,
+    /// rung-2: the STUN URLs from the cached `/api/config`, when there is
+    /// one (STUN servers do not expire, unlike TURN credentials), so a punch
+    /// socket's STUN needs no config fetch first.
+    stun_urls: Option<Vec<String>>,
 }
+
+/// How long the offer waits for the punch socket's STUN answer once the
+/// candidates are gathered: one STUN round trip on a slow path. Past it the
+/// offer goes without a srflx (no hole-punch this attempt) rather than hold
+/// up a direct dial, whose cold send must not get slower for hole-punching
+/// being on (relay-quic-gates T4). The STUN runs beside the gathering, so on
+/// a normal path it has answered before the candidates are in.
+const SRFLX_AFTER_CANDIDATES: Duration = Duration::from_millis(200);
 
 /// Gather a direct attempt's candidates, report them to the loop, then send
 /// the transport-offer and its re-emits. Runs on its own task: gathering
@@ -497,6 +503,7 @@ async fn gather_and_offer(job: GatherJob) {
         done,
         wake,
         relay_pool,
+        stun_urls,
     } = job;
     // #1 (parallelism): gather the host/public candidates (incl. the
     // /api/whoami HTTP) and the rung-2 STUN srflx CONCURRENTLY. Both are
@@ -505,11 +512,13 @@ async fn gather_and_offer(job: GatherJob) {
     // waits on exactly that offer, so overlapping them shaves a round-trip off
     // every cold connect.
     //
-    // rung-2 (TUNLION_HOLEPUNCH): bind a SECOND raw socket and STUN it so we
-    // can advertise a server-reflexive candidate. This socket is kept RAW
-    // (not handed to quinn), its NAT mapping is the one we'll punch + run
-    // QUIC on if rung-1's host-candidate race fails. STUN failure is graceful:
-    // no srflx is advertised and rung-2 simply won't fire for this peer.
+    // rung-2 (hole-punching, on by default): bind a SECOND raw socket and
+    // STUN it so we can advertise a server-reflexive candidate. This socket
+    // is kept RAW (not handed to quinn), its NAT mapping is the one we'll
+    // punch + run QUIC on, in the race beside rung-1's candidates. STUN
+    // failure, or an answer later than `SRFLX_AFTER_CANDIDATES` past the
+    // candidates, is graceful: no srflx is advertised and rung-2 simply
+    // won't fire for this peer.
     //
     // #237: gather_candidates is the ONE computation of both the candidate
     // set and the server-asserted address adopted into it (Some exactly
@@ -526,13 +535,24 @@ async fn gather_and_offer(job: GatherJob) {
                     return None;
                 }
                 if holepunch::holepunch_enabled() {
-                    gather_srflx(&context, &server).await
+                    gather_srflx(&context, &server, stun_urls).await
                 } else {
                     None
                 }
             };
-            let ((cands, server_public), srflx) =
-                tokio::join!(direct::gather_candidates(&context, &server, port), srflx_fut);
+            let gather = direct::gather_candidates(&context, &server, port);
+            tokio::pin!(srflx_fut, gather);
+            let mut srflx = None;
+            let (cands, server_public) = tokio::select! {
+                g = &mut gather => {
+                    srflx = tokio::time::timeout(SRFLX_AFTER_CANDIDATES, &mut srflx_fut).await.ok().flatten();
+                    g
+                }
+                got = &mut srflx_fut => {
+                    srflx = got;
+                    (&mut gather).await
+                }
+            };
             (cands, server_public, srflx)
         }
     };
@@ -645,13 +665,18 @@ async fn gather_and_offer(job: GatherJob) {
 async fn gather_srflx(
     context: &filament_transport::TransportContext,
     server: &str,
+    cached: Option<Vec<String>>,
 ) -> Option<(std::net::UdpSocket, std::net::SocketAddr)> {
-    let cfg = net::fetch_config(context, server).await.ok()?;
-    let stun_urls: Vec<String> = cfg
-        .ice_servers
-        .iter()
-        .flat_map(|s| s.urls.iter().cloned())
-        .collect();
+    let stun_urls: Vec<String> = match cached {
+        Some(urls) => urls,
+        None => net::fetch_config(context, server)
+            .await
+            .ok()?
+            .ice_servers
+            .iter()
+            .flat_map(|s| s.urls.iter().cloned())
+            .collect(),
+    };
     // #3 (parallelism): race ALL configured STUN servers so a slow/dead one
     // never stalls gathering (the offer the initiator waits on).
     let stun_addrs = holepunch::stun_server_addrs(&stun_urls);
@@ -1733,6 +1758,10 @@ impl Conn {
             done: self.direct.direct_gathered.clone(),
             wake: self.tx.clone(),
             relay_pool: self.relay_pool_for(is_local),
+            stun_urls: super::builds::lock_ice(&self.builds.ice_cache)
+                .cfg
+                .as_ref()
+                .map(|(_, cfg)| cfg.ice_servers.iter().flat_map(|s| s.urls.iter().cloned()).collect()),
         }));
     }
 
@@ -1921,18 +1950,32 @@ impl Conn {
                     }
                 }
             }
-            // rung-1: direct-dial QUIC over host candidates, with the relay
-            // raced beside them (design 4.4): ranked below every direct
-            // connection, so direct wins whenever it works, and a relayed
-            // link is up a grace after it authenticates instead of after
-            // rung 1's whole budget. The answerer role is derived inside the
+            // rung-1: direct-dial QUIC over host candidates, with the punched
+            // socket and the relay raced beside them (design 4.4, 8.10): the
+            // relay ranks below every direct connection, so direct wins
+            // whenever it works, and a relayed link is up a grace after it
+            // authenticates instead of after rung 1's whole budget. The answerer role is derived inside the
             // race from both endpoint identity tuples, so the connector and
             // offer-receiver cannot drift via caller literals.
-            let legs = if relay_pool.started() {
-                filament_transport::relay::leg::race_legs(relay_pool, peer_relay, relay_peer_ips, direct::DIRECT_BUDGET)
-            } else {
-                Vec::new()
-            };
+            let mut legs = Vec::new();
+            // rung-2: UDP hole-punch, as a leg of the same race (design 8.10).
+            // Only with a punch socket bound and a peer srflx to punch toward;
+            // on failure (e.g. symmetric NAT) the other legs decide.
+            if holepunch::holepunch_enabled() {
+                if let (Some(sock), Some(peer_srflx)) = (punch_sock, peer_srflx_addr) {
+                    // TRACE, direct/hole-punch detail.
+                    log.trace(&format!("tunlion: hole-punching to {peer_srflx} beside the direct candidates"));
+                    legs.push(holepunch::leg(sock, peer_srflx, log.clone()));
+                }
+            }
+            if relay_pool.started() {
+                legs.extend(filament_transport::relay::leg::race_legs(
+                    relay_pool,
+                    peer_relay,
+                    relay_peer_ips,
+                    direct::DIRECT_BUDGET,
+                ));
+            }
             if let Some((t, route)) = direct::race_connect_legs(
                 &context,
                 ep,
@@ -1953,7 +1996,7 @@ impl Conn {
             )
             .await
             {
-                if route == "direct-quic" {
+                if !crate::route_kind::RouteKind::is_relay(route) {
                     direct::test_setup_delay().await;
                 }
                 t.announce(&tx, |t| mk(pid_s, t, route));
@@ -1962,43 +2005,6 @@ impl Conn {
             // Lost: nothing is owed any more, so the reaper falls back on its
             // next tick instead of waiting out the backstop.
             answered.store(false, Ordering::Relaxed);
-            // rung-2: UDP hole-punch, then rung-1's QUIC race over the punched
-            // socket. Only fires with the flag on, a punch socket bound, and a
-            // peer srflx to punch toward. On failure (e.g. symmetric NAT) we fall
-            // through to the WebRTC step-down via the per-tick reaper.
-            if holepunch::holepunch_enabled() {
-                if let (Some(sock), Some(peer_srflx)) = (punch_sock, peer_srflx_addr) {
-                    // TRACE, direct/hole-punch detail.
-                    log.trace(&format!(
-                        "tunlion: rung-1 failed, attempting hole-punch to {peer_srflx}"
-                    ));
-                    if let Some(t) = holepunch::connect(
-                        &context,
-                        sock,
-                        peer_srflx,
-                        &secret,
-                        pid_s.clone(),
-                        attempt,
-                        my_uid.clone(),
-                        peer_uid.clone(),
-                        my_id.clone(),
-                        tx.clone(),
-                        exchange,
-                        // The punched race dials ONLY the srflx, never the
-                        // claimed server-asserted address, so it cannot set the
-                        // flag that would let the fallback name that address.
-                        None,
-                        server_public_dialed.clone(),
-                        log.clone(),
-                    )
-                    .await
-                    {
-                        direct::test_setup_delay().await;
-                        t.announce(&tx, |t| mk(pid_s, t, "holepunched"));
-                        return;
-                    }
-                }
-            }
             // On None the per-tick reaper handles the WebRTC fallback at deadline.
         });
         if let Some(pending) = self.direct_pending.get_mut(pid) {
