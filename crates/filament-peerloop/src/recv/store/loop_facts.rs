@@ -40,6 +40,28 @@ struct Facts {
     access: HashMap<PathBuf, Option<Arc<PersistentAccessStore>>>,
 }
 
+impl Facts {
+    /// Do these facts hold what `other` holds: the same bytes of every file,
+    /// and stores with the same decisions (an audit record appended is not
+    /// a change of what is derived from the facts)?
+    fn holds_the_same_as(&self, other: &Facts) -> bool {
+        let same_file = |a: &Result<Arc<Vec<u8>>, io::ErrorKind>, b: &Result<Arc<Vec<u8>>, io::ErrorKind>| match (a, b) {
+            (Ok(a), Ok(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Err(a), Err(b)) => a == b,
+            _ => false,
+        };
+        let same_store = |a: &Option<Arc<PersistentAccessStore>>, b: &Option<Arc<PersistentAccessStore>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.decision_print() == b.decision_print(),
+            (None, None) => true,
+            _ => false,
+        };
+        self.files.len() == other.files.len()
+            && self.access.len() == other.access.len()
+            && self.files.iter().all(|(p, a)| other.files.get(p).is_some_and(|b| same_file(a, b)))
+            && self.access.iter().all(|(d, a)| other.access.get(d).is_some_and(|b| same_store(a, b)))
+    }
+}
+
 /// The store facts one daemon loop reads.
 #[derive(Default)]
 pub struct LoopFacts {
@@ -90,7 +112,10 @@ impl LoopFacts {
             let opened = PersistentAccessStore::open_shared(&dir).ok();
             next.access.insert(dir, opened);
         }
-        *self.facts.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        let mut held = self.facts.write().unwrap_or_else(|e| e.into_inner());
+        let changed = !next.holds_the_same_as(&held);
+        *held = Arc::new(next);
+        let _ = changed;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -273,6 +298,28 @@ mod tests {
     /// On the loop the store answers from the facts: a file changed on disk
     /// since the refresh is not seen until the next refresh, a file the facts
     /// do not hold is a counted miss, and off the loop nothing is held back.
+    /// What is derived from the facts (the store view warm-link requests are
+    /// served against) is derived again only when they changed: a refresh
+    /// that found everything as it was is the same generation. Each periodic
+    /// refresh was a new one, so the view was read again for nearly every
+    /// warm exec.
+    #[test]
+    fn a_refresh_that_changed_nothing_is_the_same_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        put(&dir.path().join("fleet.rv"), &rv('a'));
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        let first = facts.generation();
+        facts.refresh();
+        facts.refresh();
+        assert_eq!(facts.generation(), first, "nothing changed, yet a new generation");
+        put(&dir.path().join("fleet.rv"), &rv('b'));
+        facts.refresh();
+        assert_ne!(facts.generation(), first, "a changed file is a new generation");
+    }
+
     #[tokio::test]
     async fn the_loop_reads_the_facts_not_the_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
