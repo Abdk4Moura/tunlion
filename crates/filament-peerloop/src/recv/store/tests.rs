@@ -2197,3 +2197,30 @@ fn device_records_are_read_once_per_change() {
     assert_eq!(state_reads_in_thread() - reads, 2, "one read of the records and one of the format marker, for the one change");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The liveness stamp is soft state: a device seen every few seconds does not
+/// rewrite (and fsync) devices.json every few seconds. A stamp moves on disk
+/// at most once per `LIVENESS_PERSIST_SECS`; an address change is written at
+/// once.
+#[test]
+fn a_liveness_touch_rewrites_the_records_at_most_once_per_period() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = std::env::temp_dir().join(format!("fil-touch-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"}]"#).unwrap();
+    let store = DeviceStore::open(&dir);
+    let ino = || std::fs::metadata(dir.join(DEVICES_FILE)).unwrap().ino();
+    let t0 = 1_800_000_000u64;
+    store.devices_touch_at("a", None, None, t0).unwrap();
+    let first = ino();
+    for beat in 1..=5u64 {
+        store.devices_touch_at("a", None, None, t0 + beat * 5).unwrap();
+    }
+    assert_eq!(ino(), first, "a beat within the period rewrote the records");
+    store.devices_touch_at("a", None, None, t0 + 40).unwrap();
+    assert_ne!(ino(), first, "a stamp older than the period is written");
+    let now_ino = ino();
+    store.devices_touch_at("a", Some("fd00::1".parse().unwrap()), None, t0 + 41).unwrap();
+    assert_ne!(ino(), now_ino, "an address change is written at once");
+    let _ = std::fs::remove_dir_all(&dir);
+}

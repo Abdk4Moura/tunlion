@@ -2078,6 +2078,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A write this process makes that changes no decision (the history
+    /// record of an exec it admitted, the liveness stamps) holds the store's
+    /// lock with an fsync; the next exec-open's admission must not wait
+    /// behind it. It waited up to `DECISION_WAIT`, which was every outlier of
+    /// a warm exec on a busy disk (40-200 ms fsyncs in front of the spawn).
+    #[test]
+    fn an_admission_does_not_wait_behind_a_write_that_changes_no_decision() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x41; 32];
+        const PEER: [u8; 32] = [0x42; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        assert!(decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed, "granted");
+        // The lane holds the lock for a history record.
+        let soft = cache.soft_write();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let at = std::time::Instant::now();
+        let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+        let took = at.elapsed();
+        drop(held);
+        drop(soft);
+        assert!(v.allowed, "admitted on the published decisions");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} behind a write that changes nothing");
+    }
+
     #[test]
     fn no_store_refuses() {
         // A host with no access store (NoHost has no config dir) refuses a

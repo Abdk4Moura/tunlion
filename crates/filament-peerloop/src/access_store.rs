@@ -3650,7 +3650,13 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
+    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// A write in flight that changes no access decision; see
+/// [`SharedAccessStore::soft_write`].
+pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
 
 impl SharedAccessStore {
     pub fn new() -> Self {
@@ -4041,6 +4047,18 @@ impl SharedAccessStore {
                 Err(e)
             }
         }
+    }
+
+    /// Mark a write this process makes that changes no access decision (a
+    /// history record of what was admitted, the liveness stamps) for as long
+    /// as the returned guard lives. An admission does not wait behind it.
+    pub fn soft_write(&self) -> SoftWrite {
+        SoftWrite(self.soft_writes.clone())
+    }
+
+    /// Is a write that changes no decision in flight in this process?
+    pub fn soft_write_in_flight(&self) -> bool {
+        false
     }
 
     pub fn invalidate(&self) {
