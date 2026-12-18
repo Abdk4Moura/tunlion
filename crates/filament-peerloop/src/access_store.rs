@@ -4192,6 +4192,9 @@ impl PersistentAccessStore {
         verifier: Arc<dyn Verifier + Send + Sync>,
     ) -> Result<Self> {
         OPENS.with(|n| n.set(n.get() + 1));
+        // A host with no config directory (a simulated node) has no store: the
+        // empty path would put `access/` in the process's working directory.
+        anyhow::ensure!(!config_dir.as_os_str().is_empty(), "no config directory, so no access store");
         let dir = config_dir.join(ACCESS_DIR);
         let lock_path = dir.join(LOCK_FILE);
         let objects_path = dir.join(OBJECTS_LOG);
@@ -10705,6 +10708,15 @@ mod tests {
     }
 
     /// The words for a device the owner cut are written once, here.
+    /// A host with no config directory has no access store: opening one at the
+    /// empty path would write `access/` into the process's working directory
+    /// (a simulated node's start-up read did, into the crate's source tree).
+    #[test]
+    fn an_empty_config_dir_has_no_store() {
+        assert!(PersistentAccessStore::open(Path::new("")).is_err());
+        assert!(PersistentAccessStore::open_shared(Path::new("")).is_err());
+    }
+
     #[test]
     fn a_cut_standing_has_its_one_word_and_its_one_sentence() {
         assert!(Standing::Removed.is_cut() && Standing::Frozen.is_cut());
