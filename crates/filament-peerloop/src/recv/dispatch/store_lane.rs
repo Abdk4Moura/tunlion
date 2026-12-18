@@ -115,6 +115,10 @@ pub(super) enum StoreDone {
         pid: String,
         outgoing: Vec<Value>,
         inserted: usize,
+        /// Whether any inserted object changes a decision
+        /// (`access_store::any_changes_decisions`): what a change of
+        /// decisions sets in motion on the loop follows this, not `inserted`.
+        changed_decisions: bool,
         newly_cut_devices: Vec<[u8; 32]>,
         tamper_alert: Option<(String, String, u64)>,
         propagate_to: Vec<(String, Value)>,

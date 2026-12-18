@@ -101,8 +101,9 @@ const LOCK_FILE: &str = "access.lock";
 /// motion beyond being held (a revocation sweep, dialing new members, the
 /// mesh's access) follows this, so audit records gossiped in set off none.
 pub fn any_changes_decisions(store: &Store, inserted: &[Hash]) -> bool {
-    let _ = store;
-    !inserted.is_empty()
+    inserted
+        .iter()
+        .any(|h| store.get(h).is_none_or(|s| changes_decisions(s.object.kind())))
 }
 
 pub fn changes_decisions(kind: Kind) -> bool {

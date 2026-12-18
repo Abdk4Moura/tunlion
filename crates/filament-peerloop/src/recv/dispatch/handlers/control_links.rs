@@ -419,9 +419,10 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                let changed_decisions = crate::access_store::any_changes_decisions(ps.store(), &step.inserted);
                 // A redemption this gossip brought is enrolled here at once
                 // when this is an owner device (the key carried the consent).
-                if inserted > 0 {
+                if changed_decisions {
                     for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
                         log.say(&crate::authkey_access::owned_enrol_line(&dk));
                     }
@@ -484,6 +485,7 @@ impl RecvLoop<'_> {
                     pid: pid.clone(),
                     outgoing,
                     inserted,
+                    changed_decisions,
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
