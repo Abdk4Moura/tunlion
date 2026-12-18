@@ -297,6 +297,21 @@ start_spoke() {
   sleep 2
 }
 
+# $1 = member config dir, $2 = member name. A device the owner made (an
+# enroll_delegate device) has no pairing and is never dialed cold: every verb it
+# runs against the owner rides the link its own daemon holds (cli/src/l2.rs
+# dials_cold). A gate that runs shell, exec, mount or forward FROM such a device
+# starts that daemon here and blocks until it holds the link to the owner at
+# $DA (`reach --until-direct` returns on that event), so the gate's first verb
+# never meets "no daemon is running here". The daemon's pid is MEMBER_UP_PID and
+# FIX_PIDS[-1], its log $WORK/up-$2.log, as with start_spoke.
+start_member() {
+  start_spoke "$1" "$2"
+  MEMBER_UP_PID="${FIX_PIDS[-1]}"
+  access_link_up "$1" "$DA" \
+    || fixture_die "setup: the daemon of $2 holds no link to the owner: $(tail -3 "$WORK/up-$2.log" | tr '\n' ' ')"
+}
+
 # $1 = owner config dir, $2 = spoke config dir, $3 = spoke name.
 # Three verdicts, all of them about membership rather than reachability, read
 # from the access store (one mesh per owner: a device is the owner's by the

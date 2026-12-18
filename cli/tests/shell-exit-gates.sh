@@ -19,10 +19,12 @@
 #       warm exit cost a full establish and printed its diagnostics)
 #   E3  `exit` writes no diagnostic text to the terminal
 #   S0  control: freezing the client's daemon past the link idle timeout
-#       killed its warm link and forced a reattach
+#       killed its warm link and forced a reattach (counted by the acceptor)
 #   S1  that link death, decided by a LIVE daemon, is resumed and never
 #       recorded as a clean exit (the costly misclassification)
-#   R0  control: killing the client's daemon forced a cold reattach
+#   R0  control: killing the client's daemon and starting it again (a member
+#       has no cold path: its shells come back over its daemon's link) forced
+#       a reattach
 #   R1  a warm link killed mid-session is resumed: the SAME remote program
 #       keeps printing, every tick once and in order
 #   R2  nothing of the reconnect reached the terminal while the shell owned it
@@ -135,6 +137,9 @@ cat > "$WORK/joins.sh" <<SH
 grep -c '"ev":"join".*"room":"l2-' "$WORK/backend.log" 2>/dev/null || true
 SH
 l2_joins() { sh "$WORK/joins.sh"; }
+# Reattaches of a live session, as the acceptor (alpha) logs each one. The
+# member's reattach rides its daemon's link, so it is no `l2-` room join.
+reattaches() { grep -c "l2: pty REATTACHED" "$WORK/up.log" 2>/dev/null || true; }
 # A plan for a login shell: wait for it to answer a computed echo, then the
 # steps in $1 (a JSON list).
 login_plan() {
@@ -212,15 +217,15 @@ sys.exit(0 if t and t==list(range(1,len(t)+1)) and len(t)>=int(sys.argv[2]) else
 # timeout), so the bridge closes on a dead link. Recorded as an exit, that
 # would end a session the user expects back.
 say "S0-S1 the daemon's link dies, the daemon lives"
-before=$(l2_joins)
+before=$(reattaches)
 # The ticker typed into a login shell (the `shell alpha` case again); R
 # below covers `shell alpha -- <command>`.
 python3 "$WORK/drive.py" "$WORK/s.tty" "$WORK/s.json" \
   "$(login_plan "$(python3 -c 'import json,sys; print(json.dumps([["send", sys.argv[1] + "\r"], ["wait", "tick-3", 40], ["run", "kill -STOP %s; sleep 30; kill -CONT %s" % (sys.argv[2], sys.argv[2])], ["wait", "tick-45", 60], ["send", "\u0003"], ["send", "exit\r"], ["exit", 20]]))' "$TICKER" "$BRAVO_UP_PID")")" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha
-after=$(l2_joins)
+after=$(reattaches)
 if [ "$((after - before))" -ge 1 ]; then
-  ok "S0: the dead link forced a reattach ($((after - before)) cold)"
+  ok "S0: the dead link forced a reattach ($((after - before)))"
 else
   bad "S0: no reattach happened, the dead link was not exercised"
 fi
@@ -240,15 +245,22 @@ for _ in $(seq 1 40); do
 done
 sleep 5
 rm -f "$DB/shell-session.log"
-before=$(l2_joins)
+before=$(reattaches)
+# The daemon is killed outright, then started again the way its service
+# manager would: the client keeps the session and reattaches over the new link.
+cat > "$WORK/restart-bravo.sh" <<SH
+kill -KILL $BRAVO_UP_PID
+tail --pid=$BRAVO_UP_PID -f /dev/null
+env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$WORK/bravo-drop" >"$WORK/up-bravo-2.log" 2>&1 &
+SH
 python3 "$WORK/drive.py" "$WORK/r.tty" "$WORK/r.json" \
-  "[[\"wait\",\"tick-3\",40],[\"run\",\"kill -KILL $BRAVO_UP_PID\"],[\"wait\",\"tick-30\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
+  "[[\"wait\",\"tick-3\",40],[\"run\",\"sh $WORK/restart-bravo.sh\"],[\"wait\",\"tick-30\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- "$TICKER"
-after=$(l2_joins)
+after=$(reattaches)
 if [ "$((after - before))" -ge 1 ]; then
-  ok "R0: the drop forced a cold reattach ($((after - before)))"
+  ok "R0: the drop forced a reattach ($((after - before)))"
 else
-  bad "R0: no cold reattach happened, the drop was not exercised"
+  bad "R0: no reattach happened, the drop was not exercised"
 fi
 python3 - "$WORK/r.tty" <<'PY' > "$WORK/r.ticks"
 import re, sys
@@ -308,7 +320,7 @@ then
 else
   bad "R3: the client printed a line mid-row (staircase)"
 fi
-if grep -qE 'ICE-CONFIG|tunnel up|DIRECT-CONNECT|candidate' "$DB/shell-session.log" 2>/dev/null \
+if grep -qE 'ICE-CONFIG|tunnel up|DIRECT-CONNECT|candidate|reattach' "$DB/shell-session.log" 2>/dev/null \
    && grep -aq 'shell-session.log' "$WORK/r.tty"; then
   ok "R4: the reconnect diagnostics are in the session log, and the client said where"
 else

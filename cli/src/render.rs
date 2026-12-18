@@ -584,8 +584,12 @@ pub(crate) fn daemon_holder_starting(pid: u32) {
     ui::say(&wording::daemon_holder_starting(pid));
 }
 
+/// `peer` is the address the exec went under (a key name once the record
+/// holds the device's key); the line names the device through the one display
+/// edge, as the exec's refusal does.
 pub(crate) fn exec_ends_soon(peer: &str, end: u64, now: u64) {
-    ui::say(&crate::exec_send::ends_soon_line(peer, end, now));
+    let shown = crate::device_names::address_shown(peer);
+    ui::say(&crate::exec_send::ends_soon_line(&shown, end, now));
 }
 
 pub(crate) fn orphan_transfer_finalized(name: &str) {

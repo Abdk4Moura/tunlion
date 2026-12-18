@@ -52,6 +52,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow transfer,shell
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 at_alpha() { env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" "$@"; }
 from_bravo() { env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" "$@"; }

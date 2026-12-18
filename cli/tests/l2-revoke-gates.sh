@@ -31,6 +31,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 # A counter server on the acceptor host (127.0.0.1:$COUNTER_PORT): each fresh
 # TICK-N proves continuous data-plane liveness, not a buffer replay.
@@ -154,6 +156,8 @@ while True:
 " >/dev/null 2>&1 &
 FIX_PIDS+=($!)
 enroll_delegate charlie --allow transfer
+# charlie is a member too: its forward rides its own daemon's link.
+start_member "$WORK/charlie" charlie
 env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --peer charlie >"$WORK/expose.out" 2>&1
 expose_rc=$?
 sleep 2
@@ -163,11 +167,14 @@ sleep 3
 ( timeout 60 nc 127.0.0.1 9124 >"$WORK/counter2.out" 2>/dev/null ) &
 NC2_PID=$!; FIX_PIDS+=($NC2_PID)
 sleep 6
-WITHDRAWN="l2: the peer's access for this stream was withdrawn, closing it"
+# The acceptor logs a live stream its recheck ended as stream_cut_line
+# (filament-peerloop liveness.rs): a withdrawn grant is not a revoke, an
+# expiry or a forget, so it is the line that names the engine's reason.
+WITHDRAWN="l2: access ended, closing the live stream ("
 withdrawn_before=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)
 if [ "$expose_rc" != 0 ] || ! tail -3 "$WORK/counter2.out" | grep -q "TICK-"; then
   bad "gateD: the shared port never streamed to charlie (expose rc $expose_rc), the rest proves nothing"
-  tail -3 "$WORK/expose.out" "$WORK/fwd2.log"
+  tail -n 3 "$WORK/expose.out" "$WORK/fwd2.log"
 else
   env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --off --yes >"$WORK/unexpose.out" 2>&1
   unexpose_rc=$?

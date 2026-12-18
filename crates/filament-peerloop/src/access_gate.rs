@@ -30,11 +30,16 @@ pub struct Verdict {
     /// ended (UTC seconds), so the refusal says it ended rather than that
     /// there never was any. `None` otherwise.
     pub ended: Option<u64>,
+    /// With `ended`: the verb of the grant that ended, when the ask rested on
+    /// a verb's grant other than its own (a forward to a loopback port nothing
+    /// published rides the shell grant). The refusal names that grant, so its
+    /// remedy is that grant's. `None` otherwise.
+    pub ended_on: Option<tunlion_access::Verb>,
 }
 
 impl Verdict {
     pub fn refused(reason: Reason) -> Self {
-        Verdict { allowed: false, reason, until: None, ended: None }
+        Verdict { allowed: false, reason, until: None, ended: None, ended_on: None }
     }
 
     /// The refusal as one plain sentence for the initiator. Pure.
@@ -729,7 +734,11 @@ pub fn with_decider<R>(
             .then(|| engine.ended_at(&me, &them, ask))
             .flatten()
             .map(|t| t.max(0) as u64);
-        Verdict { allowed, reason, until, ended }
+        let ended_on = ended.and_then(|_| match engine.basis(&me, &them, ask) {
+            Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
+            _ => None,
+        });
+        Verdict { allowed, reason, until, ended, ended_on }
     })
 }
 
@@ -1621,7 +1630,7 @@ mod tests {
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None });
         assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
         assert!(!m.ask(&use_ask(Verb::Files)).allowed);
     }
@@ -1982,7 +1991,7 @@ mod tests {
         let end = now() + 3600;
         m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
         m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: Some(end) });
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None, ended_on: None });
     }
 
     #[test]

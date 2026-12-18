@@ -68,18 +68,21 @@ remote_off() { # remote_off TAG PHRASE_FILE
 start_backend
 init_owner "$DA"
 start_acceptor "$DA"
+# bravo and charlie become the owner's devices the way a person makes one:
+# `add --for device` on the owner, `join <code>` on the device (lib/ceremony.sh
+# through access_make_device). One mesh per owner: an invitation-file join
+# leaves a paired device outside the owner's mesh (the owner's `pending` says
+# so and names this ceremony), and the owner's store is the one both hold.
 for n in bravo charlie; do
-  out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for "$n" --out "$WORK/$n-inv.txt" --yes)
-  [ "$(fs_state)" = ok ] || fixture_die "setup: add --for $n: $out"
-  out=$(fs_bounded 45 as_node "$n" join --invite-file "$WORK/$n-inv.txt" --name "$n" --no-interactive)
-  [ "$(fs_state)" = ok ] || fixture_die "setup: $n join: $out"
+  as_node "$n" set name "$n" >/dev/null 2>&1 || fixture_die "setup: naming $n failed"
+  access_make_device "$DA" "$WORK/$n" >"$WORK/$n-member.log" 2>&1 \
+    || fixture_die "setup: $n did not become the owner's device: $(tail -3 "$WORK/$n-member.log" | tr '\n' ' ')"
 done
-# bravo's own owner credentials (its access store and phrase), and another
-# phrase that is not one of them (charlie's own store).
-HOME="$WORK/home-bravo" access_root "$WORK/bravo" >"$WORK/bravo-access.log" 2>&1 \
-  || fixture_die "setup: access store on bravo failed: $(tail -3 "$WORK/bravo-access.log" | tr '\n' ' ')"
-HOME="$WORK/home-charlie" access_root "$WORK/charlie" >"$WORK/charlie-access.log" 2>&1 \
-  || fixture_die "setup: access store on charlie failed: $(tail -3 "$WORK/charlie-access.log" | tr '\n' ' ')"
+# bravo's owner credentials are its owner's; another phrase that is not one
+# of them: a stranger's own store.
+mkdir -p "$WORK/home-stranger" "$WORK/stranger"
+HOME="$WORK/home-stranger" access_root "$WORK/stranger" >"$WORK/stranger-access.log" 2>&1 \
+  || fixture_die "setup: the stranger's store failed: $(tail -3 "$WORK/stranger-access.log" | tr '\n' ' ')"
 up_node bravo; up_node charlie
 wait_log "$WORK/up-charlie.log" "fleet device 'bravo' joined the mesh" 60 || fixture_die "setup: bravo and charlie never met"
 as_node bravo set lockdown on >"$WORK/on.out" 2>&1 </dev/null || fixture_die "setup: lockdown on at bravo: $(cat "$WORK/on.out")"
@@ -91,7 +94,7 @@ if [ "$seen" = true ]; then ok "gateS1: charlie's devices list shows bravo locke
 else bad "gateS1: charlie sees bravo lockdown=$seen"; fi
 
 say R1
-remote_off R1 "$(access_phrase "$WORK/charlie")"
+remote_off R1 "$(access_phrase "$WORK/stranger")"
 echo "## $(cat "$WORK/R1.rc" 2>/dev/null) $(grep -v '^$' "$WORK/R1.out" | tail -3 | tr '\n' ' ')"
 if grep -qE "rc=[1-9]" "$WORK/R1.rc" 2>/dev/null && grep -q "lockdown stays on on bravo" "$WORK/R1.out" \
    && grep -q "^lockdown on$" "$WORK/bravo/config"; then
@@ -117,7 +120,7 @@ if [ "$rcR2s" = 4 ] && grep -q "never from a remote session" "$WORK/R2s.out"; th
 else bad "gateR2s: rc=$rcR2s: $(tail -2 "$WORK/R2s.out" | tr '\n' ' ')"; fi
 
 say R3
-remote_off R3 "$(access_phrase "$WORK/bravo")"
+remote_off R3 "$(access_phrase "$DA")"
 echo "## $(cat "$WORK/R3.rc" 2>/dev/null) $(grep -v '^$' "$WORK/R3.out" | tail -3 | tr '\n' ' ')"
 sleep 2
 status_off=$(as_node bravo status --json 2>/dev/null </dev/null | "$PYV" -c 'import json,sys; print(json.load(sys.stdin).get("lockdown"))')

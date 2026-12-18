@@ -32,6 +32,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
+# bravo is one of alpha's devices: its shell rides its own daemon's link.
+start_member "$WORK/bravo" bravo
 
 shell_tick() {
   env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" shell alpha -- \
