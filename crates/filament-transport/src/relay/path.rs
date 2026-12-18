@@ -48,7 +48,12 @@ impl Drop for RelayPath {
 
 impl std::fmt::Debug for RelayPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RelayPath({:?}, relayed {})", self.server, self.socket.relayed())
+        write!(
+            f,
+            "RelayPath({:?}, relayed {})",
+            self.server,
+            self.socket.relayed()
+        )
     }
 }
 
@@ -64,7 +69,8 @@ impl RelayPath {
     /// A quinn endpoint over this allocation, configured as the direct race's
     /// endpoints are (`direct::bind_endpoint`).
     pub fn endpoint(&self) -> anyhow::Result<quinn::Endpoint> {
-        let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+        let runtime =
+            quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
         let mut ep = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(crate::direct::server_config()?),
@@ -105,7 +111,9 @@ impl RelayPath {
         };
         if let Err(e) = tokio::time::timeout(Duration::from_secs(6), self.socket.bind(peer_relayed))
             .await
-            .unwrap_or(Err(TurnError::Timeout { method: "ChannelBind" }))
+            .unwrap_or(Err(TurnError::Timeout {
+                method: "ChannelBind",
+            }))
         {
             crate::hooks::debug(&format!("tunlion: relay channel to {peer_relayed}: {e}"));
             return None;
@@ -151,7 +159,11 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
                 .await
                 .ok_or_else(|| TurnError::Io(format!("{server:?}: no address")))?;
             let socket = RelaySocket::allocate(addr, server.creds.clone()).await?;
-            Ok(RelayPath { socket, server, carrying: false })
+            Ok(RelayPath {
+                socket,
+                server,
+                carrying: false,
+            })
         }
         Leg::Tcp | Leg::Tls => {
             let ice = vec![RTCIceServer {
@@ -160,7 +172,8 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
                 credential: server.creds.password.clone(),
             }];
             let (mapped, bridges) = turn_bridge::install(ice).await;
-            let bridges = bridges.ok_or_else(|| TurnError::Io(format!("{server:?}: no stream bridge")))?;
+            let bridges =
+                bridges.ok_or_else(|| TurnError::Io(format!("{server:?}: no stream bridge")))?;
             bridges.caller_orders();
             let loopback = mapped
                 .first()
@@ -171,7 +184,11 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
                 .ok_or_else(|| TurnError::Io(format!("{server:?}: no loopback bridge")))?;
             let socket = RelaySocket::allocate(loopback, server.creds.clone()).await?;
             socket.hold(bridges);
-            Ok(RelayPath { socket, server, carrying: false })
+            Ok(RelayPath {
+                socket,
+                server,
+                carrying: false,
+            })
         }
     }
 }
@@ -179,6 +196,40 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
 /// Allocate on the first of `servers` that answers (see the module docs).
 /// `None` when none did within [`ALLOCATE_BUDGET`].
 pub async fn allocate_first(servers: Vec<RelayServer>) -> Option<RelayPath> {
-    let _ = (servers, leg_delay, allocate_on, FuturesUnordered::<std::future::Ready<()>>::new().next());
-    None
+    if servers.is_empty() {
+        return None;
+    }
+    let mut attempts = FuturesUnordered::new();
+    for s in servers {
+        let delay = leg_delay(s.leg);
+        let leg = s.leg;
+        attempts.push(async move {
+            tokio::time::sleep(delay).await;
+            (leg, allocate_on(s).await)
+        });
+    }
+    let mut won: Option<RelayPath> = None;
+    let deadline = tokio::time::Instant::now() + ALLOCATE_BUDGET;
+    while won.is_none() {
+        let next = match tokio::time::timeout_at(deadline, attempts.next()).await {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(_) => break,
+        };
+        match next {
+            (_, Ok(path)) => won = Some(path),
+            (leg, Err(e)) => {
+                crate::hooks::debug(&format!(
+                    "tunlion: relay allocation over {}: {e}",
+                    leg.label()
+                ));
+            }
+        }
+    }
+    // A slower leg that allocates after the winner is released, off this task.
+    tokio::spawn(async move {
+        while let Some((_, r)) = attempts.next().await {
+            drop(r);
+        }
+    });
+    won
 }

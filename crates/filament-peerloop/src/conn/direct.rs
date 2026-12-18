@@ -1369,7 +1369,7 @@ impl Conn {
     /// or in the simulator. A cold cache gives none this attempt and is
     /// refreshed off the loop for the next.
     fn relay_servers_for(&self, is_local: bool) -> Vec<filament_transport::relay::servers::RelayServer> {
-        if is_local || self.host.relay_forbidden() || !is_local {
+        if is_local || self.host.relay_forbidden() {
             return Vec::new();
         }
         #[cfg(feature = "sim")]

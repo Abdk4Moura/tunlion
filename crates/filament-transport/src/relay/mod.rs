@@ -21,8 +21,8 @@ pub mod socket;
 pub mod turn_client;
 
 #[cfg(test)]
-mod socket_tests;
-#[cfg(test)]
 mod race_tests;
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod tests;

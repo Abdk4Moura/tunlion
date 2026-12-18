@@ -173,6 +173,9 @@ pub(crate) fn gate(kind: StreamKind, v: &GateView) -> Gate {
     if v.settled {
         return Gate::Suppress;
     }
+    if v.caller_orders {
+        return Gate::Proceed;
+    }
     if v.udp_relay {
         return Gate::Suppress;
     }

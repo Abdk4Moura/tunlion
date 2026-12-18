@@ -234,8 +234,11 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
 /// The one place paths are ranked (docs/design/quic-over-turn.md 4.4). Pure.
 pub fn path_rank(l: &LinkObs<'_>) -> u8 {
     use crate::route_kind::RouteKind;
-    let _ = RouteKind::Relay;
-    if l.direct { 2 } else { 0 }
+    match (l.direct, l.route) {
+        (false, _) => 0,
+        (true, Some(RouteKind::Relay)) => 1,
+        (true, _) => 2,
+    }
 }
 
 /// THE order between two links to one device, for everything that picks one

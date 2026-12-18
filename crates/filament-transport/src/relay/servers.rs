@@ -94,7 +94,14 @@ impl Eq for Credentials {}
 
 impl std::fmt::Debug for RelayServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}:{} over {}", self.name.shown(), self.host, self.port, self.leg.label())
+        write!(
+            f,
+            "{} {}:{} over {}",
+            self.name.shown(),
+            self.host,
+            self.port,
+            self.leg.label()
+        )
     }
 }
 
@@ -111,7 +118,10 @@ impl RelayServer {
         if self.leg != Leg::Udp {
             return None;
         }
-        tokio::net::lookup_host((self.host.as_str(), self.port)).await.ok()?.find(|a| a.is_ipv4())
+        tokio::net::lookup_host((self.host.as_str(), self.port))
+            .await
+            .ok()?
+            .find(|a| a.is_ipv4())
     }
 }
 
@@ -132,16 +142,58 @@ pub fn route_label(name: RelayName, leg: Leg) -> &'static str {
 /// order and, within a server, UDP then TCP then TLS. Port-53 and DTLS URLs and
 /// anything unparsable are left out.
 pub fn relay_servers(ice: &[RTCIceServer]) -> Vec<RelayServer> {
-    let _ = (ice, Url::parse_url, ProtoType::Udp, SchemeType::Turn);
-    Vec::new()
+    let mut out = Vec::new();
+    for s in ice {
+        if s.username.is_empty() {
+            continue;
+        }
+        let mut legs: Vec<RelayServer> = s
+            .urls
+            .iter()
+            .filter_map(|u| {
+                let p = Url::parse_url(u.trim()).ok()?;
+                let leg = match (p.scheme, p.proto) {
+                    (SchemeType::Turn, ProtoType::Udp) => Leg::Udp,
+                    (SchemeType::Turn, ProtoType::Tcp) => Leg::Tcp,
+                    (SchemeType::Turns, ProtoType::Tcp) => Leg::Tls,
+                    _ => return None,
+                };
+                if p.port == 53 {
+                    return None;
+                }
+                Some(RelayServer {
+                    name: RelayName::of_host(&p.host),
+                    host: p.host,
+                    port: p.port,
+                    leg,
+                    url: u.trim().to_string(),
+                    creds: Credentials {
+                        username: s.username.clone(),
+                        password: s.credential.clone(),
+                    },
+                })
+            })
+            .collect();
+        legs.sort_by_key(|r| r.leg as u8);
+        legs.dedup_by(|a, b| a.leg == b.leg && a.host == b.host && a.port == b.port);
+        out.extend(legs);
+    }
+    out
 }
 
 /// The servers a relay-to-relay pair may use: the first relay in the config
 /// that forwards to itself, all its legs. Empty when no such relay is
 /// configured.
 pub fn relay_to_relay_servers(all: &[RelayServer]) -> Vec<RelayServer> {
-    let _ = all;
-    Vec::new()
+    let Some(first) = all.iter().find(|r| r.name.relays_to_itself()) else {
+        return Vec::new();
+    };
+    let name = first.name;
+    let creds = first.creds.clone();
+    all.iter()
+        .filter(|r| r.name == name && r.creds == creds)
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -149,13 +201,20 @@ mod tests {
     use super::*;
 
     fn ice(urls: &[&str], user: &str) -> RTCIceServer {
-        RTCIceServer { urls: urls.iter().map(|s| s.to_string()).collect(), username: user.into(), credential: "pw".into() }
+        RTCIceServer {
+            urls: urls.iter().map(|s| s.to_string()).collect(),
+            username: user.into(),
+            credential: "pw".into(),
+        }
     }
 
     #[test]
     fn config_order_then_udp_tcp_tls_and_only_our_relay_for_relay_to_relay() {
         let cfg = vec![
-            RTCIceServer { urls: vec!["stun:stun.l.google.com:19302".into()], ..Default::default() },
+            RTCIceServer {
+                urls: vec!["stun:stun.l.google.com:19302".into()],
+                ..Default::default()
+            },
             ice(
                 &[
                     "turns:turn.tunlion.autumated.com:443",
@@ -175,7 +234,8 @@ mod tests {
             ),
         ];
         let all = relay_servers(&cfg);
-        let seen: Vec<(RelayName, Leg, u16)> = all.iter().map(|r| (r.name, r.leg, r.port)).collect();
+        let seen: Vec<(RelayName, Leg, u16)> =
+            all.iter().map(|r| (r.name, r.leg, r.port)).collect();
         assert_eq!(
             seen,
             vec![

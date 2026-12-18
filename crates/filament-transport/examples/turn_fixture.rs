@@ -16,9 +16,16 @@ use webrtc::util::vnet::net::Net;
 
 #[tokio::main]
 async fn main() {
-    let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(3478);
+    let port: u16 = std::env::args()
+        .nth(1)
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3478);
     let secret = std::env::var("TURN_FIXTURE_SECRET").expect("TURN_FIXTURE_SECRET");
-    let conn = Arc::new(tokio::net::UdpSocket::bind(("127.0.0.1", port)).await.expect("bind"));
+    let conn = Arc::new(
+        tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect("bind"),
+    );
     let server = Server::new(ServerConfig {
         conn_configs: vec![ConnConfig {
             conn,

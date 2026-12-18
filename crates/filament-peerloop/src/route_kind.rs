@@ -20,7 +20,7 @@ impl RouteKind {
     pub fn parse(label: &str) -> Option<RouteKind> {
         match label {
             "lan" => Some(RouteKind::Lan),
-            "relay" | "relayed" => Some(RouteKind::Relay),
+            l if filament_transport::net::is_relay_route(l) => Some(RouteKind::Relay),
             "holepunched" => Some(RouteKind::Direct),
             l if l.starts_with("lan (") => Some(RouteKind::Lan),
             l if l.starts_with("direct") => Some(RouteKind::Direct),
@@ -59,7 +59,13 @@ impl RouteKind {
             // Local discovery: the link met with no server.
             "lan" => "lan, direct".to_string(),
             // A relayed QUIC link: `relay via <relay>[ over <leg>]`.
-            other => other.to_string(),
+            other => match other.strip_prefix("relay via ") {
+                Some(rest) => match rest.split_once(" over ") {
+                    Some((relay, leg)) => format!("relay ({relay}, over {leg})"),
+                    None => format!("relay ({rest})"),
+                },
+                None => other.to_string(),
+            },
         }
     }
 
