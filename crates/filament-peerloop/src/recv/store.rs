@@ -614,7 +614,8 @@ pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     Ok(bytes)
 }
 
-type StatePrint = (u64, u64, u64, Option<SystemTime>);
+/// A state file's identity as the one reader keys it.
+pub type StatePrint = (u64, u64, u64, Option<SystemTime>);
 static STATE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (StatePrint, Arc<Vec<u8>>)>>> =
     std::sync::Mutex::new(None);
 
@@ -707,6 +708,12 @@ impl DeviceStore {
 
     pub fn overlay_key(&self) -> OverlayKey {
         OverlayKey::in_dir(&self.root)
+    }
+
+    /// The identity of the device records file (`None`: absent), for a
+    /// reader that remembers an answer drawn from them.
+    pub fn records_print(&self) -> Option<StatePrint> {
+        std::fs::metadata(self.devices_path()).ok().map(|m| state_print(&m))
     }
 
     pub fn devices_path(&self) -> PathBuf {

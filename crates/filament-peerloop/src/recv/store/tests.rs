@@ -2179,7 +2179,8 @@ fn device_records_are_read_once_per_change() {
         let _ = store.pending_records();
         let _ = store.devices_snapshot().unwrap();
     }
-    assert_eq!(state_reads_in_thread() - reads, 0, "an unchanged devices.json was read again");
+    assert_eq!(state_reads_in_thread() - reads, 0, "unchanged device records were read again");
+    // This process's own write is handed to the reader: nothing is read back.
     store
         .with_devices_mut(|arr| {
             arr.push(json!({"label": "b", "secret": "s-b"}));
@@ -2187,6 +2188,12 @@ fn device_records_are_read_once_per_change() {
         })
         .unwrap();
     assert_eq!(store.devices_records().len(), 2, "a write is seen by the next read");
-    assert_eq!(state_reads_in_thread() - reads, 1, "one read for the one change");
+    assert_eq!(state_reads_in_thread() - reads, 0, "this process's own write was read back");
+    // Another process's write (a rename this process did not make) is read once.
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"},{"label":"b","secret":"s-b"},{"label":"c","secret":"s-c"}]"#).unwrap();
+    for _ in 0..20 {
+        assert_eq!(store.devices_records().len(), 3, "another writer's change is seen");
+    }
+    assert_eq!(state_reads_in_thread() - reads, 2, "one read of the records and one of the format marker, for the one change");
     let _ = std::fs::remove_dir_all(&dir);
 }
