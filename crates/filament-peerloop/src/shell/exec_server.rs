@@ -955,6 +955,7 @@ pub async fn handle_exec_open(
         .clone();
     // H-1 (DoS): refuse over the per-link stream cap BEFORE spawning, same as
     // pty-open -- a hostile paired device must not flood exec opens.
+    crate::test_hooks::latmark("exec open-mux");
     if mux.at_stream_cap().await {
         conn.log
             .say("l2: exec refused: too many streams on this link");
@@ -974,6 +975,7 @@ pub async fn handle_exec_open(
     };
     // Heartbeats and forwarded signals from the initiator, for this sid only.
     let exec_ctl = mux.register_exec_ctl(sid).await;
+    crate::test_hooks::latmark("exec open-registered");
     // Serve DETACHED: awaiting the session inline would park the daemon's
     // single recv loop for its whole lifetime, so no inbound data frame
     // could ever be dispatched while a session runs (stdin starves, the
