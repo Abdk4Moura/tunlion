@@ -2043,12 +2043,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,
                         // which is the sibling's link, so it needs no branch.
-                        return crate::ping::reach_sibling(&d, json, timeout).await;
+                        return crate::ping::reach_sibling(&crate::device_names::DeviceAddr::new(d.as_str()), json, timeout).await;
                     }
                     if until_direct {
-                        crate::ping::reach_until_direct(&d, timeout.unwrap_or(30), json, relay).await
+                        crate::ping::reach_until_direct(&crate::device_names::DeviceAddr::new(d.as_str()), timeout.unwrap_or(30), json, relay).await
                     } else {
-                        crate::ping::ping_cmd(&server, &d, 1, json, relay, timeout).await
+                        crate::ping::ping_cmd(&server, &crate::device_names::DeviceAddr::new(d.as_str()), 1, json, relay, timeout).await
                     }
                 }
                 None => crate::bail_usage!(
@@ -2157,7 +2157,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if let Some(d) = &device {
                 require_known_device(d)?;
             }
-            doctor::doctor_cmd(&server, device, watch, repeat, json || ui_caps.json, relay, timeout)
+            doctor::doctor_cmd(&server, device.map(crate::device_names::DeviceAddr::new), watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
         Cmd::Grant { from, verb, on, until, auth } => {

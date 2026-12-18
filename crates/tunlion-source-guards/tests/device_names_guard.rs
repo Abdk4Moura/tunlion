@@ -229,3 +229,32 @@ fn the_guard_reads_captures_named_arguments_and_nesting() {
     let other = r#"fn f(port: u16) { let _ = format!("port {port}"); }"#;
     assert!(offenders("x.rs", other).is_empty());
 }
+
+/// `DeviceAddr` carries a device's address and can reach output only through
+/// `shown()` or `address_form()`: the compiler is the guard for every
+/// variable that holds one, whatever it is called. That holds only while the
+/// type has no other way out: no `Display`, `Debug`, `Deref` or `AsRef`, and
+/// a field no other module can read.
+#[test]
+fn a_device_address_has_no_way_into_output_but_its_two_forms() {
+    let names = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/device_names.rs"));
+    assert!(names.contains("pub(crate) struct DeviceAddr(String);"), "DeviceAddr's field is private to device_names");
+    let decl = names.find("pub(crate) struct DeviceAddr(").expect("DeviceAddr");
+    let derive = names[..decl].rsplit("#[derive(").next().and_then(|d| d.split(')').next()).unwrap_or_default();
+    assert!(!derive.contains("Debug"), "DeviceAddr derives Debug: `{{:?}}` would print the address");
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let prod = tunlion_source_scan::production(&text);
+        for line in prod.lines().filter(|l| l.contains("for DeviceAddr") || l.contains("for crate::device_names::DeviceAddr")) {
+            panic!("{rel}: `{}`: DeviceAddr gets another way into output", line.trim());
+        }
+    }
+    // The verbs that take a device through it.
+    let ping = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/ping.rs"));
+    for head in ["pub async fn ping_cmd(", "pub async fn reach_sibling(", "pub async fn reach_until_direct(", "pub(crate) async fn how_reached("] {
+        let at = ping.find(head).unwrap_or_else(|| panic!("{head} gone"));
+        assert!(ping[at..at + 200].contains("DeviceAddr"), "{head} takes the device as a plain string again");
+    }
+    let doctor = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/doctor.rs"));
+    let at = doctor.find("pub async fn doctor_cmd(").expect("doctor_cmd");
+    assert!(doctor[at..at + 300].contains("DeviceAddr"), "doctor takes the device as a plain string again");
+}

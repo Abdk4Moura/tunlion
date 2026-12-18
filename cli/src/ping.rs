@@ -15,6 +15,7 @@
 
 use crate::exit_codes::{self, ExitKind};
 use crate::ui::{self, Tone};
+use crate::device_names::DeviceAddr;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
@@ -136,7 +137,8 @@ pub(crate) fn reached_from(daemon_link: Option<Value>, relay: bool, paired: bool
 
 /// [`Reached`] for `peer` now: the daemon's answer, then the cold-dial rule
 /// (`l2::dials_cold`, the gate every verb's own dial passes).
-pub(crate) async fn how_reached(peer: &str, relay: bool) -> Reached {
+pub(crate) async fn how_reached(peer: &DeviceAddr, relay: bool) -> Reached {
+    let peer = peer.address_form();
     let daemon_link = if relay { None } else { crate::ctl::try_ping(peer).await };
     reached_from(
         daemon_link,
@@ -151,7 +153,7 @@ pub(crate) async fn how_reached(peer: &str, relay: bool) -> Reached {
 /// tunlion server itself could not be reached. `timeout` bounds the cold probe.
 pub async fn ping_cmd(
     server: &str,
-    peer: &str,
+    peer: &DeviceAddr,
     count: u32,
     json_out: bool,
     relay: bool,
@@ -168,7 +170,7 @@ pub async fn ping_cmd(
         return ping_json(server, peer, relay, way, timeout).await;
     }
 
-    crate::render::ping_header(peer, None);
+    crate::render::ping_header(&peer.shown(), None);
 
     match way {
         Reached::Daemon(mut v) => {
@@ -192,7 +194,7 @@ pub async fn ping_cmd(
             Some(kind) => Err(exit_codes::reported(kind)),
         },
         Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(peer).await;
+            let (kind, why) = crate::l2::key_member_error_now(peer.address_form()).await;
             ui::critical(&format!(
                 "  {}   {}",
                 ui::paint(Tone::Err, "✗ unreachable"),
@@ -217,15 +219,15 @@ pub(crate) fn shown_text(text: &str) -> String {
 /// is the only thing to probe. Waits briefly for it, because a daemon that just
 /// started may still be meeting its siblings; never attempts a cold dial, which
 /// needs a pair secret a sibling does not have.
-pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> Result<()> {
+pub async fn reach_sibling(peer: &DeviceAddr, json_out: bool, timeout: Option<u64>) -> Result<()> {
     let budget = std::time::Duration::from_secs(timeout.unwrap_or(15).max(1));
     let deadline = std::time::Instant::now() + budget;
     if !json_out {
-        crate::render::ping_header(peer, None);
+        crate::render::ping_header(&peer.shown(), None);
     }
     let warm = loop {
         // Portable: off Unix there is no control socket and this is `None`.
-        if let Some(v) = crate::ctl::try_ping(peer).await {
+        if let Some(v) = crate::ctl::try_ping(peer.address_form()).await {
             break Some(v);
         }
         if std::time::Instant::now() >= deadline {
@@ -245,7 +247,7 @@ pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> 
         }
         None => {
             let running = crate::ctl::daemon_present().await;
-            let shown = crate::device_names::shown(peer);
+            let shown = peer.shown();
             let why = if running {
                 format!(
                     "'{shown}' is in your mesh, but this device has no connection to it right now. \
@@ -282,7 +284,7 @@ pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> 
 /// of its own, so a second of waiting costs one unix-socket round trip and the
 /// "direct" it reports is the link ssh/pty would actually ride.
 pub async fn reach_until_direct(
-    peer: &str,
+    peer: &DeviceAddr,
     timeout_s: u64,
     json_out: bool,
     relay: bool,
@@ -296,15 +298,15 @@ pub async fn reach_until_direct(
     if !crate::ctl::daemon_present().await {
         bail!(
             "no local `tunlion up` daemon: `--until-direct` watches the daemon's link to {}. Start `tunlion up` first.",
-            crate::device_names::shown(peer)
+            peer.shown()
         );
     }
     if !json_out {
-        crate::render::ping_header(peer, Some(&format!("(until direct, {timeout_s}s)")));
+        crate::render::ping_header(&peer.shown(), Some(&format!("(until direct, {timeout_s}s)")));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let last = loop {
-        let p = match crate::ctl::try_ping(peer).await {
+        let p = match crate::ctl::try_ping(peer.address_form()).await {
             Some(v) => probe_from_warm(&v),
             None => Probe::NoLink,
         };
@@ -331,7 +333,7 @@ pub async fn reach_until_direct(
             ExitKind::StillRelayed => format!("still on relay after {timeout_s}s"),
             _ => format!(
                 "no link to {} after {timeout_s}s (offline, or not running `tunlion up`)",
-                crate::device_names::shown(peer)
+                peer.shown()
             ),
         };
         ui::critical(&format!("  {}", ui::paint(Tone::Warn, &verdict)));
@@ -463,12 +465,12 @@ fn verified_mark(name: &str, given: &std::collections::HashMap<[u8; 32], String>
     format!("✓ {}", crate::device_names::shown_in(name, given))
 }
 
-fn print_warm_verdict(peer: &str, v: &Value) {
+fn print_warm_verdict(peer: &DeviceAddr, v: &Value) {
     let route = v["route"].as_str().unwrap_or("?");
     if is_relay(route) {
         crate::render::ping_relay_warn();
     }
-    crate::render::dim_indented(&warm_verdict_line(&crate::device_names::shown(peer), is_relay(route)));
+    crate::render::dim_indented(&warm_verdict_line(&peer.shown(), is_relay(route)));
 }
 
 /// What a warm link buys, without promising what this device may not do. A
@@ -490,9 +492,9 @@ fn warm_verdict_line(shown: &str, relayed: bool) -> String {
 /// No live link held locally: measure what a fresh connect would cost (the honest
 /// number (that IS what ssh/pty would pay), via the same establish-then-drop
 /// probe `tunlion doctor` uses.
-async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>) -> Option<ExitKind> {
-    let shown = crate::device_names::shown(peer);
-    match crate::l2::establish_probe_within(server, peer, relay, timeout).await {
+async fn print_cold(server: &str, peer: &DeviceAddr, relay: bool, timeout: Option<u64>) -> Option<ExitKind> {
+    let shown = peer.shown();
+    match crate::l2::establish_probe_within(server, peer.address_form(), relay, timeout).await {
         Ok(o) if o.established => {
             ui::critical(&format!(
                 "  {}   {}",
@@ -549,7 +551,7 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
 /// ok: true`, exit 0), which is the opposite of what a script asked.
 async fn ping_json(
     server: &str,
-    peer: &str,
+    peer: &DeviceAddr,
     relay: bool,
     way: Reached,
     timeout: Option<u64>,
@@ -557,10 +559,10 @@ async fn ping_json(
     let (out, kind) = match way {
         Reached::Daemon(v) => (reach_json_warm(v), None),
         Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(peer).await;
+            let (kind, why) = crate::l2::key_member_error_now(peer.address_form()).await;
             (reach_json_cold(false, 0, None, Some(&shown_text(&why)), Some(kind), None), Some(kind))
         }
-        Reached::Cold => match crate::l2::establish_probe_within(server, peer, relay, timeout).await {
+        Reached::Cold => match crate::l2::establish_probe_within(server, peer.address_form(), relay, timeout).await {
             Ok(o) => {
                 let kind = (!o.established).then(|| probe_outcome_kind(&o));
                 (

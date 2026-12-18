@@ -33,7 +33,7 @@ const WATCH_DEFAULT_REPEAT: u32 = 5;
 /// probe. `watch`/`repeat`/`json` shape the probe mode.
 pub async fn doctor_cmd(
     server: &str,
-    device: Option<String>,
+    device: Option<crate::device_names::DeviceAddr>,
     watch: bool,
     repeat: Option<u32>,
     json_out: bool,
@@ -50,7 +50,7 @@ pub async fn doctor_cmd(
 
 async fn probe_mode(
     server: &str,
-    device: &str,
+    device: &crate::device_names::DeviceAddr,
     watch: bool,
     repeat: Option<u32>,
     json_out: bool,
@@ -60,7 +60,7 @@ async fn probe_mode(
     // Resolve the run count: --repeat wins; else --watch => WATCH_DEFAULT_REPEAT;
     // else a single probe.
     let runs = repeat.filter(|n| *n > 0).unwrap_or(if watch { WATCH_DEFAULT_REPEAT } else { 1 });
-    let shown = crate::device_names::shown(device);
+    let shown = device.shown();
 
     // How this device is reached is ONE decision, the one `reach` makes
     // (`ping::how_reached`): the daemon's link when it holds one that answers,
@@ -70,7 +70,7 @@ async fn probe_mode(
     match crate::ping::how_reached(device, relay).await {
         crate::ping::Reached::Daemon(v) => return daemon_link_mode(device, &shown, v, runs, json_out).await,
         crate::ping::Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(device).await;
+            let (kind, why) = crate::l2::key_member_error_now(device.address_form()).await;
             let why = crate::ping::shown_text(&why);
             if json_out {
                 ui::json_out(&json!({
@@ -100,7 +100,7 @@ async fn probe_mode(
         if !json_out {
             ui::say(&probe_progress_line(&shown, crate::l2::doctor_probe_secs(timeout)));
         }
-        let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, device.address_form(), relay, timeout).await?;
         if json_out {
             ui::json_out(&single_json(&shown, &outcome));
         } else {
@@ -118,7 +118,7 @@ async fn probe_mode(
         if !json_out {
             ui::say(&format!("tunlion doctor: probe {}/{} to '{shown}'...", i + 1, runs));
         }
-        let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, device.address_form(), relay, timeout).await?;
         if !json_out {
             // A compact per-run line so the user sees progress, with its verdict.
             let v = verdict(&outcome);
@@ -148,11 +148,11 @@ async fn probe_mode(
 /// same line), its route, and its verdict. No cold probe: the verbs ride this
 /// link, so it is what there is to diagnose. With `--repeat`/`--watch`, one
 /// sample of the link per run; a run that finds no link fails like reach.
-async fn daemon_link_mode(device: &str, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
+async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
     let mut samples = vec![Some(first)];
     for _ in 1..runs {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        samples.push(crate::ctl::try_ping(device).await);
+        samples.push(crate::ctl::try_ping(device.address_form()).await);
     }
     let lost = samples.iter().filter(|s| s.is_none()).count();
     if json_out {
@@ -275,9 +275,9 @@ fn probe_progress_line(shown: &str, secs: u64) -> String {
 /// `send` gives: a device that was reset runs `up` under a NEW key the old
 /// record can never find, so "presence FAILED" alone sent people to check a
 /// machine that was running fine.
-fn print_reset_hint(device: &str, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
+fn print_reset_hint(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
     let names: Vec<String> = crate::devices_store::paired_labels();
-    if let Some(hint) = reset_hint_for(device, o, &names, own) {
+    if let Some(hint) = reset_hint_for(device.address_form(), o, &names, own) {
         ui::say(&format!("  {}", crate::ping::shown_text(&hint)));
     }
 }

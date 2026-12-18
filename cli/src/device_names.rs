@@ -1412,6 +1412,33 @@ pub(crate) fn shown(name: &str) -> String {
     shown_in(name, &given_names_here())
 }
 
+/// The address a verb was handed for a device: its key name for a member,
+/// else the name it resolved to. It does NOT implement `Display` (nor
+/// `Debug`, nor `Deref`), and its field is private to this module, so it
+/// reaches output only through [`DeviceAddr::shown`] (a sentence: the name a
+/// person knows the device by) or [`DeviceAddr::address_form`] (a request,
+/// an argument, a file name: the address itself). The compiler is the guard
+/// for every variable that holds one, whatever it is called.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DeviceAddr(String);
+
+impl DeviceAddr {
+    /// The address a verb was handed (already resolved by the verb's entry).
+    pub(crate) fn new(address: impl Into<String>) -> DeviceAddr {
+        DeviceAddr(address.into())
+    }
+
+    /// The device as a sentence names it ([`shown`]).
+    pub(crate) fn shown(&self) -> String {
+        shown(&self.0)
+    }
+
+    /// The address itself, for what a program reads ([`address_form`]).
+    pub(crate) fn address_form(&self) -> &str {
+        address_form(&self.0)
+    }
+}
+
 /// The ADDRESS a device goes by in something a program reads, not a person:
 /// an argument a command line passes on (`forward <address>:<port>`, an ssh
 /// host alias), a file name, a prefix matched against names. The explicit
