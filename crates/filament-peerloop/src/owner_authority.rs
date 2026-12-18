@@ -5,6 +5,7 @@
 //! the local owner-device signer" goes through this module.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use tunlion_objects::DeviceKey;
 use tunlion_access::Engine;
@@ -92,12 +93,18 @@ fn is_rooted(ps: &PersistentAccessStore) -> bool {
     ps.store().of_kind(Kind::Genesis).next().is_some()
 }
 
-/// The store in `dir` opened, `None` when it holds no store files.
-fn open_any(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+/// The store in `dir`, `None` when it holds no store files. Every question
+/// this module answers is a READ, so it reads through the process's one
+/// verified read (`open_shared`): handed out from memory while the store's
+/// files are unchanged, and after a change only the appended objects are
+/// verified. The daemon asks these on every loop pass (the arm gate, the
+/// overlay's role, the device records); a full open per call re-read and
+/// re-verified the whole object log each time, which was the idle spin.
+fn open_any(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
     if !PersistentAccessStore::has_files(dir) {
         return Ok(None);
     }
-    let ps = PersistentAccessStore::open(dir).map_err(|e| {
+    let ps = PersistentAccessStore::open_shared(dir).map_err(|e| {
         OwnerSignerError::Io(format!(
             "the access store in {} could not be opened: {e:#}",
             dir.display()
@@ -106,8 +113,8 @@ fn open_any(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerErro
     Ok(Some(ps))
 }
 
-fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
-    Ok(open_any(dir)?.filter(is_rooted))
+fn open_rooted(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
+    Ok(open_any(dir)?.filter(|ps| is_rooted(ps)))
 }
 
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
@@ -176,7 +183,7 @@ pub fn is_proven_absent(path: &Path) -> bool {
 /// a proven blank state.
 pub fn owner_authority(dir: &Path) -> OwnerAuthority {
     match open_any(dir) {
-        Ok(opened) => owner_authority_in(dir, opened.as_ref()),
+        Ok(opened) => owner_authority_in(dir, opened.as_deref()),
         Err(_) => OwnerAuthority::None,
     }
 }
@@ -262,7 +269,7 @@ pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) ->
 /// (`OwnerDevice` or `PasskeyHere`).
 pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
     let opened = open_any(dir).ok()?;
-    owner_pub_in(dir, opened.as_ref())
+    owner_pub_in(dir, opened.as_deref())
 }
 
 /// [`owner_pub`] over the access store the caller already opened.
