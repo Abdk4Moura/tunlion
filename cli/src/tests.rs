@@ -2546,7 +2546,7 @@ fn printed_hints_parse_as_typed() {
             &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
         ),
         crate::access_ask::ask_cmd("mac"),
-        crate::exec_send::ends_soon_line("mac", 1_800_000_600, 1_800_000_000),
+        crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), 1_800_000_600, 1_800_000_000),
         crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
         crate::fleet_ui::devices::review_hint(true).to_string(),
         crate::fleet_ui::devices::review_hint(false).to_string(),

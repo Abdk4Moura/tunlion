@@ -67,9 +67,9 @@ mod imp {
     /// cold path classifies through `link_died_error`: if THIS device's own
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
-    fn warm_link_died(peer: &str, ends_at: Option<u64>, cause: Option<&str>) -> anyhow::Error {
+    fn warm_link_died(peer: &crate::device_names::DeviceAddr, ends_at: Option<u64>, cause: Option<&str>) -> anyhow::Error {
         let said = filament_peerloop::link_end::warm_link_died("during exec", cause);
-        crate::identity_flow::link_died_error(peer, &format!("during exec ({said})"), ends_at)
+        crate::identity_flow::link_died_error(peer.address_form(), &format!("during exec ({said})"), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -100,7 +100,7 @@ mod imp {
     }
 
     pub(crate) async fn try_exec(
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
@@ -113,7 +113,7 @@ mod imp {
     /// answers when the link is ready or the hold ends.
     pub(crate) async fn try_exec_at(
         path: &Path,
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
@@ -123,7 +123,7 @@ mod imp {
     /// One warm request.
     async fn try_exec_once(
         path: &Path,
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
@@ -136,7 +136,7 @@ mod imp {
         };
         let mut req = json!({
             "op": "exec",
-            "peer": peer,
+            "peer": peer.address_form(),
             "argv": opts.argv.clone(),
             "tty": opts.tty,
         });
@@ -194,7 +194,8 @@ mod imp {
         };
         if v["ok"].as_bool() == Some(true) {
             crate::ui::debug(&format!(
-                "exec: riding the local daemon's warm link to '{peer}'"
+                "exec: riding the local daemon's warm link to '{peer}'",
+                peer = peer.address_form()
             ));
             // The acceptor named an end within its warning window (#881).
             let ends_at = v["ends"].as_u64();
@@ -240,7 +241,7 @@ mod imp {
 
     async fn serve(
         sock: ControlStream,
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
         ends_at: Option<u64>,
@@ -339,7 +340,7 @@ mod imp {
         result
     }
 
-    fn close_result(peer: &str, opts: &ExecOpts, v: &Value, ends_at: Option<u64>) -> Result<i32> {
+    fn close_result(peer: &crate::device_names::DeviceAddr, opts: &ExecOpts, v: &Value, ends_at: Option<u64>) -> Result<i32> {
         if v["type"].as_str() == Some("link-revoked") {
             bail!("{}", revoked_mid_session(peer, v));
         }
@@ -360,9 +361,9 @@ mod imp {
         }
         let (code, _) = crate::refusal::from_frame(v, "err");
         if code.is_some() {
-            return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err"));
+            return Err(crate::access_ask::refused_from_frame("exec", peer.address_form(), v, "err"));
         }
-        bail!("'{peer}' closed the exec stream: {err}", peer = crate::device_names::shown(&peer))
+        bail!("'{peer}' closed the exec stream: {err}", peer = peer.shown())
     }
 
     #[cfg(test)]
@@ -380,7 +381,7 @@ mod imp {
         fn a_typed_link_end_keeps_the_daemons_cause() {
             let _cfg = crate::tests::scratch_config_dir("a_typed_link_end_keeps_the_daemons_cause");
             let frame = filament_peerloop::link_end::link_died_frame("during exec", Some("no answer from the peer for 12s"));
-            let e = close_result("box", &opts(), &frame, None).unwrap_err().to_string();
+            let e = close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &frame, None).unwrap_err().to_string();
             assert!(e.contains("no answer from the peer for 12s"), "the cause was dropped: {e}");
             assert!(e.contains("'box'"), "{e}");
         }
@@ -390,10 +391,10 @@ mod imp {
             let _cfg = crate::tests::scratch_config_dir("the_same_words_without_the_typed_end");
             let words = filament_peerloop::link_end::warm_link_died("during exec", None);
             let frame = json!({ "type": "warm-error", "err": words });
-            let e = close_result("box", &opts(), &frame, None).unwrap_err().to_string();
+            let e = close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &frame, None).unwrap_err().to_string();
             assert_eq!(e, words, "an untyped warm-error is reported as the daemon said it");
             let closed = json!({ "type": "warm-error", "err": "the warm exec control channel closed without an exit status" });
-            assert!(!close_result("box", &opts(), &closed, None).unwrap_err().to_string().contains("link to 'box' died"));
+            assert!(!close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &closed, None).unwrap_err().to_string().contains("link to 'box' died"));
         }
     }
 
@@ -458,7 +459,7 @@ mod imp {
             let (server, path) = proving_daemon(short_sock("held"), 400, last).await;
             let mut never: crate::exec_send::Interrupted =
                 Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-            let result = super::try_exec_at(&path, "box", &true_opts(), &mut never).await;
+            let result = super::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &true_opts(), &mut never).await;
             let execs = server.await.unwrap();
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             assert_eq!(execs, 1, "one request, however long the daemon held it");
@@ -474,7 +475,7 @@ mod imp {
             let (server, path) = proving_daemon(short_sock("nopath"), 0, last).await;
             let mut never: crate::exec_send::Interrupted =
                 Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-            let result = super::try_exec_at(&path, "box", &true_opts(), &mut never).await;
+            let result = super::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &true_opts(), &mut never).await;
             let execs = server.await.unwrap();
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             assert_eq!(execs, 1);
@@ -555,7 +556,7 @@ mod tests {
         };
         let mut never: crate::exec_send::Interrupted =
             Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-        let result = super::imp::try_exec_at(&path, "box", &opts, &mut never).await;
+        let result = super::imp::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &opts, &mut never).await;
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         match result {

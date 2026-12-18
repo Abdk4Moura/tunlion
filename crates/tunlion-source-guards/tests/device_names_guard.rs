@@ -230,6 +230,18 @@ fn the_guard_reads_captures_named_arguments_and_nesting() {
     assert!(offenders("x.rs", other).is_empty());
 }
 
+/// Every verb entry (and the helpers it hands the device to) that takes a
+/// device as a `DeviceAddr`. A verb joins this list when it is converted.
+const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
+    ("cli/src/ping.rs", "pub async fn ping_cmd("),
+    ("cli/src/ping.rs", "pub async fn reach_sibling("),
+    ("cli/src/ping.rs", "pub async fn reach_until_direct("),
+    ("cli/src/ping.rs", "pub(crate) async fn how_reached("),
+    ("cli/src/doctor.rs", "pub async fn doctor_cmd("),
+    ("cli/src/exec_send.rs", "pub(crate) async fn exec_cmd("),
+    ("cli/src/exec_warm.rs", "pub(crate) async fn try_exec("),
+];
+
 /// `DeviceAddr` carries a device's address and can reach output only through
 /// `shown()` or `address_form()`: the compiler is the guard for every
 /// variable that holds one, whatever it is called. That holds only while the
@@ -248,13 +260,11 @@ fn a_device_address_has_no_way_into_output_but_its_two_forms() {
             panic!("{rel}: `{}`: DeviceAddr gets another way into output", line.trim());
         }
     }
-    // The verbs that take a device through it.
-    let ping = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/ping.rs"));
-    for head in ["pub async fn ping_cmd(", "pub async fn reach_sibling(", "pub async fn reach_until_direct(", "pub(crate) async fn how_reached("] {
-        let at = ping.find(head).unwrap_or_else(|| panic!("{head} gone"));
-        assert!(ping[at..at + 200].contains("DeviceAddr"), "{head} takes the device as a plain string again");
+    // The verbs that take a device through it, each from its entry.
+    for (rel, head) in TAKES_DEVICE_ADDR {
+        let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel));
+        let at = text.find(head).unwrap_or_else(|| panic!("{rel}: {head} gone"));
+        let sig = &text[at..at + text[at..].find('{').unwrap_or(300)];
+        assert!(sig.contains("DeviceAddr"), "{rel}: {head} takes the device as a plain string again");
     }
-    let doctor = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/doctor.rs"));
-    let at = doctor.find("pub async fn doctor_cmd(").expect("doctor_cmd");
-    assert!(doctor[at..at + 300].contains("DeviceAddr"), "doctor takes the device as a plain string again");
 }

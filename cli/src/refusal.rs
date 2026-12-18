@@ -798,7 +798,7 @@ mod tests {
         let never = explain("exec", "mac", "shell not granted to 'dvps' here", Some(Code::NotGranted), None);
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
-        let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
+        let note = crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), now + 8 * 60, now);
         assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: the same exec with --request after the device name, or tunlion shell mac --request");
     }
 

@@ -245,10 +245,10 @@ mod unrecognized_tests {
     #[test]
     fn an_exec_ended_by_a_forget_is_denied() {
         let v = serde_json::json!({ "type": "link-revoked", "reason": crate::refusal::UNRECOGNIZED_REASON });
-        let m = crate::exec_send::revoked_mid_session("a", &v);
+        let m = crate::exec_send::revoked_mid_session(&crate::device_names::DeviceAddr::new("a"), &v);
         assert!(m.contains("not recognized"), "{m}");
         assert_eq!(classify_text(&m), ExitKind::Denied, "{m}");
-        let m = crate::exec_send::revoked_mid_session("a", &serde_json::json!({ "type": "link-revoked" }));
+        let m = crate::exec_send::revoked_mid_session(&crate::device_names::DeviceAddr::new("a"), &serde_json::json!({ "type": "link-revoked" }));
         assert_eq!(classify_text(&m), ExitKind::Denied, "{m}");
     }
 }

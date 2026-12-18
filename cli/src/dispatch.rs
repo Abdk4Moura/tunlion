@@ -1969,11 +1969,12 @@ pub(crate) async fn async_main() -> Result<()> {
             // The remote status becomes our own exit code (backup.rs precedent).
             // Refusals and link failures bail with the reason instead; one an
             // approval could lift offers to ask (access_ask).
-            let (server_s, peer_s) = (server.as_str(), peer.as_str());
+            let (server_s, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
             let code = crate::access_ask::with_ask(&ctx, move |ask| {
                 let mut o = opts.clone();
                 o.ask = ask;
-                crate::exec_send::exec_cmd(server_s, peer_s, relay, o)
+                let addr = addr.clone();
+                async move { crate::exec_send::exec_cmd(server_s, &addr, relay, o).await }
             })
             .await?;
             match code {
