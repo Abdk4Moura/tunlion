@@ -117,16 +117,17 @@ hz=$(getconf CLK_TCK)
 cat >"$WORK/opens.py" <<'PY'
 import ctypes, os, struct, sys, select, time, json
 libc = ctypes.CDLL(None, use_errno=True)
-IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x8, 0x10, 0x80
+IN_MODIFY, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x2, 0x8, 0x10, 0x80
 secs = float(sys.argv[1]); dirs = sys.argv[2:]
 fd = libc.inotify_init1(os.O_NONBLOCK)
 wd = {}
 for d in dirs:
     for sub in ("access", ""):
         p = os.path.join(d, sub) if sub else d
-        w = libc.inotify_add_watch(fd, p.encode(), IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_MOVED_TO)
+        w = libc.inotify_add_watch(fd, p.encode(), IN_MODIFY | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_MOVED_TO)
         if w >= 0: wd[w] = (d, sub)
 counts = {}
+dirty = set()
 end = time.monotonic() + secs
 while True:
     left = end - time.monotonic()
@@ -143,8 +144,17 @@ while True:
         name = data[i+16:i+16+ln].rstrip(b"\0").decode(errors="replace")
         i += 16 + ln
         d, sub = wd.get(w, ("?", ""))
-        what = "read" if mask & IN_CLOSE_NOWRITE else "change"
-        key = os.path.basename(d) + ":" + (sub + "/" if sub else "") + name + ":" + what
+        base = os.path.basename(d) + ":" + (sub + "/" if sub else "") + name
+        if mask & IN_MODIFY:
+            dirty.add(base); continue
+        # A file opened for writing but not written (the log is opened
+        # read-write to cut a torn tail) is a read when it closes.
+        if mask & IN_MOVED_TO or (mask & IN_CLOSE_WRITE and base in dirty):
+            what = "change"
+        else:
+            what = "read"
+        dirty.discard(base)
+        key = base + ":" + what
         counts[key] = counts.get(key, 0) + 1
 print(json.dumps(counts))
 PY
