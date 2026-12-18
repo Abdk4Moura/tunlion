@@ -407,6 +407,33 @@ pub fn secret_from_k(k: &[u8]) -> String {
     hex::encode(&out[..])
 }
 
+/// Looks like a speakable CODE of the shape `word-word-DIGITS`: two lowercase
+/// words, then a numeric group of at least 2 digits. A minted transfer code
+/// (3 digits) and a minted pairing code (4 digits) both have it. The ONE copy:
+/// the CLI, the daemon and the core all ask here. UX only, never authenticates.
+pub fn is_code_shape(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 3
+        && parts[0].chars().all(|c| c.is_ascii_lowercase())
+        && parts[1].chars().all(|c| c.is_ascii_lowercase())
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && parts[2].len() >= 2
+        && parts[2].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Does this positional look like a pairing code rather than a device name?
+/// WORD-WORD-NNNN or WORD-WORD-WORD-NNNN: at least two dashes and a last
+/// segment of exactly four digits (the machine-assigned connect number), all
+/// letters, digits and dashes. `add my-laptop-2` is a name. The ONE copy.
+pub fn is_pairing_code(token: &str) -> bool {
+    let segs: Vec<&str> = token.split('-').collect();
+    !token.starts_with('-')
+        && segs.len() >= 3
+        && segs.last().map(|t| t.len() == 4 && t.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Normalize a spoken code the SAME way on every client (mirrors the backend
 /// `_norm_code`): lowercase, whitespace -> dashes, strip anything outside
 /// `[a-z0-9-]`, cap at 48 chars. This MUST be byte-identical to the JS
@@ -960,6 +987,22 @@ mod session_vectors {
 
 #[cfg(test)]
 mod tests {
+    /// The shapes `join`, `add`, `up` and the daemon's prompt all classify by:
+    /// one copy here, so a code is the same thing to every surface.
+    #[test]
+    fn the_code_shapes_are_one_classifier() {
+        for c in ["brave-otter-3141", "brave-otter-ruby-3141", "a-b-c-1234"] {
+            assert!(is_pairing_code(c), "{c} is a pairing code");
+        }
+        for n in ["my-laptop-2", "laptop", "-a-b-1234", "brave-otter-314", "brave-otter-31415"] {
+            assert!(!is_pairing_code(n), "{n} is not");
+        }
+        assert!(is_code_shape("brave-otter-371") && is_code_shape("brave-otter-3141"));
+        for n in ["hello", "a-b-c-d", "brave-otter-ruby-3141", "Brave-otter-3141", "brave-otter-1"] {
+            assert!(!is_code_shape(n), "{n} is not a code shape");
+        }
+    }
+
     use super::*;
 
     // Deterministic RNG for tests ONLY (mirrors the old spike seed path) so two

@@ -10,9 +10,15 @@
 #               addresses and routes are on that utun
 #   outbound    curl (an ordinary app) reaches the Linux peer's overlay address
 #               through the utun, byte-exact
-#   inbound     from the Linux peer: an exposed port answers; an unshared port
-#               with a live listener is refused by the gate (drops counted);
-#               the same listener answers with explicit-only off (control)
+#   inbound     from the owner's Linux device: an exposed port answers, and so
+#               does an unexposed listener on the tunlion interface (the
+#               owner's own devices need no `expose`, by design). From a
+#               device that is NOT the owner's (a group-key member in a
+#               namespace on the Linux runner): the same listener is
+#               refused, the non-owner's daemon counts the packets as
+#               unrouted (a group-key member has no overlay route) and this
+#               Mac delivers nothing from it; explicit-only off and back on
+#               changes neither side (control)
 #   security    a non-owner uid and root are refused by the socket check; a
 #               second session is refused while the daemon holds one; an idle
 #               connection is closed; after `down` frees the session: public
@@ -20,7 +26,9 @@
 #               existing route elsewhere are refused, that route cannot be
 #               deleted; private and overlay routes are the control; the
 #               default route is untouched
-#   names       the owner-signed mesh name reaches the system resolver
+#   names       the owner-signed mesh label and local mesh name (set and
+#               signed on the Linux owner; this Mac, a member, runs no
+#               `setup`) reach the system resolver
 #               through the helper (`dns set`): `scutil --dns` has a resolver
 #               for it at the responder, and ping by bare name and by
 #               <name>.<mesh> reaches this Mac and the Linux peer; the helper
@@ -35,6 +43,7 @@
 set -uo pipefail
 BIN="$1"; WORK="$2"; INV="$3"
 EV="$WORK/evidence"; CFG="$WORK/config"; H="$WORK/home"
+trap 'cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
 mkdir -p "$EV" "$CFG" "$H"
 SOCK=/var/run/autumated.tunlion.utun-helper.sock
 HBIN=/Library/PrivilegedHelperTools/autumated.tunlion.utun-helper
@@ -51,6 +60,8 @@ check() { local name="$1" detail="$2"; shift 2; if "$@" >>"$EV/mac.log" 2>&1; th
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 
 PEER_V4=$(cat "$INV/peer-v4.txt"); PEER_V6=$(cat "$INV/peer-v6.txt"); PEER_NAME=$(cat "$INV/peer-name.txt")
+# The owner's mesh label and the local mesh name the owner signed.
+OWNER_LABEL=$(cat "$INV/mesh-label.txt"); MESH=$(cat "$INV/mesh-name.txt")
 log "binary $("$BIN" --version) sha256 $(shasum -a 256 "$BIN" | cut -d' ' -f1); uid $(id -u); peer $PEER_NAME $PEER_V6 $PEER_V4"
 
 wait_l3() { # wait_l3 MODE -> prints the addr json
@@ -69,8 +80,10 @@ start() { T up --detach >>"$EV/mac.log" 2>&1; }
 stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 
 # ---- join ------------------------------------------------------------------
-chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
-T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
+# The owner's owned join key: the daemon redeems it on `up` and this Mac is one
+# of the owner's devices, under the name the key carries.
+TUNLION_JOIN_KEY="$(cat "$INV/mac.key")" T up --detach >>"$EV/mac.log" 2>&1 || { rec join FAIL "up with the owned join key"; exit 1; }
+stop
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
 
 # ---- fallback: no helper ----------------------------------------------------
@@ -141,60 +154,75 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+# Bounded (macOS has no timeout(1)): a command that hangs fails its check and
+# the run goes on, instead of sitting until the job's 90 minutes run out.
+bounded() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
+bounded 120 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" expose 8081 --to 127.0.0.1:9081 --peer mine </dev/null >>"$EV/mac.log" 2>&1
+erc=$?; [ "$erc" -ge 128 ] && rec expose-bounded FAIL "expose 8081 did not return in 120 s (rc $erc)"
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
 { netstat -rn -f inet6 | grep -i "fdf1\|lo0" | head -20; curl -sS -v --max-time 5 -g "http://[$MY_V6]:8082/" ; } > "$EV/local-self.txt" 2>&1
 log "local self-connect to [$MY_V6]:8082 rc=$?"
-drops() { T status --json 2>/dev/null | python3 -c '
+# The same unexposed :8082 listener from both sides. The owner's own device
+# reaches it with no `expose` (services on the tunlion interface are the
+# owner's devices' to reach); a device that is not the owner's must not.
+outsider() { curl -fsS --max-time 40 -g "http://[$PEER_V6]:8766/outsider/$MY_V6/$1" > "$EV/outsider-$2.json" 2>&1; json "d[\"rc\"]" < "$EV/outsider-$2.json"; }
+# What this Mac delivered from devices other than the owner's Linux one.
+others_rx() { T status --json 2>/dev/null | python3 -c '
 import json,sys
-def walk(o):
-    if isinstance(o, dict):
-        for k, v in o.items():
-            if k == "drops" and isinstance(v, dict):
-                yield sum(int(x.get("port", 0)) for x in v.values() if isinstance(x, dict))
-            else:
-                yield from walk(v)
-    elif isinstance(o, list):
-        for v in o: yield from walk(v)
-print(sum(walk(json.load(sys.stdin))))'; }
-d0=$(drops)
-rc=$(probe 8082); d1=$(drops)
-[ "$rc" != 0 ] && [ -n "$rc" ] && rec inbound-denied PASS "peer refused at unshared :8082 (curl rc $rc)" || rec inbound-denied FAIL "curl rc '$rc'"
-[ "${d1:-0}" -gt "${d0:-0}" ] && rec inbound-denied-gate PASS "gate port drops $d0 -> $d1" || rec inbound-denied-gate FAIL "gate port drops $d0 -> $d1"
+rx = ((json.load(sys.stdin).get("l3") or {}).get("access") or {}).get("rx") or {}
+print(sum(int(v.get("delivered", 0)) for k, v in rx.items() if k != sys.argv[1]))' "$PEER_NAME"; }
+rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-owner-unexposed PASS "the owner's device reaches the unexposed :8082 listener (curl rc 0)" || rec inbound-owner-unexposed FAIL "curl rc '$rc'"
+o0=$(others_rx)
+orc=$(outsider 8082 denied)
+# Every refusal below counts only with the non-owner joined and its L3 up:
+# a peer that is simply down is refused by anything.
+OUT_OK=""
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("joined")=="ok" and d.get("state")=="ready" else 1)' "$EV/outsider-denied.json" 2>/dev/null && OUT_OK=1
+[ -n "$OUT_OK" ] \
+  && rec inbound-outsider-ready PASS "the non-owner joined the owner's mesh with a group key, its L3 ready ($(json 'd["mode"], d["role"]' < "$EV/outsider-denied.json"))" \
+  || rec inbound-outsider-ready FAIL "$(head -c 600 "$EV/outsider-denied.json")"
+[ -n "$OUT_OK" ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-denied PASS "the non-owner is refused at the same :8082 listener (curl rc $orc)" || rec inbound-denied FAIL "curl rc '$orc'"
+o1=$(others_rx)
+nr=$(json '"%s %s" % (d["no_route_before"], d["no_route_after"])' < "$EV/outsider-denied.json" 2>/dev/null)
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b,a=d.get("no_route_before"),d.get("no_route_after"); sys.exit(0 if isinstance(b,int) and isinstance(a,int) and a>b else 1)' "$EV/outsider-denied.json" 2>/dev/null \
+  && [ -n "$OUT_OK" ] && [ "${o1:-x}" = "${o0:-y}" ] \
+  && rec inbound-denied-gate PASS "no overlay route between the non-owner and this Mac: its daemon counted the packets unrouted ($nr), this Mac delivered nothing from it ($o0 -> $o1)" \
+  || rec inbound-denied-gate FAIL "non-owner unrouted $nr; this Mac delivered from others $o0 -> $o1"
 T status --json > "$EV/status-after-denied.json" 2>&1
-# Control: the SAME listener, with only the gate's decision changed. Off,
-# the owner's fleet device may reach anything listening here.
+# Control: explicit-only off changes neither answer (it is about the owner's
+# devices' LAN rule; a device that is not the owner's has no route at all).
 T set explicit-only off >>"$EV/mac.log" 2>&1
 sleep 6
-rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
+rc=$(probe 8082); orc=$(outsider 8082 gate-off)
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-control-gate-off PASS "explicit-only off: the owner's device reaches :8082 (rc 0), the non-owner still does not (rc $orc)" || rec inbound-control-gate-off FAIL "owner rc '$rc', non-owner rc '$orc'"
 T set explicit-only on >>"$EV/mac.log" 2>&1
 sleep 6
-rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again once explicit-only is back on (curl rc $rc)" || rec inbound-denied-again FAIL "curl rc $rc"
+rc=$(probe 8082); orc=$(outsider 8082 again); o2=$(others_rx)
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-denied-again PASS "explicit-only back on: the non-owner is refused again (rc $orc, delivered from others $o0 -> $o2), the owner's device still reaches :8082" || rec inbound-denied-again FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
 T status --json > "$EV/status-after-controls.json" 2>&1
-kill $S2 2>/dev/null
+kill $S2 2>/dev/null; wait $S2 2>/dev/null  # no job notice in the next file
 
-# ---- names: the mesh label (from the root) and a local mesh name, by the helper -----
-MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
-T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+# ---- names: the owner's mesh label and local mesh name, as a member, by the helper ---
+# No `setup` here: this Mac is one of the owner's devices and reads the
+# owner-signed names it was given.
 T status --json > "$EV/status-names.json" 2>&1
 LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
-[ ${#LABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $LABEL, with nothing asked" || rec names-label FAIL "label '$LABEL'"
-# The label alone, before any local name: names work right after setup.
+[ -n "$OWNER_LABEL" ] && [ "$LABEL" = "$OWNER_LABEL" ] && rec names-label PASS "as a member this Mac has the owner's mesh label $LABEL, with no setup" || rec names-label FAIL "label '$LABEL', the owner's '$OWNER_LABEL'"
+LABEL="$OWNER_LABEL"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $LABEL\$" && break; sleep 2; done
-check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder, with no local name set" \
+check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder" \
   bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $LABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
-T set mesh-name "$MESH" >>"$EV/mac.log" 2>&1 || rec names-set FAIL "set mesh-name $MESH"
-env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
-  <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec names-sign FAIL "pending confirm"
-rm -f "$WORK/phrase.txt"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
 scutil --dns > "$EV/scutil-dns.txt"
 for d in "$LABEL" "$MESH"; do
   check "names-registered-$d" "scutil --dns has a resolver for $d at the responder" \
     bash -c "awk '/^resolver/{d=0;n=0} /domain +: $d\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
 done
+T status --json > "$EV/status-names-local.json" 2>&1
+check names-local-name "as a member this Mac has the owner-signed local mesh name $MESH" /usr/bin/python3 -c \
+  'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("names") or {}).get("local_name")==sys.argv[2] else 1)' "$EV/status-names-local.json" "$MESH"
 check names-search "b.$LABEL is a search domain (bare names); neither $LABEL nor $MESH nor b.$MESH is" \
   bash -c "grep -Eq 'search domain.*: b\.$LABEL\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: (b\.)?$MESH\$|search domain.*: $LABEL\$' '$EV/scutil-dns.txt'"
 # ...and the last one: the host's own search domains are tried first.

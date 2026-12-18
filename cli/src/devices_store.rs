@@ -52,10 +52,8 @@ pub(crate) fn with_devices_mut<T>(f: impl FnOnce(&mut Vec<Value>) -> Result<T>) 
 /// `device_pub_hex`.
 pub(crate) fn name_pinned_by_other(name: &str, device_pub_hex: &str) -> bool {
     store().devices_records().iter().any(|d| {
-        d["name"].as_str() == Some(name)
-            && d["deviceCert"]["devicePub"]
-                .as_str()
-                .is_some_and(|p| p != device_pub_hex)
+        filament_peerloop::recv::store::record_label(&d) == Some(name)
+            && filament_peerloop::recv::store::record_key_hex(d).is_some_and(|p| p != device_pub_hex)
     })
 }
 
@@ -118,6 +116,15 @@ pub(crate) fn devices_upsert_atomic(
         .map_err(map_error)
 }
 
-pub(crate) fn devices_load() -> Vec<(String, String)> {
+/// The labels of every device this machine holds a pair secret for, for menus,
+/// counts and completion. Display only: a label is never matched against.
+pub(crate) fn paired_labels() -> Vec<String> {
+    store().pairings().into_iter().map(|p| p.label).collect()
+}
+
+/// Every record that holds a pair secret, as `(label, secret)`, pending
+/// records included: a first dial reaches a record by its secret before any
+/// link has proved its key. A listing, never a lookup of who a peer is.
+pub(crate) fn secret_holders() -> Vec<(String, String)> {
     store().devices_load()
 }

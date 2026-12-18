@@ -15,7 +15,6 @@ use crate::fleet_ui;
 use crate::identity;
 use crate::local_device_cert;
 use crate::ui;
-use crate::warm_device_names;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,48 +53,19 @@ pub(crate) fn devices_store_v2(name: &str, secret: &str, caps: &[String]) -> Res
     Ok(())
 }
 
-/// Read the device cert (if any) for a named device.
-/// The certificate STORED for `name`, valid or not.
+/// The certificate STORED for the pairing bound to `key`, valid or not.
 ///
 /// #266: this deliberately does NOT check expiry, and most of its callers want
 /// exactly that, because they are asking "is there a record" or are about to run
-/// their own `verify`. The name does not say so, which is the trap: a gate
-/// written as `device_cert_for(..).is_none()` closes when the first certificate
-/// is stored and never reopens when that certificate dies. Use
-/// [`device_cert_valid_for`] for any decision that should reopen on expiry.
-pub(crate) fn device_cert_for(name: &str) -> Option<identity::DeviceCert> {
-    if let Some(record) = crate::listing_snapshot::record(name) {
-        return record.and_then(|d| identity::DeviceCert::from_json(&d["deviceCert"]));
+/// their own `verify`. A gate written as `cert_for_key(..).is_none()` closes
+/// when the first certificate is stored and never reopens when that
+/// certificate dies, so a decision that should reopen on expiry verifies the
+/// certificate itself.
+pub(crate) fn cert_for_key(key: &[u8; 32]) -> Option<identity::DeviceCert> {
+    if let Some(record) = crate::listing_snapshot::record_for_key(key) {
+        return record.and_then(|d| filament_peerloop::recv::store::record_cert(&d));
     }
-    crate::devices_store::store().device_cert_for(name)
-}
-
-/// The certificate stored for `name` IF it is still valid right now.
-///
-/// #266: the expiry-aware half of [`device_cert_for`]. A gate meaning "do we
-/// already have a usable identity for this device" must ask this one, or an
-/// expired certificate wedges the record: unusable everywhere that verifies,
-/// still present to anything that only checks existence, with `devices forget`
-/// as the sole exit.
-pub(crate) fn device_cert_valid_for(name: &str) -> Option<identity::DeviceCert> {
-    crate::devices_store::store().device_cert_valid_for(name)
-}
-
-/// Is `name` a device we hold an INDEX entry for but no pair secret?
-///
-/// That is exactly a fleet sibling: recorded so `tunlion devices` can show the
-/// fleet, deliberately without a secret so it never becomes a dial target. The
-/// distinction matters for error copy, because such a name is simultaneously
-/// "listed" and "not reachable by this verb".
-/// Does a device record exist at all, secret or not?
-///
-/// `devices_load()` filter-maps on `secret`, so every check written against it
-/// silently means "devices I can DIAL", not "devices I know". A fleet sibling is
-/// indexed without a secret, so those checks answer "no device named X" while
-/// `tunlion devices` is listing X on the next line. For `revoke` that is worse
-/// than confusing: a device you can SEE but cannot revoke.
-pub(crate) fn device_record_exists(name: &str) -> bool {
-    crate::devices_store::store().device_record_exists(name)
+    crate::devices_store::store().cert_for_key(key)
 }
 
 pub(crate) fn device_name_for_pub(device_pub: &[u8; 32]) -> Option<String> {
@@ -108,15 +78,10 @@ pub(crate) fn record_is_revoked(record: &Value) -> bool {
     filament_peerloop::recv::store::record_is_revoked(record)
 }
 
-/// Is the stored record named `name` revoked? False when there is no record.
-pub(crate) fn device_record_revoked(name: &str) -> bool {
-    crate::devices_store::store().device_record_revoked(name)
-}
-
 pub(crate) fn device_cert_revoked(device_pub: &[u8; 32]) -> bool {
     // The store checks the separate revoked-key list first, then the record,
     // and fails closed on damage. One implementation, in the library.
-    crate::devices_store::store().device_cert_revoked(device_pub)
+    crate::devices_store::store().device_cert_revoked(device_pub, filament_peerloop::access_store::now_utc_secs())
 }
 
 /// The full record for a device identified by its cert's device_pub, if any.
@@ -179,109 +144,43 @@ pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<St
 /// The tier no longer changes the sentence, because the tier does not change
 /// the fact. If renewal is ever built, this is where the distinction earns its
 /// way back, and not before.
-/// What a roster row says about a sibling. A roster entry under THIS
-/// device's own name but another key is this device before a reset: the owner
-/// still lists the old key until it forgets it. It was shown as an ordinary
-/// sibling ("p9-b  known via owner") on p9-b itself. Pure.
-/// Is this roster entry already a row from the local store? By device KEY (a
-/// renamed record is the same device), then by name, case-insensitively as the
-/// store compares names. Reads RAW records. Pure.
-pub(crate) fn roster_entry_listed(records: &[Value], petname: &str, device_pub_hex: Option<&str>) -> bool {
-    records.iter().any(|r| {
-        device_pub_hex.is_some_and(|k| {
-            crate::identity::DeviceCert::from_json(&r["deviceCert"])
-                .is_some_and(|c| hex::encode(c.device_pub).eq_ignore_ascii_case(k))
-        }) || r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(petname))
-    })
-}
-
 #[cfg(test)]
 mod presence_tests {
-    use super::{presence, PRESENCE_FRESH_SECS};
-    use std::collections::HashSet;
+    use super::presence;
+    use serde_json::{json, Value};
 
-    const NOW: u64 = 1_800_000_000;
-
-    fn set(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|n| n.to_string()).collect()
+    fn warm(links: &[(&str, Option<[u8; 32]>)]) -> Value {
+        json!({"ok": true, "links": links.iter().map(|(n, k)| json!({"name": n, "key": k.map(hex::encode), "warm": true})).collect::<Vec<_>>()})
     }
 
     #[test]
-    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
-        assert_eq!(presence(Some(&set(&["mac"])), &set(&[]), "mac", 0, NOW), Some(true));
+    fn a_device_whose_key_has_a_link_is_online_whatever_the_stamp() {
+        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), Some([1; 32])), Some(true));
     }
 
-    /// Names match exactly, as stored: no case folding.
+    /// A frozen peer's link failed its heartbeat and is dropped from the replies.
     #[test]
-    fn names_match_exactly() {
-        assert_eq!(presence(Some(&set(&["Mac"])), &set(&[]), "mac", 0, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&["Mac"]), "mac", NOW - 2, NOW), Some(true));
+    fn a_device_with_no_listed_link_is_offline() {
+        assert_eq!(presence(Some(&warm(&[])), Some([1; 32])), Some(false));
+        assert_eq!(presence(Some(&warm(&[("other", Some([2; 32]))])), Some([1; 32])), Some(false));
     }
 
-    /// A frozen or powered-off peer on direct QUIC keeps its link "alive"
-    /// until the idle timeout and the daemon stamps it meanwhile. The failed
-    /// ping wins over the fresh stamp.
+    /// A device is its key: the link of a device that goes by the same name
+    /// does not make this one online, whatever the case of the name.
     #[test]
-    fn a_daemon_link_that_failed_its_ping_is_offline_even_with_a_fresh_stamp() {
-        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW - 1, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW, NOW), Some(false));
+    fn a_link_of_another_device_with_the_same_name_does_not_make_this_one_online() {
+        let (old, new) = ([1; 32], [2; 32]);
+        let w = warm(&[("b", Some(new)), ("B", None)]);
+        assert_eq!(presence(Some(&w), Some(new)), Some(true));
+        assert_eq!(presence(Some(&w), Some(old)), Some(false));
     }
 
-    /// No daemon link at all: a command process here (`tunlion shell dvps` on
-    /// the Mac, whose daemon has no link to dvps) stamps the device it holds
-    /// a link to. It was "seen 43m ago" while the owner typed into it.
+    /// #217: no daemon answer is unknown, never offline and never online; a
+    /// device with no key cannot be matched, so it is unknown too.
     #[test]
-    fn with_no_daemon_link_a_fresh_stamp_is_online() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - 3, NOW), Some(true));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
-    }
-
-    #[test]
-    fn a_device_seen_before_the_window_is_offline() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW - PRESENCE_FRESH_SECS - 1, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&["other"])), &set(&[]), "mac", 0, NOW), Some(false));
-    }
-
-    /// A wall clock that stepped back leaves stamps in the future; they do
-    /// not count as fresh beyond a few seconds of slack.
-    #[test]
-    fn a_stamp_from_the_future_is_not_fresh() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3600, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3, NOW), Some(true));
-        assert_eq!(presence(None, &set(&[]), "mac", NOW + 3600, NOW), None);
-    }
-
-    /// #217: no daemon answer is not "offline". A fresh stamp (a command
-    /// process's own link) still says online.
-    #[test]
-    fn with_no_daemon_only_a_fresh_stamp_says_anything() {
-        assert_eq!(presence(None, &set(&[]), "mac", NOW - 600, NOW), None);
-        assert_eq!(presence(None, &set(&[]), "mac", 0, NOW), None);
-        assert_eq!(presence(None, &set(&[]), "mac", NOW - 2, NOW), Some(true));
-    }
-}
-
-#[cfg(test)]
-mod roster_dedupe_tests {
-    use super::roster_entry_listed;
-    use serde_json::json;
-
-    /// Eval item 7: a fleet sibling indexed WITHOUT a secret was listed twice,
-    /// once from the store and once from the roster.
-    #[test]
-    fn a_secretless_fleet_record_hides_its_roster_twin() {
-        let recs = vec![json!({"name": "u2-a", "caps": []})]; // no secret, as fleet-hello indexes it
-        assert!(roster_entry_listed(&recs, "u2-a", Some(&"cd".repeat(32))));
-        assert!(roster_entry_listed(&recs, "U2-A", None));
-        assert!(!roster_entry_listed(&recs, "u2-b", Some(&"cd".repeat(32))));
-    }
-}
-
-pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
-    if !my_name.is_empty() && petname.eq_ignore_ascii_case(my_name) {
-        "a previous identity of this device (the owner can forget it)"
-    } else {
-        "known via owner"
+    fn with_no_daemon_or_no_key_nothing_is_said() {
+        assert_eq!(presence(None, Some([1; 32])), None);
+        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), None), None);
     }
 }
 
@@ -349,7 +248,7 @@ pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
 /// This device's own certificate as stored, WITHOUT the expiry check: for
 /// saying "your access expired" truthfully, never for authorizing anything.
 pub(crate) fn own_cert_ignoring_expiry() -> Option<identity::DeviceCert> {
-    let overlay_pub = crate::overlay::overlay_pubkey_bytes().ok()?;
+    let overlay_pub = crate::overlay::existing_pubkey_bytes()?;
     crate::devices_store::store().own_cert_ignoring_expiry(&overlay_pub)
 }
 
@@ -421,18 +320,22 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
 /// still files as FLEET here, and its row's verdict says "expired" (see
 /// `row_verdict`) rather than silently re-tiering
 /// (docs/design-relationship-ux.md §2.2 is the planned change, not this).
+/// Whose device this is, is the access store's answer (`owner_enrolled`): a
+/// certificate naming the owner says who signed it, not whose device it is.
 /// A record the owner invited as a PERSON (`add --for person`) holds an
 /// owner-signed certificate like a device's, and is still someone else's: it
 /// files as EXTERNAL, never as one of the owner's devices.
 pub(crate) fn tier_for(
     cert: Option<&identity::DeviceCert>,
-    same_owner: Option<&[u8; 32]>,
+    owner_enrolled: bool,
     invited_as_person: bool,
 ) -> fleet_ui::devices::DeviceTier {
     match cert {
+        // The store's Enrol decides, certificate or not: a device a code
+        // ceremony enrolled holds no certificate in its record.
+        _ if owner_enrolled && !invited_as_person => fleet_ui::devices::DeviceTier::Fleet,
         None => fleet_ui::devices::DeviceTier::NeedsReview,
         Some(_) if invited_as_person => fleet_ui::devices::DeviceTier::External,
-        Some(cert) if same_owner == Some(&cert.user_pub) => fleet_ui::devices::DeviceTier::Fleet,
         Some(_) => fleet_ui::devices::DeviceTier::External,
     }
 }
@@ -443,67 +346,43 @@ pub(crate) fn tier_for(
 /// Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
-    same_owner: Option<&[u8; 32]>,
+    holds_identity: bool,
+    owner_enrolled: bool,
     invited_as_person: bool,
 ) -> fleet_ui::devices::DeviceTier {
+    let tier = tier_for(cert, owner_enrolled, invited_as_person);
     // The peer holds an identity (someone's device) and this one holds none:
     // "other people, deny-by-default" was the label, for the owner that paired
     // it. An uncertified peer keeps NEEDS REVIEW and its one-line fix.
-    if same_owner.is_none() && cert.is_some() && !invited_as_person {
+    if tier == fleet_ui::devices::DeviceTier::External && !holds_identity && !invited_as_person {
         return fleet_ui::devices::DeviceTier::Paired;
     }
-    tier_for(cert, same_owner, invited_as_person)
+    tier
 }
-
-/// How recently a device must have been seen to count as online when the
-/// daemon holds no link to it. A command process (`shell`, `exec`, ...) on
-/// this device stamps the device it holds its own link to every 10 s
-/// (`l2::note_presence`), so such a device is never more than one stamp old.
-pub(crate) const PRESENCE_FRESH_SECS: u64 = 25;
-
-/// How far a stamp may sit in the future and still count: a wall clock that
-/// stepped back must not make every stamp fresh.
-const PRESENCE_CLOCK_SLACK_SECS: u64 = 5;
 
 /// Is `name` online? The one rule every surface uses (`devices`, its
 /// `--json`, the window and the tray through `requests --json`, the ladder
-/// picker). Pure.
+/// picker). Pure. "Online" is the link verdict and nothing else:
 ///
-/// - Online when the daemon holds a link to it whose peer is there now
-///   (`here`: its daemon link answered a liveness ping, or the link reaches
-///   one of its command processes, such as the owner's `tunlion shell` from
-///   a laptop whose own daemon has no link here).
-/// - Offline when the daemon's link to it did not answer (`silent`), whatever
-///   `lastSeen` says: a frozen or powered-off peer keeps a direct link
-///   "alive" until the QUIC idle timeout, and is stamped meanwhile.
-/// - With no daemon link either way: online when a process here saw it within
-///   [`PRESENCE_FRESH_SECS`] (a command process's own link), else offline
-///   when the daemon answered, else unknown (`None`, #217).
-pub(crate) fn presence(
-    here: Option<&std::collections::HashSet<String>>,
-    silent: &std::collections::HashSet<String>,
-    name: &str,
-    last_seen: u64,
-    now: u64,
-) -> Option<bool> {
-    if here.is_some_and(|h| h.contains(name)) {
-        return Some(true);
-    }
-    if silent.contains(name) {
-        return Some(false);
-    }
-    let fresh = last_seen > 0
-        && last_seen <= now + PRESENCE_CLOCK_SLACK_SECS
-        && now.saturating_sub(last_seen) <= PRESENCE_FRESH_SECS;
-    match here {
-        Some(_) => Some(fresh),
-        None => fresh.then_some(true),
-    }
+/// - Online when the daemon holds a link to it at the manager's Up verdict
+///   that answered its liveness ping just now (`here`: only such links are
+///   listed; a link whose ping went unanswered is dropped from it, as a frozen
+///   or powered-off peer keeps a direct link "alive" until the QUIC idle
+///   timeout).
+/// - Offline when the daemon answered and holds no such link to it.
+/// - Unknown (`None`, #217) when the daemon did not answer at all.
+///
+/// `lastSeen` is display history ("seen 2 min ago") and is never read here: a
+/// stamp written while a link's verdict still read Up was read back as
+/// presence for 25 s and a killed peer flapped online.
+pub(crate) fn presence(warm: Option<&Value>, key: Option<[u8; 32]>) -> Option<bool> {
+    let view = filament_peerloop::warm_view::WarmView::parse(warm?);
+    // A device is its key: a name is never matched against a link, so a device
+    // with no key cannot be matched and is unknown, not offline.
+    Some(view.online(&key?))
 }
 
 pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::DeviceEntry> {
-    let warm_names = warm_device_names(warm);
-    let silent = crate::dispatch::silent_names(warm);
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
@@ -517,20 +396,22 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
     let config_dir = crate::settings::config_dir();
-    let access_store = filament_peerloop::access_store::PersistentAccessStore::has_files(&config_dir)
-        .then(|| filament_peerloop::access_store::PersistentAccessStore::open(&config_dir).ok())
-        .flatten();
-    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let access_store = crate::access_book::current();
+    let self_dev = crate::overlay::existing_pubkey_bytes();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
-    // The roster closure below is `move`; it dedupes against these.
-    let known = records.clone();
+    // The device key each record names, by the one resolver: a record made
+    // by a code ceremony holds no certificate, so the key is not read from one.
+    let key_of: std::collections::HashMap<String, [u8; 32]> = crate::device_names::known_devices()
+        .into_iter()
+        .filter_map(|k| k.key.map(|key| (k.name, key)))
+        .collect();
     // The first record under each name (what a by-name lookup finds), and
     // the names any record of which is revoked: one pass, not a scan of
     // every record for every row.
     let mut first: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     let mut revoked_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in &records {
-        if let Some(n) = r["name"].as_str() {
+        if let Some(n) = filament_peerloop::recv::store::record_label(&r) {
             first.entry(n).or_insert(r);
             if record_is_revoked(r) {
                 revoked_names.insert(n);
@@ -543,32 +424,31 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     // would hide exactly the devices this surface exists to show.
     records
         .iter()
-        .filter_map(|r| r["name"].as_str().map(str::to_string))
-        .map(|name| {
-            let cert = device_cert_for(&name);
+        .filter_map(|r| filament_peerloop::recv::store::record_label(&r).map(|n| (n.to_string(), r)))
+        .map(|(name, own_record)| {
+            let cert = filament_peerloop::recv::store::record_cert(own_record);
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
-            let owner_enrolled = cert.as_ref().is_some_and(|c| {
+            let device_key = cert.as_ref().map(|c| c.device_pub).or_else(|| key_of.get(&name).copied());
+            let owner_enrolled = device_key.is_some_and(|k| {
                 access_store.as_ref().is_some_and(|ps| {
                     filament_peerloop::access_store::is_owner_enrolled(
                         ps.store(),
                         self_dev.as_ref(),
                         ps.local_state(),
-                        &c.device_pub,
+                        &k,
                         now,
                     )
                 })
             });
             let tier = if ephemeral && cert.is_some() {
                 fleet_ui::devices::DeviceTier::Ephemeral
-            } else if owner_enrolled && !invited_as_person {
-                fleet_ui::devices::DeviceTier::Fleet
             } else {
-                list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
+                list_tier(cert.as_ref(), same_owner.is_some(), owner_enrolled, invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm.map(|_| &warm_names), &silent, &name, last_seen, now);
+            let online = presence(warm, cert.as_ref().map(|c| c.device_pub));
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -613,7 +493,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // A fleet SIBLING: certified by our owner, never paired here (no
             // pair secret). Its kind implies transfer and nothing else; any
             // other capability is this device's own grant or an owner-signed
-            // grant about this device. The owner's roster dropping it is a
+            // grant about this device. The owner's access store removing it is a
             // revocation (DeviceStore::device_cert_revoked).
             let sibling_pub = record
                 .filter(|r| r["secret"].as_str().is_none_or(str::is_empty))
@@ -629,7 +509,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // in `devices --json` (`caps`, `address`, `certExpires`).
             let facts = RowFacts {
                 revoked,
-                removed_by_owner: sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)),
+                removed_by_owner: cert.as_ref().is_some_and(|c| {
+                    crate::device_names::standing_here(&c.device_pub) == filament_peerloop::access_store::Standing::Removed
+                }),
                 own_access_ended: own_ended_here.map(|own| own.expires),
                 access_ended: ended.as_deref().map(|st| if st == "lapsed" { "lapsed" } else { "expired" }),
                 uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,
@@ -652,6 +534,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .map(|(text, tone)| ui::paint(tone, &text))
                 .unwrap_or_default();
             fleet_ui::devices::DeviceEntry {
+                key: cert.as_ref().map(|c| c.device_pub),
                 name: name.clone(),
                 tier,
                 // #217: offline is said only when the warm-link reply is
@@ -659,7 +542,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // `warm` is None and the row omits the status instead of
                 // rendering "offline" for every device always (`presence`).
                 online,
-                route: crate::warm_device_route(warm, &name),
+                route: crate::warm_device_route(warm, cert.as_ref().map(|c| c.device_pub)),
                 verdict,
                 detail,
                 countdown,
@@ -668,52 +551,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .chain(
-            crate::roster::stored_roster()
-                .and_then(|r| r["devices"].as_array().cloned())
-                .map(|arr| {
-                    let self_pub = crate::overlay::overlay_pubkey_bytes().ok();
-                    let my_name = crate::display_name();
-                    arr.into_iter()
-                        .filter_map(move |d| {
-                            let name = d["petname"].as_str()?.to_string();
-                            // Skip a sibling that is ALREADY a row from the local store.
-                            // Against the RAW records: a fleet sibling is indexed
-                            // without a secret, so the old `devices_load()` check
-                            // missed it and the same device was listed twice
-                            // ("[fleet] u2-a" and "[mesh] u2-a known via owner").
-                            if roster_entry_listed(&known, &name, d["device_pub"].as_str()) {
-                                return None;
-                            }
-                            // Skip MYSELF: the roster lists the owner's devices, and on a
-                            // spoke that includes this device's own key, which must never
-                            // render as its own sibling.
-                            if let (Some(self_pub), Some(hex_pub)) =
-                                (self_pub.as_ref(), d["device_pub"].as_str())
-                            {
-                                if let Ok(decoded) = hex::decode(hex_pub) {
-                                    if decoded.as_slice() == self_pub {
-                                        return None;
-                                    }
-                                }
-                            }
-                            let detail = roster_row_label(&name, &my_name).to_string();
-                            Some(fleet_ui::devices::DeviceEntry {
-                                verdict: None,
-                                name,
-                                tier: fleet_ui::devices::DeviceTier::MeshRoster,
-                                online: None, // unknown liveness (#217), never idle/offline
-                                route: None,
-                                detail,
-                                countdown: String::new(),
-                                last_seen: None,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
-        .chain(enrolled_entries(&records, warm, &warm_names, &silent, now))
+        .chain(enrolled_entries(&records, warm, now))
         .collect()
 }
 
@@ -726,30 +564,23 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 fn enrolled_entries(
     records: &[Value],
     warm: Option<&Value>,
-    warm_names: &std::collections::HashSet<String>,
-    silent: &std::collections::HashSet<String>,
     now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
-    let roster_pubs: Vec<String> = crate::roster::stored_roster()
-        .and_then(|r| r["devices"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|d| d["device_pub"].as_str().map(str::to_string))
-        .collect();
     let enrolled = crate::device_names::enrolled_members_here();
-    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, &roster_pubs);
+    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records);
     let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
     unlisted
         .into_iter()
         .map(|d| {
             let device = crate::dispatch::devices_view::DeviceRef::resolve(&d, &labels);
-            let online = presence(warm.map(|_| warm_names), silent, &device.key_name, 0, now);
+            let online = presence(warm, Some(device.key));
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
+                key: Some(device.key),
                 name: device.label.clone(),
                 tier: fleet_ui::devices::DeviceTier::Fleet,
                 online,
-                route: crate::warm_device_route(warm, &device.key_name),
+                route: crate::warm_device_route(warm, Some(device.key)),
                 detail: String::new(),
                 countdown: String::new(),
                 last_seen: None,
@@ -813,19 +644,6 @@ mod span_tests {
 }
 
 #[cfg(test)]
-mod roster_row_label_tests {
-    use super::roster_row_label;
-
-    #[test]
-    fn this_devices_old_key_is_named_as_such() {
-        assert!(roster_row_label("p9-b", "p9-b").contains("previous identity of this device"));
-        assert!(roster_row_label("P9-B", "p9-b").contains("previous identity"));
-        assert_eq!(roster_row_label("alpha", "p9-b"), "known via owner");
-        assert_eq!(roster_row_label("alpha", ""), "known via owner");
-    }
-}
-
-#[cfg(test)]
 mod person_tier_tests {
     use super::{list_tier, tier_for};
     use crate::fleet_ui::devices::DeviceTier;
@@ -837,12 +655,39 @@ mod person_tier_tests {
     fn a_person_invited_by_the_owner_is_external_not_fleet() {
         let owner = [7u8; 32];
         let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
-        assert_eq!(tier_for(Some(&cert), Some(&owner), false), DeviceTier::Fleet);
-        assert_eq!(tier_for(Some(&cert), Some(&owner), true), DeviceTier::External);
-        assert_eq!(tier_for(None, Some(&owner), true), DeviceTier::NeedsReview);
+        assert_eq!(tier_for(Some(&cert), true, false), DeviceTier::Fleet);
+        assert_eq!(tier_for(Some(&cert), true, true), DeviceTier::External);
+        assert_eq!(tier_for(None, true, true), DeviceTier::NeedsReview);
         // No identity here: whatever the peer holds, the list says paired.
-        assert_eq!(list_tier(Some(&cert), None, false), DeviceTier::Paired);
-        assert_eq!(list_tier(None, None, false), DeviceTier::NeedsReview);
-        assert_eq!(list_tier(Some(&cert), Some(&owner), false), DeviceTier::Fleet);
+        assert_eq!(list_tier(Some(&cert), false, false, false), DeviceTier::Paired);
+        assert_eq!(list_tier(None, false, false, false), DeviceTier::NeedsReview);
+        assert_eq!(list_tier(Some(&cert), true, true, false), DeviceTier::Fleet);
+    }
+
+    /// A certificate the owner signed does not file a device under FLEET: the
+    /// access store's enrolment does (a device the store never enrolled is not
+    /// one of "your devices", whoever certified it).
+    #[test]
+    fn a_certificate_naming_the_owner_does_not_file_a_device_under_fleet() {
+        let owner = [7u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        assert_eq!(tier_for(Some(&cert), false, false), DeviceTier::External);
+        assert_eq!(list_tier(Some(&cert), true, false, false), DeviceTier::External);
+        assert_eq!(list_tier(Some(&cert), true, true, true), DeviceTier::External);
+    }
+
+    /// A member that holds no owner identity of its own (it joined with a
+    /// group key) lists the owner's device FLEET when its store holds that
+    /// device's Enrol; a legacy invitation-file record (an owner certificate,
+    /// no Enrol) is never FLEET on the owner's own list.
+    #[test]
+    fn a_key_joined_member_lists_the_owners_enrolled_device_as_fleet() {
+        let owner = [7u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        assert_eq!(list_tier(Some(&cert), false, true, false), DeviceTier::Fleet);
+        // A device a code ceremony enrolled: no certificate in its record.
+        assert_eq!(list_tier(None, true, true, false), DeviceTier::Fleet);
+        assert_eq!(list_tier(None, true, false, false), DeviceTier::NeedsReview);
+        assert_ne!(list_tier(Some(&cert), true, false, false), DeviceTier::Fleet);
     }
 }

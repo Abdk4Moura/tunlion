@@ -40,6 +40,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref mut gossip_rate,
+                ref mut gossip_last_fp,
                 ..
             },
             ..
@@ -76,6 +77,7 @@ impl RecvLoop<'_> {
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
             gossip_rate.remove(&pid);
+            gossip_last_fp.remove(&pid);
             #[cfg(feature = "mesh")]
             {
                 l3_seen.remove(&pid);
@@ -268,9 +270,9 @@ impl RecvLoop<'_> {
         if let Some(l) = conn.link_mut(&pid) {
             crate::identity::resolve_peer_identity_in(l, view.as_deref());
         }
-        if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+        if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
             if super::control_links::check_peer_cut(access_cache, &dk) {
-                super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                 return Ok(Step::NextPass);
             }
         }
@@ -278,8 +280,9 @@ impl RecvLoop<'_> {
             .link(&pid)
             .map(|l| {
                 (
-                    l.identity_device_pub.is_some(),
-                    l.identity_binding == cap::BindingStrength::Proven,
+                    // claimed_key: a challenge is issued while the key is unproven, so it must see the claim.
+                    l.claimed_key().is_some(),
+                    l.is_proven(),
                 )
             })
             .unwrap_or((false, false));

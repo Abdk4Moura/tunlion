@@ -40,10 +40,8 @@ pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a 
             .to_string()
     };
     let temporary = |d: &Value| d["ephemeral"].as_bool() == Some(true) || tier(d) == "EPHEMERAL";
-    // MESH: one of your devices known from your owner's roster, not yet in
-    // contact here. Still yours.
     let mine: Vec<&Value> =
-        active.iter().copied().filter(|d| !temporary(d) && matches!(tier(d).as_str(), "FLEET" | "MESH")).collect();
+        active.iter().copied().filter(|d| !temporary(d) && tier(d) == "FLEET").collect();
     if !mine.is_empty() {
         return mine;
     }
@@ -98,7 +96,7 @@ pub(crate) fn report(
         .iter()
         .filter(|r| r.status == "pending")
         .filter(|r| now.saturating_sub(r.timestamp) <= crate::REQUEST_TTL_SECS)
-        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, now)).is_none())
+        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, r.device_key().as_ref(), now)).is_none())
         .map(|r| api::Ask::new(ago(now, r.timestamp), r.capability.clone(), r.id, r.peer.clone(), r.ask().map(crate::ask_window::wire_word)))
         .collect();
 
@@ -136,7 +134,6 @@ pub(crate) fn report(
         devices: api::DeviceCounts { online, total: counted.len() as u32 },
         ending_soon,
         ok: true,
-        join_asks: vec![],
         owner_asks: vec![],
         phone_available: false,
         verb: "requests".to_string(),
@@ -146,11 +143,10 @@ pub(crate) fn report(
 /// Read the stores and print the report as one line on stdout.
 pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
-    let all = crate::devices_store::devices_load();
     // The rows, the perms and the settled asks all read the device and
     // access stores through one snapshot (`listing_snapshot`).
     let listing = crate::listing_snapshot::Listing::new();
-    let devices = crate::dispatch::devices_json_rows_in(&all, &listing).await;
+    let devices = crate::dispatch::devices_json_rows_in(&listing).await;
     let (perms, requests) = listing.run(|| {
         let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
         // An ask the device's access already covers is settled, not waiting
@@ -163,7 +159,6 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
-    r.join_asks = crate::join_mine_cmd::rows();
     r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
     // A request this device can answer as the owner lists the phone first
@@ -270,15 +265,14 @@ mod tests {
     }
 
     /// On a joined device (a Mac): the owner it paired with, a fleet sibling
-    /// indexed without a pair secret, and one known only from the owner's
-    /// roster are all yours. The rows carry their own tier; there are no
-    /// perms rows for the last one. It counted "1 of 1".
+    /// indexed without a pair secret are yours. The rows carry their own
+    /// tier.
     #[test]
-    fn a_joined_device_counts_its_siblings_and_roster_devices() {
+    fn a_joined_device_counts_its_siblings() {
         let devices = vec![
             json!({"name": "dvps", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
             json!({"name": "studio", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
-            json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "laptop", "tier": "FLEET", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);

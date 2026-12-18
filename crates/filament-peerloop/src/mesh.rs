@@ -141,25 +141,24 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
 }
 
 /// Which verified overlay peer a device-name dial means, from each verified
-/// peer's proved link name (if any) and overlay key: a proved name equal to
-/// `name`, or, for a key name, a key starting with it. A presence name never
-/// matches. `None` when nothing matches or more than one device does.
+/// peer's proved link name (if any) and overlay key. The name is met with the
+/// key by the one resolver ([`crate::device_name::key_named`]) over these
+/// peers: a proved name equal to `name` (DNS names are case-insensitive), or a
+/// key name or prefix. A presence name is never a source. A name two devices
+/// answer is `None`, so the dial refuses it.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
-    let want = sanitize_host(name);
-    let mut hit: Option<[u8; 32]> = None;
-    for (proved, key) in peers {
-        // DNS names are case-insensitive: `NAS` and `nas` are one name.
-        let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = crate::device_ref::DeviceRef::matches_key(name, key);
-        if !(by_name || by_key) {
-            continue;
-        }
-        match hit {
-            Some(k) if k != *key => return None,
-            _ => hit = Some(*key),
-        }
-    }
-    hit
+    let fold = |n: &str| sanitize_host(n).to_ascii_lowercase();
+    let known: Vec<crate::device_name::Known> = peers
+        .iter()
+        .map(|(proved, key)| crate::device_name::Known {
+            name: proved.as_deref().map(fold).unwrap_or_default(),
+            key: Some(*key),
+            addr: None,
+            is_self: false,
+        })
+        .collect();
+    let want = fold(name);
+    crate::device_name::key_named(&known, &std::collections::HashMap::new(), &want)
 }
 
 /// Device-name sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
@@ -179,33 +178,6 @@ pub fn sanitize_host(name: &str) -> String {
         })
         .collect();
     s.trim_matches('-').to_string()
-}
-
-/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label. Falls back to "device" when nothing usable is left.
-pub fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mut label = String::new();
-    for c in first.chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() {
-        "device".to_string()
-    } else {
-        label
-    }
 }
 
 /// Which advertised prefixes may actually be installed from one peer.
@@ -315,6 +287,8 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn remove_by_pid(&self, pid: &str);
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
+    /// Whether `seq` from `pubkey` would be accepted, without recording it.
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Attach a verified peer to the overlay.
     async fn add_peer(
         &self,
@@ -353,6 +327,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
+    /// Every link's registry verdict now, said by the receive loop every
+    /// pass: a verified peer is a route AND an Up link, and a route is kept
+    /// until its link is Down.
+    fn note_link_verdicts(&self, verdicts: Vec<(String, filament_proto::link_liveness::Liveness)>);
 }
 
 #[cfg(test)]
@@ -372,11 +350,12 @@ mod dial_name_tests {
         // The handlers go through these: no record write or rename keyed by
         // the displayed (possibly claimed) name.
         for (file, src) in [
-            ("channel_ready.rs", include_str!("recv/dispatch/handlers/channel_ready.rs")),
-            ("control_fleet.rs", include_str!("recv/dispatch/handlers/control_fleet.rs")),
-            ("upkeep.rs", include_str!("recv/dispatch/phases/upkeep.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("recv/dispatch/handlers/channel_ready.rs")),
+            ("control_fleet.rs", tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs")),
+            ("upkeep.rs", tunlion_source_scan::source!("recv/dispatch/phases/upkeep.rs")),
         ] {
-            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            let code = tunlion_source_scan::production(&src);
+            let code = code.as_str();
             for bad in [
                 concat!("devices_touch(&", "who"),
                 concat!("rename_peer(&pid, &sanitize_host(&", "shown"),
@@ -398,9 +377,11 @@ mod dial_name_tests {
         assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbbbbbb");
         assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
         assert_eq!(resolve_dial_peer(&hex::encode(b), &[(None, b)]), Some(b));
-        // Too short a prefix is not a key name (64 bits is not enough).
-        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), None);
-        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), None);
+        // A typed prefix resolves as it does for every verb, to one device only.
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), Some(b));
+        let mut b2 = b;
+        b2[2] = 0xcc;
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b), (None, b2)]), None);
         // Two devices answering one name: refused.
         assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("NAS".into()), b)]), None);
         // The same device over two links is not ambiguous.

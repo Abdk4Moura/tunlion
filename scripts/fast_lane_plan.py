@@ -291,7 +291,8 @@ def commands(plan: dict, graph: dict[str, dict] | None) -> list[dict]:
         # parallel with the default set instead of after it.
         out.append({
             "name": "sim",
-            "cargo": ["-p", SIM_PACKAGE, "--features", "sim", "--lib", "--test", "dst_sim"],
+            "cargo": ["-p", SIM_PACKAGE, "--features", "sim", "--lib", "--test", "dst_sim",
+                      "--test", "dst_l3", "--test", "dst_rulebook"],
             "filter": ["-E", "kind(test) | test(/^sim::/)"],
             "target": "sim",
             "require_tests": True,

@@ -70,6 +70,90 @@ pub fn direct_permitted(relay_only: bool, direct_ok: bool) -> bool {
     direct_ok && !relay_only
 }
 
+/// Why a live session ends now: the ONE answer a serving loop takes from its
+/// tick, whatever loop it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    /// The words the close carries.
+    pub reason: String,
+    /// The refusal code that cause is: the close frame carries it, so the
+    /// initiator never reads the cause out of the words.
+    pub code: crate::refusal::Code,
+    /// When the access this session rode ended, if it ended on schedule (an
+    /// invitation's end, or a grant the owner gave an end): the cause reads as
+    /// an end, with its time, and not as a revoke.
+    pub ended_at: Option<u64>,
+    /// The host's cut (revoked, expired, forgotten) when that was the cause.
+    pub cut: Option<LiveCut>,
+}
+
+impl SessionEnd {
+    /// The words and the code, as the peer will read them.
+    pub fn refused(&self) -> crate::refusal::Refused {
+        crate::refusal::Refused::coded(self.reason.clone(), self.code)
+    }
+
+    /// Whether this end is an expiry: the access reached the end it was given.
+    pub fn is_expiry(&self) -> bool {
+        self.ended_at.is_some() || self.code == crate::refusal::Code::Expired
+    }
+
+    /// The `l2-close` that ends stream `sid` with this cause.
+    pub fn close_frame(&self, sid: u32) -> serde_json::Value {
+        self.refused().close_frame(sid)
+    }
+}
+
+/// The refusal code of a host cut's cause. One mapping, here.
+/// The log line for a live stream a cut ended. The revoked and expired lines
+/// are what the gate scripts read; any other end names its reason.
+pub fn stream_cut_line(cause: Option<crate::host::LiveCutCause>, reason: &str) -> String {
+    use crate::host::LiveCutCause as C;
+    match cause {
+        Some(C::Revoked) => "l2: peer revoked, closing the live stream".to_string(),
+        Some(C::Expired) => "l2: peer access expired, closing the live stream".to_string(),
+        Some(C::Forgotten) => "l2: peer forgotten, closing the live stream".to_string(),
+        None => format!("l2: access ended, closing the live stream ({reason})"),
+    }
+}
+
+/// The log line for a lan hello from a link whose identity is not proven.
+pub fn lan_hello_ignored_line(pid: &str) -> String {
+    format!("lan: hello from {pid} ignored (identity not proven)")
+}
+
+fn cut_code(cause: crate::host::LiveCutCause) -> crate::refusal::Code {
+    use crate::host::LiveCutCause as C;
+    use crate::refusal::Code;
+    match cause {
+        C::Revoked => Code::CertRevoked,
+        C::Expired => Code::Expired,
+        C::Forgotten => Code::Unrecognized,
+    }
+}
+
+/// The record's half and the engine's half of "is this session still allowed",
+/// composed once. `withdrawn` is the engine's answer for the ask the session
+/// was admitted for (`Some(refusal)` when the grant it rides is gone); the host
+/// supplies the record's half ([`HostServices::live_session_cut`], the
+/// peer's lapsed deadline). The session ends when either does; a host cut's
+/// reason wins (an expiry must read as one, a revocation as one), then the
+/// withdrawn grant's, then the revoked reason for a lapsed deadline alone.
+/// Each loop used to line these three questions up itself. Pure over the host.
+pub fn session_end(host: &dyn HostServices, idev: Option<&[u8; 32]>, withdrawn: Option<crate::refusal::Refusal>) -> Option<SessionEnd> {
+    let cut = host.live_session_cut(idev);
+    let lapsed = matches!(host.peer_liveness_alive(idev), Some(false));
+    if cut.is_none() && withdrawn.is_none() && !lapsed {
+        return None;
+    }
+    let (reason, code, ended_at) = match (&cut, withdrawn) {
+        (Some(c), _) => (c.reason.clone(), cut_code(c.cause), c.expires_at),
+        (None, Some(w)) => (w.reason, w.code, w.ended_at),
+        (None, None) => (filament_cap::capability::REVOKED_REASON.to_string(), crate::refusal::Code::Revoked, None),
+    };
+    Some(SessionEnd { reason, code, ended_at, cut })
+}
+
 /// The rate-limited live-session re-check a request-shaped serving loop uses.
 ///
 /// A mount server answers one request at a time and has no ticker; asking the
@@ -127,6 +211,16 @@ impl RevokeRecheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate scripts (l2-revoke, mount-revoke, invite-expiry) grep these.
+    #[test]
+    fn the_stream_end_lines_the_gates_read_are_unchanged() {
+        use crate::host::LiveCutCause as C;
+        assert_eq!(stream_cut_line(Some(C::Revoked), "x"), "l2: peer revoked, closing the live stream");
+        assert_eq!(stream_cut_line(Some(C::Expired), "x"), "l2: peer access expired, closing the live stream");
+        assert_eq!(stream_cut_line(None, "access ended at 5"), "l2: access ended, closing the live stream (access ended at 5)");
+        assert_eq!(lan_hello_ignored_line("p1"), "lan: hello from p1 ignored (identity not proven)");
+    }
     use crate::host::{HostServices, LiveCutCause};
 
     /// A host whose verdict is fixed; the only state under test is the interval.
@@ -139,9 +233,7 @@ mod tests {
         fn settings_get_str(&self, _key: &str) -> Option<String> {
             None
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            Vec::new()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
             false
         }
@@ -156,9 +248,6 @@ mod tests {
         }
         fn channel_of(&self, _secret: &str) -> String {
             String::new()
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            None
         }
         fn fleet_rv_present(&self) -> bool {
             false
@@ -194,5 +283,77 @@ mod tests {
         assert_eq!(cut.reason, "access expired at 2025-10-13 19:39:23 UTC");
         assert_eq!(recheck.interval(), Duration::ZERO);
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// A host whose two record answers are chosen per test.
+    struct Rec {
+        cut: Option<LiveCut>,
+        alive: Option<bool>,
+    }
+    impl HostServices for Rec {
+        fn settings_get_str(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn pairings(&self) -> Vec<crate::host::Pairing> {
+            Vec::new()
+        }
+        fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
+            false
+        }
+        fn rejoin_unwarned(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        fn relay_banner(&self) -> String {
+            String::new()
+        }
+        fn relay_forbidden(&self) -> bool {
+            false
+        }
+        fn channel_of(&self, _secret: &str) -> String {
+            String::new()
+        }
+        fn fleet_rv_present(&self) -> bool {
+            false
+        }
+        fn live_session_cut(&self, _idev: Option<&[u8; 32]>) -> Option<LiveCut> {
+            self.cut.clone()
+        }
+        fn peer_liveness_alive(&self, _idev: Option<&[u8; 32]>) -> Option<bool> {
+            self.alive
+        }
+    }
+    fn expired() -> LiveCut {
+        LiveCut { cause: LiveCutCause::Expired, expires_at: Some(5), reason: "access ended at 5".into() }
+    }
+
+    /// The three cases the audit asked for, through the one call.
+    #[test]
+    fn a_session_ends_when_either_the_record_or_the_grant_says_so() {
+        let dev = [1u8; 32];
+        // record fine + grant withdrawn -> ended, with the grant's words
+        let h = Rec { cut: None, alive: Some(true) };
+        let grant_ended = || {
+            let mut r = crate::refusal::Refusal::new(crate::refusal::Code::NotGranted, None);
+            r.reason = "grant ended".into();
+            r
+        };
+        let end = session_end(&h, Some(&dev), Some(grant_ended())).unwrap();
+        assert_eq!(end.reason, "grant ended");
+        assert_eq!(end.code, crate::refusal::Code::NotGranted);
+        assert!(end.cut.is_none());
+        // record expired + grant fine -> ended, with the record's words
+        let h = Rec { cut: Some(expired()), alive: Some(true) };
+        let end = session_end(&h, Some(&dev), None).unwrap();
+        assert_eq!(end.reason, "access ended at 5");
+        assert_eq!(end.code, crate::refusal::Code::Expired);
+        assert!(end.cut.is_some());
+        // the record's reason wins over a withdrawn grant
+        assert_eq!(session_end(&h, Some(&dev), Some(grant_ended())).unwrap().reason, "access ended at 5");
+        // both fine -> not ended; an unresolvable identity has no opinion
+        assert!(session_end(&Rec { cut: None, alive: Some(true) }, Some(&dev), None).is_none());
+        assert!(session_end(&Rec { cut: None, alive: None }, None, None).is_none());
+        // a lapsed deadline alone ends it as a revocation, never as an end
+        let end = session_end(&Rec { cut: None, alive: Some(false) }, Some(&dev), None).unwrap();
+        assert_eq!(end.reason, filament_cap::capability::REVOKED_REASON);
     }
 }

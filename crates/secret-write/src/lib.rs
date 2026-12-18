@@ -194,11 +194,13 @@ impl SecretFile {
     }
 }
 
-/// Create `dir` and any missing parents owner-only (0700) regardless of the
+/// THE one creator of a directory that holds tunlion state (config dir, `access/`,
+/// `identity/`, pin and cache dirs under it): every such creator goes through it.
+/// Creates `dir` and any missing parents owner-only (0700) regardless of the
 /// umask. `create_dir_all` lets the umask decide, so under `umask 0000` the
 /// directory holding a secret came out world-writable, and anyone could replace
 /// the file inside it. Directories that already exist are left as they are.
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }

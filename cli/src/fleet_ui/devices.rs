@@ -8,6 +8,9 @@ use crate::ui::{self, Tone};
 #[derive(Debug, Clone)]
 pub struct DeviceEntry {
     pub name: String,
+    /// The device's key: what a row is ABOUT. Two devices can go by one name
+    /// (a reset device and its replacement); the key never repeats.
+    pub key: Option<[u8; 32]>,
     pub tier: DeviceTier,
     /// A warm link is held open RIGHT NOW. `None` = the warm-link data is
     /// unavailable on this platform/daemon (no control channel), so the row
@@ -37,16 +40,12 @@ pub struct Verdict {
     pub ended: bool,
 }
 
-/// Device tier (fleet / external / needs-review / mesh-roster).
+/// Device tier (fleet / external / needs-review / paired / ephemeral).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceTier {
     Fleet,
     External,
     NeedsReview,
-    /// A sibling learned from the owner-signed mesh roster: known by name and
-    /// key, but no direct channel yet (sibling-to-sibling is not in v1). Liveness
-    /// is unknown (#217), so the row must not assert online/idle/offline.
-    MeshRoster,
     /// This device has no identity of its own (it paired by code and never
     /// joined anyone), so "other people" and "needs review" mean nothing here:
     /// the honest word is paired.
@@ -59,8 +58,8 @@ pub enum DeviceTier {
 
 /// `render_devices_for` on the owner device.
 #[cfg(test)]
-pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_heading: Option<String>) -> String {
-    render_devices_for(devices, pending_requests, roster_heading, true, name_width(devices.iter().map(|d| d.name.as_str())))
+pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize) -> String {
+    render_devices_for(devices, pending_requests, true, name_width(devices.iter().map(|d| d.name.as_str())))
 }
 
 /// The one fix line under the NEEDS REVIEW section, said once for the
@@ -109,23 +108,20 @@ pub fn status_cell(word: &str, tone: Tone) -> String {
 /// when nothing is wrong, its liveness, then a short plain detail.
 /// Capabilities, addresses and a valid certificate's expiry are in `devices
 /// --json`. `w` is the name column's width (`name_width` over every name the
-/// screen shows). `roster_heading` is the already-honest heading for the
-/// mesh-roster section; `Some` renders it, `None` omits it. `owner_here`
-/// picks where the NEEDS REVIEW fix line sends you (see `review_hint`).
+/// screen shows). `owner_here` picks where the NEEDS REVIEW fix line sends you (see `review_hint`).
 pub fn render_devices_for(
     devices: &[DeviceEntry],
     pending_requests: usize,
-    roster_heading: Option<String>,
     owner_here: bool,
     w: usize,
 ) -> String {
-    if devices.is_empty() && pending_requests == 0 && roster_heading.is_none() {
+    if devices.is_empty() && pending_requests == 0 {
         return render_empty();
     }
     // One bold title, as `doctor` opens with.
     let mut lines = vec![ui::paint(Tone::Bold, TITLE), String::new()];
 
-    if devices.is_empty() && roster_heading.is_none() {
+    if devices.is_empty() {
         lines.push(ui::paint(Tone::Dim, "  No devices yet."));
         lines.push(String::new());
     }
@@ -140,6 +136,27 @@ pub fn render_devices_for(
     };
 
     section(&mut lines, "FLEET", "your devices", tier(DeviceTier::Fleet).collect());
+    // A device the owner enrolled without a name goes by its key name: say how
+    // to name it (the one resolver reads the key name back).
+    let unnamed: Vec<(String, String)> = tier(DeviceTier::Fleet)
+        .filter(|d| d.name.starts_with("key "))
+        .filter_map(|d| d.key.as_ref())
+        .map(|k| {
+            (
+                filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name,
+                filament_peerloop::device_name::own_name(None, "", Some(k)),
+            )
+        })
+        .collect();
+    if !unnamed.is_empty() {
+        let at = lines.len().saturating_sub(1);
+        for (i, (kn, suggested)) in unnamed.iter().enumerate() {
+            lines.insert(
+                at + i,
+                ui::paint(Tone::Dim, &format!("    unnamed, to name it: tunlion devices rename {kn} {suggested}  (or any name)")),
+            );
+        }
+    }
 
     // CI leases and borrowed boxes. The ones whose access ended and that are
     // not online are counted, not listed: a busy CI leaves dozens. One that
@@ -162,20 +179,6 @@ pub fn render_devices_for(
     }
 
     section(&mut lines, "EXTERNAL", "other people, time-boxed, deny-by-default", tier(DeviceTier::External).collect());
-
-    // Rendered whenever a roster was received (fresh OR expired), so "no
-    // other devices in the mesh" and "roster expired" read differently from
-    // "no roster yet" (which omits the section entirely).
-    if let Some(h) = roster_heading {
-        let (name, what) = h.split_once("  /  ").unwrap_or((h.as_str(), ""));
-        lines.push(heading(name, what));
-        let rows: Vec<_> = tier(DeviceTier::MeshRoster).collect();
-        if rows.is_empty() {
-            lines.push(ui::paint(Tone::Dim, "    (no other devices listed)"));
-        }
-        lines.extend(rows.iter().map(|d| render_device_row(d, w)));
-        lines.push(String::new());
-    }
 
     section(&mut lines, "PAIRED", "you can send each other files", tier(DeviceTier::Paired).collect());
 
@@ -211,7 +214,7 @@ pub fn render_devices_for(
 fn liveness(d: &DeviceEntry) -> (&'static str, Tone) {
     match d.online {
         Some(true) => ("online", Tone::Ok),
-        Some(false) if d.tier != DeviceTier::MeshRoster => ("offline", Tone::Dim),
+        Some(false) => ("offline", Tone::Dim),
         _ => ("unknown", Tone::Dim),
     }
 }
@@ -351,10 +354,35 @@ mod tests {
         assert!(s.contains("tunlion add --for person"), "must suggest the bounded invite");
     }
 
+    /// A device the owner enrolled without a name shows by its key name; the
+    /// section says how to name it.
+    #[test]
+    fn an_unnamed_fleet_device_says_how_to_name_it() {
+        let key = [0x1b; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let row = |name: &str, key: Option<[u8; 32]>| DeviceEntry {
+            key,
+            name: name.into(),
+            tier: DeviceTier::Fleet,
+            verdict: None,
+            online: Some(false),
+            route: None,
+            detail: String::new(),
+            countdown: String::new(),
+            last_seen: None,
+        };
+        let s = render_devices(&[row("pixel", Some([2; 32])), row("key 1b1b 1b1b", Some(key))], 0);
+        let suggested = filament_peerloop::device_name::own_name(None, "", Some(&key));
+        assert!(s.contains(&format!("tunlion devices rename {key_name} {suggested}")), "{s}");
+        let named = render_devices(&[row("pixel", Some([2; 32]))], 0);
+        assert!(!named.contains("rename"), "a named device needs no hint: {named}");
+    }
+
     #[test]
     fn full_device_list() {
         let devices = vec![
             DeviceEntry {
+                key: None,
                 name: "pixel-7".into(),
                 tier: DeviceTier::Fleet,
                 verdict: None,
@@ -365,6 +393,7 @@ mod tests {
                 last_seen: None,
             },
             DeviceEntry {
+                key: None,
                 name: "carol".into(),
                 tier: DeviceTier::External,
                 verdict: None,
@@ -375,7 +404,7 @@ mod tests {
                 last_seen: None,
             },
         ];
-        let s = render_devices(&devices, 0, None);
+        let s = render_devices(&devices, 0);
         assert!(s.contains("FLEET"), "must show fleet section");
         assert!(s.contains("EXTERNAL"), "must show external section");
         assert!(s.contains("pixel-7"), "must show fleet device");
@@ -386,6 +415,7 @@ mod tests {
     fn an_ephemeral_device_is_listed_apart_from_the_fleet() {
         let devices = vec![
             DeviceEntry {
+                key: None,
                 name: "laptop".into(),
                 tier: DeviceTier::Fleet,
                 verdict: None,
@@ -396,6 +426,7 @@ mod tests {
                 last_seen: None,
             },
             DeviceEntry {
+                key: None,
                 name: "ci-worker-3".into(),
                 tier: DeviceTier::Ephemeral,
                 verdict: None,
@@ -406,7 +437,7 @@ mod tests {
                 last_seen: Some("just now".into()),
             },
         ];
-        let s = crate::ui::strip_ansi(&render_devices(&devices, 0, None));
+        let s = crate::ui::strip_ansi(&render_devices(&devices, 0));
         let fleet = s.find("FLEET").expect("fleet section");
         let eph = s.find("EPHEMERAL").expect("ephemeral section");
         let worker = s.find("ci-worker-3").expect("worker row");
@@ -418,6 +449,7 @@ mod tests {
     fn needs_review_section() {
         let devices = vec![
             DeviceEntry {
+                key: None,
                 name: "old-laptop".into(),
                 tier: DeviceTier::NeedsReview,
                 verdict: None,
@@ -428,7 +460,7 @@ mod tests {
                 last_seen: None,
             },
         ];
-        let s = render_devices(&devices, 0, None);
+        let s = render_devices(&devices, 0);
         assert!(s.contains("NEEDS REVIEW"), "must show review section");
         assert!(s.contains("old-laptop"), "must show review device");
         // #240: this used to assert the row said "promote to continue" and
@@ -444,7 +476,7 @@ mod tests {
         // One fix line for the section, not one per row: short prose that
         // names the actions, with no command to paste.
         let two = vec![devices[0].clone(), DeviceEntry { name: "old-tab".into(), ..devices[0].clone() }];
-        let s2 = ui::strip_ansi(&render_devices(&two, 0, None));
+        let s2 = ui::strip_ansi(&render_devices(&two, 0));
         assert_eq!(s2.matches("forget strangers").count(), 1, "one fix line per section: {s2}");
         let fix = s2.lines().find(|l| l.contains("forget strangers")).unwrap();
         assert!(fix.chars().count() <= 80, "fits 80 columns with its indent: {fix:?}");
@@ -455,10 +487,10 @@ mod tests {
         assert_eq!(fix.find("forget strangers").unwrap(), detail_col, "{s2}");
         // A wide name column moves it left rather than past 80 columns.
         let wide = vec![DeviceEntry { name: "x".repeat(32), ..devices[0].clone() }];
-        let s3 = ui::strip_ansi(&render_devices(&wide, 0, None));
+        let s3 = ui::strip_ansi(&render_devices(&wide, 0));
         assert!(s3.lines().all(|l| !l.contains("forget strangers") || l.chars().count() <= 80), "{s3}");
         // On a device without the owner key, adding happens on the owner device.
-        let member = render_devices_for(&devices, 0, None, false, 12);
+        let member = render_devices_for(&devices, 0, false, 12);
         assert!(member.contains("on your primary device"), "{member}");
         assert!(!s.contains("on your primary device"), "{s}");
     }
@@ -468,6 +500,7 @@ mod tests {
     #[test]
     fn a_device_with_no_identity_says_paired() {
         let devices = vec![DeviceEntry {
+            key: None,
             name: "dvps".into(),
             tier: DeviceTier::Paired,
             verdict: None,
@@ -477,7 +510,7 @@ mod tests {
             countdown: String::new(),
             last_seen: Some("just now".into()),
         }];
-        let s = ui::strip_ansi(&render_devices(&devices, 0, None));
+        let s = ui::strip_ansi(&render_devices(&devices, 0));
         assert!(s.contains("PAIRED  you can send each other files"), "{s}");
         assert!(!s.contains("EXTERNAL") && !s.contains("other people"), "{s}");
         assert!(s.contains("dvps"), "{s}");
@@ -524,6 +557,7 @@ mod tests {
     #[test]
     fn the_invitations_block_follows_the_list() {
         let devices = vec![DeviceEntry {
+            key: None,
             name: "laptop".into(),
             tier: DeviceTier::Fleet,
             verdict: None,
@@ -533,7 +567,7 @@ mod tests {
             countdown: String::new(),
             last_seen: None,
         }];
-        let list = render_devices(&devices, 0, None);
+        let list = render_devices(&devices, 0);
         assert!(!list.contains("local index"), "the closing note is cut: {list}");
         let out = with_invitations(&list, "BLOCK");
         assert_eq!(out.lines().last(), Some("BLOCK"), "{out}");
@@ -547,6 +581,7 @@ mod tests {
     #[test]
     fn the_list_reads_like_doctor() {
         let row = |name: &str, tier, online, detail: &str| DeviceEntry {
+            key: None,
             name: name.into(),
             tier,
             verdict: None,
@@ -561,9 +596,9 @@ mod tests {
             row("a-much-longer-name", DeviceTier::Fleet, Some(false), ""),
             row("carol", DeviceTier::External, Some(true), ""),
             row("old-laptop", DeviceTier::NeedsReview, Some(false), "no certificate"),
-            row("sib", DeviceTier::MeshRoster, None, "known via owner"),
+            row("sib", DeviceTier::Fleet, None, "known via owner"),
         ];
-        let raw = render_devices(&devices, 0, Some("MESH  /  your owner's other devices".into()));
+        let raw = render_devices(&devices, 0);
         let s = ui::strip_ansi(&raw);
         for dot in ['\u{25cf}', '\u{25d0}', '\u{25cb}', '\u{25c7}', '\u{21b3}'] {
             assert!(!s.contains(dot), "no {dot} in the list: {s}");
@@ -590,6 +625,7 @@ mod tests {
     fn ended_ci_workers_collapse_to_one_line() {
         let ended = Verdict { word: "expired", tone: Tone::Err, ended: true };
         let row = |n: &str, online, verdict| DeviceEntry {
+            key: None,
             name: n.into(),
             tier: DeviceTier::Ephemeral,
             verdict,
@@ -602,7 +638,7 @@ mod tests {
         let mut devices: Vec<DeviceEntry> = (1..=5).map(|n| row(&format!("ci-worker-{n}"), Some(false), Some(ended))).collect();
         devices.push(row("ci-live", Some(true), None));
         devices.push(row("ci-revoked-online", Some(true), Some(Verdict { word: "revoked", tone: Tone::Err, ended: true })));
-        let s = ui::strip_ansi(&render_devices(&devices, 0, None));
+        let s = ui::strip_ansi(&render_devices(&devices, 0));
         assert!(s.contains("5 ended") && s.contains("no access"), "{s}");
         assert!(!s.contains("ci-worker-1") && !s.contains("ci-worker-5"), "{s}");
         assert!(s.contains("ci-live"), "a live worker keeps its row: {s}");
@@ -615,6 +651,7 @@ mod tests {
     #[test]
     fn the_word_is_the_verdict_not_liveness() {
         let d = DeviceEntry {
+            key: None,
             name: "stolen".into(),
             tier: DeviceTier::Fleet,
             verdict: Some(Verdict { word: "revoked", tone: Tone::Err, ended: true }),
@@ -644,7 +681,7 @@ mod tests {
 
     #[test]
     fn pending_requests_count() {
-        let s = render_devices(&[], 2, None);
+        let s = render_devices(&[], 2);
         assert!(s.contains("2"), "must show request count");
         assert!(s.contains("tunlion requests"), "must suggest tunlion requests");
     }

@@ -87,7 +87,7 @@ impl TerminalJob {
             let outcome = match self.ack.as_mut() {
                 Some(ack) => match ack.try_recv() {
                     Ok(OpenOutcome::Opened(_)) => None,
-                    Ok(OpenOutcome::Refused(reason)) => Some(Err(format!("terminal refused: {}", crate::access_ui::terminal_label(&reason)))),
+                    Ok(OpenOutcome::Refused(reason)) => Some(Err(format!("terminal refused: {}", crate::access_ui::terminal_label(&reason.reason)))),
                     Ok(OpenOutcome::ClosedWithoutAck) => Some(Err("terminal closed before activation".into())),
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return None,
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Some(Err("terminal activation channel closed".into())),

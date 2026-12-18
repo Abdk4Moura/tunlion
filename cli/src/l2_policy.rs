@@ -29,8 +29,8 @@ fn l2_allow_load() -> Value {
 
 /// The loaded allowlist's answer for this device and target. The matching rule
 /// itself lives in the library; only reading this machine's file stays here.
-pub(crate) fn l2_target_allowed(device: &str, host: &str, port: u16) -> bool {
-    l2_target_allowed_in(&l2_allow_load(), device, host, port)
+pub(crate) fn l2_target_allowed(key: Option<&[u8; 32]>, host: &str, port: u16) -> bool {
+    filament_peerloop::l2::policy::l2_target_allowed_for(&l2_allow_load(), key, host, port)
 }
 
 #[cfg(test)]

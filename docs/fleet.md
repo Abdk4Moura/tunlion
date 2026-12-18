@@ -21,7 +21,7 @@
 | Admit temporary unattended compute | `tunlion add --for runner --out runner.key` | Temporary enrollment, not a lasting fleet member |
 
 The owner is the machine holding the owner signing key, normally created by
-`tunlion init`. Offer fleet enrollment there. The receiving machine accepts with
+`tunlion setup`. Offer fleet enrollment there (`tunlion add --for device`). The receiving machine accepts with
 `tunlion join <code>` or `tunlion join <invitation-file>`. `--out <file>` on the
 offer writes an invitation instead of displaying a code. Treat that file as a
 credential; do not paste its contents into argv, logs or chat.

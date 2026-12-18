@@ -66,7 +66,7 @@ setup() {
   "$BOX" up $HL hostile; "$BOX" up $HS hostile
   for n in $L $HL $HS; do
     x "$n" <<'EOF'
-tunlion init --name "$(hostname | sed 's/^mx-//')" --no-background --recovery-file ~/.recovery -y >/dev/null
+tunlion setup --posture files --primary-device --name "$(hostname | sed 's/^mx-//')" --phrase-out ~/.recovery -y >/dev/null
 EOF
   done
   x $L <<<'tunlion up --detach >/dev/null' 
@@ -223,7 +223,7 @@ c_relay() {
   local RA=mx-ra RB=mx-rb rc=0
   echo "signaling + TURN: $MX_RELAY_SERVER (local stack)"
   BOX_SERVER=$MX_RELAY_SERVER "$BOX" up $RA; BOX_SERVER=$MX_RELAY_SERVER "$BOX" up $RB
-  x $RA <<<'tunlion init --name ra --no-background --recovery-file ~/.r -y >/dev/null && tunlion up --detach >/dev/null && tunlion add rb --allow transfer,shell --out inv.txt -y >/dev/null && echo ok' | keep '^ok$' || rc=1
+  x $RA <<<'tunlion setup --posture files --primary-device --name ra --phrase-out ~/.r -y >/dev/null && tunlion up --detach >/dev/null && tunlion add rb --allow transfer,shell --out inv.txt -y >/dev/null && echo ok' | keep '^ok$' || rc=1
   if [ $rc = 0 ]; then
     cp_between $RA /home/sam/inv.txt $RB /home/sam/inv.txt
     x $RB <<<'tunlion join inv.txt -y >/dev/null && tunlion up --detach >/dev/null && tunlion grant ra shell >/dev/null && echo joined' | keep '^joined$' || rc=1

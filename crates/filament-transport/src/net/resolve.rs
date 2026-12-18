@@ -128,12 +128,7 @@ fn write_cached_addrs(context: &crate::TransportContext, host: &str, addrs: &[So
     let Some(path) = context.dns_cache_path() else { return };
     if let Some(dir) = path.parent() {
         if !dir.is_dir() {
-            let _ = std::fs::create_dir_all(dir);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            }
+            let _ = secret_write::create_private_dir_all(dir);
         }
     }
     let mut doc = std::fs::read_to_string(&path)

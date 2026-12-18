@@ -38,9 +38,12 @@ jobs:
   establishment-proof:
     # Required: skips on drafts at job level (only the not-a-draft check
     # fails on drafts, so no same-named guard run can shadow this result).
-    # HEAVY_LINUX_RUNS_ON routes it; "off" or unset keeps the hosted one.
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     # On a 3-CPU heavy slot under load the model check takes 6 to 10 min, so
     # 10 min timed out under load. This bounds run time; the proof is unchanged.
     timeout-minutes: 20
@@ -107,8 +110,11 @@ jobs:
   # several minutes and about 4 GB, which does not fit the 10-minute job above.
   channel-data-gate-proof:
     if: ${{ !github.event.pull_request.draft }}
-    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

@@ -31,7 +31,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::ui;
@@ -253,7 +253,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
+            help: "Accounts this machine lends to shells and exec, comma separated (default: the daemon's own account); only a root daemon can switch accounts",
         },
         Setting {
             key: "tun-addr",
@@ -321,17 +321,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Peers to keep connected (comma-separated names). These stay warm for instant ssh/ping. Recently-used peers are also kept warm automatically (last 5).",
         },
         Setting {
-            key: "auto-warm",
-            aliases: &["warm-all"],
-            store: "auto-warm",
-            kind: Kind::Bool,
-            default: "on",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_AUTO_WARM"),
-            daemon: true,
-            help: "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only. Capped by warm-max.",
-        },
-        Setting {
             key: "warm-max",
             aliases: &[],
             store: "warm-max",
@@ -340,7 +329,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_WARM_MAX"),
             daemon: true,
-            help: "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+            help: "Keep at most this many online peers warm (most recently used win). Others stay discoverable via signaling and connect on demand.",
         },
         Setting {
             key: "auto-proxy",
@@ -789,8 +778,17 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             if !writable {
                 bail!("{} is not writable (or its parent does not exist)", probe.display());
             }
-            Ok(raw.to_string()) // store as given (keep ~ portable)
+            // Stored absolute: a relative value is resolved against the
+            // directory `set` ran in, never left for the daemon's own working
+            // directory to reinterpret. `~/` stays as given (portable, and
+            // already anchored at the home directory).
+            if raw.starts_with("~/") || Path::new(raw).is_absolute() {
+                Ok(raw.to_string())
+            } else {
+                Ok(crate::identity_flow::absolute_path(Path::new(raw))?.display().to_string())
+            }
         }
+        Kind::Str if s.key == "shell-user" => validate_lend(raw),
         Kind::Str => {
             check_text(s.key, raw)?;
             Ok(raw.to_string())
@@ -812,6 +810,23 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             Ok(raw.to_string())
         }
     }
+}
+
+/// The accounts a machine lends (`shell-user`), canonical: each a possible
+/// account name, no repeats, joined by commas. Empty clears it (the daemon's
+/// own account). A name that an option parser or a path could read is refused
+/// here, not only at the door. Pure.
+pub(crate) fn validate_lend(raw: &str) -> Result<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if !tunlion_objects::account_name_ok(item) {
+            bail!("'{item}' is not a possible account name; shell-user takes account names like builder,root");
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    Ok(out.join(","))
 }
 
 /// `auto`, or a list of known transports that keeps `direct` and `relay`
@@ -907,7 +922,7 @@ pub struct Change {
 }
 
 fn require_peer_known(device: &str) -> Result<()> {
-    if crate::devices_load().iter().any(|(n, _)| n == device) {
+    if crate::device_names::pairing_key_for(device).is_some() {
         Ok(())
     } else {
         bail!("no device named '{device}' (see `tunlion devices`)")
@@ -977,6 +992,13 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
             peer_save(&m)?;
         }
         None => global_put(s.store, &stored)?,
+    }
+    // The inbox a person names exists from the moment it is set, as the one
+    // setup records does: a send that lands before the daemon restarts
+    // never finds it missing.
+    if s.key == "drop-dir" {
+        let dir = expand_tilde(&new);
+        crate::platform::create_inbox_dir(&dir).with_context(|| format!("create the inbox {}", dir.display()))?;
     }
     Ok(Change { key: s.key, old, new, scope: scope_str, daemon: s.daemon })
 }
@@ -1085,8 +1107,9 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
         None => (
             ui::Tone::Warn,
             format!(
-                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: tunlion down && tunlion up",
-                crate::ctl::control_sock_path().display()
+                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: {}",
+                crate::ctl::control_sock_path().display(),
+                crate::update_cmd::restart_line(None)
             ),
         ),
     };
@@ -1784,7 +1807,7 @@ mod tests {
         with_tmp_cfg(|| {
             // a known device is required for set --peer; write devices.json
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"label": "laptop", "secret": "x", "deviceKey": "11".repeat(32), "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1800,7 +1823,7 @@ mod tests {
     fn global_only_rejects_peer_scope() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"label": "laptop", "secret": "x", "deviceKey": "11".repeat(32), "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1910,7 +1933,7 @@ mod tests {
     fn avoid_resolve_matches_what_was_set() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"label": "laptop", "secret": "x", "deviceKey": "11".repeat(32), "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1927,7 +1950,7 @@ mod tests {
     fn fix_overlap_removes_from_other_key() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"label": "laptop", "secret": "x", "deviceKey": "11".repeat(32), "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1945,7 +1968,7 @@ mod tests {
     fn fix_overlap_clears_other_when_all_removed() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"label": "laptop", "secret": "x", "deviceKey": "11".repeat(32), "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -2088,6 +2111,20 @@ mod tests {
             assert_eq!(peer[0]["value"], "never");
             assert_eq!(peer[0]["origin"], "peer:studio");
         });
+    }
+}
+
+#[cfg(test)]
+mod lend_tests {
+    use super::validate_lend;
+
+    #[test]
+    fn shell_user_is_a_list_of_account_names() {
+        assert_eq!(validate_lend("builder, root,builder").unwrap(), "builder,root");
+        assert_eq!(validate_lend("").unwrap(), "");
+        assert!(validate_lend("-p").is_err(), "an option is not a name");
+        assert!(validate_lend("a/b").is_err());
+        assert!(validate_lend("builder,--help").is_err());
     }
 }
 

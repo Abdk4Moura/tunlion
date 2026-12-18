@@ -229,7 +229,7 @@ mod tests {
     fn the_library_owns_the_single_dispatch() {
         // The adapter must not contain a second event loop: the only reference
         // to `Ev` is the library import path.
-        let source = include_str!("recv_cmd.rs");
+        let source = tunlion_source_scan::source!("recv_cmd.rs");
         assert!(source.lines().count() < 500, "the adapter is thin");
         assert!(source.contains("recv::dispatch"));
         assert!(!source.contains(concat!("Ev::", "Chunk(")));

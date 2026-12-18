@@ -309,13 +309,13 @@ internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean
 
 @Composable
 internal fun SecondaryButton(text: String, enabled: Boolean = true, spoken: String? = null, destructive: Boolean = false,
-    icon: ImageVector? = null, modifier: Modifier = Modifier.fillMaxWidth(), onClick: () -> Unit) {
+    quiet: Boolean = false, icon: ImageVector? = null, modifier: Modifier = Modifier.fillMaxWidth(), onClick: () -> Unit) {
     val tl = LocalTl.current
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
     Row(modifier.heightIn(min = 50.dp).pressScale(pressed && enabled).clip(Radii.control)
         .background(tl.surf, Radii.control)
-        .border(1.dp, if (destructive) tl.bad.copy(alpha = 0.6f) else tl.rule, Radii.control)
+        .border(1.dp, if (destructive && !quiet) tl.bad.copy(alpha = 0.6f) else tl.rule, Radii.control)
         .clickable(press, androidx.compose.foundation.LocalIndication.current, enabled = enabled,
             role = Role.Button, onClick = onClick)
         .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier)

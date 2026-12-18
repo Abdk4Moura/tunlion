@@ -99,23 +99,6 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText(OnboardingStrings.JOINED).assertExists()
     }
 
-    @Test fun aKeyJoinAsOneOfMyDevicesShowsTheCoresWaitingState() {
-        val core = MineKeyCore()
-        open(core)
-        compose.onNodeWithContentDescription("Actions").performClick()
-        compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithTag("join-field").performTextInput("tlk_fG94cPF6QuesCJLeFYz1ghNdA2NFxhkM")
-        // The choice is offered, nothing preselected: Join waits for it.
-        compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText(JoinStrings.AS_MINE).performScrollTo().performClick()
-        compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsEnabled().performClick()
-        compose.waitForIdle()
-        assertEquals(JoinAs.OWN_DEVICE, core.asked)
-        compose.onNodeWithTag("join-waiting").assertExists()
-        compose.onNodeWithText("57").assertExists()
-        compose.onNodeWithText("approve a0533b3a with the number 57", substring = true).assertExists()
-    }
-
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
         compose.setContent {
             TunlionTheme {
@@ -298,10 +281,10 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("Send files to this device").assertExists()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
         compose.onNodeWithText("Not reached yet").assertExists()
-        compose.onNodeWithText("Try sending a file").performScrollTo().performClick()
-        compose.onNodeWithText("Try sending to Stored laptop").assertExists()
-        compose.onNodeWithText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.").assertExists()
-        compose.onNodeWithText("Try sending files").performScrollTo().assertIsNotEnabled()
+        // The app makes no send decision of its own: with the core's answer "unknown" there is no
+        // button at all, not even a "try" one, and the core's reason is what the page says.
+        compose.onNodeWithText("Try sending a file").assertDoesNotExist()
+        compose.onAllNodesWithText("Remote receiver authorization is not observed").onFirst().assertExists()
     }
 
     @Test fun detailsNeverShowTheFullDeviceKey() {
@@ -339,7 +322,7 @@ class DeviceAuthorityUiTest {
                 CoreAction(CoreActionKind.FOLDER, CoreAccessState.PENDING, "Waiting for a core fact"),
             ))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("cut off").assertExists()
+        compose.onNodeWithText("frozen").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.").performScrollTo().assertExists()
@@ -373,15 +356,18 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("PENDING").performScrollTo().assertExists()
         compose.onNodeWithText("Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access.").performScrollTo().assertExists()
         // The core's reason is the authority and is shown verbatim.
-        compose.onNodeWithText("Granted on this phone; the peer has not acknowledged delivery").performScrollTo().assertExists()
+        // The page also states it up front, so the details row is picked by its tag.
+        compose.onNode(hasText("Granted on this phone; the peer has not acknowledged delivery") and hasAnyAncestor(hasTestTag("policy-SEND")))
+            .performScrollTo().assertExists()
         compose.onNodeWithText("From a capability recorded on this phone").performScrollTo().assertExists()
         // Pending is exactly one chip, and it is not the effective chip.
         compose.onAllNodesWithText("Pending").assertCountEquals(1)
         compose.onNodeWithText("Available").assertDoesNotExist()
         compose.onNodeWithText("EFFECTIVE").assertDoesNotExist()
-        // A pending send is not a working send: no send button, no attempt copy.
+        // A pending send is not a working send: no send button and no "try" button; the page says
+        // only the core's reason (asserted above).
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.").performScrollTo().assertExists()
+        compose.onNodeWithText("Try sending a file").assertDoesNotExist()
     }
 
     @Test fun forgetAsksForConfirmationAndShowsTheCoreReceipt() {
@@ -466,15 +452,14 @@ private abstract class FakeCore : TunlionCore {
     override suspend fun refresh() = status()
     protected fun unsupported(): Nothing = error("This UI test must not call a core operation")
     override suspend fun prepareIdentity(): String = unsupported()
-    override suspend fun confirmIdentity(phrase: String): CoreResult = unsupported()
+    override suspend fun confirmIdentity(phrase: String, name: String): CoreResult = unsupported()
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult = unsupported()
     override suspend fun stop(): CoreResult = unsupported()
-    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = unsupported()
+    override suspend fun joinCode(code: String, name: String): CoreJoinOutcome = unsupported()
     override suspend fun receiveCode(code: String): CoreResult = unsupported()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = unsupported()
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = unsupported()
-    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = unsupported()
     override suspend fun devicePolicy(name: String): CoreDevicePolicyResult = unsupported()
     override suspend fun forgetDevice(name: String): CoreRemovalResult = unsupported()
     override suspend fun cutOffDevice(name: String): CoreRemovalResult = unsupported()
@@ -559,22 +544,6 @@ private fun receipt(mode: CoreRemovalMode, name: String) = when (mode) {
         CoreSessionsSummary.NOT_TOUCHED, true, false, emptyList())
 }
 
-/** Returns a fixed core preview and records the exact arrays it is handed. */
-private class MineKeyCore : FakeCore() {
-    var asked: JoinAs? = null
-    override val canJoinWithKey: Boolean get() = true
-    override val joinAsChoice: Boolean get() = true
-    override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, fingerprint = "12345678",
-        engineLinked = true, enrollmentSupported = true, deviceName = "Pixel test")
-    override suspend fun refresh() = status()
-    override suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome {
-        asked = joinAs
-        key.fill(0)
-        return CoreJoinOutcome.AwaitingApproval("00".repeat(32), CoreJoinApproval(57, "a0533b3a", 0L, CoreApprovalState.WAITING,
-            "Waiting for your approval. On one of your devices, approve a0533b3a with the number 57:  tunlion requests"))
-    }
-}
-
 private class KeyCore : FakeCore() {
     var joined: Pair<String, String>? = null
     var wiped = false
@@ -586,7 +555,7 @@ private class KeyCore : FakeCore() {
         joined = String(key, Charsets.UTF_8) to name
         // The native core wipes the array; the UI must not hold another copy it would need.
         key.fill(0); wiped = true
-        return CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "00".repeat(32))
+        return CoreJoinOutcome.Joined(joiningLine = null, devicePub = "00".repeat(32))
     }
 }
 
@@ -605,6 +574,6 @@ private class InvitationCore(private val result: InvitationPreviewResult) : Fake
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome {
         joinCalls += 1
         joined = bytes to name
-        return CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "00".repeat(32))
+        return CoreJoinOutcome.Joined(joiningLine = null, devicePub = "00".repeat(32))
     }
 }

@@ -75,6 +75,11 @@ struct State {
     cache: HashMap<(String, Key), bool>,
     ct: Conntrack<String>,
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
+    /// Per link: datagrams that arrived, and how many were written to the TUN.
+    /// What arrived and was not written is in `drops`; nothing is silent.
+    rx: HashMap<String, (u64, u64)>,
+    /// Packets read from the TUN that no route carries.
+    no_route: u64,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
     relayed_gen: Option<u64>,
     /// The `access_gate::lockdown_generation` the view was built at.
@@ -223,6 +228,8 @@ impl Gate {
                 cache: HashMap::new(),
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
+                rx: HashMap::new(),
+                no_route: 0,
                 relayed_gen: None,
                 lockdown_gen: None,
                 admitted: HashMap::new(),
@@ -290,6 +297,21 @@ impl Gate {
         let Ok(p) = packet::parse(pkt) else { return };
         let now = self.secs();
         self.lock().ct.outbound(&pid.to_string(), &p, now);
+    }
+
+    /// A datagram arrived on `pid`'s link.
+    pub fn received(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().0 += 1;
+    }
+
+    /// A datagram from `pid` was written to the TUN.
+    pub fn delivered(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().1 += 1;
+    }
+
+    /// A packet read from the TUN had no route.
+    pub fn unrouted(&self) {
+        self.lock().no_route += 1;
     }
 
     /// May this packet from `pid` be written to the TUN?
@@ -392,7 +414,12 @@ impl Gate {
             }
             drops.insert(name, m.into());
         }
-        serde_json::json!({ "drops": drops, "flows": st.ct.len() })
+        let mut rx = serde_json::Map::new();
+        for (pid, (got, wrote)) in &st.rx {
+            let name = st.peers.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.clone());
+            rx.insert(name, serde_json::json!({ "received": got, "delivered": wrote }));
+        }
+        serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route })
     }
 }
 
@@ -496,7 +523,7 @@ mod tests {
             };
             m.owner(OObject::Genesis { cred });
             m.owner(OObject::Mesh { window: 3600, until: None });
-            m.owner(OObject::Enrol { device: me, until: None });
+            m.owner(OObject::Enrol { device: me, until: None, name: None });
             m
         }
         fn owner(&mut self, obj: OObject) {
@@ -514,7 +541,7 @@ mod tests {
         }
         /// A connect grant made under the pair `intro`.
         fn connect(&mut self, to: OGrantee, intro: [u8; 32]) {
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: Some(intro),
                 from: to,
                 verb: OVerb::Connect,
@@ -524,7 +551,7 @@ mod tests {
         }
         fn route(&mut self, cidr: &str, len: u8) {
             let prefix = ObjPrefix::new(cidr.parse().unwrap(), len).unwrap();
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: None,
                 from: OGrantee::All,
                 verb: OVerb::Route(prefix),
@@ -570,7 +597,7 @@ mod tests {
     fn an_enrolled_device_reaches_listeners_unless_this_device_is_explicit_only() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         assert!(m.gate(Some(false), mem).inbound("pid1", &syn(22)));
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
@@ -584,7 +611,7 @@ mod tests {
     fn lockdown_refuses_the_overlay_at_the_next_packet() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.route("10.0.0.0", 8);
         let g = m.gate(Some(false), mem);
         let routed = build::tcp(a(PEER4), 40000, a("10.1.2.3"), 443);
@@ -604,7 +631,7 @@ mod tests {
     fn lockdown_ends_an_established_inbound_flow_but_not_ours() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(false), mem);
         // The peer connects to our port 22, and we answer: established.
         assert!(g.inbound("pid1", &syn(22)));
@@ -677,7 +704,7 @@ mod tests {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
         let (_, out) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
         m.route("10.66.0.0", 24);
         let to = |d: &str| build::tcp(a(PEER4), 40000, a(d), 80);
@@ -697,7 +724,7 @@ mod tests {
     fn spoofed_sources_drop_and_our_own_flows_return() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(true), mem);
         assert!(!g.inbound("pid1", &build::tcp(a("8.8.8.8"), 443, a(ME4), 50000)));
         g.outbound("pid1", &build::tcp(a(ME4), 50000, a("8.8.8.8"), 443));
@@ -714,6 +741,32 @@ mod tests {
     /// No access store: the overlay builds no rules of its own. A peer that
     /// proved a key (a fleet member under the old rules) is dropped on 22,
     /// on a route, and anywhere else that needs a decision.
+    /// A datagram that reaches the daemon is counted when it arrives and again
+    /// when it is written to the TUN, and one that is not written is a drop
+    /// with a reason: what a device received and never delivered is visible in
+    /// `status --json`, never silent.
+    #[test]
+    fn what_arrives_is_counted_and_what_is_not_written_has_a_reason() {
+        let (_, mem) = gen_kp();
+        let (_, me) = gen_kp();
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        g.peer_up("mem", "member", vec![a(PEER4)], Some(mem));
+        let ping = build::echo(a(PEER4), a(ME4), 7, true);
+        g.received("mem");
+        assert!(g.inbound("mem", &ping));
+        g.delivered("mem");
+        g.received("mem");
+        assert!(!g.inbound("mem", &syn(22)));
+        g.unrouted();
+        let r = g.report();
+        assert_eq!(r["rx"]["member"]["received"], 2);
+        assert_eq!(r["rx"]["member"]["delivered"], 1);
+        assert_eq!(r["drops"]["member"]["port"], 1, "the one not delivered says why");
+        assert_eq!(r["no_route"], 1);
+    }
+
     #[test]
     fn no_store_drops_every_peer_even_a_proven_member() {
         let (_, mem) = gen_kp();
@@ -780,8 +833,8 @@ mod tests {
             )
             .unwrap();
         store.insert(&sign_p(&phrase, Object::Mesh { window: 3600, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None, name: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None, name: None }), &v).unwrap();
 
         // Publish 8096 and grant connect to ci group and outsider.
         store
@@ -792,7 +845,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::Group("ci".into()),
                         verb: GrantVerb::Connect,
@@ -810,7 +863,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: Some(Signed::decode(&out_pair).unwrap().hash()),
                         from: Grantee::Device(out_dev),
                         verb: GrantVerb::Connect,
@@ -828,7 +881,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Route(ObjPrefix::new("10.66.0.0".parse().unwrap(), 24).unwrap()),

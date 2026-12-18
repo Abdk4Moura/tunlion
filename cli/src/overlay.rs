@@ -49,7 +49,37 @@ pub fn overlay_pubkey_bytes() -> Result<[u8; 32]> {
     Ok(load_identity()?.public_key_bytes())
 }
 
+/// This device's public key if it already has one; never makes one. What a
+/// read (`status`, `devices`) asks: looking at a directory leaves it as found.
+pub fn existing_pubkey_bytes() -> Option<[u8; 32]> {
+    key_path().exists().then(|| overlay_pubkey_bytes().ok()).flatten()
+}
+
 /// Convenience: sign arbitrary bytes with this device's overlay private key.
 pub fn overlay_sign_possession(msg: &[u8]) -> Result<[u8; 64]> {
     Ok(load_identity()?.sign(msg))
+}
+
+#[cfg(test)]
+mod read_paths_never_mint_tests {
+    /// The modules a look reads through (the device listing, the one name
+    /// resolver, the access target, the expose picker) ask for
+    /// this device's key with `existing_pubkey_bytes`, which never makes one.
+    /// `overlay_pubkey_bytes` makes the key on first use, so a cancelled `add`
+    /// or a `devices` on an empty directory left `overlay.ed25519` behind.
+    #[test]
+    fn the_read_modules_never_ask_for_a_key_that_mints() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut bad = Vec::new();
+        for f in ["device_names.rs", "listing_snapshot.rs", "device_view.rs", "expose.rs", "access_target.rs"] {
+            let body = tunlion_source_scan::production(&tunlion_source_scan::read(src.join(f)));
+            let body = body.as_str();
+            for (i, line) in body.lines().enumerate() {
+                if line.contains("overlay_pubkey_bytes(") && !line.trim_start().starts_with("//") {
+                    bad.push(format!("{f}:{}", i + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "these reads can make the device key; use existing_pubkey_bytes: {bad:?}");
+    }
 }

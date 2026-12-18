@@ -1,7 +1,7 @@
 //! Transfer history store (`transfers.json`), independent of `DeviceStore`.
 
 use super::{StoreLock, create_private_dir_all};
-use crate::recv::files::ReceivedFileRecord;
+use super::ReceivedFileRecord;
 use serde_json::{Value, json};
 use std::io;
 use std::path::PathBuf;

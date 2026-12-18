@@ -30,7 +30,7 @@ pub async fn open_forward(
     parked: &mut Vec<ParkedOpen>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let target_allowed =
-        |name: &str, host: &str, port: u16| ports.servers.forward_target_allowed(name, host, port);
+        |key: Option<&[u8; 32]>, host: &str, port: u16| ports.servers.forward_target_allowed(key, host, port);
     let cfg = forward::ForwardConfig {
         l2_enabled,
         target_allowed: &target_allowed,
@@ -59,10 +59,7 @@ pub async fn open_forward(
             if let Some(p) = &d.park {
                 let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
                 let revoked = |p: &[u8; 32]| ports.identity.device_cert_revoked(p);
-                let delegated = |p: &[u8; 32]| {
-                    host.delegated_access_for(p)
-                        .is_some_and(|a| a.expired(filament_id::now_secs()))
-                };
+                let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*host, p);
                 if park_on_deny(
                     &known,
                     &revoked,
@@ -189,10 +186,7 @@ pub async fn open_sync(
             SyncAdmission::Denied(d) => {
                 let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
                 let revoked = |p: &[u8; 32]| ports.identity.device_cert_revoked(p);
-                let delegated = |p: &[u8; 32]| {
-                    host.delegated_access_for(p)
-                        .is_some_and(|a| a.expired(filament_id::now_secs()))
-                };
+                let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*host, p);
                 if park_on_deny(
                     &known,
                     &revoked,
@@ -212,7 +206,7 @@ pub async fn open_sync(
                 {
                     return None;
                 }
-                let name = conn.link(pid).and_then(|l| l.verified_name.clone());
+                let name = conn.link_peer_name(pid);
                 if let Some(device) = conn
                     .authenticated_device_key(pid)
                     .filter(|_| crate::refusal::files_a_request(d.park.engine))

@@ -265,22 +265,9 @@
  {
   "choices": [],
   "daemon": true,
-  "default": "on",
-  "group": "Connections",
-  "help": "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only. Capped by warm-max.",
-  "key": "auto-warm",
-  "kind": "bool",
-  "origin": "default",
-  "per_device": false,
-  "scope": "global",
-  "value": "on"
- },
- {
-  "choices": [],
-  "daemon": true,
   "default": "12",
   "group": "Connections",
-  "help": "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+  "help": "Keep at most this many online peers warm (most recently used win). Others stay discoverable via signaling and connect on demand.",
   "key": "warm-max",
   "kind": "text",
   "origin": "default",

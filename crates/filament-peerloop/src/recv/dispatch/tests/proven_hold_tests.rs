@@ -103,7 +103,7 @@ fn a_cut_device_s_withheld_channel_ready_is_never_released() {
     super::drop_cut_hold(&h, &w, "pid-c");
     assert!(!proven_hold_registered(&h, "pid-c"));
     assert!(!release_withheld_at_deadline(&h, &w, "pid-c"), "released at the deadline for a cut device");
-    let store_done = include_str!("../phases/store_done.rs");
+    let store_done = tunlion_source_scan::source!("../phases/store_done.rs");
     let cut = store_done.find("if access_cache.is_peer_cut(&cert.device_pub) {").expect("the cut branch");
     let ends = &store_done[cut..cut + 400];
     assert!(
@@ -118,12 +118,12 @@ fn a_cut_device_s_withheld_channel_ready_is_never_released() {
 /// the second dropped the held ChannelReady, so the link never became ready.
 #[test]
 fn the_handlers_release_what_they_settle() {
-    let links = include_str!("../handlers/links.rs");
+    let links = tunlion_source_scan::source!("../handlers/links.rs");
     assert!(
         links.contains("if !proven_hold_registered(&st.pending_proven, &pid) {"),
         "links.rs: a DirectReady holds ChannelReady without checking a hold exists"
     );
-    let identity = include_str!("../handlers/control_identity.rs");
+    let identity = tunlion_source_scan::source!("../handlers/control_identity.rs");
     let settle = identity
         .find("settle_proven_hold(&st.pending_proven, &st.ready_withheld, &pid)")
         .expect("control_identity.rs: identity-unavailable no longer settles through settle_proven_hold");

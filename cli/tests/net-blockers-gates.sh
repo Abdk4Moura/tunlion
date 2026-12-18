@@ -18,8 +18,9 @@
 #       docs/design-access.md section 3 rule 6: LAN-like reach covers the
 #       overlay address and all interfaces, never localhost; a service bound
 #       only to 127.0.0.1 or ::1 is reached only when explicitly shared.
-#   P1b SOCKS CONNECT from a device bravo knows but did not enrol, to a port
-#       bravo listens on, gets REP 0x02 (not allowed by ruleset) within 5 s:
+#   P1b SOCKS CONNECT from a device bravo knows (paired by code) but that is
+#       not a member of the mesh, to a port bravo listens on, gets REP 0x02
+#       (not allowed by ruleset) within 5 s:
 #       the policy refusal path, rule 6's "outside parties reach only granted,
 #       named, published services".
 #   P2  SOCKS CONNECT to an unknown peer gets REP 0x04 within 2 s
@@ -37,12 +38,19 @@
 #       gave up (the overlay listener took the handshake, and a dropped
 #       userspace stream never sent its FIN)
 #   P7  (control) the same exposed port with a listener carries HTTP
-#   X1  `expose --peer alpha` AFTER setup (bravo has an access store, L2 off so
-#       only the overlay relay carries it): alpha, the named peer, is carried
-#   X2  delta, enrolled on bravo but not named, is not carried
+#   X1  `expose --peer alpha` on bravo, which holds the mesh's access store
+#       from its join (L2 off so only the overlay relay carries it): alpha,
+#       the named peer, is carried
+#   X2  delta, a member of the same mesh with no grant on bravo, not named,
+#       is not carried
 #   X3  (control for X2) with delta named too, delta is carried, so X2's
 #       refusal is the share's, not a path that never works
 #   X4  `expose --peer` naming no known device is refused, and nothing is saved
+#
+# One mesh per owner: bravo and delta are alpha's devices by the code
+# ceremony (the store's signed Enrol), so a grant on bravo is the owner's,
+# signed at alpha with owner proof; charlie is paired with bravo by code and
+# is never a member.
 #
 # P3/F1/P7/X1/X3 are the controls: P1/P2/P4/P6/X2/F2/F3 could all pass on a
 # build that refuses everything.
@@ -61,6 +69,7 @@ SOCKS_PORT=39180
 source "$HERE/lib/fixture.sh"
 cleanup() {
   env TUNLION_CONFIG_DIR="$BDIR" timeout 15 "$BIN" down -y >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$WORK/delta" timeout 15 "$BIN" down -y >/dev/null 2>&1
   fixture_cleanup
   pkill -f "$WORK" 2>/dev/null
   rm -rf "$WORK"
@@ -119,23 +128,24 @@ init_owner "$DA"
 # decisions (which link, refused or zombie) are what explain it.
 ACCEPTOR_LOG=debug start_acceptor "$DA"
 enroll_delegate bravo --allow transfer,mount
-# alpha enrolled in bravo's access store with no grant: bravo knows it, and
-# a port alpha holds no grant for is refused (P1); P3 adds the connect grant.
-# bravo shares the localhost ports the arms below reach (expose before setup:
-# the access store publishes each and grants members connect). Rule 6 keeps
-# localhost out of LAN-like reach, so an unshared localhost port is refused.
+# alpha and bravo are members of one mesh, and alpha holds no connect grant
+# on bravo: a port alpha holds no grant for is refused (P1); P3 adds the
+# connect grant, which the owner signs. bravo shares the localhost ports the
+# arms below reach. Rule 6 keeps localhost out of LAN-like reach, so an
+# unshared localhost port is refused.
 for p in 39557 39777 39998; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
-  # design); the store's setup reads the saved binding.
-  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" --peer all >/dev/null 2>&1
+  # design).
+  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" --peer mine >/dev/null 2>&1
   grep -q "\"port\": *$p\b\|\"port\":$p\b" "$BDIR/expose.json" 2>/dev/null \
     || fixture_die "setup: bravo did not save the share of $p"
 done
-access_allow "$BDIR" "$DA" >"$WORK/bravo-access.log" 2>&1 \
-  || fixture_die "setup: enrolling alpha on bravo failed: $(tail -3 "$WORK/bravo-access.log" | tr '\n' ' ')"
-if ! env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q bravo; then
-  echo "setup failed: bravo did not enrol, so nothing below would prove anything"
-  sed 's/^/    /' "$WORK/bravo-join.log" 2>/dev/null | tail -5
+# The store's enrolment, read from both ends: alpha files bravo FLEET under
+# bravo's own key, and bravo files alpha FLEET under alpha's.
+if ! fleet_tier_is "$DA" "$(access_key "$BDIR")" FLEET || ! fleet_tier_is "$BDIR" "$(access_key "$DA")" FLEET; then
+  echo "setup failed: alpha and bravo are not FLEET in one mesh, so nothing below would prove anything"
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>&1 | sed 's/^/    alpha| /' | tail -8
+  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" devices 2>&1 | sed 's/^/    bravo| /' | tail -8
   exit 2
 fi
 
@@ -163,7 +173,7 @@ bravo_up_detached() {
 # ----------------------------------------------------------------- S1 / S2
 say "S1/S2: status reports the exposed ports the daemon actually bound"
 bravo_up_detached
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 --peer all >"$WORK/expose.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 --peer mine >"$WORK/expose.out" 2>&1
 sed 's/^/   /' "$WORK/expose.out"
 live=$(bound_of 39555)
 env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" down -y >/dev/null 2>&1
@@ -283,7 +293,7 @@ else
 fi
 
 say "P6/P7: an EXPOSED port, nothing listening and then something (L2 off: only the overlay carries it)"
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 --peer all >"$WORK/expose-p6.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 --peer mine >"$WORK/expose-p6.out" 2>&1
 sed 's/^/   /' "$WORK/expose-p6.out"
 sleep 3
 r=$(socks bravo 39557); echo "## P6 bravo:39557 (exposed, nothing listening) -> $r"
@@ -292,7 +302,10 @@ if [ "$(rep_of "$r")" = "5" ] && le "$(secs_of "$r")" 5; then
 else
   bad "P6: exposed port with nothing listening answered '$r' (want rep=5 within 5s)"
 fi
-( cd "$WORK" && $PYV -m http.server 39557 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http-p7.pid" )
+# `cd && server &` backgrounds the whole list in a subshell, so $! named that
+# subshell, cleanup killed it, and the server outlived the run, holding its
+# port and answering the next run's arms with 404 from a deleted directory.
+( cd "$WORK" || exit 1; $PYV -m http.server 39557 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http-p7.pid" )
 FIX_PIDS+=($(cat "$WORK/http-p7.pid"))
 sleep 2
 r=$(socks bravo 39557); echo "## P7 bravo:39557 (exposed, live) -> $r"
@@ -303,18 +316,27 @@ else
 fi
 
 say "X1-X4: expose after setup shares with exactly the peers it names"
-# delta: paired with bravo and enrolled there, with no grant.
+# delta: a member of the same mesh (alpha's device by the code ceremony), with
+# no grant on bravo. A member reaches its siblings over the link its own
+# daemon holds, so delta's daemon runs.
 DDIR="$WORK/delta"
-access_pair "$DDIR" delta "$BDIR" bravo >"$WORK/delta-pair.log" 2>&1 \
-  || bad "X-setup: pairing delta with bravo failed: $(tail -3 "$WORK/delta-pair.log" | tr '\n' ' ')"
-access_allow "$BDIR" "$DDIR" >>"$WORK/bravo-access.log" 2>&1 \
-  || bad "X-setup: enrolling delta on bravo failed: $(tail -3 "$WORK/bravo-access.log" | tr '\n' ' ')"
+mkdir -p "$DDIR"
+env TUNLION_CONFIG_DIR="$DDIR" "$BIN" set name delta >/dev/null 2>&1
+access_allow "$DA" "$DDIR" >"$WORK/delta-access.log" 2>&1 \
+  || bad "X-setup: making delta one of alpha's devices failed: $(tail -3 "$WORK/delta-access.log" | tr '\n' ' ')"
+fleet_tier_is "$DA" "$(access_key "$DDIR")" FLEET \
+  || bad "X-setup: alpha does not file delta FLEET"
+access_daemon_up "$DDIR" delta "$WORK/up-delta.log" \
+  || bad "X-setup: delta's daemon did not start: $(tail -3 "$WORK/up-delta.log" | tr '\n' ' ')"
+[ -n "${ACCESS_DAEMON_PID:-}" ] && FIX_PIDS+=("$ACCESS_DAEMON_PID")
+# X2's refusal must be the share's, not a link that is not up yet.
+access_link_up "$DDIR" "$BDIR" || bad "X-setup: delta's daemon never held a direct link to bravo"
 D_SOCKS_PORT=39182
 env TUNLION_CONFIG_DIR="$DDIR" "$BIN" --server "$SERVER" forward bravo:39777 --socks --port "$D_SOCKS_PORT" >"$WORK/proxy-d.log" 2>&1 &
 FIX_PIDS+=($!)
 for _ in $(seq 1 20); do grep -qs "SOCKS5 proxy on" "$WORK/proxy-d.log" && break; sleep 0.5; done
 dsocks() { "$PYV" "$WORK/socks.py" 127.0.0.1 "$D_SOCKS_PORT" "$(cat "$DDIR/proxy.token" 2>/dev/null)" "$1" "$2"; }
-( cd "$WORK" && $PYV -m http.server 39558 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http-x.pid" )
+( cd "$WORK" || exit 1; $PYV -m http.server 39558 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http-x.pid" )
 FIX_PIDS+=($(cat "$WORK/http-x.pid"))
 KA=$(access_key "$DA"); KD=$(access_key "$DDIR")
 env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39558 --peer "$KA" >"$WORK/expose-x1.out" 2>&1
@@ -352,10 +374,10 @@ else
 fi
 
 say "P3/P4: L2 on, a live port and a closed one"
-access_allow "$BDIR" "$DA" connect >>"$WORK/bravo-access.log" 2>&1 \
-  || bad "P3-setup: connect grant on bravo failed: $(tail -3 "$WORK/bravo-access.log" | tr '\n' ' ')"
+access_grant "$DA" "$DA" "$BDIR" connect >"$WORK/bravo-access.log" 2>&1 \
+  || bad "P3-setup: the owner's connect grant on bravo failed: $(tail -3 "$WORK/bravo-access.log" | tr '\n' ' ')"
 start_bravo on
-( cd "$WORK" && $PYV -m http.server 39777 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http.pid" )
+( cd "$WORK" || exit 1; $PYV -m http.server 39777 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http.pid" )
 FIX_PIDS+=($(cat "$WORK/http.pid"))
 sleep 2
 await_link
@@ -372,8 +394,8 @@ else
   bad "P4: closed port answered '$r' (want rep=5 within 5s)"
 fi
 
-# P1b: the refusal path of P1. charlie is paired with bravo but not enrolled in
-# bravo's mesh, so bravo's engine refuses it even a LISTENING port (rule 6:
+# P1b: the refusal path of P1. charlie is paired with bravo but is not a
+# member of the mesh, so bravo's engine refuses it even a LISTENING port (rule 6:
 # outside parties reach only granted, named, published services). The answer
 # is policy, REP 0x02, and it must come fast, not hang.
 say "P1b: a policy refusal of a listening port answers REP 0x02 fast"

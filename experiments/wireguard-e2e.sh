@@ -67,8 +67,8 @@ ok "both namespaces resolve and route"
 
 say "2. pair the two daemons, with the WireGuard plane enabled"
 A="TUNLION_CONFIG_DIR=$W/a"; B="TUNLION_CONFIG_DIR=$W/b"
-env $A "$BIN" init --yes --name wg-a --recovery-file "$W/a/rec" >/dev/null 2>&1
-# NO init on B: `join` creates the identity, and running init first makes join
+env $A "$BIN" setup --posture files --primary-device --yes --name wg-a --phrase-out "$W/a.rec" >/dev/null 2>&1
+# NO setup on B: `join` creates the identity, and running setup first makes join
 # refuse with "this device already has an identity". Same trap as the other rigs.
 env $A "$BIN" set wireguard on >/dev/null 2>&1
 env $B "$BIN" set wireguard on >/dev/null 2>&1

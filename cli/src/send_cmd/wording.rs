@@ -62,9 +62,9 @@ pub(crate) fn refusal_text(v: &Value) -> Option<String> {
 /// The remedy for a refusal no retry changes (an expiry or a revoked
 /// device), worded exactly as exec, forward and mount word it. None for every
 /// other refusal. Pure but for this device's display name.
-pub(crate) fn final_refusal_remedy(peer: &str, reason: &str) -> Option<String> {
+pub(crate) fn final_refusal_remedy(peer: &str, code: Option<crate::refusal::Code>, reason: &str) -> Option<String> {
     use crate::refusal::Code;
-    let code = crate::refusal::code_from_reason(reason)?;
+    let code = code?;
     if !matches!(code, Code::Expired | Code::MembershipEnded | Code::CertRevoked) {
         return None;
     }
@@ -254,9 +254,8 @@ mod unrecognized_tests {
 pub(crate) fn revoked_send_refusal(name: &str, records: &[serde_json::Value]) -> Option<String> {
     let record = records
         .iter()
-        .find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
-    let revoked = record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
+        .find(|d| filament_peerloop::recv::store::record_label(&d).is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    let revoked = crate::device_view::record_is_revoked(record);
     revoked.then(|| {
         let w = crate::refusal::word(name);
         format!(
@@ -273,9 +272,9 @@ mod revoked_send_tests {
     #[test]
     fn a_send_to_a_revoked_device_is_refused_as_revoked() {
         let records = vec![
-            json!({"name": "p9-b", "certRevoked": true}),
-            json!({"name": "laptop", "principalState": "revoked"}),
-            json!({"name": "desk", "certRevoked": false}),
+            json!({"label": "p9-b", "certRevoked": true}),
+            json!({"label": "laptop", "principalState": "revoked"}),
+            json!({"label": "desk", "certRevoked": false}),
         ];
         let r = revoked_send_refusal("p9-b", &records).expect("revoked is refused");
         assert!(r.contains("revoked") && !r.contains("offline"), "{r}");
@@ -305,7 +304,7 @@ mod membership_ended_tests {
             "files",
             None,
         );
-        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", &r.reason).expect("a final refusal");
+        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", Some(r.code), &r.reason).expect("a final refusal");
         assert!(sent.contains("has ended"), "{sent}");
         let me = crate::refusal::name_from_reason(&r.reason).unwrap_or_else(crate::display_name);
         let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, "e6d8ea7639d488fdb004", &me, None, false);

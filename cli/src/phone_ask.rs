@@ -2045,8 +2045,8 @@ mod bridge_e2e {
                 cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
             }),
             by_phrase(Object::Mesh { window: 86_400, until: None }),
-            by_phrase(Object::Enrol { device: asker, until: None }),
-            by_phrase(Object::Enrol { device: phone, until: None }),
+            by_phrase(Object::Enrol { device: asker, until: None, name: None }),
+            by_phrase(Object::Enrol { device: phone, until: None, name: None }),
             by_phrase(Object::CredAdd {
                 cred: Credential {
                     kind: CredKind::Passkey,
@@ -2136,7 +2136,7 @@ mod bridge_e2e {
     }
 
     fn new_device() -> Object {
-        Object::Enrol { device: [77; 32], until: None }
+        Object::Enrol { device: [77; 32], until: None, name: None }
     }
 
     /// The phone receives, the person accepts on it, and the asker gets the

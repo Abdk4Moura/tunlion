@@ -13,7 +13,16 @@ const DEVICES: usize = 24;
 /// A config dir with an owner-enrolled device holding an access store: a
 /// pairing and a grant per device (some with an end), two runners joined
 /// through an ephemeral auth key, some history, and a record per device.
-fn fixture(dir: &std::path::Path) {
+pub(crate) fn fixture(dir: &std::path::Path) {
+    fixture_with(dir, |_, _| {});
+}
+
+/// [`fixture`], with `extra` run on the store, given a signer for the owner's
+/// phrase, before it is activated.
+pub(crate) fn fixture_with(
+    dir: &std::path::Path,
+    extra: impl FnOnce(&mut filament_peerloop::access_store::PersistentAccessStore, &dyn Fn(Object) -> Signed),
+) {
     use filament_peerloop::access_store::PersistentAccessStore;
     let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
     let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
@@ -29,7 +38,7 @@ fn fixture(dir: &std::path::Path) {
     for o in [
         Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } },
         Object::Mesh { window: 86_400, until: None },
-        Object::Enrol { device: me, until: None },
+        Object::Enrol { device: me, until: None, name: None },
     ] {
         ps.insert_signed(&by_phrase(o)).unwrap();
     }
@@ -46,7 +55,7 @@ fn fixture(dir: &std::path::Path) {
         };
         for v in verbs {
             let until = (i % 2 == 0).then_some(now + 3600 + i as u64);
-            let g = Grant { from: Grantee::Device(device), verb: GrantVerb::Use(*v), target: Target::Device(me), until, intro };
+            let g = Grant { accounts: None, from: Grantee::Device(device), verb: GrantVerb::Use(*v), target: Target::Device(me), until, intro };
             ps.insert_signed(&by_me(Object::Grant(g))).unwrap();
         }
         ps.append_history(&me, now - 100 + i as u64, device, "shell", "allowed", |m| me_kp.sign(m).as_ref().to_vec())
@@ -77,13 +86,11 @@ fn fixture(dir: &std::path::Path) {
         let proof = tok.sign_redemption(&runner, n, at).unwrap();
         ps.insert_signed(&by_me(Object::Redeem { key_id: tok.key_id, device: runner, nonce: n, at, proof })).unwrap();
     }
+    extra(&mut ps, &by_phrase);
     // Heard from the mesh just now, so outsiders are not paused.
     ps.record_heard(now).unwrap();
     ps.mark_setup_complete_and_activate(&me).unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&records).unwrap(),
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string_pretty(&records).unwrap())
     .unwrap();
 }
 
@@ -97,19 +104,98 @@ fn a_listing_reads_the_stores_once_and_says_the_same() {
     let _cfg = crate::tests::scratch_config_dir("listing-snapshot");
     let dir = crate::settings::config_dir();
     fixture(&dir);
-    let all = crate::devices_store::devices_load();
-    let plain = crate::dispatch::devices_json_rows_from(&all, None);
+    let plain = crate::dispatch::devices_json_rows_from(None);
     assert_eq!(plain.len(), DEVICES + 2, "every record and both runners: {plain:#?}");
     assert!(plain.iter().any(|r| r["caps"] == json!(["transfer", "shell"])), "{plain:#?}");
     assert!(plain.iter().any(|r| r["capEnds"]["shell"].is_u64()), "{plain:#?}");
     let (first, second) = Listing::new().run(|| {
-        let first = crate::dispatch::devices_json_rows_from(&all, None);
+        let first = crate::dispatch::devices_json_rows_from(None);
         std::fs::remove_dir_all(dir.join("access")).unwrap();
         std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
-        (first, crate::dispatch::devices_json_rows_from(&all, None))
+        (first, crate::dispatch::devices_json_rows_from(None))
     });
     assert_eq!(first, plain, "the snapshot answers as the stores do");
     assert_eq!(second, plain, "no row read a store again inside the scope");
     // Outside the scope every reader goes to disk again.
-    assert!(crate::dispatch::devices_json_rows_from(&all, None).is_empty());
+    assert!(crate::dispatch::devices_json_rows_from(None).is_empty());
+}
+
+/// A verb that names one device reads the access store ONCE, however many
+/// answers it asks of it on the way (the device's name, its standing, the
+/// names the owner gave, the members through a key). Before, each answer
+/// opened the store itself and verified every signature in its log again:
+/// 22 opens and about a second of a plain `exec dev -- true` on a real
+/// mesh, none of it on the network.
+#[test]
+fn a_command_that_names_a_device_opens_the_access_store_once() {
+    use filament_peerloop::access_store::opens_in_process;
+    let _cfg = crate::tests::scratch_config_dir("one-store-read");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let before = opens_in_process();
+    let cmd = crate::cli_def::Cmd::Exec {
+        peer: Some("dev-03".into()),
+        shell: false,
+        tty: false,
+        cwd: None,
+        env: vec![],
+        request: false,
+        for_: None,
+        argv: vec!["true".into()],
+    };
+    let cmd = crate::device_names::canonicalize_cmd_with(cmd, None).unwrap();
+    assert!(matches!(&cmd, crate::cli_def::Cmd::Exec { .. }));
+    let _ = crate::device_names::named_standing_refusal("dev-03");
+    let _ = crate::device_names::given_names_here();
+    let _ = crate::device_names::known_devices();
+    let opened = opens_in_process() - before;
+    assert!(opened <= 1, "the command opened the access store {opened} times; it reads it once");
+}
+
+/// A name a removed device held is free for a new device; a frozen device's is
+/// not. The names the CLI shows and resolves still include the removed one's
+/// (a verb naming it says why it is out).
+#[test]
+fn a_removed_devices_name_is_free_for_a_new_device_and_a_frozen_ones_is_not() {
+    let _cfg = crate::tests::scratch_config_dir("taken-names");
+    let dir = crate::settings::config_dir();
+    let (gone, cold) = ([0x50u8; 32], [0x51u8; 32]);
+    fixture_with(&dir, |ps, by_phrase| {
+        for o in [
+            Object::Enrol { device: gone, until: None, name: Some("ghost".into()) },
+            Object::Enrol { device: cold, until: None, name: Some("icebox".into()) },
+            Object::Remove { device: gone },
+            Object::Freeze { device: cold },
+        ] {
+            ps.insert_signed(&by_phrase(o)).unwrap();
+        }
+    });
+    let given = crate::device_names::given_names_here();
+    assert_eq!(given.get(&gone).map(String::as_str), Some("ghost"), "a removed key keeps its name for display");
+    let taken = crate::device_names::taken_names_here();
+    assert!(!taken.contains_key(&gone), "a removed key releases its name: {taken:?}");
+    assert_eq!(taken.get(&cold).map(String::as_str), Some("icebox"), "a frozen device keeps its name taken");
+    // So a new device may take the released name, and not the frozen one's.
+    let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
+    let obj = crate::device_names::enrol_named_among(&mut among, [0x60; 32], None, "ghost");
+    assert!(matches!(&obj, Object::Enrol { name: Some(n), .. } if n == "ghost"), "{obj:?}");
+    let obj = crate::device_names::enrol_named_among(&mut among, [0x61; 32], None, "icebox");
+    assert!(matches!(&obj, Object::Enrol { name: Some(n), .. } if n != "icebox"), "{obj:?}");
+}
+
+/// "Is this one of my owner's own devices" is a membership question, and the
+/// access store answers it: a device the owner enrolled is one with no
+/// certificate and no pairing record at all, and a device only paired with
+/// is not one whatever certificate its record carries.
+#[test]
+fn an_owners_own_device_is_the_one_the_store_enrolled_not_the_one_a_certificate_names() {
+    let _cfg = crate::tests::scratch_config_dir("owner-device-by-store");
+    let dir = crate::settings::config_dir();
+    let mine = [0x60u8; 32];
+    fixture_with(&dir, |ps, by_phrase| {
+        ps.insert_signed(&by_phrase(Object::Enrol { device: mine, until: None, name: Some("desk".into()) })).unwrap();
+    });
+    assert!(crate::device_names::owner_device_named("desk"), "enrolled by the owner, no certificate or record here");
+    assert!(!crate::device_names::owner_device_named("dev-01"), "paired only: not one of the owner's devices");
+    assert!(!crate::device_names::owner_device_named("nobody"), "unknown");
 }

@@ -29,6 +29,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+pub(crate) use filament_peerloop::pair_host::{
+    default_device_ceiling, enrol_offer_decision, own_device_question, EnrolOfferDecision, EnrolOfferInputs,
+};
 
 /// Store an owner-signed enrolment received over the pairing ceremony.
 ///
@@ -52,36 +55,19 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
             bail!("this device already holds a certificate; refusing to overwrite it");
         }
     }
-    if let (Some(root_hex), Some(frames)) = (grant["root"].as_str(), grant["mesh_frames"].as_array()) {
-        use base64::Engine as _;
-        if let Ok(root_vec) = hex::decode(root_hex) {
-            if let Ok(root) = <[u8; 32]>::try_from(root_vec.as_slice()) {
-                let raw: Vec<Vec<u8>> = frames
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(|s| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok())
-                    .collect();
-                if !raw.is_empty() {
-                    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-                    filament_peerloop::access_store::replace_from_join_bundle(
-                        &crate::settings::config_dir(),
-                        &our_pub,
-                        root,
-                        &raw,
-                        identity::now_secs(),
-                        &verifier,
-                    )
-                    .context("activate the enrolment bundle")?;
-                }
-            }
-        }
-    }
+    filament_peerloop::pair_host::store_granted_mesh(
+        &crate::settings::config_dir(),
+        &our_pub,
+        grant,
+        identity::now_secs(),
+    )
+    .context("activate the enrolment bundle")?;
     // The other device's claim, stored cleaned: every later line that prints
     // it (device lists, status, prompts) gets a name with no escapes.
     let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
-        &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
+        &serde_json::to_string_pretty(&json!({ "label": owner_name, "cert": cert.to_json() }))?,
     )?;
     // The meeting point.
     if let Some(rv) = grant["fleet_rv"].as_str() {
@@ -101,14 +87,8 @@ fn certified_by_line(raw_owner: &str) -> String {
     format!("Certified by {}'s owner key", ui::paint(ui::Tone::Bold, &name))
 }
 
-/// The device that certified this one in a code pairing, as the inviter a
-/// consent may record: the grant's owner certificate, under the same fleet
-/// key as this device's new certificate, both verifying now. Pure.
 fn grant_inviter(grant: &Value, now: u64) -> Option<filament_peerloop::own_enrol::Inviter> {
-    let mine = identity::DeviceCert::from_json(&grant["device_cert"])?;
-    let owner = identity::DeviceCert::from_json(&grant["owner_cert"])?;
-    (owner.user_pub == mine.user_pub && owner.verify(now).is_ok() && mine.verify(now).is_ok())
-        .then_some(filament_peerloop::own_enrol::Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
+    filament_peerloop::own_enrol::inviter_of_grant(grant, now)
 }
 
 /// The one-line dim banner shown right before we open the guided entry on a
@@ -127,6 +107,10 @@ fn malformed_entry_banner(arg: &str) {
 /// person, so a peer that turns out to hold this identity is reported as kept,
 /// not silently re-filed.
 pub(crate) static FOR_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when a scripted `add --for device --expect-key` queued the Enrol: the
+/// ceremony ends as an ordinary pairing and the command exits as queued.
+static ENROL_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set by `add --for KIND --via code --json`: a program shows the code (the
 /// desktop app's Make a code), so no terminal is needed, the code is one
@@ -151,7 +135,7 @@ pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_he
         EnrolOutcome::Fine | EnrolOutcome::DeviceNoAnswer => Some("paired"),
         EnrolOutcome::OwnerBrowserNotFleet => Some("browser"),
         EnrolOutcome::OwnerUnconfirmed => Some("unconfirmed"),
-        EnrolOutcome::OwnerNotEnrolled { .. } | EnrolOutcome::DeviceGrantRefused(_) => None,
+        EnrolOutcome::OwnerNotEnrolled { .. } | EnrolOutcome::DeviceGrantRefused(_) | EnrolOutcome::OwnerRefusedByDevice(_) => None,
     }
 }
 
@@ -168,21 +152,10 @@ pub(crate) fn external_notice_applies(
     asked_for_own_device && !same_person && !joined_mesh && !issued_cert && peer_has_identity
 }
 
-/// Does `records` hold a device named `who` certified by `owner_pub`? Pure.
-pub(crate) fn names_own_device(records: &[Value], who: &str, owner_pub: &[u8; 32]) -> bool {
-    records.iter().any(|r| {
-        r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(who))
-            && identity::DeviceCert::from_json(&r["deviceCert"]).is_some_and(|c| &c.user_pub == owner_pub)
-    })
-}
-
 /// `add --for person --name <who>` where <who> is already one of this
 /// identity's devices: the refusal, or None when it is not.
 pub(crate) fn person_names_own_device(who: &str) -> Option<String> {
-    let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-        .or_else(|| local_device_cert().map(|c| c.user_pub))?;
-    let records = crate::devices_store::store().devices_records();
-    names_own_device(&records, who, &owner).then(|| person_own_device_msg(who))
+    crate::device_names::owner_device_named(who).then(|| person_own_device_msg(who))
 }
 
 /// The refusal text. Pure.
@@ -199,6 +172,27 @@ pub(crate) fn person_own_device_msg(who: &str) -> String {
 mod relationship_tests {
     use super::*;
 
+    /// A yes being signed is the owner's decision in flight, like the question
+    /// before it and the ack after it: the fail-fast budget, which a person
+    /// may well outlast while comparing keys, never cuts the ceremony between
+    /// the yes and the certificate. (The guestj flake: answered after the
+    /// budget, the owner printed "waiting for X to accept..." and then, in the
+    /// same pass, "the other device disconnected before setup finished".)
+    #[test]
+    fn a_yes_being_signed_holds_the_ceremony() {
+        let none = OwnerEnrolment::default();
+        assert!(!none.in_flight());
+        for e in [
+            OwnerEnrolment { question_open: true, ..none },
+            OwnerEnrolment { offer_pending: true, ..none },
+            OwnerEnrolment { sealing: true, ..none },
+            OwnerEnrolment { ack_waiting: true, ..none },
+        ] {
+            assert!(e.in_flight(), "{e:?}");
+        }
+    }
+
+
     /// Eval item 3: on a `--for person` pairing both sides printed "filed as
     /// EXTERNAL ... tunlion down --yes && tunlion reset" although EXTERNAL is
     /// what was asked for. The notice is for an asked-for OWN device only.
@@ -213,30 +207,11 @@ mod relationship_tests {
         assert!(!external_notice_applies(true, false, false, true, true));
     }
 
-    /// `add --for person --name u2-a` where u2-a holds our certificate is
-    /// refused up front with the reason and the commands that do apply.
+    /// `add --for person --name u2-a` where u2-a is one of the owner's devices
+    /// (the store says so) is refused up front with the reason and the commands
+    /// that do apply.
     #[test]
     fn a_person_pairing_cannot_name_one_of_your_devices() {
-        let owner = [7u8; 32];
-        let cert = |user: [u8; 32]| {
-            serde_json::json!({
-                "devicePub": hex::encode([1u8; 32]),
-                "userPub": hex::encode(user),
-                "sig": hex::encode([0u8; 64]),
-                "expires": 10u64,
-                "issued": 0u64,
-            })
-        };
-        let records = vec![
-            serde_json::json!({"name": "u2-a", "deviceCert": cert(owner)}),
-            serde_json::json!({"name": "carol", "deviceCert": cert([8u8; 32])}),
-            serde_json::json!({"name": "plain"}),
-        ];
-        assert!(names_own_device(&records, "u2-a", &owner));
-        assert!(names_own_device(&records, "U2-A", &owner));
-        assert!(!names_own_device(&records, "carol", &owner));
-        assert!(!names_own_device(&records, "plain", &owner));
-        assert!(!names_own_device(&records, "nobody", &owner));
         let msg = person_own_device_msg("u2-a");
         assert!(msg.contains("already one of your devices"), "{msg}");
         assert!(msg.contains("tunlion add u2-a"), "{msg}");
@@ -272,6 +247,8 @@ pub(crate) enum EnrolOutcome {
     OwnerBrowserNotFleet,
     /// OWNER SIDE: certified, but the device never said it stored it.
     OwnerUnconfirmed,
+    /// OWNER SIDE: the device was certified here and said it could not store it.
+    OwnerRefusedByDevice(String),
     /// DEVICE SIDE: offered its key, nobody answered.
     DeviceNoAnswer,
     /// DEVICE SIDE: a certificate arrived and was refused.
@@ -291,6 +268,8 @@ pub(crate) struct EnrolOutcomeInputs {
     pub offer_seen: bool,
     pub offer_failed_proof: bool,
     pub unconfirmed_grant: bool,
+    /// The device said it could not store the certificate, and why.
+    pub device_refused: Option<String>,
     pub offered_here: bool,
     pub joined_here: bool,
     pub declined: bool,
@@ -313,6 +292,9 @@ pub(crate) fn enrolment_outcome(i: EnrolOutcomeInputs) -> EnrolOutcome {
             offer_seen: i.offer_seen,
             failed_proof: i.offer_failed_proof,
         };
+    }
+    if let (true, Some(why)) = (i.certified_here, i.device_refused.clone()) {
+        return EnrolOutcome::OwnerRefusedByDevice(why);
     }
     if i.certified_here && i.unconfirmed_grant {
         return EnrolOutcome::OwnerUnconfirmed;
@@ -353,7 +335,16 @@ fn cert_to_record(shown: Option<identity::DeviceCert>, issued_here: bool) -> Opt
 /// exchange is bound to the pairing code's key), as a browser does; a
 /// self-certificate names that key and nothing more.
 fn expose_cert() -> Option<identity::DeviceCert> {
-    local_device_cert().or_else(|| {
+    shown_cert(local_device_cert())
+}
+
+/// What a pairing shows, by either carrier (the server or the LAN): `held`,
+/// the certificate this device holds, else a self-certificate for its device
+/// key, made for this exchange and never written. Without it a device that
+/// holds no certificate file (every device after `setup`) showed nothing on
+/// the LAN, and its partner recorded no introduction for it.
+pub(crate) fn shown_cert(held: Option<identity::DeviceCert>) -> Option<identity::DeviceCert> {
+    held.or_else(|| {
         let kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().ok()?;
         identity::DeviceCert::self_certify(&kp, identity::now_secs(), filament_peerloop::recv::identity::SELF_CERT_TTL_SECS).ok()
     })
@@ -499,6 +490,14 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             );
             None
         }
+        EnrolOutcome::OwnerRefusedByDevice(why) => {
+            ui::caution(
+                &format!("{peer} was certified here, but {why}"),
+                Some("it is not one of your devices yet"),
+                &[format!("fix that on {peer}, then `tunlion add {w}` here and `tunlion join <code>` on {peer}")],
+            );
+            None
+        }
         EnrolOutcome::DeviceNoAnswer => {
             ui::caution(
                 &format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
@@ -574,58 +573,28 @@ pub(crate) fn step_line(text: &str) -> String {
     format!("  {} {text}", ui::paint(ui::Tone::Ok, ui::glyph_ok()))
 }
 
-/// What the owner device does with a certless device's offer of its key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EnrolOfferDecision {
-    /// The operator already said "one of mine" (`add <name>`, `--for device`).
-    Certify,
-    /// Ask the person at THIS (owner) device, once.
-    Ask,
-    /// Refuse: an ordinary pairing.
-    Decline,
+/// The `--expect-key` values as keys: each 64 hex characters, as `tunlion join`
+/// prints it there. A malformed one is refused before a code is shown.
+pub(crate) fn expected_keys(raw: &[String]) -> Result<Vec<[u8; 32]>> {
+    raw.iter()
+        .map(|h| {
+            hex::decode(h.trim())
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                .ok_or_else(|| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, format!("--expect-key '{h}' is not a 64-hex device key")))
+        })
+        .collect()
 }
 
-/// The facts the decision rests on, named so a test can state each rule.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EnrolOfferInputs {
-    /// This device holds the owner key, so only it can sign.
-    pub owner_here: bool,
-    /// The operator said "a device of mine" before the code was shown.
-    pub operator_said_own: bool,
-    /// The operator said "someone else" (`--for person`).
-    pub operator_said_person: bool,
-    /// The offer opened under this ceremony's key AND its possession proof
-    /// verified: it came from the ceremony partner, for a key that partner holds.
-    pub offer_opened: bool,
-    /// The device can wait for a person to answer (`hold`).
-    pub peer_can_hold: bool,
-    /// A person is here to ask: a terminal, not a script or `--json`.
-    pub can_ask: bool,
-    /// This ceremony already asked or certified once.
-    pub already_asked: bool,
+/// Whether `dev` is already one of the owner's devices by a signed Enrol here.
+fn device_enrolled_here(dev: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::{is_owner_enrolled, PersistentAccessStore};
+    let dir = crate::settings::config_dir();
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    PersistentAccessStore::open(&dir)
+        .map(|ps| is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), dev, crate::identity::now_secs()))
+        .unwrap_or(false)
 }
-
-/// The one rule for turning a pairing into "one of your devices". The owner
-/// key signs only on an explicit owner decision made on the owner device: said
-/// up front, or answered here. Never from what the other side claims, never in
-/// a script, never twice per ceremony. Pure.
-pub(crate) fn enrol_offer_decision(i: EnrolOfferInputs) -> EnrolOfferDecision {
-    if !i.owner_here || !i.offer_opened {
-        return EnrolOfferDecision::Decline;
-    }
-    if i.operator_said_own {
-        return if i.already_asked { EnrolOfferDecision::Decline } else { EnrolOfferDecision::Certify };
-    }
-    if i.operator_said_person || !i.peer_can_hold || !i.can_ask || i.already_asked {
-        return EnrolOfferDecision::Decline;
-    }
-    EnrolOfferDecision::Ask
-}
-
-
-
-
-
 
 /// A refusal from [`open_identity_expose`] as the exchange sees it: the two
 /// that only mean "not yet" are checked again on a later copy; every other
@@ -694,8 +663,12 @@ fn seal_mesh_enrol_grant(
     dpub: [u8; 32],
     enrol_ttl: Option<u64>,
     already_confirmed: bool,
+    // The name the owner confirmed for the device: it goes into the signed Enrol.
+    name: Option<&str>,
+    // False for a device a person already enrolled: the mesh and a certificate
+    // are delivered and nothing new is signed.
+    sign: bool,
 ) -> anyhow::Result<Value> {
-    use base64::Engine as _;
     let config_dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, verifier.clone())?;
@@ -707,67 +680,75 @@ fn seal_mesh_enrol_grant(
     ) {
         auth.owner_device = true;
     }
-    let (signed, counter_update) = if already_confirmed {
-        crate::owner_proof::sign_with_owner_auth_confirmed(
-            &config_dir,
-            &ps,
-            tunlion_objects::Object::Enrol { device: dpub, until },
-            &auth,
-            true,
-            true,
-            &verifier,
-        )?
-    } else {
-        crate::owner_proof::sign_with_owner_auth(
-            &config_dir,
-            &ps,
-            tunlion_objects::Object::Enrol { device: dpub, until },
-            &auth,
-            true,
-            true,
-            &verifier,
-        )?
-    };
-    crate::owner_proof::persist_counter_update(&config_dir, counter_update)?;
-    ps.insert_signed(&signed)?;
-    let mesh_frames: Vec<String> = ps
-        .store()
-        .iter()
-        .map(|(_, s)| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.encode()))
-        .collect();
-    let root = hex::encode(ps.store().root());
-    let mut grant = json!({
-        "type": "enrol-grant",
-        "owner_name": display_name(),
-        "mesh_frames": mesh_frames,
-        "root": root,
-    });
-    if let Ok(owner_kp) = filament_peerloop::owner_authority::load_owner_device_signer(&config_dir) {
-        let now = identity::now_secs();
-        let ttl = enrol_ttl.unwrap_or(identity::CERT_TTL_SECS);
-        let device_cert = identity::DeviceCert::certify_with(&owner_kp, dpub, now, ttl)
-            .map_err(|e| anyhow::anyhow!("certify enrolled device: {e}"))?;
-        grant["device_cert"] = device_cert.to_json();
-        if let Some(owner_cert) = local_device_cert().filter(|c| !c.is_self_cert()) {
-            grant["owner_cert"] = owner_cert.to_json();
-        } else if let Ok(self_dev) = crate::overlay::overlay_pubkey_bytes() {
-            if let Ok(owner_cert) = identity::DeviceCert::certify_with(&owner_kp, self_dev, now, ttl) {
-                grant["owner_cert"] = owner_cert.to_json();
-            }
-        }
+    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    filament_peerloop::pair_host::seal_enrol_grant(
+        &mut ps,
+        &filament_peerloop::pair_host::GrantInputs {
+            config_dir: &config_dir,
+            k,
+            device: dpub,
+            cert_ttl: enrol_ttl,
+            enrol: sign.then(|| crate::device_names::enrol_named(dpub, until, name.unwrap_or_default())),
+            owner_name: &display_name(),
+            own_cert: local_device_cert().filter(|c| !c.is_self_cert()),
+            self_device: crate::overlay::overlay_pubkey_bytes().ok(),
+            fleet_rv: crate::devices_store::store().fleet_rv_load_or_create().ok(),
+            now: identity::now_secs(),
+        },
+        &signer,
+    )
+}
+
+/// The terminal's way to prove the owner for the one enrolment: the ceremony's
+/// own signer (owner-device key, Touch ID or passkey), then the counter it moved.
+struct TerminalEnrolSigner<'a> {
+    config_dir: &'a std::path::Path,
+    auth: crate::cli_def::OwnerAuthArgs,
+    confirmed: bool,
+    verifier: tunlion_owner_proof::OwnerVerifier,
+}
+
+impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
+    fn sign_and_record(
+        &self,
+        ps: &mut filament_peerloop::access_store::PersistentAccessStore,
+        enrol: tunlion_objects::Object,
+    ) -> anyhow::Result<()> {
+        let (signed, counter_update) = crate::owner_ceremony::sign_blocking(
+            self.config_dir,
+            ps,
+            enrol,
+            &self.auth,
+            crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
+            &self.verifier,
+        )?;
+        crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
+        ps.insert_signed(&signed)?;
+        Ok(())
     }
-    if let Ok(fleet_rv) = crate::devices_store::store().fleet_rv_load_or_create() {
-        grant["fleet_rv"] = json!(fleet_rv);
+}
+
+/// Where the owner side of an "is this one of my devices" enrolment stands.
+/// While any of it is in flight the person, or the signing their yes started,
+/// holds the ceremony: neither the fail-fast budget nor completion as a plain
+/// pairing applies. One definition for every place that asks.
+#[derive(Clone, Copy, Debug, Default)]
+struct OwnerEnrolment {
+    /// The question is on screen.
+    question_open: bool,
+    /// The device offered its key and the question is not asked yet.
+    offer_pending: bool,
+    /// The owner said yes and the certificate is being signed.
+    sealing: bool,
+    /// The certificate was sent and the device has not confirmed it stored it.
+    ack_waiting: bool,
+}
+
+impl OwnerEnrolment {
+    /// Pure.
+    fn in_flight(self) -> bool {
+        self.question_open || self.offer_pending || self.sealing || self.ack_waiting
     }
-    let sk = identity::sealing_key_from_k(k);
-    let (gn, gs) = identity::seal_plaintext(&sk, grant.to_string().as_bytes())
-        .map_err(|e| anyhow::anyhow!("seal enrol grant: {e}"))?;
-    Ok(json!({
-        "type": "enrol-grant",
-        "v": 1,
-        "nonce": hex::encode(gn),
-        "sealed": hex::encode(gs),
-    }))
 }
 
 fn owner_authority_here() -> bool {
@@ -789,26 +770,14 @@ pub(crate) fn enrolled_final_line(peer: &str, this_device_joined: bool) -> Strin
     }
 }
 
-/// The question, its stakes, and the two answers. Pure, so the wording is pinned.
-pub(crate) fn own_device_question(name: &str) -> (String, String, Vec<String>) {
-    (
-        format!("Is {name} one of your devices?"),
-        "Yes certifies it with your owner key. A code only proves someone typed it, not whose device it is.".to_string(),
-        vec![format!("Yes, {name} is mine"), "No, just pair (files only)".to_string()],
-    )
-}
-
-/// Ask at the owner device whether the peer is one of its devices. Enter
-/// alone keeps the safe answer (No); Esc and Ctrl-C mean No too.
-fn ask_is_own_device(name: &str) -> bool {
-    let (question, stakes, items) = own_device_question(name);
+/// Ask at the owner device whether to add the peer: its name and full key, then
+/// `Add it? [y/N]`. Enter alone, Esc and Ctrl-C mean No.
+fn ask_is_own_device(name: &str, key: &[u8; 32]) -> bool {
     ui::say("");
-    ui::say(&format!("  {}", ui::paint(ui::Tone::Bold, &question)));
-    ui::say(&ui::paint(ui::Tone::Dim, &format!("  {stakes}")));
-    matches!(
-        codeentry::pick_opts("", &items, codeentry::PickOpts { initial: 1, ..Default::default() }),
-        Ok(codeentry::Picked::Item(0))
-    )
+    for (i, line) in own_device_question(name, key).iter().enumerate() {
+        ui::say(&if i == 0 { format!("  {}", ui::paint(ui::Tone::Bold, line)) } else { format!("  {}", ui::paint(ui::Tone::Dim, line)) });
+    }
+    crate::owner_proof::confirm_yes_no("  Add it? [y/N]: ", false).unwrap_or(false)
 }
 
 pub(crate) fn invitation_not_a_code_msg() -> String {
@@ -817,16 +786,6 @@ pub(crate) fn invitation_not_a_code_msg() -> String {
      If you saved it to a file: `tunlion join --invite-file <path>`.\n  \
      Invitation material is deliberately never read from the command line, where it would land in `ps` output and shell history."
         .to_string()
-}
-
-/// The default enrolment ceiling for a device added over a spoken code when
-/// `--allow` was not given: the same inbox-transfer default the invitation path
-/// gives a device. Mount and shell are deliberate `--allow` opt-ins, because
-/// pairing alone never yields a shell.
-pub(crate) fn default_device_ceiling() -> Vec<String> {
-    // The shared invitation default is inbox transfer only. Mount is an
-    // explicit opt-in; existing enrolled devices keep the ceiling they have.
-    vec!["transfer".to_string()]
 }
 
 /// `--expires` for the spoken-code path, parsed and bounded exactly like the
@@ -869,7 +828,7 @@ pub(crate) fn grant_vs_ceiling(
 ) -> GrantVsCeiling {
     match ceiling {
         None => GrantVsCeiling::Proceed,
-        Some(c) if !resource_scoped && c.iter().any(|x| x == capability) => {
+        Some(c) if !resource_scoped && filament_peerloop::recv::store::ceiling_covers(Some(c), capability) => {
             GrantVsCeiling::AlreadyCovered
         }
         Some(_) => GrantVsCeiling::OutsideCeiling,
@@ -1003,8 +962,16 @@ pub(crate) async fn pair_cmd(
     quick: bool,
     // `--nearby`: use the LAN carrier only, with no signaling attempt.
     nearby: bool,
+    // `add --for device --expect-key`: device keys the operator expects, for a run
+    // with no person to ask (the Enrol is queued, never signed).
+    expect_keys: Vec<[u8; 32]>,
 ) -> Result<()> {
-    pair_with_purpose(server, code, name, word, relay, internal, posture, enrol_ttl, quick, None, nearby).await
+    ENROL_QUEUED.store(false, std::sync::atomic::Ordering::Relaxed);
+    pair_with_purpose(server, code, name, word, relay, internal, posture, enrol_ttl, quick, None, nearby, expect_keys).await?;
+    if ENROL_QUEUED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(crate::owner_sign::queued_exit());
+    }
+    Ok(())
 }
 
 pub(crate) async fn temporary_cmd(
@@ -1015,7 +982,7 @@ pub(crate) async fn temporary_cmd(
 ) -> Result<()> {
     spec.validate()?;
     crate::access_ui::settle_shell_account(&mut spec)?;
-    pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
+    pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false, Vec::new()).await
 }
 
 /// Thin caller: a plain signaling code claim (`join <words-number>`) runs
@@ -1033,7 +1000,6 @@ async fn claim_via_core(code: &str, server: &str, relay: bool, petname: Option<S
     let id = core
         .redeem_join_code_over(
             code,
-            tunlion_core::CoreJoinAs::Mine,
             None,
             Some(server.to_string()),
             Some(crate::display_name()),
@@ -1136,6 +1102,7 @@ async fn pair_with_purpose(
     quick: bool,
     temporary_spec: Option<(filament_peerloop::access::AccessSpec, filament_peerloop::access::Lifetime)>,
     nearby: bool,
+    expect_keys: Vec<[u8; 32]>,
 ) -> Result<()> {
     // What a pairing allows is what it grants: a value that names no grant is
     // refused before a code is shown, never dropped after saying it was given.
@@ -1364,7 +1331,7 @@ async fn pair_with_purpose(
     sess.emit(
         &sio,
         "join",
-        json!({ "room": solo, "name": display_name(), "uid": my_uid }),
+        json!({ "room": solo, "label": display_name(), "uid": my_uid }),
     )
     .await;
     // A code that looks like a one-time TRANSFER code (word-word-NNN, 2-3 digit
@@ -1409,6 +1376,10 @@ async fn pair_with_purpose(
             my_words = pw;
             my_nameplate = np.clone();
             ui::say(&format!("  Joining with code {}", ui::paint(ui::Tone::Brand, &crate::pake::norm_code(c))));
+            // What the owner compares on its screen before it adds this device.
+            if let Ok(me) = crate::overlay::overlay_pubkey_bytes() {
+                ui::say(&ui::paint(ui::Tone::Dim, &format!("  this device: {}  {}  ({})", display_name(), crate::pending_view::fingerprint_long(&me), hex::encode(me))));
+            }
             // Each step below is one line, ending in one line that says what
             // this device became.
             sio.emit("pair-claim", json!({ "nameplate": np, "v": 2 }))
@@ -1491,8 +1462,8 @@ async fn pair_with_purpose(
     let mut issued_cert: Option<(identity::DeviceCert, Vec<String>)> = None;
     let mut issued_mesh_enrol: Option<([u8; 32], Vec<String>)> = None;
     let mut mesh_enrol_task: Option<tokio::task::JoinHandle<(String, [u8; 32], Vec<String>, bool, anyhow::Result<Value>)>> = None;
-    // The grant that certified THIS device, kept for the consent asked once
-    // the pairing is done (own_device::consent_and_record).
+    // The grant that certified THIS device, kept for the line printed once
+    // the pairing is done (own_device::joined_as_own_device).
     let mut joined_grant: Option<Value> = None;
     // Set once the owner's answer has been handled. A device that OFFERED its key
     // must not finish the ceremony before the answer lands: the owner sends the
@@ -1508,10 +1479,12 @@ async fn pair_with_purpose(
     // OWNER SIDE of "Is <device> one of your devices?": the question in flight
     // (off the event loop), and the offer it is about (peer sid, device key).
     let mut own_prompt: Option<tokio::task::JoinHandle<bool>> = None;
-    let mut pending_offer: Option<(String, [u8; 32])> = None;
+    let mut pending_offer: Option<(String, [u8; 32], Option<String>)> = None;
     // After a "yes": the device must say it stored the certificate before our
     // record says it is ours.
     let mut ack_deadline: Option<Instant> = None;
+    // The device the owner just said yes to, until it stores its certificate.
+    let mut enrolling_name: Option<String> = None;
     // OFFER SIDE: the owner said a person is deciding.
     let mut got_hold = false;
     // Peers whose transport hint explicitly named `client: browser`, kept per
@@ -1523,9 +1496,13 @@ async fn pair_with_purpose(
     // A browser partner proves its device key on this link (`0x03`): the
     // challenge we sent it, and why its proof was refused, if it was.
     let mut browser_key = BrowserKeyChallenge::default();
-    // OFFER SIDE: this device holds no certificate, so it offers its key (and
-    // re-sends it until answered) and waits, bounded, for the answer.
-    let certless_at_start = local_device_cert().is_none_or(|c| c.is_self_cert()) || !existing_owner_authority_here();
+    // OFFER SIDE: this device does not hold the owner key, so it offers its
+    // key (and re-sends it until answered) and waits, bounded, for the answer.
+    // A device that holds the owner key is one of the owner's devices by its
+    // own signed Enrol, certificate or not: it never offers itself to the
+    // device it is adding (a fresh joiner would be asked whether the owner is
+    // one of ITS devices, and the owner would wait on that answer).
+    let certless_at_start = !existing_owner_authority_here();
     let mut offer_resend_at: Option<Instant> = None;
     let mut enrol_declined = false;
     // OWNER SIDE: the operator asked for one of its devices, so a certless
@@ -1537,6 +1514,7 @@ async fn pair_with_purpose(
     // The offer arrived but did not open or prove its key: said plainly.
     let mut offer_failed_proof = false;
     let mut unconfirmed_grant = false;
+    let mut device_refused: Option<String> = None;
     // OFFER SIDE: a certificate arrived but did not verify for this device.
     let mut grant_refused: Option<String> = None;
     // "Verified end to end" is printed once, when key confirmation passes.
@@ -1569,7 +1547,7 @@ async fn pair_with_purpose(
     // A joining client waits for the host's first element so the authenticated
     // purpose can choose temporary access without ever entering permanent pairing.
     let mut host_element_received = creator;
-    let deadline = Instant::now() + Duration::from_secs(600); // code TTL
+    let deadline = Instant::now() + Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS); // code TTL
     // The pairing peer left before the ceremony finished. Give a short grace
     // for a transient reconnect, then FAIL FAST, don't orphan in the room
     // for the full 10-min TTL (the D3/D5 divergence the monitor kept
@@ -1677,14 +1655,17 @@ async fn pair_with_purpose(
         // The owner answered the question (owner side, see `enrol-offer`).
         if own_prompt.as_ref().is_some_and(|h| h.is_finished()) {
             let yes = own_prompt.take().expect("checked").await.unwrap_or(false);
-            if let Some((to, dpub)) = pending_offer.take() {
+            if let Some((to, dpub, enrol_name)) = pending_offer.take() {
                 let caps = default_device_ceiling();
                 match (yes, cer.k()) {
                     (true, Some(k)) if owner_authority_here() => {
+                        let shown = enrol_name.clone().unwrap_or_else(|| "the device".to_string());
+                        crate::render::own_device_waiting(&shown);
+                        enrolling_name = Some(shown);
                         let k_vec = k.to_vec();
                         let caps_c = caps.clone();
                         mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                            let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, true);
+                            let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, true, enrol_name.as_deref(), true);
                             (to, dpub, caps_c, true, res)
                         }));
                     }
@@ -1705,6 +1686,14 @@ async fn pair_with_purpose(
                     sio.emit("signal", json!({ "to": to, "data": payload.clone() })).await.ok();
                     offer_answer = Some(payload);
                     issued_mesh_enrol = Some((dpub, caps.clone()));
+                    // The record goes by the name the signed Enrol gave the
+                    // device (made distinct from every other device's), never
+                    // the name it calls itself: a re-joined device whose old key
+                    // still holds that name would otherwise be listed, exposed
+                    // and placed under the OLD key's name.
+                    if let Some(signed) = crate::device_names::given_names_here().get(&dpub) {
+                        petname = Some(signed.clone());
+                    }
                     if wait_ack {
                         ack_deadline = Some(Instant::now() + ENROL_ACK_WAIT);
                     }
@@ -1795,10 +1784,13 @@ async fn pair_with_purpose(
                     // re-enter this block on the next pass.
                     // Owner side: a question on screen, or a "yes" not yet
                     // confirmed, holds completion like an unanswered offer does.
-                    let owner_deciding = own_prompt.is_some()
-                        || pending_offer.is_some()
-                        || mesh_enrol_task.is_some()
-                        || ack_deadline.is_some();
+                    let owner_deciding = OwnerEnrolment {
+                        question_open: own_prompt.is_some(),
+                        offer_pending: pending_offer.is_some(),
+                        sealing: mesh_enrol_task.is_some(),
+                        ack_waiting: ack_deadline.is_some(),
+                    }
+                    .in_flight();
                     // Asked for one of my devices, and a certless peer has not
                     // offered its key yet: wait for it (bounded), never finish
                     // as a plain pairing while it may still arrive.
@@ -1842,22 +1834,12 @@ async fn pair_with_purpose(
                         if same_person {
                             ui::say(&fleet_ui::pair_ui::render_same_person_banner(&n));
                         }
-                        // A device this side certified in this ceremony is
-                        // recorded with the certificate it was issued (and an
-                        // `--expires` bound), not the self-certificate it showed.
-                        peer_identity_cert = if let Some((dpub, _)) = &issued_mesh_enrol {
-                            filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir())
-                                .ok()
-                                .and_then(|kp| {
-                                    identity::DeviceCert::certify_with(
-                                        &kp,
-                                        *dpub,
-                                        identity::now_secs(),
-                                        enrol_ttl.unwrap_or(identity::CERT_TTL_SECS),
-                                    )
-                                    .ok()
-                                })
-                                .or_else(|| peer_identity_cert.filter(|c| c.is_self_cert()))
+                        // A device this side made one of the owner's in this
+                        // ceremony is a member by the signed `Enrol`, which is
+                        // all that says so: the record keeps no certificate
+                        // for it (the joiner holds the one it was issued).
+                        peer_identity_cert = if issued_mesh_enrol.is_some() {
+                            None
                         } else {
                             cert_to_record(peer_identity_cert, issued_cert.is_some())
                         };
@@ -1899,7 +1881,16 @@ async fn pair_with_purpose(
                             // dials on the secret and judges on the certificate, and a
                             // row holding only one of them is either unreachable or
                             // "uncertified, trusted in full".
-                            if let Some((_, _)) = issued_mesh_enrol.as_ref() {
+                            if let Some((dpub, _)) = issued_mesh_enrol.as_ref() {
+                                // The record names the key this ceremony
+                                // enrolled (the one the owner compared and
+                                // signed the Enrol for): a link that proves the
+                                // record's pair secret is that device. It keeps
+                                // no certificate; the store's Enrol is the
+                                // membership.
+                                crate::devices_store::store()
+                                    .devices_bind_enrolled_key(&n, &sec, dpub)
+                                    .context("record the enrolled device's key")?;
                                 if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
                                     if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
                                         ui::debug(&format!("enrol: could not record the device as yours: {e}"));
@@ -2058,7 +2049,7 @@ async fn pair_with_purpose(
                                     ),
                                 }
                             }
-                            if crate::device_view::device_record_revoked(&n) {
+                            if crate::device_names::revoked_named(&n) {
                                 bail!(
                                     "{n} paired, but it is REVOKED on this device, so it stays refused. \
                                      To let it back in, forget it and pair again:  tunlion devices forget {}",
@@ -2141,6 +2132,7 @@ async fn pair_with_purpose(
                             offer_seen,
                             offer_failed_proof,
                             unconfirmed_grant,
+                            device_refused: device_refused.clone(),
                             offered_here: certless_at_start && sent_enrol_offer,
                             joined_here: joined_mesh,
                             declined: enrol_declined,
@@ -2151,7 +2143,7 @@ async fn pair_with_purpose(
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
                             if let Some(w) = outcome_word(&outcome, owner_asked_own, certified_here, same_person || same_identity_member) {
-                                ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
+                                ui::json_out(&json!({ "ok": true, "verb": "add", "label": n, "outcome": w }));
                             }
                         }
                         if expose_x.should_linger() && issued_mesh_enrol.is_none() {
@@ -2168,15 +2160,15 @@ async fn pair_with_purpose(
                             h.shutdown().await;
                         }
                         // This device was certified as someone's own device:
-                        // it may take that owner's mesh only if its person says
-                        // yes here (never in a pipe or for a program).
+                        // typing the code was its consent. Record whose
+                        // devices it joined and say so in one line.
                         if let Some(inv) = joined_grant
                             .as_ref()
-                            .filter(|_| joined_mesh && !for_program && interactive_allowed())
+                            .filter(|_| joined_mesh)
                             .and_then(|g| grant_inviter(g, identity::now_secs()))
                         {
                             let owner = joined_grant.as_ref().and_then(|g| g["owner_name"].as_str()).unwrap_or("the owner").to_string();
-                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv, filament_peerloop::own_enrol::ClaimedBy::OtherDevice) {
+                            if let Err(e) = crate::own_device::joined_as_own_device(&owner, inv, !for_program) {
                                 ui::say(&format!("  {e:#}"));
                             }
                         }
@@ -2201,6 +2193,13 @@ async fn pair_with_purpose(
         }
         if let Some(session) = temporary.as_mut() {
             if let Some(pid) = pake_peer.as_deref() {
+                // The confirmed ceremony IS this link's authentication (there
+                // is no device identity to prove): bind it as the code session
+                // so the one liveness registry judges the link like any held link.
+                if let Some(secret) = cer.secret() {
+                    conn.bind_ceremony_session(pid, secret).await;
+                }
+                conn.observe_heartbeats();
                 if session.progress(&cer, &conn, pid).await? {
                     let _ = sio.disconnect().await;
                     return Ok(());
@@ -2215,8 +2214,13 @@ async fn pair_with_purpose(
         // time, the peer disconnected or never connected.
         // A person deciding "is this one of mine" is not a stalled ceremony:
         // the key exchange is done, so the fail-fast budget does not apply.
-        let person_deciding = agreed_secret.is_some()
-            && (own_prompt.is_some() || pending_offer.is_some() || ack_deadline.is_some() || (got_hold && !enrol_settled));
+        let owner_enrolment = OwnerEnrolment {
+            question_open: own_prompt.is_some(),
+            offer_pending: pending_offer.is_some(),
+            sealing: mesh_enrol_task.is_some(),
+            ack_waiting: ack_deadline.is_some(),
+        };
+        let person_deciding = agreed_secret.is_some() && (owner_enrolment.in_flight() || (got_hold && !enrol_settled));
         if let Some(dl) = ceremony_deadline.filter(|_| !person_deciding && !active_temporary && !(temporary.is_some() && cer.secret().is_some())) {
             if Instant::now() > dl {
                 if agreed_secret.is_some() {
@@ -2405,6 +2409,9 @@ async fn pair_with_purpose(
                     ui::say("  On the other device: tunlion join");
                 }
                 ui::say("  Enter this code there. Keep this window open.");
+                if internal && temporary.is_none() {
+                    ui::say(&ui::paint(ui::Tone::Dim, &format!("  or open https://tunlion.net/j#{full}")));
+                }
                 if interactive_allowed() {
                     ui::say(&ui::qr_or_text(&full, 6));
                 }
@@ -2472,7 +2479,7 @@ async fn pair_with_purpose(
                 sess.emit(
                     &sio,
                     "join",
-                    json!({ "room": room, "name": display_name(), "uid": my_uid }),
+                    json!({ "room": room, "label": display_name(), "uid": my_uid }),
                 )
                 .await;
             }
@@ -2690,9 +2697,11 @@ async fn pair_with_purpose(
                             || mesh_enrol_task.is_some()
                             || issued_cert.is_some()
                             || issued_mesh_enrol.is_some(),
+                        key_expected: opened.is_some_and(|d| expect_keys.contains(&d)),
+                        already_enrolled: opened.is_some_and(|d| authority_here && device_enrolled_here(&d)),
                     });
                     match (decide, opened) {
-                        (EnrolOfferDecision::Certify, Some(dpub)) if authority_here => {
+                        (EnrolOfferDecision::Deliver, Some(dpub)) if authority_here => {
                             let caps: Vec<String> =
                                 if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                             let wait_ack = data["hold"].as_bool() == Some(true);
@@ -2703,10 +2712,38 @@ async fn pair_with_purpose(
                                 .k()
                                 .map(|k| k.to_vec())
                                 .expect("a confirmed ceremony holds its session key");
+                            let enrol_name = petname.clone().or_else(|| conn.link(&from).map(|l| l.name.clone()));
                             mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                                let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, false);
+                                let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, false, enrol_name.as_deref(), false);
                                 (from, dpub, caps, wait_ack, res)
                             }));
+                        }
+                        (EnrolOfferDecision::Queue, Some(dpub)) if authority_here => {
+                            // No person here: sign nothing. The Enrol, with the
+                            // name the device gave itself, waits for `pending
+                            // confirm`; the device joins when it is confirmed.
+                            let who = petname
+                                .clone()
+                                .or_else(|| conn.link(&from).map(|l| l.name.clone()))
+                                .unwrap_or_else(|| "this device".to_string());
+                            let me = crate::overlay::overlay_pubkey_bytes()?;
+                            // The end the operator gave (`--expires`) is part of
+                            // what is queued: confirmed later, the device is still
+                            // admitted only until then, never for good.
+                            let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
+                            let object = crate::device_names::enrol_named(dpub, until, &who);
+                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
+                            let decline = json!({"type": "enrol-decline", "v": 1});
+                            sio.emit("signal", json!({ "to": from, "data": decline.clone() })).await.ok();
+                            offer_answer = Some(decline);
+                            ui::say(&format!(
+                                "  {} {who} ({}) queued, not signed. {}",
+                                ui::paint(ui::Tone::Ok, "ok"),
+                                crate::pending_view::fingerprint_long(&dpub),
+                                crate::owner_sign::queued_text(added, count)
+                            ));
+                            ui::say("  After `tunlion pending confirm`, run `tunlion add --for device` and `tunlion join <code>` again.");
+                            ENROL_QUEUED.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         (EnrolOfferDecision::Ask, Some(dpub)) if authority_here => {
                             // Tell the device to wait for a person, then ask. The
@@ -2719,8 +2756,8 @@ async fn pair_with_purpose(
                                 .clone()
                                 .or_else(|| conn.link(&from).map(|l| l.name.clone()))
                                 .unwrap_or_else(|| "this device".to_string());
-                            pending_offer = Some((from.clone(), dpub));
-                            own_prompt = Some(tokio::task::spawn_blocking(move || ask_is_own_device(&who)));
+                            pending_offer = Some((from.clone(), dpub, Some(who.clone())));
+                            own_prompt = Some(tokio::task::spawn_blocking(move || ask_is_own_device(&who, &dpub)));
                         }
                         // Refused, or not ours to decide. ALWAYS answer an offer,
                         // even to refuse it: silence makes the other side wait
@@ -2730,6 +2767,15 @@ async fn pair_with_purpose(
                             if opened.is_none() {
                                 ui::debug("enrol: offer did not open or its possession proof failed; declined");
                                 offer_failed_proof = owner_here_now;
+                            }
+                            // `add --for device` with no person at a terminal: say whose
+                            // key this was, so the script can name it and run again.
+                            if let (Some(dpub), true) = (opened, internal && authority_here && !interactive_allowed()) {
+                                ui::say(&format!(
+                                    "  a device offered {} and nothing was signed (no person here): run again with --expect-key {} to queue it for `tunlion pending confirm`",
+                                    crate::pending_view::fingerprint_long(&dpub),
+                                    hex::encode(dpub)
+                                ));
                             }
                             let decline = json!({"type": "enrol-decline", "v": 1});
                             sio.emit("signal", json!({ "to": from, "data": decline.clone() })).await.ok();
@@ -2757,6 +2803,19 @@ async fn pair_with_purpose(
                 if data["type"].as_str() == Some("enrol-ack") {
                     if ack_deadline.is_some() && pake_peer.as_deref() == Some(from.as_str()) {
                         ack_deadline = None;
+                        if let Some(n) = enrolling_name.take() {
+                            crate::render::own_device_done(&n);
+                        }
+                    }
+                    continue;
+                }
+                // The device refused the certificate and said why: the owner
+                // prints that reason, not a guess about a missing ack.
+                if let Some(why) = filament_peerloop::own_enrol::nack_reason(&data) {
+                    if ack_deadline.is_some() && pake_peer.as_deref() == Some(from.as_str()) {
+                        ack_deadline = None;
+                        enrolling_name = None;
+                        device_refused = Some(why);
                     }
                     continue;
                 }
@@ -2780,42 +2839,24 @@ async fn pair_with_purpose(
                 }
                 if data["type"].as_str() == Some("enrol-grant") {
                     if let Some(k) = cer.k() {
-                        if let (Some(nh), Some(sh)) = (
-                            data.get("nonce").and_then(|v| v.as_str()),
-                            data.get("sealed").and_then(|v| v.as_str()),
-                        ) {
-                            if let (Ok(nb), Ok(sb)) = (hex::decode(nh), hex::decode(sh)) {
-                                if nb.len() == 12 {
-                                    let mut na = [0u8; 12];
-                                    na.copy_from_slice(&nb);
-                                    let sk = identity::sealing_key_from_k(k);
-                                    if let Ok(pt) = identity::open_sealed(&sk, &na, &sb) {
-                                        if let Ok(grant) = serde_json::from_slice::<Value>(&pt) {
-                                            enrol_settled = true;
-                                            match persist_mesh_grant(&grant) {
-                                                Ok(()) => {
-                                                    joined_mesh = true;
-                                                    joined_grant = Some(grant.clone());
-                                                    // The owner asked a person first and
-                                                    // records the certificate only once we
-                                                    // say we stored it.
-                                                    {
-                                                        sio.emit("signal", json!({
-                                                            "to": from,
-                                                            "data": {"type": "enrol-ack", "v": 1}
-                                                        })).await.ok();
-                                                    }
-                                                    ui::say(&step_line(&certified_by_line(
-                                                        grant["owner_name"].as_str().unwrap_or("the owner"),
-                                                    )));
-                                                }
-                                                Err(e) => {
-                                                    grant_refused = Some(e.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        enrol_settled = true;
+                        // Stored, or refused with the reason: the owner is told
+                        // either way (`enrol-ack` / `enrol-nack`), never left to
+                        // time out on a certificate this device dropped.
+                        let stored = filament_peerloop::own_enrol::open_enrol_grant(k, &data)
+                            .and_then(|grant| persist_mesh_grant(&grant).map(|()| grant).map_err(|e| format!("it could not store the certificate: {e:#}")));
+                        match stored {
+                            Ok(grant) => {
+                                joined_mesh = true;
+                                joined_grant = Some(grant.clone());
+                                sio.emit("signal", json!({ "to": from, "data": {"type": "enrol-ack", "v": 1} })).await.ok();
+                                ui::say(&step_line(&certified_by_line(
+                                    grant["owner_name"].as_str().unwrap_or("the owner"),
+                                )));
+                            }
+                            Err(why) => {
+                                sio.emit("signal", json!({ "to": from, "data": filament_peerloop::own_enrol::enrol_nack(&why) })).await.ok();
+                                grant_refused = Some(why);
                             }
                         }
                     }
@@ -3483,54 +3524,6 @@ mod enrol_flow_tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn base() -> EnrolOfferInputs {
-        EnrolOfferInputs {
-            owner_here: true,
-            operator_said_own: false,
-            operator_said_person: false,
-            offer_opened: true,
-            peer_can_hold: true,
-            can_ask: true,
-            already_asked: false,
-        }
-    }
-
-    /// The owner key signs only on an owner decision made on the owner device.
-    #[test]
-    fn only_the_owner_device_decides_and_only_once() {
-        // Said up front: certify.
-        assert_eq!(enrol_offer_decision(EnrolOfferInputs { operator_said_own: true, ..base() }), EnrolOfferDecision::Certify);
-        // Not said: ask the person here.
-        assert_eq!(enrol_offer_decision(base()), EnrolOfferDecision::Ask);
-        // A device WITHOUT the owner key can never certify or ask, whatever the
-        // operator said: a stranger's pairing with a member stays a pairing.
-        for own in [true, false] {
-            assert_eq!(
-                enrol_offer_decision(EnrolOfferInputs { owner_here: false, operator_said_own: own, ..base() }),
-                EnrolOfferDecision::Decline
-            );
-        }
-        // An offer that did not open under this ceremony or prove its key.
-        for own in [true, false] {
-            assert_eq!(
-                enrol_offer_decision(EnrolOfferInputs { offer_opened: false, operator_said_own: own, ..base() }),
-                EnrolOfferDecision::Decline
-            );
-        }
-        // "Someone else's device" was said: never asked, never certified.
-        assert_eq!(enrol_offer_decision(EnrolOfferInputs { operator_said_person: true, ..base() }), EnrolOfferDecision::Decline);
-        // No person to ask (script, --json): no silent elevation.
-        assert_eq!(enrol_offer_decision(EnrolOfferInputs { can_ask: false, ..base() }), EnrolOfferDecision::Decline);
-        // A device that cannot wait for an answer is not asked.
-        assert_eq!(enrol_offer_decision(EnrolOfferInputs { peer_can_hold: false, ..base() }), EnrolOfferDecision::Decline);
-        // Once per ceremony.
-        assert_eq!(enrol_offer_decision(EnrolOfferInputs { already_asked: true, ..base() }), EnrolOfferDecision::Decline);
-        assert_eq!(
-            enrol_offer_decision(EnrolOfferInputs { already_asked: true, operator_said_own: true, ..base() }),
-            EnrolOfferDecision::Decline
-        );
-    }
-
     struct Dev {
         kp: Ed25519KeyPair,
     }
@@ -3608,6 +3601,7 @@ mod enrol_flow_tests {
             offer_seen: false,
             offer_failed_proof: false,
             unconfirmed_grant: false,
+            device_refused: None,
             offered_here: false,
             joined_here: false,
             declined: false,
@@ -3645,6 +3639,12 @@ mod enrol_flow_tests {
         );
         // A plain pairing nobody asked to enrol says nothing extra.
         assert_eq!(enrolment_outcome(out()), EnrolOutcome::Fine);
+        // A device that said it could not store the certificate is a stated
+        // refusal with its reason, not "did not confirm" (which means silence).
+        assert_eq!(
+            enrolment_outcome(EnrolOutcomeInputs { certified_here: true, device_refused: Some("no space".into()), ..out() }),
+            EnrolOutcome::OwnerRefusedByDevice("no space".into())
+        );
     }
 
     /// Only the explicit browser marker turns "asked for a device, no key
@@ -3741,16 +3741,6 @@ mod enrol_flow_tests {
         for s in [own, person, plain, member] {
             assert!(!s.contains('\u{2014}'), "no em dashes: {s}");
         }
-    }
-
-    #[test]
-    fn the_question_names_the_device_and_the_stakes() {
-        let (q, stakes, items) = own_device_question("studio");
-        assert_eq!(q, "Is studio one of your devices?");
-        assert!(stakes.contains("owner key"), "{stakes}");
-        assert_eq!(items.len(), 2);
-        assert!(items[0].starts_with("Yes"), "{items:?}");
-        assert!(items[1].starts_with("No"), "{items:?}");
     }
 
     #[test]
@@ -4007,6 +3997,7 @@ mod browser_key_tests {
             offer_seen: false,
             offer_failed_proof: false,
             unconfirmed_grant: false,
+            device_refused: None,
             offered_here: false,
             joined_here: false,
             declined: false,

@@ -11,6 +11,11 @@ license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"
 description = "tunlion's signed access objects: canonical encoding, verification and the append-only store"
 
+[features]
+# Counts `Signed::hash` calls per thread, for the simulator's invariants. Off in
+# every build that is not the simulator: no field, no code.
+hash-count = []
+
 [dependencies]
 ring = "0.17"
 sha2 = "0.11.0"

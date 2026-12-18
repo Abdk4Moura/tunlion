@@ -110,6 +110,16 @@ pub(crate) async fn enroll_cmd(
         }))?;
     } else {
         crate::render::enrollment_joined(&outcome.name, &hex::encode(outcome.device_pub));
+        // A runner box that took its owner's mesh says, in one sentence, what
+        // it now gives the owner's devices: what the invitation lists.
+        if outcome.ephemeral {
+            if let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(&crate::settings::config_dir()) {
+                if !filament_peerloop::own_enrol::is_rootless(&ps) {
+                    let verbs = filament_peerloop::own_enrol::runner_verbs(&outcome.ceiling);
+                    ui::say(&format!("  {}", filament_peerloop::own_enrol::runner_serves_line(&outcome.owner_name, &verbs)));
+                }
+            }
+        }
     }
     // The owner files a new key under a free name when the one asked for is
     // held by another key (a stale record of this same machine, usually). Say
@@ -117,10 +127,10 @@ pub(crate) async fn enroll_cmd(
     if let Some(note) = proposed_name.and_then(|asked| renamed_note(asked, &outcome.name)) {
         ui::critical(&note);
     }
-    // A signed own-device invitation: this device may take its owner's mesh
-    // only if its person says yes here. Never under --json or in a pipe.
-    if let Some(inviter) = outcome.own_inviter.filter(|_| !json_output && crate::interactive_allowed()) {
-        crate::own_device::consent_and_record(&outcome.owner_name, inviter, filament_peerloop::own_enrol::ClaimedBy::Invitation)?;
+    // A signed own-device invitation: claiming it was this device's consent;
+    // record whose devices it joined, and say so in one line.
+    if let Some(inviter) = outcome.own_inviter {
+        crate::own_device::joined_as_own_device(&outcome.owner_name, inviter, !json_output)?;
     }
     Ok(())
 }

@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 44);
+    assert_eq!(objs.len(), 47);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -132,7 +132,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     // redeem (recorded by DVPS), pair-introduced (introduced_by DVPS), and outsider/fail-closed
     // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
-        sign_as(Object::Enrol { device: dvps, until: None }, 1),
+        sign_as(Object::Enrol { device: dvps, until: None, name: None }, 1),
         sign_as(Object::Tag { device: dvps, group: "laptops".into() }, 1),
         sign_as(
             Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
@@ -237,7 +237,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     store
         .insert(
             &sign_as(
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Use(ObjVerb::Folders),
@@ -499,7 +499,7 @@ fn parse_grant(a: &[Json]) -> Grant {
     // `intro`, named by its hash. A pair the wire cannot carry (signed by a
     // device other than its target) names a hash no store holds.
     let intro = (a.len() == 7).then(|| build_model_signed(&a[5]).map_or([0xEE; 32], |p| p.hash()));
-    Grant {
+    Grant { accounts: None,
         intro,
         from: parse_grantee(&a[1]),
         verb,
@@ -561,6 +561,7 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
         "enrol" => Object::Enrol {
             device: model_device_key(a[1].as_str().unwrap()),
             until: Some(a[2].as_u64().unwrap()),
+            name: None,
         },
         "remove" => Object::Remove { device: model_device_key(a[1].as_str().unwrap()) },
         "freeze" => Object::Freeze { device: model_device_key(a[1].as_str().unwrap()) },

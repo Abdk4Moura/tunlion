@@ -39,6 +39,9 @@ impl LogSink for CliLog {
     fn say(&self, line: &str) {
         crate::render::line(line);
     }
+    fn note(&self, line: &str) {
+        crate::ui::note(line);
+    }
     fn say_folded(&self, line: &str) {
         crate::render::line_folded(line);
     }
@@ -168,11 +171,18 @@ impl HostServices for CliHost {
     fn storage_failure(&self, e: &std::io::Error) -> Option<StorageFailure> {
         crate::platform::storage_failure(e)
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
-        crate::devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        crate::devices_store::store().pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        crate::devices_store::store().pending_records()
     }
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
         crate::is_self_uid(my_uid, peer_uid)
+    }
+    fn daemon_account(&self) -> (String, bool) {
+        crate::platform::daemon_account()
     }
     fn rejoin_unwarned(&self) -> Duration {
         crate::rejoin_unwarned()
@@ -186,14 +196,11 @@ impl HostServices for CliHost {
     fn channel_of(&self, secret: &str) -> String {
         crate::channel_of(secret)
     }
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir()).ok()?;
-        let now = crate::identity::now_secs();
-        let (blob, _changed) = crate::roster::mint_roster(&owner, now).ok()?;
-        serde_json::to_string(&blob).ok()
-    }
     fn fleet_rv_present(&self) -> bool {
         crate::fleet::rv().is_some()
+    }
+    fn machine_label(&self) -> String {
+        crate::display_name()
     }
     #[cfg(l3)]
     fn hostname(&self) -> String {
@@ -269,7 +276,7 @@ impl HostServices for CliHost {
         crate::mount::is_mount_point(local)
     }
     fn remove_mount(&self, local: &str) -> Result<(), String> {
-        crate::mount::remove_mount(local).map_err(|e| e.to_string())
+        filament_peerloop::mount::store::remove_mount(&crate::host_impl::CliHost, local).map_err(|e| e.to_string())
     }
     async fn prepare_mount_transport(
         &self,
@@ -310,11 +317,8 @@ impl HostServices for CliHost {
             deadline: a.deadline,
         })
     }
-    fn device_record_revoked(&self, name: &str) -> bool {
-        crate::device_view::device_record_revoked(name)
-    }
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        crate::devices_store::store().revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        crate::devices_store::store().revoked_secrets()
     }
     fn device_key_known(&self, device_pub: &[u8; 32]) -> bool {
         crate::device_view::devices_find_by_device_pub(device_pub).is_some()
@@ -328,14 +332,23 @@ impl HostServices for CliHost {
     fn now_secs(&self) -> u64 {
         crate::identity::now_secs()
     }
-    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-        crate::device_cert_for(name)
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
+        crate::devices_store::store().cert_for_key(key)
     }
-    fn device_proves_key(&self, name: &str) -> bool {
-        crate::devices_store::store().device_proves_key(name)
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        crate::devices_store::store().ceiling_for_key(key)
     }
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        crate::principal_ceiling_for(name)
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        crate::devices_store::store().proves_key_for_secret(secret)
+    }
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_proves_key(key)
+    }
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        crate::devices_store::store().revoked_keys()
     }
     fn persisted_principal_for_cert(&self, cert: &filament_id::DeviceCert) -> PersistedPrincipal {
         let (kind, not_after, max_offline, last_seen) = crate::persisted_principal_for_cert(cert);
@@ -364,8 +377,8 @@ impl HostServices for CliHost {
     fn requests_expire(&self, requests: &mut Vec<PendingRequest>) {
         crate::expire_requests(requests);
     }
-    fn request_bar(&self, peer: &str) -> Option<RequestBar> {
-        crate::request_bar(peer)
+    fn request_bar(&self, peer: &str, device: Option<&[u8; 32]>) -> Option<RequestBar> {
+        crate::request_bar(peer, device)
     }
     fn enqueue_request_if_requestable(&self, peer: &str, device: [u8; 32], capability: &str) {
         // The CLI keeps its unverified/empty-name filter, capability filter,

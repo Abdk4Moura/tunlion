@@ -82,41 +82,38 @@ pub fn control_socket_path(preferred: &Path, config_dir: &Path) -> PathBuf {
     }
 }
 
+/// The system service's runtime directory (systemd `RuntimeDirectory=tunlion`)
+/// and the read socket in it: the one place another local account looks.
+pub const SYSTEM_READ_SOCKET: &str = "/run/tunlion/read.sock";
+
+/// Where the read-only socket is bound: in the service's runtime directory
+/// when systemd gave it one, else beside the control socket. Pure.
+pub fn read_socket_path(control: &Path, runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    match runtime_dir {
+        Some(d) if !d.is_empty() => Path::new(d).join("read.sock"),
+        _ => control.with_file_name("read.sock"),
+    }
+}
+
 /// Bind and serve this build's control socket, forwarding each parsed request
-/// to `tx` and firing `ready` once accepting.
-///
-/// PLATFORM BOUND: the control socket is a Unix-domain socket, so the server is
-/// unix-only (see `ctl`). This portable wrapper is the one place host glue can
-/// call; the non-unix arm refuses with the same sentence the host trait's inert
-/// default uses.
-#[cfg(unix)]
+/// to `tx` and firing `ready` once accepting. The same on every platform: the
+/// transport (a unix socket, a Windows named pipe) is `tunlion_client`'s.
 pub(crate) async fn serve_control(
     tx: tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
+    // The read-only socket beside it. A daemon that cannot bind it still
+    // serves its control socket; it says so and the other accounts get no read.
+    tokio::spawn(async {
+        if let Err(e) = crate::ctl::serve_read_at(crate::ctl::read_sock_path(), None).await {
+            crate::ui::trace(&format!("tunlion: {e}"));
+        }
+    });
     crate::ctl::serve_at(crate::ctl::control_sock_path(), tx, ready).await
 }
-#[cfg(not(unix))]
-pub(crate) async fn serve_control(
-    _tx: tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
-    _ready: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Result<()> {
-    anyhow::bail!("this platform has no control socket")
-}
-
-/// The control socket this build serves, or `None` where the platform has no
-/// Unix-domain socket server.
-///
-/// PLATFORM BOUND: the cfg lives HERE by design. Host glue calls this portable
-/// function and carries no platform branch. `None` is honest, not a disabled
-/// path: no server exists to bind.
-#[cfg(unix)]
+/// The control socket this build serves: every build serves one.
 pub(crate) fn control_sock_path_if_served() -> Option<PathBuf> {
     Some(crate::ctl::control_sock_path())
-}
-#[cfg(not(unix))]
-pub(crate) fn control_sock_path_if_served() -> Option<PathBuf> {
-    None
 }
 
 /// Prepare the directory a socket is about to be bound in: create it 0700 when
@@ -183,6 +180,12 @@ pub(super) fn config_dir_key(dir: &Path) -> String {
 }
 
 // ------------------------------------------------------------ serving user --
+
+/// Whether no warm daemon is here to carry a stream; a proxy says so in its
+/// banner.
+pub async fn warm_daemon_missing() -> bool {
+    !crate::ctl::daemon_present().await
+}
 
 /// The login name of the user this process runs as, from the password database
 /// (`getpwuid_r(geteuid())`), falling back to `$USER` / `$LOGNAME`. The

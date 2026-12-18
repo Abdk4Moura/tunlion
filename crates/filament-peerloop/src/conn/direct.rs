@@ -1191,9 +1191,36 @@ impl Conn {
     /// when an authenticated connection wins (Ev::DirectReady). Idempotent per
     /// peer (a second call while pending is a no-op). The peer's own
     /// transport-offer (Ev::TransportOffer) drives the race.
-    pub async fn start_direct(&mut self, pid: &str, name: &str, secret: &str) {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Normal)
+    pub async fn start_direct(&mut self, pid: &str, secret: &str) {
+        // The dial is keyed by the pair secret; the record that holds it
+        // gives the label the handshake and the link show.
+        let Some(name) = self.label_for_secret(secret) else {
+            self.log.debug(&format!("direct: no record holds the pair secret for {pid}; not dialed"));
+            return;
+        };
+        self.start_direct_inner(pid, &name, secret, DirectIntent::Normal)
             .await
+    }
+
+    /// Dial again the device a link was bound to: the binding it was born with
+    /// (`Link::expected_secret`), which is a pairing's (label, pair secret) or,
+    /// for a same-owner sibling met on the fleet channel, the fleet label and
+    /// the fleet rendezvous secret. No record holds the second, so it goes the
+    /// fleet way; every re-dial of a held binding (heartbeat Down, a wedged
+    /// link's rebuild, a ladder rung) asks this, so a sibling's direct path
+    /// comes back the way it was made.
+    pub(super) async fn redial_direct(&mut self, pid: &str, binding: &(String, String)) {
+        if binding.0 == FLEET_LINK_NAME {
+            self.start_direct_fleet(pid, &binding.1).await;
+        } else {
+            self.start_direct(pid, &binding.1).await;
+        }
+    }
+
+    /// The label of the record that holds pair secret `secret`: from the
+    /// event's store view when one is set, else the host. Display only.
+    pub(crate) fn label_for_secret(&self, secret: &str) -> Option<String> {
+        self.store_devices().into_iter().find(|(_, s)| s == secret).map(|(n, _)| n)
     }
 
     /// Dial a same-owner device met on the fleet channel. There is no pair
@@ -1213,7 +1240,21 @@ impl Conn {
     /// probe so the winner posts `Ev::DirectUpgradeReady` (verify-before-upgrade)
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
-    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, name: &str, secret: &str) {
+    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, secret: &str) {
+        // The name this dial goes by: the pairing's label, or, for a fleet
+        // sibling (no pairing, only the fleet rendezvous secret), the fleet
+        // name the probe itself holds for that secret.
+        let Some(name) = self.label_for_secret(secret).or_else(|| {
+            self.resil
+                .upgrade_probe
+                .get(pid)
+                .and_then(|u| u.fleet_dial.as_ref())
+                .filter(|(_, s)| s == secret)
+                .map(|(n, _)| n.clone())
+        }) else {
+            return;
+        };
+        let name = name.as_str();
         // A probe must not re-arm a binding the store dropped or a pid whose
         // current authorization was revoked. The relay path stays serving.
         if self.intent_blocked(pid, Some(&(name.to_string(), secret.to_string()))) {
@@ -1311,12 +1352,17 @@ impl Conn {
         if matches!(intent, DirectIntent::Normal | DirectIntent::Fleet)
             && !self.resil.relay_committed.contains(pid)
         {
-            if let Some(until) = self.direct_cooldown_for(pid, Some(name)) {
+            if let Some(until) = self.direct_cooldown_for(pid, Some(secret)) {
                 // Returns false (no commitment, direct stays first) when this
                 // session cannot run the prober that is the only way back.
                 // The hint to the peer goes out from the relay-committed
                 // branch below, which every dial of a committed sid takes.
                 self.commit_flap_cooldown(pid, until);
+                if intent == DirectIntent::Fleet {
+                    if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
+                        up.fleet_dial = Some((name.to_string(), secret.to_string()));
+                    }
+                }
             }
         }
         if !probe && self.resil.relay_committed.contains(pid) {
@@ -1358,14 +1404,14 @@ impl Conn {
                 // daemon) goes straight to WebRTC instead of paying its direct
                 // budget on every re-dial.
                 if self.resil.flap_committed.contains(pid)
-                    && self.direct_cooldown_for(pid, Some(name)).is_some()
+                    && self.direct_cooldown_for(pid, Some(secret)).is_some()
                 {
                     self.send_cooldown_hint(pid).await;
                 }
                 // The link is rebuilt for a committed pid: give it its
                 // prober back (the tick dropped the entry with the old link),
                 // no earlier than a running flap cooldown's end.
-                let until = self.direct_cooldown_for(pid, Some(name));
+                let until = self.direct_cooldown_for(pid, Some(secret));
                 self.rearm_committed_prober(pid, until);
             }
             return;
@@ -1843,7 +1889,17 @@ impl Conn {
     /// open race). Only fires for a peer we are actually serving on relay
     /// (`relay_committed` + a live link) and only when the prober is enabled and
     /// relay isn't forbidden, otherwise the probe offer is ignored.
-    pub async fn answer_upgrade_probe(&mut self, pid: &str) {
+    ///
+    /// What the answer dials with is the link's pair binding, or, for a fleet
+    /// sibling (a certified device of the owner, never paired here), the fleet
+    /// name and rendezvous secret `fleet_rv` that the dispatch layer holds,
+    /// kept on the probe and never written onto the link. A fleet link counts
+    /// only once its hello proved a device key. This is the answering half of
+    /// the same rule `tick_upgrade_prober` applies to this end's own probes: a
+    /// plain fleet dial is held back by the peer's cooldown hint, so without
+    /// the probe the answer armed nothing and the peer's probe timed out every
+    /// cycle (#892 gate F4-F6).
+    pub async fn answer_upgrade_probe(&mut self, pid: &str, fleet_rv: Option<&str>) {
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
@@ -1855,31 +1911,43 @@ impl Conn {
         if self.direct_cooldown_for(pid, None).is_some() {
             return;
         }
+        let fleet_dial = self.links.get(pid).and_then(|l| {
+            let proved = l.identity_binding == BindingStrength::Proven && l.identity_device_pub.is_some();
+            (l.expected_secret.is_none() && proved)
+                .then_some(fleet_rv)
+                .flatten()
+                .map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string()))
+        });
         if !self.resil.relay_committed.contains(pid) {
             // The peer is serving us on WebRTC and probing for direct (its own
             // ladder escalated, or its #892 flap cooldown ended), but this end
             // never committed. Join its upgrade: without our transport-offer
             // the simultaneous-open race cannot complete, and the peer would
             // probe forever. Same commitment and verify window as our own.
-            // Only over a link whose pair-proof verified (`verified_name`):
-            // a binding alone is a hypothesis, and a peer that never proved
-            // it must not be able to commit us, again and again, by probing.
+            // Only over a link whose identity is proven: a pair link whose
+            // pair-proof verified (`verified_name`), or a fleet link whose
+            // hello proved a device key. A binding alone is a hypothesis, and
+            // a peer that never proved it must not be able to commit us, again
+            // and again, by probing.
             let joinable = self.upgrade_eligible()
                 && self.links.get(pid).is_some_and(|l| {
                     !l.direct
-                        && l.expected_secret.is_some()
-                        && l.verified_name.is_some()
                         && l.transport.as_ref().is_some_and(|t| !t.is_dead())
+                        && ((l.expected_secret.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
                 });
             if !joinable {
                 return;
             }
             self.resil.relay_committed.insert(pid.to_string());
-            self.resil
+            let up = self
+                .resil
                 .upgrade_probe
                 .entry(pid.to_string())
-                .or_insert_with(super::stall::UpgradeProbe::armed)
-                .joined = true;
+                .or_insert_with(super::stall::UpgradeProbe::armed);
+            up.joined = true;
+            if up.fleet_dial.is_none() {
+                up.fleet_dial = fleet_dial.clone();
+            }
             self.log.debug(&format!(
                 "tunlion: UPGRADE-JOIN peer={pid}: answering the peer's direct probe beside our WebRTC link"
             ));
@@ -1887,9 +1955,13 @@ impl Conn {
         if self.direct_pending.contains_key(pid) {
             return; // our own probe is already in flight, its race will consume the offer
         }
-        let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
+        let known = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| self.resil.upgrade_probe.get(pid).and_then(|u| u.fleet_dial.clone()));
         if let Some((name, secret)) = known {
-            self.start_upgrade_probe(pid, &name, &secret).await;
+            self.start_upgrade_probe(pid, &secret).await;
         }
     }
 
@@ -1959,6 +2031,7 @@ impl Conn {
                 host: self.host.clone(),
             },
         );
+        self.note_link_open(pid, "the daemon's warm link filed");
         true
     }
 
@@ -2129,7 +2202,7 @@ impl Conn {
                     && self.store_fleet_rv_present()
                     && !p.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
                         !secret.is_empty()
-                            && !self.store_record_revoked(name)
+                            && !self.store_secret_revoked(secret)
                             && self.store_devices().iter().any(|(n, held)| {
                                 n.eq_ignore_ascii_case(name) && held == secret
                             })
@@ -2143,10 +2216,9 @@ impl Conn {
                     .and_then(|v| v["name"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 let paired = !claimed.is_empty()
-                    && !self.store_record_revoked(&claimed)
-                    && self.store_devices()
-                        .iter()
-                        .any(|(n, secret)| !secret.is_empty() && n.eq_ignore_ascii_case(&claimed));
+                    && self.store_devices().iter().any(|(n, secret)| {
+                        !secret.is_empty() && n.eq_ignore_ascii_case(&claimed) && !self.store_secret_revoked(secret)
+                    });
                 self.store_fleet_rv_present() && !paired
             }
         };
@@ -2197,7 +2269,7 @@ impl Conn {
                 lan_binding.as_ref(),
                 &devices,
                 &self.builds.revoked_bindings,
-                &|n: &str| self.store_record_revoked(n),
+                &|secret: &str| self.store_secret_revoked(secret),
             )
             .map(str::to_string)
         } else {
@@ -2256,9 +2328,9 @@ impl Conn {
             // "shell not granted".
             if !ephemeral && !fleet {
                 existing.trusted = true;
-                if let Some((n, _)) = &expected_secret {
+                if let Some((n, s)) = &expected_secret {
                     let view = crate::conn::slot_view(&self.store_view);
-                    crate::identity::name_paired_link(existing, n, view.as_deref());
+                    crate::identity::name_paired_link(existing, n, s, view.as_deref());
                 }
             }
             if lan {
@@ -2307,7 +2379,8 @@ impl Conn {
                 // delegated record gets its ceiling.
                 existing.trusted = true;
                 let view = crate::conn::slot_view(&self.store_view);
-                crate::identity::name_paired_link(existing, n, view.as_deref());
+                let lan_secret = lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.clone()).unwrap_or_default();
+                crate::identity::name_paired_link(existing, n, &lan_secret, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
@@ -2316,6 +2389,12 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
             }
+            // The secret and the reservation this link is paired by are in
+            // place before its identity resolves: the record is found by them.
+            if expected_secret.is_some() {
+                existing.expected_secret = expected_secret.clone();
+            }
+            existing.lan_binding = lan_binding.clone();
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
@@ -2330,13 +2409,10 @@ impl Conn {
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
-            if expected_secret.is_some() {
-                existing.expected_secret = expected_secret;
-            }
-            // Unconditional: a non-LAN replacement must not inherit a stale LAN
-            // reservation, and a LAN replacement keeps (or clears, for fleet)
-            // its exact device binding.
-            existing.lan_binding = lan_binding.clone();
+            // (`expected_secret` and `lan_binding` were set above, before the
+            // identity resolved. Unconditional for the reservation: a non-LAN
+            // replacement must not inherit a stale LAN one, and a LAN
+            // replacement keeps, or clears for fleet, its exact device binding.)
         } else {
             // Mesh reuse: spawn accept loop before t moves into Link.
             direct::spawn_mesh_accept(pid.to_string(), &t, self.tx.clone());
@@ -2393,6 +2469,7 @@ impl Conn {
                     host: self.host.clone(),
                 },
             );
+            self.note_link_open(pid, "mesh link reused");
         }
         if lan_pair_name.is_some() {
             // Resolve now, not at the later ready event: a delegated (invited)

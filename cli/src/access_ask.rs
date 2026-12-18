@@ -81,15 +81,14 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Is this refusal reason one an approval could lift? Pure.
-pub(crate) fn is_askable_reason(reason: &str) -> bool {
-    crate::refusal::code_from_reason(reason).is_some_and(filament_peerloop::refusal::askable)
+pub(crate) fn is_askable(refused: &filament_peerloop::refusal::Refused) -> bool {
+    refused.code.is_some_and(filament_peerloop::refusal::askable)
 }
 
 fn build(verb: &str, peer: &str, reason: &str, code: Option<Code>, as_name: Option<String>) -> anyhow::Error {
     let request = filament_peerloop::refusal::request_from_reason(reason);
     let reason = filament_peerloop::refusal::strip_request_suffix(reason).to_string();
     let text = crate::refusal::explain(verb, peer, &reason, code, as_name.as_deref());
-    let code = code.or_else(|| crate::refusal::code_from_reason(&reason));
     match code {
         Some(c) if filament_peerloop::refusal::askable(c) => {
             let head = text.lines().next().unwrap_or_default().to_string();
@@ -117,9 +116,10 @@ pub(crate) fn refused_from_frame(verb: &str, peer: &str, v: &serde_json::Value, 
     build(verb, peer, &reason, code, as_name)
 }
 
-/// The error for a refusal known only by its reason string (a warm PTY).
-pub(crate) fn refused_from_reason(verb: &str, peer: &str, reason: &str) -> anyhow::Error {
-    build(verb, peer, reason, None, None)
+/// The error for a refusal the peer sent as a typed [`Refused`] (a warm PTY, a
+/// close frame): its code and name are the frame's.
+pub(crate) fn refused_from(verb: &str, peer: &str, refused: &filament_peerloop::refusal::Refused) -> anyhow::Error {
+    build(verb, peer, &refused.reason, refused.code, refused.as_name.clone())
 }
 
 /// What the refused command was, to print the command that asks.
@@ -251,7 +251,7 @@ fn custom() -> Result<Option<Ask>> {
             ui::paint(ui::Tone::Dim, &preview),
             ui::paint(ui::Tone::Dim, "(enter to ask, esc back)")
         ));
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -346,15 +346,17 @@ where
             format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
         ));
     };
-    crate::render::indented_line(&queued_text(&ctx.peer, id));
+    // The address stays the device's key name; the sentences say its name.
+    let shown = crate::device_names::address_shown(&ctx.peer);
+    crate::render::indented_line(&queued_text(&shown, id));
     let deadline = tokio::time::Instant::now() + wait_window();
     let live = ui::caps().live;
     if !live {
-        crate::render::indented_line(&waiting_line(&ctx.peer, ask));
+        crate::render::indented_line(&waiting_line(&shown, ask));
     }
     loop {
         if live {
-            ui::status(&format!("  {}", waiting_line(&ctx.peer, ask)));
+            ui::status(&format!("  {}", waiting_line(&shown, ask)));
         }
         if tokio::time::Instant::now() >= deadline {
             ui::clear_status();
@@ -363,7 +365,7 @@ where
                 format!(
                     "'{peer}' has not answered request {id} in {}s. It stays waiting there for up to an hour; run this again once it is approved.",
                     wait_window().as_secs(),
-                    peer = ctx.peer
+                    peer = shown
                 ),
             ));
         }
@@ -371,7 +373,7 @@ where
             _ = tokio::time::sleep(POLL) => {}
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
-                crate::render::access_stopped_waiting(id, &ctx.peer);
+                crate::render::access_stopped_waiting(id, &shown);
                 return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }
@@ -380,7 +382,7 @@ where
             Step::Done(r) => return r,
             Step::Refused(r) => {
                 if let Some(a) = r.request.as_ref().filter(|a| a.id == id) {
-                    if let Some(text) = decided_text(&ctx.peer, id, &a.status) {
+                    if let Some(text) = decided_text(&shown, id, &a.status) {
                         return Err(err(ExitKind::Denied, text));
                     }
                 }
@@ -427,7 +429,7 @@ mod tests {
     #[test]
     fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
         let _cfg = crate::tests::scratch_config_dir("a_refusal_with_nothing_asked_prints_the_");
-        let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
+        let e = refused_from("exec", "mac", &filament_peerloop::refusal::Refused::coded(filament_peerloop::refusal::SHELL_OFF_REASON, Code::ShellOff));
         let r = e.downcast::<Refused>().expect("serving off is askable");
         let t = not_asked_text(&r, "exec");
         assert!(t.contains("tunlion shell mac --request") && t.contains("same exec again with --request"), "{t}");
@@ -441,13 +443,13 @@ mod tests {
             filament_peerloop::refusal::SHELL_OFF_REASON,
             filament_peerloop::refusal::request_suffix(&AskState { id: 7, status: "pending".into() })
         );
-        let r = refused_from_reason("exec", "mac", &reason).downcast::<Refused>().unwrap();
+        let r = refused_from("exec", "mac", &filament_peerloop::refusal::Refused::coded(reason, Code::ShellOff)).downcast::<Refused>().unwrap();
         assert_eq!(r.request.as_ref().map(|a| a.id), Some(7));
         let t = not_asked_text(&r, "shell");
         assert!(t.contains("tunlion requests approve 7") && !t.contains("--request"), "{t}");
         assert!(!r.head.contains("[request"), "the suffix is not shown: {}", r.head);
         // A ceiling cannot be approved away: a plain error, as before.
-        let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
+        let e = refused_from("exec", "mac", &filament_peerloop::refusal::Refused::coded(filament_peerloop::refusal::CEILING_REASON, Code::Ceiling));
         assert!(e.downcast_ref::<Refused>().is_none());
         assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
         assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");

@@ -23,10 +23,7 @@ pub(crate) fn mesh_names() -> Vec<String> {
     if let Some(listed) = crate::listing_snapshot::with_active_access(names) {
         return listed.unwrap_or_default();
     }
-    filament_peerloop::access_store::mesh_names_in(
-        &crate::platform::Paths::config_dir(),
-        crate::identity::now_secs(),
-    )
+    crate::access_book::read_active(names).unwrap_or_default()
 }
 
 /// The name devices are shown under: the local mesh name when the owner set one, else
@@ -38,9 +35,8 @@ pub(crate) fn mesh_name() -> Option<String> {
 /// The owner's local mesh name alone (`set mesh-name`), if set.
 pub(crate) fn local_mesh_name() -> Option<String> {
     use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
-    let dir = crate::platform::Paths::config_dir();
-    PersistentAccessStore::exists(&dir).then_some(())?;
-    current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store(), crate::identity::now_secs())
+    crate::access_book::read_active(|ps: &PersistentAccessStore| current_mesh_name(ps.store(), crate::identity::now_secs()))
+        .flatten()
 }
 
 /// `host` without one of this mesh's suffixes (`dvps.lion` -> `dvps`). Pure.
@@ -148,7 +144,7 @@ pub fn access_inputs() -> HostAccess {
         std::sync::OnceLock::new();
     let cache = ACCESS_CACHE.get_or_init(filament_peerloop::access_store::SharedAccessStore::new);
     let config_dir = crate::platform::Paths::config_dir();
-    let has_local_owner = filament_peerloop::owner_authority::owner_pub(&config_dir).is_some();
+    let has_local_owner = crate::identity_role::Role::current().is_owner();
     let self_key = crate::overlay::overlay_pubkey_bytes().ok();
     let now_utc = crate::identity::now_secs();
     access_inputs_for(cache, &config_dir, self_key, has_local_owner, now_utc)
@@ -157,7 +153,7 @@ pub fn access_inputs() -> HostAccess {
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the
 /// forward-to-self check). Asks the OS through the CLI's platform adapter.
 pub fn hostname() -> String {
-    filament_peerloop::mesh::short_host_label(&crate::platform::os_hostname().unwrap_or_default())
+    filament_peerloop::device_name::host_name(&crate::platform::os_hostname().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -239,8 +235,8 @@ mod tests {
             .unwrap();
             ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: mem, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None, name: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: mem, until: None, name: None })).unwrap();
             ps.record_heard(2000).unwrap();
             // Store files without the active marker are still a store: the
             // gate reads them (it never falls back to another source).

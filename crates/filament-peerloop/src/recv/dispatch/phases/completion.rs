@@ -105,11 +105,10 @@ impl RecvLoop<'_> {
                 // re-establishing it and this side answers its re-dial
                 // (see `Conn::detect_stall`).
                 if let Some(idle) = conn.detect_stall(&pid, in_flight, false) {
-                    let transport_dead = conn
-                        .transport_of(&pid)
-                        .map(|t| t.is_dead())
-                        .unwrap_or(false);
-                    if transport_dead || conn.link_alive(&pid).await {
+                    // The verdict: a link whose transport ended is repaired as a
+                    // stall; a peer that answers is stalled; one that is silent
+                    // is not ours to repair (the registry decides it).
+                    if conn.link_ended(&pid) || conn.link_answers(&pid) {
                         let _ = tx.send(Ev::TransferStalled(pid, idle));
                     } else {
                         conn.note_progress(&pid);

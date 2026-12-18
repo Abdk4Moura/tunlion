@@ -225,7 +225,7 @@ desktop-window-design.md with the owner's settled answers.
   opens it for a person only, and says that the access and length picked
   are not applied (temporary-access codes are not made from the window).
 - **I have a code** runs `tunlion join -y --json -- CODE`, for a pairing
-  code only (not a file path or a `tljoin1-` mesh code).
+  code only (not a file path).
 - **Fleet** is read-only: owner keys, what waits for your OK, join keys.
 - **Requests** use the popover's ask card: a sentence ("studio asks to
   open folders"), Decline, then Accept, whose button names the length.

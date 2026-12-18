@@ -12,7 +12,7 @@
 //! here and re-exported from the crate root in one unconditional group. The stray
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
-use crate::devices_store::{devices_load, with_devices_mut};
+use crate::devices_store::with_devices_mut;
 use crate::{
     DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };
@@ -54,26 +54,20 @@ pub(crate) fn persisted_principal_for_cert(
 /// Listing the known names is the part that makes it a fix rather than a better
 /// error: the next question is always "then what is it called".
 pub(crate) fn require_known_device(name: &str) -> Result<()> {
-    let mut known: Vec<String> = devices_load().into_iter().map(|(n, _)| n).collect();
-    // Mesh siblings learned from the owner-signed roster are known NAMES (they
-    // resolve, and `devices` shows them), but they carry no reconnect secret, so
-    // they are recognised, not reachable: a connection to them is not in v1.
-    for n in crate::roster::roster_device_names() {
-        if !known.iter().any(|k| k == &n) {
-            known.push(n);
-        }
+    // The one resolver's list ([`crate::device_names::known_devices`]): this
+    // function keeps no list of its own. A name is known when it is a device's
+    // name or the name its requests go under.
+    let devices = crate::device_names::known_devices();
+    // A device the owner removed or froze is known (it keeps its name), and
+    // refused in the owner's words before anything is dialled, for every verb
+    // that asks here, whether or not a record of it is left.
+    if let Some(why) = crate::device_names::named_standing_refusal(name) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::refused_before_any_verb(name, &why)));
     }
-    // Members through a join key, by petname or key name: reached over the
-    // link the daemon holds with them (what they may do is the engine's call).
-    for m in crate::device_names::key_members_here() {
-        let n = filament_peerloop::device_ref::DeviceRef::for_key(&m.device, None).key_name;
-        if !known.iter().any(|k| k == &n) {
-            known.push(n);
-        }
-    }
-    if known.iter().any(|n| n == name) {
+    if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
         return Ok(());
     }
+    let known: Vec<String> = devices.into_iter().map(|k| k.name).collect();
     // Classified, not left to the text: an unknown device is exit 3 for every
     // verb that asks (exit_codes::ExitKind::UnknownDevice).
     use crate::exit_codes::{ExitKind, err};
@@ -81,15 +75,17 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
         return Err(err(
             ExitKind::UnknownDevice,
             format!(
-                "no device named '{name}'. You have not paired any devices yet: `tunlion add` to pair one"
+                "no device named '{name}'. You have not paired any devices yet: `tunlion add` to pair one{}",
+                crate::device_names::daemon_refusal_note()
             ),
         ));
     }
     Err(err(
         ExitKind::UnknownDevice,
         format!(
-            "no device named '{name}'. Known devices: {}\n  tunlion devices   to see them\n  tunlion add       to pair a new one",
-            known.join(", ")
+            "no device named '{name}'. Known devices: {}\n  tunlion devices   to see them\n  tunlion add       to pair a new one{}",
+            known.join(", "),
+            crate::device_names::daemon_refusal_note()
         ),
     ))
 }
@@ -144,7 +140,7 @@ pub(crate) fn gate_settle_ms() -> u64 {
 /// consult this marker before granting fleet trust; expiry remains separate.
 pub(crate) fn set_device_cert_revoked(name: &str, revoked: bool) -> Result<()> {
     with_devices_mut(|arr| {
-        let Some(device) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) else {
+        let Some(device) = arr.iter_mut().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name)) else {
             bail!("device '{name}' is not in the device store");
         };
         device["certRevoked"] = json!(revoked);
@@ -162,10 +158,10 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
     let record = store
         .devices_records()
         .into_iter()
-        .find(|record| record["name"].as_str() == Some(name));
+        .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
     let cert = record
         .as_ref()
-        .and_then(|record| identity::DeviceCert::from_json(&record["deviceCert"]));
+        .and_then(|record| filament_peerloop::recv::store::record_cert(&record));
     let now = crate::identity::now_secs();
     let plan = match (record.as_ref(), revoked) {
         (Some(record), true) => filament_peerloop::removal::plan_removal(
@@ -261,21 +257,8 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
     let arr = crate::devices_store::store().devices_records();
     let record = arr
         .iter()
-        .find(|d| d["name"].as_str() == Some(name))?;
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    Some(
-        record["principalCeiling"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+        .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
+    filament_peerloop::recv::store::delegated_ceiling(record)
 }
 
 
@@ -303,14 +286,8 @@ impl DelegatedAccess {
 /// enrolled without an end). A delegated record with no readable certificate
 /// has already ended: fail closed.
 pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAccess> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling: Vec<String> = record["principalCeiling"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    let cert_expires = identity::DeviceCert::from_json(&record["deviceCert"])
+    let ceiling: Vec<String> = filament_peerloop::recv::store::delegated_ceiling(record)?;
+    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
     let (mut deadline, mut clock) = effective_principal_deadline(
@@ -366,7 +343,7 @@ pub(crate) enum LiveCut {
 
 impl LiveCut {
     /// The reason the acceptor sends with the close, which the initiator maps
-    /// to its exit code and remedy (`refusal::code_from_reason`).
+    /// to its exit code and remedy (the close frame carries the code of the cause).
     pub(crate) fn reason(self) -> String {
         match self {
             // The words the gate refuses a revoked device with at open
@@ -407,9 +384,18 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
         return Some(LiveCut::Revoked);
     }
     match delegated_access_for(idev) {
-        Some(a) if a.expired(crate::identity::now_secs()) => Some(LiveCut::Expired(a.deadline)),
-        _ => None,
+        Some(a) if a.expired(crate::identity::now_secs()) => return Some(LiveCut::Expired(a.deadline)),
+        Some(_) => return None,
+        None => {}
     }
+    // An owner device ends when its Enrol's end passes, as the engine counts it
+    // (never because a certificate lapsed): the same rule the device list shows.
+    enrol_lapsed(crate::device_names::owner_enrol_end_here(idev), crate::identity::now_secs())
+}
+
+/// The cut for an owner device whose `Enrol` ended at `end` (None: it has no end).
+fn enrol_lapsed(end: Option<u64>, now: u64) -> Option<LiveCut> {
+    end.filter(|at| *at <= now).map(LiveCut::Expired)
 }
 
 /// Liveness re-check for live sessions: recompose the delegated deadline
@@ -420,7 +406,7 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
 pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
     let idev = idev?;
     let record = crate::devices_store::store().devices_find_by_device_pub(idev)?;
-    let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
+    let cert = filament_peerloop::recv::store::record_cert(&record)?;
     let now = crate::identity::now_secs();
     if cert.verify(now).is_err() {
         return Some(false);
@@ -432,13 +418,7 @@ pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
 }
 
 pub(crate) fn capability_list_summary(caps: &[String]) -> String {
-    caps.iter()
-        .map(|cap| match cap.as_str() {
-            "shell" => "OWNER-EQUIVALENT shell (can act as you)".to_string(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    filament_peerloop::owner_words::capability_summary(caps)
 }
 
 pub(crate) fn mint_capability(raw: &str) -> Result<String> {
@@ -477,6 +457,15 @@ pub(crate) fn mark_lapsed_now(device_pub: &[u8; 32]) -> Option<String> {
 }
 #[cfg(test)]
 mod tests {
+    /// An owner device is cut when its Enrol's end passed, and not before, and
+    /// never for want of an end.
+    #[test]
+    fn an_owner_device_is_cut_when_its_enrol_ended() {
+        assert!(matches!(super::enrol_lapsed(Some(50), 100), Some(super::LiveCut::Expired(50))));
+        assert!(super::enrol_lapsed(Some(500), 100).is_none());
+        assert!(super::enrol_lapsed(None, 100).is_none());
+    }
+
     use crate::{cert_revoked_for, sanitize_device_name};
 
     #[test]
@@ -541,7 +530,7 @@ mod delegated_access_tests {
     #[test]
     fn the_invitation_end_binds_even_past_a_renewed_cert() {
         let r = record(1_000 + 394, 1_000 + 240);
-        if crate::identity::DeviceCert::from_json(&r["deviceCert"]).is_none() {
+        if filament_peerloop::recv::store::record_cert(&r).is_none() {
             // The fixture must parse, or the test proves nothing.
             panic!("fixture certificate does not parse");
         }
@@ -602,16 +591,12 @@ mod live_cut_wording_tests {
             crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None).reason
         );
         assert!(reason.contains("not recognized"), "{reason}");
-        assert_eq!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::Unrecognized),
-            "{reason}"
+        // The cause is the typed code, not the words: a forget is the one
+        // cut that is neither a revoke nor an expiry.
+        let end = filament_peerloop::liveness::session_end(
+            &crate::host_impl::CliHost, None, Some(crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None)),
         );
-        assert_ne!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::CertRevoked),
-            "{reason}"
-        );
+        assert_eq!(end.map(|e| e.code), Some(crate::refusal::Code::Unrecognized));
     }
 }
 
@@ -648,7 +633,7 @@ mod forgotten_admission_tests {
         std::fs::write(
             &devices_file,
             serde_json::to_string(&serde_json::json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex}, "caps": []},
+                {"name": "guest", "deviceKey": hex, "deviceCert": {"devicePub": hex}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -676,7 +661,7 @@ mod forgotten_admission_tests {
             serde_json::to_string(&serde_json::json!([
                 {
                     "name": "guest",
-                    "deviceCert": {"devicePub": hex},
+                    "deviceKey": hex, "deviceCert": {"devicePub": hex},
                     "certRevoked": true,
                     "caps": [],
                 },
@@ -694,5 +679,20 @@ mod forgotten_admission_tests {
             None => unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") },
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod standing_in_the_resolver_tests {
+    /// The one target resolver says a removed or frozen device's standing
+    /// itself, so no verb that takes a device (send, shell, mount, forward,
+    /// expose, sync) dials it and reports "not granted".
+    #[test]
+    fn the_target_resolver_refuses_a_device_out_of_the_mesh() {
+        // A Windows checkout has CRLF line endings; the shape below is about LF.
+        let src = tunlion_source_scan::source!("identity_state.rs");
+        let body = &src[src.find("pub(crate) fn require_known_device").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("named_standing_refusal("), "require_known_device must ask the one membership answer");
     }
 }

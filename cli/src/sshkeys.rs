@@ -59,8 +59,7 @@ pub fn host_pubkeys() -> Vec<String> {
 pub fn pin_host_keys(dest_token: &str, hostkeys: &[String]) -> Result<()> {
     let path = known_hosts_path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("create the ssh pin dir")?;
-        crate::platform::tighten_new_dir(dir);
+        secret_write::create_private_dir_all(dir).context("create the ssh pin dir")?;
     }
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     // Drop prior lines for this token (first field == dest_token).

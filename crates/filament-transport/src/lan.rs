@@ -297,7 +297,7 @@ impl LanStore {
         }
         let mut k = [0u8; 32];
         getrandom_fill(&mut k)?;
-        std::fs::create_dir_all(&self.dir).ok();
+        secret_write::create_private_dir_all(&self.dir).ok();
         write_private(&p, hex_encode(&k).as_bytes())?;
         Ok(k)
     }
@@ -311,7 +311,7 @@ impl LanStore {
     pub fn save_port(&self, port: u16) {
         let _w = store_lock();
         if port != 0 && self.last_port() != Some(port) {
-            std::fs::create_dir_all(&self.dir).ok();
+            secret_write::create_private_dir_all(&self.dir).ok();
             let _ = write_private(&self.dir.join("lan-port"), port.to_string().as_bytes());
         }
     }
@@ -330,7 +330,7 @@ impl LanStore {
 
     fn save(&self, m: &BTreeMap<String, Record>) -> Result<()> {
         let v: serde_json::Map<String, Value> = m.iter().map(|(k, r)| (k.clone(), r.to_json())).collect();
-        std::fs::create_dir_all(&self.dir).ok();
+        secret_write::create_private_dir_all(&self.dir).ok();
         write_private(&self.peers_path(), serde_json::to_string_pretty(&Value::Object(v))?.as_bytes())
     }
 
@@ -519,11 +519,200 @@ pub fn interfaces() -> Vec<Interface> {
     out.into_values().filter(|i| i.flags.up && !i.addrs.is_empty()).collect()
 }
 
-/// Windows: not yet enumerated (the Public-profile check comes with it), so
-/// no beacon or probe is ever sent there; remembered addresses still work.
-#[cfg(not(unix))]
+/// Every up interface with at least one unicast address, with its flags
+/// (`GetAdaptersAddresses`). An interface on a network Windows classes as
+/// Public is marked so: nothing is announced or probed on it. When the
+/// category cannot be read, every non-loopback interface is marked Public,
+/// so a failure never announces on a network it should not.
+#[cfg(windows)]
+pub fn interfaces() -> Vec<Interface> {
+    win_ifaces::interfaces()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn interfaces() -> Vec<Interface> {
     Vec::new()
+}
+
+#[cfg(windows)]
+mod win_ifaces {
+    use super::{Addr, Flags, Interface};
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows::core::GUID;
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_NO_MULTICAST,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::NetworkListManager::{
+        INetworkListManager, NetworkListManager, NLM_NETWORK_CATEGORY_PUBLIC,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    /// IANA ifType values the adapter reports.
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_TUNNEL: u32 = 131;
+
+    pub fn interfaces() -> Vec<Interface> {
+        let public = public_adapters();
+        let mut out = Vec::new();
+        let Some(buf) = adapters() else { return out };
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            // SAFETY: a node of the list GetAdaptersAddresses wrote into `buf`,
+            // which outlives this loop.
+            let a = unsafe { &*cur };
+            cur = a.Next;
+            let loopback = a.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+            let point_to_point = a.IfType == IF_TYPE_PPP || a.IfType == IF_TYPE_TUNNEL;
+            // SAFETY: a NUL-terminated wide string inside `buf`.
+            let name = unsafe { a.FriendlyName.to_string() }.unwrap_or_default();
+            // SAFETY: the union's IfIndex view, which the call fills.
+            let v4_index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+            let index = if v4_index != 0 { v4_index } else { a.Ipv6IfIndex };
+            // SAFETY: the union's Flags view, which the call fills.
+            let flags_word = unsafe { a.Anonymous2.Flags };
+            let flags = Flags {
+                up: a.OperStatus == IfOperStatusUp,
+                loopback,
+                multicast: flags_word & IP_ADAPTER_NO_MULTICAST == 0,
+                broadcast: !loopback && !point_to_point,
+                point_to_point,
+            };
+            let mut addrs = Vec::new();
+            let mut u = a.FirstUnicastAddress;
+            while !u.is_null() {
+                // SAFETY: a node of the unicast list inside `buf`.
+                let ua = unsafe { &*u };
+                u = ua.Next;
+                if let Some(ip) = ip_of(ua.Address.lpSockaddr) {
+                    addrs.push(Addr { ip, prefix: ua.OnLinkPrefixLength });
+                }
+            }
+            if !flags.up || addrs.is_empty() {
+                continue;
+            }
+            // SAFETY: a NUL-terminated ANSI string inside `buf`.
+            let adapter_id = unsafe { a.AdapterName.to_string() }.ok().and_then(|s| guid_of(&s));
+            let public_network = !loopback
+                && match &public {
+                    Some(set) => adapter_id.is_some_and(|g| set.contains(&g)),
+                    None => true,
+                };
+            out.push(Interface { index, name, flags, addrs, opted_out: false, public_network });
+        }
+        out.sort_by(|x, y| x.name.cmp(&y.name));
+        out
+    }
+
+    /// The adapter list, in a buffer of the size the call asks for. The first
+    /// call is made with the documented starting size; ERROR_BUFFER_OVERFLOW
+    /// says how much it needs, which is the protocol of this call.
+    fn adapters() -> Option<Vec<u64>> {
+        let mut size: u32 = 16 * 1024;
+        for _ in 0..4 {
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            // SAFETY: `buf` holds `size` bytes, 8-aligned for the structs.
+            let rc = unsafe {
+                GetAdaptersAddresses(
+                    AF_UNSPEC.0 as u32,
+                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                    None,
+                    Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                    &mut size,
+                )
+            };
+            if rc == NO_ERROR.0 {
+                return Some(buf);
+            }
+            if rc != ERROR_BUFFER_OVERFLOW.0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn ip_of(sa: *const SOCKADDR) -> Option<IpAddr> {
+        if sa.is_null() {
+            return None;
+        }
+        // SAFETY: a socket address the adapter list carries, read by family.
+        unsafe {
+            match (*sa).sa_family {
+                AF_INET => {
+                    let a = &*(sa as *const SOCKADDR_IN);
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.S_un.S_addr))))
+                }
+                AF_INET6 => {
+                    let a = &*(sa as *const SOCKADDR_IN6);
+                    Some(IpAddr::V6(Ipv6Addr::from(a.sin6_addr.u.Byte)))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// An adapter name `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` as its GUID.
+    /// Pure.
+    pub(super) fn guid_of(name: &str) -> Option<GUID> {
+        let hex: String = name.trim_matches(|c| c == '{' || c == '}').chars().filter(|c| *c != '-').collect();
+        (hex.len() == 32).then(|| u128::from_str_radix(&hex, 16).ok().map(GUID::from_u128)).flatten()
+    }
+
+    /// The adapters on a connected network Windows classes as Public, or
+    /// `None` when the categories cannot be read.
+    fn public_adapters() -> Option<HashSet<GUID>> {
+        // SAFETY: COM is initialised for this call on this thread (or was
+        // already), and released only if this call initialised it, after every
+        // COM object below is dropped.
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let found = (|| -> windows::core::Result<HashSet<GUID>> {
+                let nlm: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
+                let mut set = HashSet::new();
+                for conn in nlm.GetNetworkConnections()?.into_iter_conns() {
+                    let adapter = conn.GetAdapterId()?;
+                    if conn.GetNetwork()?.GetCategory()? == NLM_NETWORK_CATEGORY_PUBLIC {
+                        set.insert(adapter);
+                    }
+                }
+                Ok(set)
+            })();
+            if init.is_ok() {
+                CoUninitialize();
+            }
+            found.ok()
+        }
+    }
+
+    /// The connections an `IEnumNetworkConnections` yields, one at a time.
+    trait IntoIterConns {
+        fn into_iter_conns(self) -> Vec<windows::Win32::Networking::NetworkListManager::INetworkConnection>;
+    }
+
+    impl IntoIterConns for windows::Win32::Networking::NetworkListManager::IEnumNetworkConnections {
+        fn into_iter_conns(self) -> Vec<windows::Win32::Networking::NetworkListManager::INetworkConnection> {
+            let mut out = Vec::new();
+            loop {
+                let mut one = [None];
+                let mut fetched = 0u32;
+                // SAFETY: one slot, and the count of slots it filled.
+                let hr = unsafe { self.Next(&mut one, Some(&mut fetched)) };
+                if hr.is_err() || fetched == 0 {
+                    break;
+                }
+                match one[0].take() {
+                    Some(c) => out.push(c),
+                    None => break,
+                }
+            }
+            out
+        }
+    }
 }
 
 /// On-link IPv4 routes per interface index (Linux `/proc/net/route`): the
@@ -1427,6 +1616,28 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The interface listing reads the OS on every platform: the loopback is
+    /// there, up, flagged loopback, with its address, and never marked as a
+    /// Public network (Windows reads that from the Network List Manager).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_os_listing_has_the_loopback() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let ifs = super::interfaces();
+        let lo = ifs.iter().find(|i| i.flags.loopback).unwrap_or_else(|| panic!("no loopback in {ifs:?}"));
+        assert!(lo.flags.up, "{lo:?}");
+        assert!(lo.addrs.iter().any(|a| a.ip == IpAddr::V4(Ipv4Addr::LOCALHOST)), "{lo:?}");
+        assert!(!lo.public_network, "{lo:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_adapter_name_reads_as_its_guid() {
+        let g = super::win_ifaces::guid_of("{4D36E972-E325-11CE-BFC1-08002BE10318}").expect("a guid");
+        assert_eq!(g, windows::core::GUID::from_u128(0x4D36E972_E325_11CE_BFC1_08002BE10318));
+        assert!(super::win_ifaces::guid_of("not-a-guid").is_none());
+    }
     /// #932: concurrent writers of the remembered-address file (the store
     /// lane, the upkeep task, dial tasks) each keep their update, and leave no
     /// temporary file behind.

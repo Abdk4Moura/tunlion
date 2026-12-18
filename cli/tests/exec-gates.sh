@@ -123,6 +123,15 @@ start_acceptor() { # [log file name, default up.log]
     "$BIN" up --dir "$drop" --server "$SERVER" >"$WORK/${1:-up.log}" 2>&1 &
   pids+=($!)
   sleep 3
+  start_initiator
+}
+
+# boxa is a member of boxb's mesh, not a paired peer: it reaches boxb over the
+# link its own daemon holds, so its daemon runs (once) wherever it execs.
+start_initiator() {
+  access_daemon_up "$DA" boxa "$WORK/upA.log" || return 1
+  [ -n "${ACCESS_DAEMON_PID:-}" ] && pids+=("$ACCESS_DAEMON_PID")
+  access_link_up "$DA" "$DB"
 }
 
 # ===================================================================== GATE A ==
@@ -153,13 +162,13 @@ pending_from_a() { # count of pending asks from boxa on B
 import json,sys
 try: r=json.load(open(sys.argv[1]))
 except Exception: r=[]
-print(sum(1 for x in r if x.get('peer')=='boxa' and x.get('status')=='pending'))" "$DB/requests.json"
+print(sum(1 for x in r if x.get('device')==sys.argv[2] and x.get('status')=='pending'))" "$DB/requests.json" "$(access_key "$DA")"
 }
 req_id_from_a() { # the newest pending ask id from boxa
   python3 -c "
 import json,sys
-r=[x for x in json.load(open(sys.argv[1])) if x.get('peer')=='boxa' and x.get('status')=='pending']
-print(max(r,key=lambda x:x['id'])['id'] if r else '')" "$DB/requests.json" 2>/dev/null
+r=[x for x in json.load(open(sys.argv[1])) if x.get('device')==sys.argv[2] and x.get('status')=='pending']
+print(max(r,key=lambda x:x['id'])['id'] if r else '')" "$DB/requests.json" "$(access_key "$DA")" 2>/dev/null
 }
 say AQ1
 OUTQ1=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/AQ1.err" </dev/null)
@@ -220,12 +229,12 @@ env TUNLION_CONFIG_DIR="$DB" "$BIN" requests approve "$QID4" >"$WORK/AQ4-approve
 rcA4=$?
 wait "$QPID"
 cat "$WORK/AQ4-approve.out" "$WORK/AQ4.err"
-END4=$(env TUNLION_CONFIG_DIR="$DB" "$BIN" devices --json 2>/dev/null | python3 -c "
+# The window is an engine grant on boxb (a member has no device record to hold
+# a cap end): the shell grant with an end that counts now.
+END4=$(env TUNLION_CONFIG_DIR="$DB" "$BIN" grants --json 2>/dev/null | python3 -c "
 import json,sys
-d=json.load(sys.stdin)
-rows=d if isinstance(d,list) else ((d.get('data') or d).get('devices') or [])
-r=[x for x in rows if x.get('name')=='boxa']
-print(((r[0].get('capEnds') or {}).get('shell','none')) if r else 'none')" 2>/dev/null)
+rows=[r for r in json.load(sys.stdin).get('grants',[]) if r.get('counts') and 'shell' in r.get('summary','') and r.get('until')]
+print(max(r['until'] for r in rows) if rows else 'none')" 2>/dev/null)
 if [ "$rcA4" = "0" ] && [ "$(cat "$WORK/AQ4.rc")" = "0" ] && grep -qx "ASKED-AND-RAN" "$WORK/AQ4.out" \
    && grep -q "1d, the window it asked for" "$WORK/AQ4-approve.out" \
    && [ "$END4" != none ] && [ "$END4" -ge $((T4 + 86400 - 10)) ] && [ "$END4" -le $((T4 + 86400 + 10)) ]; then
@@ -645,14 +654,9 @@ fi
 #       the final error.
 say W1-W6
 A_DROP="$WORK/Adrop"; mkdir -p "$A_DROP"
-# The standby link is the daemon's job; make that default explicit instead of
-# relying on the runner's persisted settings.
-env TUNLION_CONFIG_DIR="$DA" "$BIN" set auto-warm on >"$WORK/W-set.log" 2>&1 || true
-env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
-  "$BIN" up --dir "$A_DROP" --server "$SERVER" >"$WORK/upA.log" 2>&1 &
-pids+=($!)
+start_initiator
 # Wait for the control socket to answer, then for warm-hold to actually hold
-# the link (auto-warm is on by default; the debug line names the peer).
+# the link (the debug line names the peer).
 warm_ready=0
 for _ in $(seq 1 40); do
   if env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" status --json >/dev/null 2>&1 \
@@ -682,21 +686,23 @@ else
   bad "gateW1: warm exec did not ride the link byte-exactly (rc=$rcW out='$OUTW')"
 fi
 
+# A member has no cold dial: with its daemon's link not used, the exec is
+# refused at once, with the reason (the daemon holds the only link), and
+# nothing hangs or runs.
 t0=$(now_ms)
-OUTC=$(TUNLION_NO_WARM_REUSE=1 timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- "${CMD_W[@]}" 2>"$WORK/Wcold.err" </dev/null)
+OUTC=$(TUNLION_NO_WARM_REUSE=1 timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/Wcold.err" </dev/null)
 rcC=$?
 elC=$(( $(now_ms) - t0 ))
-echo "## (cold fallback) rc=$rcC out='$OUTC' ${elC}ms"
-if [ "$rcC" = "7" ] && [ "$OUTC" = "out" ] \
-   && grep -qx "err" "$WORK/Wcold.err" \
-   && ! grep -q "riding the local daemon's warm link" "$WORK/Wcold.err" \
-   && ! grep -q "waiting for known device" "$WORK/Wcold.err"; then
-  ok "gateW2: explicit cold path stayed byte-exact (${elC}ms), no warm claim, no wait line"
+echo "## (no daemon link) rc=$rcC out='$OUTC' ${elC}ms"
+if [ "$rcC" != "0" ] && [ "$rcC" != "124" ] && [ "$elC" -lt 15000 ] \
+   && ! echo "$OUTC" | grep -q "SHOULD-NOT-RUN" \
+   && grep -q "the daemon holds none now\|link this device's daemon holds" "$WORK/Wcold.err"; then
+  ok "gateW2: a member with no daemon link is refused at once (${elC}ms), saying its daemon holds the only link, nothing ran"
 else
   echo "-- Wcold.err --"; cat "$WORK/Wcold.err"
-  bad "gateW2: cold fallback changed stdout/stderr/rc or leaked a status line (rc=$rcC out='$OUTC')"
+  bad "gateW2: a member with no daemon link was not refused with the reason (rc=$rcC out='$OUTC' ${elC}ms)"
 fi
-echo "## measured: warm=${elW}ms cold=${elC}ms"
+echo "## measured: warm=${elW}ms refused=${elC}ms"
 
 OUTQ=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" -q exec boxb -- "${CMD_W[@]}" 2>"$WORK/Wq.err" </dev/null)
 rcQ=$?
@@ -748,14 +754,11 @@ fi
 # fallback (the daemon never accepted the exec), which completes rc=0
 # without ever testing daemon death mid-exec. Probe with a trivial command
 # until one truly rides warm before starting the timed command.
-w4_probe=0
-while [ $w4_probe -lt 60 ]; do
-  if timeout 10 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- /bin/true >/dev/null 2>"$WORK/W4probe.err" \
-     && grep -q "riding the local daemon's warm link" "$WORK/W4probe.err"; then
-    break
-  fi
-  w4_probe=$((w4_probe + 1))
-done
+# The daemon redials the retired link; block on the event that it holds a
+# direct link again, then probe once that the exec rides it.
+access_link_up "$DA" "$DB" || echo "## the link to boxb is not back"
+timeout 10 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- /bin/true >/dev/null 2>"$WORK/W4probe.err"
+grep -q "riding the local daemon's warm link" "$WORK/W4probe.err" || echo "## the probe did not ride warm"
 ( timeout 25 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- \
     /bin/sh -c 'echo START; sleep 8; echo DONE' >"$WORK/WK.out" 2>"$WORK/WK.err" </dev/null
   echo $? >"$WORK/WK.rc" ) &
@@ -862,39 +865,6 @@ fi
 
 # Forget runs after warm controls: restoring devices.json does not undo the
 # live daemon's revocation state, and must not reauthorize a forgotten secret.
-# ===================================================================== GATE R ==
-# FORGET ENDS EXEC, AS AN IDENTITY REFUSAL. Found by the blind acceptance run:
-# after `devices forget bravo`, bravo's exec printed "tunnel up to 'alpha'" and
-# alpha refused with "shell serving is off", a fix that cannot apply to a
-# device alpha no longer knows. Positive control first (granted, exec runs),
-# then the forget, then the same exec: refused within seconds, exit 4
-# (denied), naming the identity, with no "tunnel up" claim and nothing run.
-say R
-OUTR0=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" BEFORE-FORGET 2>"$WORK/R0.err" </dev/null)
-rcR0=$?
-cp "$DB/devices.json" "$WORK/devices.before-forget.json"
-env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" devices forget boxa -y >"$WORK/forgetR.log" 2>&1
-rcRF=$?
-sleep 3
-t0=$(date +%s)
-OUTR=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/R.err" </dev/null)
-rcR=$?
-elR=$(( $(date +%s) - t0 ))
-echo "## (before forget) rc=$rcR0 out='$OUTR0'; (forget) rc=$rcRF; (after forget) rc=$rcR in ${elR}s out='$OUTR'"
-if [ "$rcR0" = "0" ] && [ "$OUTR0" = "BEFORE-FORGET" ] && [ "$rcRF" = "0" ] \
-   && [ "$rcR" = "4" ] && [ "$elR" -lt 20 ] \
-   && ! echo "$OUTR" | grep -q "SHOULD-NOT-RUN" \
-   && grep -q "not recognized" "$WORK/R.err" \
-   && ! grep -qi "tunnel up\|serving is off\|tunlion grant" "$WORK/R.err"; then
-  ok "gateR: after forget, exec was refused as an unrecognized device in ${elR}s (exit 4, no tunnel claim, nothing ran)"
-else
-  echo "-- R0.err --"; cat "$WORK/R0.err"; echo "-- forgetR.log --"; cat "$WORK/forgetR.log"
-  echo "-- R.err --"; cat "$WORK/R.err"; tail -15 "$WORK/up-Q.log" 2>/dev/null
-  bad "gateR: a forgotten device's exec was not refused as unrecognized (before rc=$rcR0, after rc=$rcR in ${elR}s)"
-fi
-# Gate L below re-uses boxb's pairing with boxa.
-cp "$WORK/devices.before-forget.json" "$DB/devices.json"
-
 # ===================================================================== GATE L ==
 # --shell-user REACHES EXEC: a ROOT acceptor started with `--shell-user nobody`
 # must run `exec -- id -un` as nobody. Before the fix exec ignored the flag and
@@ -950,6 +920,37 @@ else
   for p in $(pgrep -f -- "--dir $RDROP" 2>/dev/null); do "${AS_ROOT[@]}" kill "$p" 2>/dev/null; done
   sleep 1
   "${AS_ROOT[@]}" chown -R "$(id -u):$(id -g)" "$DR" "$RHOME" "$RDROP" 2>/dev/null
+fi
+
+# ===================================================================== GATE R ==
+# REMOVED: boxb's owner removes boxa (a member is removed with owner proof, not
+# forgotten). Positive control first (granted, exec runs), then the removal,
+# then the same exec: refused (the device is revoked: it must join again), with no "tunnel up" claim and nothing run.
+say R
+# W4 killed boxa's daemon: a member reaches boxb over its own daemon's link.
+start_initiator
+OUTR0=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" BEFORE-REMOVE 2>"$WORK/R0.err" </dev/null)
+rcR0=$?
+env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" remove boxa --yes >"$WORK/removeR.log" 2>&1
+access_confirm "$DB" >>"$WORK/removeR.log" 2>&1
+rcRF=$?
+t0=$(date +%s)
+# The removal has returned: every member boxb held a link to has confirmed it
+# (or is named 'not told yet'), so the very next exec is refused.
+OUTR=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/R.err" </dev/null)
+rcR=$?
+elR=$(( $(date +%s) - t0 ))
+echo "## (before remove) rc=$rcR0 out='$OUTR0'; (remove+confirm) rc=$rcRF; (after) rc=$rcR in ${elR}s out='$OUTR'"
+if [ "$rcR0" = "0" ] && [ "$OUTR0" = "BEFORE-REMOVE" ] && [ "$rcRF" = "0" ] \
+   && [ "$rcR" != "0" ] && [ "$elR" -lt 40 ] \
+   && ! echo "$OUTR" | grep -q "SHOULD-NOT-RUN" \
+   && grep -q "device revoked\|removed from this mesh" "$WORK/R.err" \
+   && ! grep -qi "tunnel up\|serving is off\|tunlion grant" "$WORK/R.err"; then
+  ok "gateR: after remove, exec was refused as revoked in ${elR}s (rc=$rcR, no tunnel claim, nothing ran)"
+else
+  echo "-- R0.err --"; cat "$WORK/R0.err"; echo "-- removeR.log --"; cat "$WORK/removeR.log"
+  echo "-- R.err --"; cat "$WORK/R.err"
+  bad "gateR: a removed device's exec was not refused as removed (before rc=$rcR0, after rc=$rcR in ${elR}s)"
 fi
 
 # ========================================================================= sum =

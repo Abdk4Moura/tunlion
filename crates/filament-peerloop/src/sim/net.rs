@@ -497,7 +497,6 @@ impl SimNetwork {
             |key, _peer| match key {
                 "network.transports" => Some("direct,relay".to_string()),
                 "lan" => Some("0".to_string()),
-                "auto-warm" => Some("1".to_string()),
                 _ => None,
             },
             |_| "off".to_string(),
@@ -718,6 +717,23 @@ impl SimNetwork {
             .unwrap_or_else(|e| e.into_inner())
             .blackholed
             .is_empty()
+    }
+
+    /// Transport resources still held: transports not yet closed (the sim's
+    /// sockets) and dials still waiting for a peer. A finished link must give
+    /// these back.
+    pub fn live_transports(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let open: usize =
+            g.active_closers.values().map(|v| v.iter().filter(|c| !c.load(Ordering::Acquire)).count()).sum();
+        let waiting_webrtc = g.webrtc_waiters.iter().filter(|w| !w.closed.load(Ordering::Acquire)).count();
+        open + g.direct_waiters.len() + waiting_webrtc
+    }
+
+    /// Transports `node` holds open (not yet closed).
+    pub fn live_transports_of(&self, node: &str) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_closers.get(node).map_or(0, |v| v.iter().filter(|c| !c.load(Ordering::Acquire)).count())
     }
 
     pub fn partition_count(&self) -> usize {
@@ -1256,6 +1272,7 @@ impl DirectBackend for SimDirectBackend {
                         .push(dead.clone());
                 }
                 let ack_tx = tx.clone();
+                let progress = filament_transport::heartbeat::LoopProgress::default();
                 let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 let transport = Arc::new(SimTransport {
@@ -1267,6 +1284,7 @@ impl DirectBackend for SimDirectBackend {
                     last_idle_ms,
                     out_tx: tx,
                     beat_acks: beat_acks.clone(),
+                    progress: progress.clone(),
                     cb,
                     dtls: None,
                 });
@@ -1292,6 +1310,7 @@ impl DirectBackend for SimDirectBackend {
                         true,
                         ack_tx,
                         beat_acks,
+                        progress,
                     )
                     .await;
                 };
@@ -1330,6 +1349,7 @@ async fn sim_transport_reader(
     udp: bool,
     ack_tx: mpsc::Sender<SimWireMsg>,
     beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
+    progress: filament_transport::heartbeat::LoopProgress,
 ) {
     // A message received during a partition is HELD, not dropped: a
     // real transport buffers it (QUIC/SCTP retransmission) and the
@@ -1343,7 +1363,11 @@ async fn sim_transport_reader(
             SimWireMsg::Heartbeat(nonce) => {
                 // Echo back over our own outbound channel; the far end's
                 // reader stamps arrival into its ack slot.
-                let _ = ack_tx.try_send(SimWireMsg::HeartbeatAck(nonce));
+                // Answered only while the owning loop makes progress (the
+                // same rule as the real carriers).
+                if progress.answers() {
+                    let _ = ack_tx.try_send(SimWireMsg::HeartbeatAck(nonce));
+                }
                 false
             }
             SimWireMsg::HeartbeatAck(nonce) => {
@@ -1478,6 +1502,7 @@ struct SimTransport {
     /// stamped at arrival; `take_heartbeat_ack` pops the latest. A
     /// partition delays the echo like any frame, so the verdict ages.
     beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
+    progress: filament_transport::heartbeat::LoopProgress,
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
@@ -1555,6 +1580,10 @@ impl Transport for SimTransport {
         self.beat_acks.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    fn note_loop_progress(&self) {
+        self.progress.note();
+    }
+
     fn is_alive(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
     }
@@ -1619,6 +1648,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
         g.active_closers.entry(me.node.clone()).or_default().push(dead.clone());
         let ack_tx = out_tx.clone();
+        let progress = filament_transport::heartbeat::LoopProgress::default();
         let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
             Arc::new(std::sync::Mutex::new(None));
         let transport = Arc::new(SimTransport {
@@ -1630,6 +1660,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
             out_tx,
             beat_acks: beat_acks.clone(),
+            progress: progress.clone(),
             // A DataChannel exposes no RFC 5705 exporter; the fleet hello
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,
@@ -1656,6 +1687,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             false,
             ack_tx,
             beat_acks,
+            progress,
         ));
     }
 }

@@ -30,7 +30,7 @@ comes solely from the invitation path.
 
 Fresh owner, fresh device, nothing else:
 
-    owner:   tunlion init --yes --name owner
+    owner:   tunlion setup --posture files --primary-device --yes --name owner --phrase-out owner.rec
     owner:   tunlion add --word "gigantic element" --name laptop
     device:  tunlion add GIGANTIC-ELEMENT-9982 --name owner
 

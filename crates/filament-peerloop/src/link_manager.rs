@@ -209,9 +209,9 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 /// Does this link reach `peer`: by the name it proved, by an exact
 /// authenticated LAN reservation, or by a key name of the key it
 /// authenticated? Routing only. Pure.
-fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
-    (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+pub fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
+    (l.identity_known && l.verified_name.is_some_and(|n| crate::device_name::name_matches(n, peer)))
+        || l.lan_device_name.is_some_and(|n| crate::device_name::name_matches(n, peer))
         || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
@@ -345,7 +345,7 @@ pub fn warm_decide(
     roster: &[WarmRosterView<'_>],
     rotation: usize,
 ) -> WarmDecision {
-    let is_peer = |s: &str| s.eq_ignore_ascii_case(peer);
+    let is_peer = |s: &str| crate::device_name::name_matches(s, peer);
     let mut sids: Vec<&str> = roster
         .iter()
         .filter(|r| match channel {
@@ -555,21 +555,12 @@ pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
     state.cooled_until_ms.is_some_and(|until| now_ms < until)
 }
 
-/// The key a device's flap record is kept under: its petname when one is
-/// known (what a paired dial in `start_direct_inner` carries, or the name a
-/// link proved), else the peer's install uid. Never both: the uid is the
-/// peer's own presence claim and no authority (CONTRACT.md "Generation-safe
-/// reload": a uid alone is never authority), so a peer announcing another
-/// device's uid cannot cool dials to that device. The uid key only ever cools
-/// a dial that has no petname either (a fleet sibling's dial before
-/// fleet-hello). Empty when neither is known.
-pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
-    if let Some(n) = petname.filter(|n| !n.is_empty()) {
-        return vec![format!("name:{}", n.to_ascii_lowercase())];
-    }
-    uid.filter(|u| !u.is_empty())
-        .map(|u| vec![format!("uid:{u}")])
-        .unwrap_or_default()
+/// The key a device's flap record is kept under: the device key its link
+/// proved (`identity_device_pub`), nothing else. A name is a label and a uid is
+/// the peer's own presence claim, neither is authority over a device (CONTRACT.md
+/// "Generation-safe reload"). Empty when no key is known.
+pub fn flap_keys(device: Option<&[u8; 32]>) -> Vec<String> {
+    device.map(|d| vec![format!("key:{}", hex::encode(d))]).unwrap_or_default()
 }
 
 // ============================================================================
@@ -583,6 +574,21 @@ pub use crate::resilience::{StallAction, decide_stall_action};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Placement and the listing name a device by one rule: whatever
+    /// `key_named` takes for a device's name, a link that proved that name is
+    /// placed for it (and the reverse), whatever the case or stray escape
+    /// codes in either.
+    #[test]
+    fn placement_names_a_device_as_the_resolver_does() {
+        use crate::device_name::{key_named, Known};
+        for (proved, typed) in [("homebox", "HomeBox"), ("HomeBox", "homebox"), ("home\u{1b}[0mbox", "homebox"), ("homebox", "home-box")] {
+            let l = obs("p1", Some(proved));
+            let known = [Known { name: proved.into(), key: Some([9; 32]), addr: None, is_self: false }];
+            let by_key = key_named(&known, &std::collections::HashMap::new(), typed).is_some();
+            assert_eq!(reaches_peer(&l, typed), by_key, "proved {proved:?}, typed {typed:?}");
+        }
+    }
 
     fn obs<'a>(pid: &'a str, name: Option<&'a str>) -> LinkObs<'a> {
         LinkObs {
@@ -1016,12 +1022,9 @@ mod tests {
     }
 
     #[test]
-    fn a_petname_always_wins_over_the_claimed_uid() {
-        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string()]);
-        assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
-        assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
-        assert!(flap_keys(Some(""), Some("")).is_empty());
-        assert!(flap_keys(None, None).is_empty());
+    fn a_flap_record_is_keyed_by_the_proved_device_key_only() {
+        assert_eq!(flap_keys(Some(&[0xab; 32])), vec![format!("key:{}", "ab".repeat(32))]);
+        assert!(flap_keys(None).is_empty());
     }
 
     /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
@@ -1162,24 +1165,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            // Cut at the LAST cfg(test) module: earlier ones may be submodule
-            // declarations with production code below them.
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         let root = std::path::PathBuf::from("src");
         assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
         let mut files = Vec::new();
@@ -1191,8 +1176,8 @@ mod tests {
             if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
                     continue;
@@ -1257,22 +1242,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         fn is_test_file(path: &std::path::Path) -> bool {
             let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
@@ -1299,8 +1268,8 @@ mod tests {
             if is_test_file(path) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") {
                     continue;
@@ -1321,7 +1290,7 @@ mod tests {
             "drop_link called outside the link manager (use retire_link):\n{}",
             offenders.join("\n")
         );
-        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        let conn_text = tunlion_source_scan::read("src/conn.rs");
         assert!(
             conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
             "TestRepro must be cfg(test/test-hooks) only, absent from release builds"

@@ -158,7 +158,7 @@ pub enum OpenOutcome {
     /// payload (mount-open-ack carries `caps`; pty-open-ack carries nothing).
     Opened(serde_json::Value),
     /// The acceptor closed the stream with an explicit reason (a real refusal).
-    Refused(String),
+    Refused(crate::refusal::Refused),
     /// The stream closed with no ack and no reason: we never established that
     /// the peer opened anything.
     ClosedWithoutAck,
@@ -221,7 +221,7 @@ pub struct Mux {
     /// shell/stream this way; the reason must reach the caller as a denial, not
     /// be swallowed into a clean close. Entries for streams that never read them
     /// linger only until link death (`shutdown_all`), bounded and harmless.
-    close_err: Mutex<HashMap<u32, String>>,
+    close_err: Mutex<HashMap<u32, crate::refusal::Refused>>,
     /// Acceptor only: per-sid control channel into a served exec session
     /// (`exec-alive` heartbeats, `exec-signal` from the initiator). Keyed by
     /// the sid on THIS peer's mux, so one peer can never reach another's
@@ -705,7 +705,8 @@ impl Mux {
     /// Inbound l2-close. `err` set = RST/abort (drop, do NOT deliver clean EOF);
     /// no `err` = the peer is done, also a drop (its data direction already
     /// EOF'd via the empty frame). Either way: abort pumps, close the socket.
-    pub async fn on_close(&self, sid: u32, err: Option<&str>) {
+    pub async fn on_close(&self, sid: u32, close: Option<crate::refusal::Refused>) {
+        let err = close.as_ref().map(|c| c.reason.as_str());
         // Deliver any pending open waiter its answer: an l2-close is the peer
         // saying NO (authorization, ceiling, stream cap, acceptor off), and the
         // reason it carries must reach the caller as a denial, not as a mystery
@@ -717,7 +718,7 @@ impl Mux {
         // cause.
         if let Some(tx) = self.open_ack_tx.lock().await.remove(&sid) {
             let outcome = match err {
-                Some(reason) => OpenOutcome::Refused(reason.to_string()),
+                Some(_) => OpenOutcome::Refused(close.clone().expect("err came from close")),
                 None => OpenOutcome::ClosedWithoutAck,
             };
             let _ = tx.send(outcome);
@@ -734,7 +735,7 @@ impl Mux {
             // here: a one-shot slot can be empty at the instant on_close fires, and
             // a denial delivered into that gap is silently lost. The always-present
             // map, written before the close, cannot lose it.
-            self.close_err.lock().await.insert(sid, reason.to_string());
+            self.close_err.lock().await.insert(sid, close.clone().expect("err came from close"));
         }
         self.drop_stream(sid).await;
     }
@@ -856,14 +857,14 @@ impl Mux {
 
     /// Take the mid-session close reason for a stream, if one was recorded, so the
     /// caller can distinguish "the peer revoked us" from "the shell exited".
-    pub async fn take_close_err(&self, sid: u32) -> Option<String> {
+    pub async fn take_close_err(&self, sid: u32) -> Option<crate::refusal::Refused> {
         self.close_err.lock().await.remove(&sid)
     }
 
     /// Observe a recorded close reason without consuming it. The bridge
     /// watcher needs it as soon as it lands, before the trailing close send
     /// can stall; the one-shot client still takes it later.
-    pub async fn peek_close_err(&self, sid: u32) -> Option<String> {
+    pub async fn peek_close_err(&self, sid: u32) -> Option<crate::refusal::Refused> {
         self.close_err.lock().await.get(&sid).cloned()
     }
 
@@ -1099,16 +1100,16 @@ impl StreamRecheck {
     /// The close reason when the engine no longer allows this stream. A busy
     /// store is no answer: the stream stays, and the next recheck asks again
     /// (`decide_for_recheck`).
-    pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
+    pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<crate::refusal::Refusal> {
         let v = crate::access_gate::decide_for_recheck(host, &self.cache, idev, &self.ask)?;
-        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None).reason)
+        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None))
     }
 
     /// [`withdrawn`](Self::withdrawn), asked on a blocking thread: a recheck
     /// waits for the access store (up to `DECISION_WAIT` while another
     /// process holds it), and that wait must not hold an async worker. A
     /// recheck that cannot run is no answer, like a busy store.
-    pub async fn withdrawn_off_thread(&self, host: Arc<dyn HostServices>, idev: Option<[u8; 32]>) -> Option<String> {
+    pub async fn withdrawn_off_thread(&self, host: Arc<dyn HostServices>, idev: Option<[u8; 32]>) -> Option<crate::refusal::Refusal> {
         let me = self.clone();
         crate::sim_rt::run_blocking(move || me.withdrawn(host.as_ref(), idev)).await.ok().flatten()
     }
@@ -1182,7 +1183,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     recheck: Option<StreamRecheck>,
 ) -> StreamEnd {
     // Caller sets TCP_NODELAY where applicable (a unix socket has none); split
-    // generically so the same plumbing serves a TcpStream OR a local UnixStream
+    // generically so the same plumbing serves a TcpStream OR a local control stream
     // (the warm-link reuse path bridges a unix socket to an L2 stream).
     let (rd, wr) = tokio::io::split(sock);
     // `first`: a warm-reuse verify already pulled the first inbound frame off the
@@ -1225,7 +1226,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     // A served stream counts until it ends, so turning lockdown on can wait
     // for it; its recheck also wakes at once when lockdown begins.
     let mut served = recheck.as_ref().map(|_| crate::access_gate::ServedSession::begin());
-    let mut revoked_reason: Option<String> = None;
+    let mut revoked_reason: Option<crate::liveness::SessionEnd> = None;
     loop {
         tokio::select! {
             r = async { reader.as_mut().unwrap().await }, if !reader_done => {
@@ -1268,38 +1269,16 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                 // an invitation was live is cut when it ends, exactly as a
                 // revocation cuts it (it used to check revocation only, so a
                 // stream opened before expiry ran on indefinitely).
-                if let Some(cut) = mux.host.live_session_cut(idev.as_ref()) {
-                    match cut.cause {
-                        LiveCutCause::Revoked => {
-                            hooks::critical("l2: peer revoked, closing the live stream")
-                        }
-                        LiveCutCause::Expired => {
-                            hooks::critical("l2: peer access expired, closing the live stream")
-                        }
-                        LiveCutCause::Forgotten => {
-                            hooks::critical("l2: peer forgotten, closing the live stream")
-                        }
-                    }
-                    revoked_reason = Some(cut.reason);
-                    if let Some(r) = reader.take() { r.abort(); }
-                    writer.abort();
-                    read_result = None;
-                    break;
-                }
-                // Same tick, second question (#244 shape): the certificate and
-                // the invitation are intact, but the GRANT this stream rides may
-                // be gone. An ssh session over the tunnel is admitted as a
-                // shell-class stream; `tunlion revoke <device> shell` must end
-                // it, the same way the pty and exec loops recheck their
-                // TerminalSessionScope. The session check keeps its reason
-                // precedence: forget/revoke/expiry above.
+                // The record's half (revoked, expired, forgotten, lapsed) and
+                // the engine's half (an ssh session rides a shell-class grant
+                // `tunlion revoke <device> shell` ends), one composed answer.
                 let withdrawn = match recheck.as_ref() {
                     Some(r) => r.withdrawn_off_thread(mux.host.clone(), idev).await,
                     None => None,
                 };
-                if let Some(reason) = withdrawn {
-                    hooks::critical("l2: the peer's access for this stream was withdrawn, closing it");
-                    revoked_reason = Some(reason);
+                if let Some(end) = crate::liveness::session_end(mux.host.as_ref(), idev.as_ref(), withdrawn) {
+                    hooks::critical(&crate::liveness::stream_cut_line(end.cut.as_ref().map(|c| c.cause), &end.reason));
+                    revoked_reason = Some(end);
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();
                     read_result = None;
@@ -1311,8 +1290,8 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     // The stream may already be gone (teardown, or the peer's close). Remove
     // if still present: whether it was is who ended it.
     let ended_here = mux.streams.lock().await.remove(&sid).is_some();
-    let close = if let Some(reason) = revoked_reason {
-        Some(json!({ "type": "l2-close", "sid": sid, "err": reason }))
+    let close = if let Some(end) = revoked_reason {
+        Some(end.close_frame(sid))
     } else {
         match read_result {
             Some(Ok(Ok(()))) => Some(json!({ "type": "l2-close", "sid": sid })), // clean FIN
@@ -1455,7 +1434,7 @@ impl Mux {
                 // wire_sid (not `as u32`): a wrapped/oversized close sid must not
                 // be truncated into a live sid and tear down the wrong stream.
                 if let Some(sid) = wire_sid(v) {
-                    self.on_close(sid, v["err"].as_str()).await;
+                    self.on_close(sid, crate::refusal::Refused::from_close(v)).await;
                 }
                 OpenVerdict::Ignore
             }
@@ -1797,7 +1776,6 @@ mod tests {
         );
         assert!(mux.has_stream(L2_SID_BASE).await, "the holder is untouched");
 
-        #[cfg(unix)]
         {
             let _held = mux.register(L2_SID_BASE | 2).await.expect("held");
             // alloc_sid is at 1 now; take it so the pty open draws 2.
@@ -1809,6 +1787,7 @@ mod tests {
                 24,
                 "xterm",
                 "",
+                None,
                 None,
                 Duration::from_millis(50),
             )
@@ -1842,7 +1821,7 @@ mod tests {
                 while !m.has_stream(L2_SID_BASE).await {
                     tokio::task::yield_now().await;
                 }
-                m.on_close(L2_SID_BASE, Some(reason)).await;
+                m.on_close(L2_SID_BASE, Some(crate::refusal::Refused::plain(reason))).await;
             });
             crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_secs(5)).await
         }
@@ -1850,9 +1829,8 @@ mod tests {
         assert!(matches!(v, crate::l2::WarmOpen::Unavailable(_)), "falls back");
         assert!(crate::daemon_ctl::warm_open_keeps_link(&v));
         let v = open_answered_with("connection refused").await;
-        assert!(matches!(v, crate::l2::WarmOpen::Refused(ref r) if r == "connection refused"));
+        assert!(matches!(v, crate::l2::WarmOpen::Refused(ref r) if r.reason == "connection refused"));
 
-        #[cfg(unix)]
         {
             async fn pty_answered_with(reason: &'static str) -> crate::l2::WarmPtyVerdict {
                 let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
@@ -1861,10 +1839,10 @@ mod tests {
                     while !m.has_stream(L2_SID_BASE).await {
                         tokio::task::yield_now().await;
                     }
-                    m.on_close(L2_SID_BASE, Some(reason)).await;
+                    m.on_close(L2_SID_BASE, Some(crate::refusal::Refused::plain(reason))).await;
                 });
                 crate::l2::open_pty_stream_verified(
-                    &mux, "s", 80, 24, "xterm", "", None, Duration::from_secs(5),
+                    &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_secs(5),
                 )
                 .await
             }
@@ -1882,14 +1860,13 @@ mod tests {
     async fn daemon_drops_the_warm_link_only_when_it_is_dead() {
         use crate::daemon_ctl::warm_open_keeps_link;
         use crate::l2::WarmOpen;
-        assert!(warm_open_keeps_link(&WarmOpen::Refused("no".into())));
+        assert!(warm_open_keeps_link(&WarmOpen::Refused(crate::refusal::Refused::plain("no"))));
         assert!(warm_open_keeps_link(&WarmOpen::Unavailable("sid".into())));
         assert!(!warm_open_keeps_link(&WarmOpen::Dead(anyhow::anyhow!("zombie"))));
-        #[cfg(unix)]
         {
             use crate::daemon_ctl::warm_pty_keeps_link;
             use crate::l2::WarmPtyVerdict;
-            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Refused("no".into())));
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Refused(crate::refusal::Refused::plain("no"))));
             assert!(warm_pty_keeps_link(&WarmPtyVerdict::Unavailable("sid".into())));
             assert!(warm_pty_keeps_link(&WarmPtyVerdict::Silent));
             assert!(!warm_pty_keeps_link(&WarmPtyVerdict::LinkDead));
@@ -1907,10 +1884,9 @@ mod tests {
         assert_eq!(mux.live_streams().await, 0);
         assert!(crate::l2::open_stream(&mux, 22).await.is_err());
         assert_eq!(mux.live_streams().await, 0);
-        #[cfg(unix)]
         {
             let verdict = crate::l2::open_pty_stream_verified(
-                &mux, "s", 80, 24, "xterm", "", None, Duration::from_millis(50),
+                &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_millis(50),
             )
             .await;
             assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));
@@ -1927,9 +1903,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }
@@ -1944,9 +1918,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             NoHost.fleet_rv_present()
@@ -1997,9 +1968,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }
@@ -2014,9 +1983,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             NoHost.fleet_rv_present()
@@ -2307,9 +2273,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }
@@ -2324,9 +2288,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false
@@ -2680,7 +2641,7 @@ mod tests {
         mux.register_resizer(sid2, tx).await;
 
         // The peer's delayed close for the retired sid names no live stream.
-        mux.on_close(sid1, Some("late")).await;
+        mux.on_close(sid1, Some(crate::refusal::Refused::plain("late"))).await;
         assert!(mux.has_stream(sid2).await);
         assert_eq!(mux.live_resizers().await, 1);
     }

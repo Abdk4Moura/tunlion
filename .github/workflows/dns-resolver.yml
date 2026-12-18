@@ -1,0 +1,41 @@
+name: dns-resolver
+
+# Device names through the real systemd-resolved: the owner installed as the
+# system service (kernel L3, polkit rule, restart on install), a second device
+# in a network namespace, `ping <device>` by name. Manual: it installs a system
+# unit, so it runs only on a disposable runner.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: dns-resolver-${{ hashFiles('Cargo.lock') }}
+          restore-keys: dns-resolver-
+      - name: Backend dependencies
+        run: python3 -m pip install -r backend/requirements.txt
+      - name: Build
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: Names through systemd-resolved
+        run: scripts/dns-resolver-netns.sh target/debug/tunlion backend dns-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dns-resolver-evidence
+          path: dns-evidence

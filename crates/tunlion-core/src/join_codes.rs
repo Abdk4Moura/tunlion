@@ -366,7 +366,7 @@ fn reuse_total(reuse: &Reuse) -> Option<u64> {
 }
 
 fn record_pub(record: &Value) -> Option<&str> {
-    record["deviceCert"]["devicePub"].as_str()
+    filament_peerloop::recv::store::record_key_hex(record)
 }
 
 fn device_pubs(store: &DeviceStore) -> BTreeSet<String> {
@@ -511,11 +511,7 @@ const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
     fn owner_display_name(&self) -> String {
-        CoreSettings::load(&self.dir)
-            .ok()
-            .and_then(|s| s.get("name"))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string())
+        Core::own_device_name(&self.dir)
     }
 
     /// A code nothing can claim is not offered: start this device's receiver
@@ -553,7 +549,8 @@ impl Core {
             return Err(CoreError::Identity(NO_OWNER.into()));
         }
         let store = DeviceStore::open(&self.dir);
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)
+            .map_err(|_| CoreError::Identity(NO_OWNER.into()))?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
         // Every refusal of the request comes before the receiver starts.
         policy::preview_request(&request, filament_id::now_secs()).map_err(usage)?;
@@ -634,11 +631,8 @@ impl Core {
             .filter_map(|r| {
                 let device_pub = record_pub(r)?.to_string();
                 Some(JoinedDevice {
-                    name: r["name"].as_str()?.to_string(),
-                    capabilities: r["principalCeiling"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default(),
+                    name: filament_peerloop::recv::store::record_label(&r)?.to_string(),
+                    capabilities: filament_peerloop::recv::store::delegated_ceiling(r).unwrap_or_default(),
                     access_ends: r["principalExpires"].as_u64().filter(|e| *e > 0),
                     owner_proof: owner_proof(&self.dir, t.kind, &device_pub),
                     device_pub,
@@ -716,10 +710,9 @@ impl Core {
     pub fn redeem_join_code(
         &self,
         code: &str,
-        join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
     ) -> Result<String, CoreError> {
-        self.redeem_join_code_over(code, join_as, timeout, None, None, None, None)
+        self.redeem_join_code_over(code, timeout, None, None, None, None)
     }
 
     /// `redeem_join_code` with per-call overrides for embedders that carry
@@ -743,7 +736,6 @@ impl Core {
     pub fn redeem_join_code_over(
         &self,
         code: &str,
-        _join_as: crate::CoreJoinAs,
         _timeout: Option<u64>,
         server_over: Option<String>,
         display_name_over: Option<String>,
@@ -780,7 +772,6 @@ impl Core {
                     Ok(rt) => rt.block_on(run_redeem(
                         dir.clone(),
                         &code,
-                        _join_as,
                         _timeout,
                         server_over.as_deref(),
                         display_name_over.as_deref(),
@@ -933,43 +924,17 @@ fn redeem_persist_grant(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
-        use base64::Engine as _;
-        let root_hex = grant["root"]
-            .as_str()
-            .ok_or_else(|| CoreError::Refused("the enrolment carried no mesh root".into()))?;
-        let root_bytes: [u8; 32] = hex::decode(root_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| CoreError::Refused("the enrolment carried an invalid mesh root".into()))?;
-        let expected_root: tunlion_objects::Hash = root_bytes;
-        let mut frames = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| CoreError::Refused("the enrolment carried a malformed frame".into()))?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(s)
-                .map_err(|_| CoreError::Refused("the enrolment carried an invalid frame".into()))?;
-            frames.push(bytes);
-        }
-        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        filament_peerloop::access_store::replace_from_join_bundle(
-            dir,
-            &our_pub,
-            expected_root,
-            &frames,
-            filament_id::now_secs(),
-            &verifier,
-        )
-        .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
-    } else {
-        return Err(CoreError::Refused("the enrolment carried no certificate".into()));
+    // The mesh the grant carries already holds this device's owner-signed
+    // Enrol: stored here, the device is a member before its link comes up.
+    match filament_peerloop::pair_host::store_granted_mesh(dir, &our_pub, grant, filament_id::now_secs()) {
+        Ok(true) => {}
+        Ok(false) => return Err(CoreError::Refused("the enrolment carried no certificate".into())),
+        Err(e) => return Err(CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}"))),
     }
     if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
         if let Some(cert) = DeviceCert::from_json(cert_val) {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = secret_write::create_private_dir_all(parent);
             }
             let owner_name = filament_peerloop::own_enrol::claimed_name(
                 grant["owner_name"].as_str().unwrap_or("owner"),
@@ -1030,7 +995,6 @@ fn drop_identity_expose() -> bool {
 async fn run_redeem(
     dir: PathBuf,
     code: &str,
-    _join_as: crate::CoreJoinAs,
     timeout: Option<u64>,
     server_over: Option<&str>,
     display_name_over: Option<&str>,
@@ -1062,10 +1026,7 @@ async fn run_redeem(
     };
     let display_name = match display_name_over {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ => settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string()),
+        _ => crate::Core::own_device_name(&dir),
     };
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
@@ -1257,6 +1218,17 @@ async fn run_redeem(
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
                     let _ = sio.disconnect().await;
+                    // Certified as the owner's own device: typing the code was this
+                    // device's consent. Record whose devices it joined and say so in
+                    // one line, as the CLI does.
+                    let joining_line = joined_grant
+                        .as_ref()
+                        .filter(|_| joined_mesh)
+                        .and_then(|g| filament_peerloop::own_enrol::inviter_of_grant(g, filament_id::now_secs()))
+                        .and_then(|inv| {
+                            filament_peerloop::own_enrol::record_inviter(&dir, inv).ok()?;
+                            Some(filament_peerloop::own_enrol::joining_line(&owner_name, &inv.fleet_user))
+                        });
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,
@@ -1264,8 +1236,7 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        approval: None,
-                        owner_consent: None,
+                        joining_line,
                     });
                 }
             }
@@ -1455,28 +1426,21 @@ async fn run_redeem(
                 }
                 if dtype == "enrol-grant" {
                     if let Some(k) = cer.k() {
-                        if let (Some(nh), Some(sh)) = (data.get("nonce").and_then(|x| x.as_str()), data.get("sealed").and_then(|x| x.as_str())) {
-                            if let (Ok(nb), Ok(sb)) = (hex::decode(nh), hex::decode(sh)) {
-                                if nb.len() == 12 {
-                                    let mut na = [0u8; 12];
-                                    na.copy_from_slice(&nb);
-                                    let sk = filament_id::sealing_key_from_k(k);
-                                    if let Ok(pt) = filament_id::open_sealed(&sk, &na, &sb) {
-                                        if let Ok(grant) = serde_json::from_slice::<Value>(&pt) {
-                                            enrol_settled = true;
-                                            match redeem_persist_grant(&dir, &store, &overlay, &grant) {
-                                                Ok(()) => {
-                                                    joined_mesh = true;
-                                                    joined_grant = Some(grant.clone());
-                                                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
-                                                }
-                                                Err(e) => {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        enrol_settled = true;
+                        let stored = filament_peerloop::own_enrol::open_enrol_grant(k, &data).and_then(|grant| {
+                            redeem_persist_grant(&dir, &store, &overlay, &grant)
+                                .map(|()| grant)
+                                .map_err(|e| format!("it could not store the certificate: {e}"))
+                        });
+                        match stored {
+                            Ok(grant) => {
+                                joined_mesh = true;
+                                joined_grant = Some(grant.clone());
+                                sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
+                            }
+                            Err(why) => {
+                                sio.emit("signal", json!({"to": from, "data": filament_peerloop::own_enrol::enrol_nack(&why)})).await.ok();
+                                return Err(failed(why));
                             }
                         }
                     }
@@ -1667,7 +1631,7 @@ mod tests {
     fn a_joined_device_is_matched_by_the_claims_record() {
         let own = tracked(JoinCodeKind::OwnDevice, Some(1));
         let rec = |pub_: &str, expires: u64, invited: Option<&str>, ephemeral: bool| {
-            let mut r = json!({ "name": "laptop", "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
+            let mut r = json!({ "name": "laptop", "deviceKey": pub_, "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
             if let Some(k) = invited {
                 r["invitedAs"] = json!(k);
             }
@@ -1800,7 +1764,7 @@ mod tests {
         let overlay_path = dir.path().join("cfg").join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert!(!overlay_path.exists(), "no device key before redeem");
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem creates the device key and starts a session");
         assert!(
             overlay_path.exists(),
@@ -1824,7 +1788,6 @@ mod tests {
         let id = core
             .redeem_join_code_over(
                 "brave-otter-3141",
-                crate::CoreJoinAs::Mine,
                 None,
                 Some("://not-a-server".into()),
                 None,
@@ -1853,7 +1816,7 @@ mod tests {
         )
         .unwrap();
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem starts a session");
         let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
         assert_eq!(status.state, RedeemState::Failed);

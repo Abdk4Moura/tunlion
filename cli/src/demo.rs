@@ -212,7 +212,7 @@ pub(crate) static STEPS: &[Step] = &[
 const OUTRO: &[&str] = &[
     "That's the tour. To start for real:",
     "",
-    "$ tunlion init                   set up this device",
+    "$ tunlion setup                   set up this device",
     "$ tunlion send <file> --code     send something now",
     "$ tunlion add                    pair another of your devices",
     "$ tunlion skill install          teach your AI agent tunlion",
@@ -1190,7 +1190,7 @@ mod tests {
         assert_eq!(p.render_out("ERR bad"), "x bad");
         assert_eq!(p.render_out("~quiet"), "quiet");
         assert_eq!(p.render_out("a {.} b"), "a - b");
-        assert_eq!(p.render_out("$ tunlion init   set up"), "  tunlion init   set up");
+        assert_eq!(p.render_out("$ tunlion setup   set up"), "  tunlion setup   set up");
     }
 
     #[test]

@@ -106,9 +106,10 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    and that includes a `forward` to a loopback target. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
-   the devices it names (`mine` names the owner's own devices, `all`
-   everyone; with no `--peer` it asks at a terminal and refuses elsewhere,
-   and a port saved before that rule stays everyone), and `unexpose`
+   the devices it names (`mine` is the owner's own devices, decided
+   when a packet arrives, so a device enrolled later reaches it; with no
+   `--peer` it asks at a terminal and refuses elsewhere, and a port saved
+   before that rule is `mine`), and `unexpose`
    revokes those grants. The one exception: a
    device that may open a shell there (a shell grant, or a passkey exception
    for shell, with the same end) may also connect to its localhost ports,
@@ -177,7 +178,7 @@ primary-device key is a passkey like any other, so a passkey on the phone or a
 second Mac ranks 2 too; "primary" names the device you work from, not a rule);
 owner keys rank 1.
 
-- **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
+- **No attestation.** `owner add --passkey HEX` accepts any P-256 public key. The
   rank-2 claim assumes you register hardware keys that need your presence (a
   secure enclave behind Touch ID, a phone passkey, a security key), not a
   software key from a file.
@@ -194,9 +195,9 @@ owner keys rank 1.
   deciding tier poison the key: it counts for nothing. No hash or arrival
   order decides. A key that only other keys declared counts once it declares
   itself. So an enrolment either has the new key sign its own declaration
-  (`owner add-device` on the device that holds it) or is approved with the
+  (`owner add` on the device that holds it) or is approved with the
   phrase (a key the phrase declares needs none); adding a key that is not on
-  this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
+  this device (`owner add --passkey <HEX>`, `owner add --public-key`)
   therefore asks for the phrase, and refuses any other signer. A key's own
   declaration decides only where it agrees with a live key that added it, so
   it never moves itself off the device its adder named. An owner key
@@ -250,7 +251,7 @@ the phrase, and the phrase and the other passkeys cannot be touched.
 **The primary-device key on macOS.** The Mac's key is a P-256 key in the
 Secure Enclave, created and used by a small helper installed beside the CLI. It
 is a passkey like any other: rank 2, held on that Mac, no protocol change.
-`tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
+`tunlion owner add --passkey` with no key on macOS creates it (one phrase entry,
 because adding a credential is a credential add) and records the key's own
 declaration with one touch. After that, every routine owner action on that Mac
 asks "Confirm with Touch ID? [Y/n]" before the owner key and the phrase.

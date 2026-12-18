@@ -108,7 +108,7 @@ impl CoreSession {
 
     /// Add the chip key `public_key` (33-byte SEC1 compressed P-256) as this
     /// phone's owner key at chip rank, held on this phone, with the recovery
-    /// phrase approving the addition as `owner add-passkey` does. The words
+    /// phrase approving the addition as `owner add --passkey` does. The words
     /// are checked against this mesh before any prompt; then the chip signs
     /// its own declaration (one biometric) and both are recorded. Refused when
     /// another owner key is held here: one per device. The caller checks the
@@ -121,6 +121,45 @@ impl CoreSession {
         let signer = self.signer()?;
         let words = zeroize::Zeroizing::new(recovery_words);
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
+    }
+
+    /// The owner actions that apply to a device, by its key: the set a page
+    /// shows, from the same rule `owner_action_begin` refuses by.
+    pub fn owner_actions_for(&self, device_key: String) -> Result<Vec<crate::OwnerActionKind>, CoreError> {
+        crate::owner_action::applicable(self.inner.config_dir(), &device_key)
+    }
+
+    /// The screen for an owner action started on this phone (remove, rename,
+    /// unfreeze): its title, lines, items with their defaults and the one
+    /// question, every sentence built by the core. Signs nothing.
+    pub fn owner_action_begin(
+        &self,
+        request: crate::OwnerActionRequest,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionScreen, CoreError> {
+        crate::owner_action::begin(self.inner.config_dir(), utc_offset_minutes, &request)
+    }
+
+    /// The person's answer to that screen: `keep` names the items kept, and
+    /// `consent` is the one yes. The chip key signs once behind the system
+    /// biometric prompt and the result is recorded. The request is made again
+    /// from the store: a screen that went stale is refused, not re-signed.
+    pub fn owner_action_answer(
+        &self,
+        request: crate::OwnerActionRequest,
+        keep: Vec<String>,
+        consent: bool,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionDone, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_action::answer(self.inner.config_dir(), utc_offset_minutes, &request, &keep, consent, signer.as_ref())
+    }
+
+    /// The grants in this owner's mesh, each with the sentence the screens use
+    /// and the `id` a Revoke takes: what a client lists to let a person pick
+    /// one, never asking them to type a name. Reads only.
+    pub fn owner_grants(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerGrant>, CoreError> {
+        crate::owner_action::grants(self.inner.config_dir(), utc_offset_minutes)
     }
 
     /// "Ask my phone": every ask on this phone now (its cards, flood rows and
@@ -169,6 +208,11 @@ impl CoreSession {
 
     pub fn devices(&self) -> Result<Vec<crate::DeviceAccess>, CoreError> {
         self.inner.devices()
+    }
+
+    /// How many devices are listed and how many are live: the one count behind "N of M online".
+    pub fn device_counts(&self) -> Result<crate::DeviceCounts, CoreError> {
+        self.inner.device_counts()
     }
 
     /// One device's typed local policy: relationship, admission facts,
@@ -369,50 +413,8 @@ impl CoreSession {
         key: Vec<u8>,
         name: String,
         timeout: Option<u64>,
-        join_as: crate::CoreJoinAs,
     ) -> Result<crate::CoreJoinResult, CoreError> {
-        self.inner.join_with_key(key, name, timeout, join_as)
-    }
-
-    /// After `join_with_key(.., Mine)`: where this device's ask to be one of
-    /// the owner's devices stands, with the number, short key and line to
-    /// show. `None` when it never asked. Local; poll every few seconds.
-    pub fn join_approval(&self) -> Option<crate::JoinApproval> {
-        self.inner.join_approval()
-    }
-
-    /// On the owner's phone: the open asks of devices that joined with a join
-    /// key and asked to be one of the owner's devices. Empty unless this
-    /// phone is one of the owner's devices. Local; poll with `owner_asks`.
-    pub fn join_asks(&self) -> Result<Vec<crate::JoinAskCard>, CoreError> {
-        crate::join_mine::asks(self.inner.config_dir())
-    }
-
-    /// The person's answer to the join ask card `ask_id`: `accept` with the
-    /// picked number opens the chip prompt for exactly that device's `Enrol`
-    /// (a wrong number declines, nothing signed); `accept` false declines with
-    /// no prompt. Blocking: call it off the UI thread. Show `line` word for word.
-    pub fn answer_join_ask(&self, ask_id: String, number: u8, accept: bool) -> Result<crate::JoinAskAnswer, CoreError> {
-        let signer = self.signer()?;
-        crate::join_mine::answer(self.inner.config_dir(), &ask_id, number, accept, signer.as_ref())
-    }
-
-    /// The person's answer to a join's `owner_consent` question. The app MUST
-    /// show that question word for word, with No as the default, and call
-    /// this only from the person's explicit choice: Yes gives the owner full
-    /// control of this device. `device_pub` is the join result's; an answer
-    /// for another join is refused. Yes lets this device take that owner's
-    /// mesh once it is enrolled; no forgets it.
-    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<crate::OwnerAnswer, CoreError> {
-        self.inner.answer_owner(device_pub, yes)
-    }
-
-    /// A join's owner question still waiting for the person's answer, worded
-    /// as first asked, with that join's `device_pub`: the app asks it again on
-    /// launch when it lost it (closed, or failed after the join). `None` when
-    /// nothing is waiting. Answer it with [`Self::answer_owner`].
-    pub fn pending_owner_consent(&self) -> Option<crate::PendingOwnerConsent> {
-        self.inner.pending_owner_consent()
+        self.inner.join_with_key(key, name, timeout)
     }
 
     pub fn invitations(&self) -> Result<Vec<crate::CoreOutstandingInvitation>, CoreError> {
@@ -429,6 +431,11 @@ impl CoreSession {
 
     pub fn device_name(&self) -> Option<String> {
         self.inner.device_name()
+    }
+
+    /// A servable name to start from, derived from the platform's word for this device. Editable.
+    pub fn suggest_device_name(&self, hint: String) -> String {
+        self.inner.suggest_device_name(hint)
     }
 
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
@@ -477,12 +484,11 @@ impl CoreSession {
     pub fn redeem_join_code(
         &self,
         code: String,
-        join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
         name: Option<String>,
     ) -> Result<String, CoreError> {
         self.inner
-            .redeem_join_code_over(&code, join_as, timeout, None, name, None, None)
+            .redeem_join_code_over(&code, timeout, None, name, None, None)
     }
 
     /// Where a redemption stands. Reads only.

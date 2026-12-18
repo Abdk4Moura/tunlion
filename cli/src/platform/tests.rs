@@ -566,6 +566,14 @@ fn exec_as_user_argv_drops_through_runuser_on_unix() {
     assert_eq!(pty[0], argv[0]);
 }
 
+/// The PTY drop reads the account as a name, never an option: `--` precedes it.
+#[cfg(unix)]
+#[test]
+fn the_pty_drop_puts_the_account_after_double_dash() {
+    let (pty, _) = Paths::shell_argv(Some("bash"), None, Some("nobody"));
+    assert_eq!(pty, vec!["runuser", "-l", "--", "nobody"]);
+}
+
 /// A shell program path with a space in it (every Windows default under
 /// `C:\Program Files`) stays one argv element; a value with arguments is
 /// still split.
@@ -668,7 +676,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     let work = std::env::temp_dir().join(format!("tl-cfg-{uid}"));
     let home = work.join("home");
     let other = home.join(".config").join("filament");
-    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(other.join("access")).unwrap();
     std::fs::write(other.join("access/owner-device.pkcs8"), b"filament's key").unwrap();
 
     let _guard = crate::tests::lock_test_config();

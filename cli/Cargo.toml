@@ -229,3 +229,6 @@ windows-sys = { version = "0.59", features = [
 # phone never serves shells (docs/android-app-spec.md), so Android goes without.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.8"
+
+[dev-dependencies]
+tunlion-source-scan = { path = "../crates/tunlion-source-scan" }

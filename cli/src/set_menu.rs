@@ -29,7 +29,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
         "Shell",
         &["shell-user", "shell-program", "gate.settle_ms"],
     ),
-    ("Connections", &["relay", "server", "prefer", "avoid", "only", "auto-warm", "warm-max", "warm-peers"]),
+    ("Connections", &["relay", "server", "prefer", "avoid", "only", "warm-max", "warm-peers"]),
     (
         "Network",
         &[
@@ -265,7 +265,7 @@ fn erase(n: usize) {
 }
 
 fn device_names() -> Vec<String> {
-    let mut names: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    let mut names: Vec<String> = crate::devices_store::paired_labels();
     names.sort();
     names.dedup();
     names
@@ -628,7 +628,7 @@ fn run_checklist(mut c: Checklist) -> Result<Edited> {
     let mut drawn = 0;
     let outcome = loop {
         drawn = render_checklist(&c, drawn);
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -691,7 +691,7 @@ fn ask_line(s: &Setting, current: &str) -> Result<Edited> {
     let outcome = loop {
         let (tone, steer) = judge_line(s, &text, current);
         render_line(&prompt, &text, tone, &steer);
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }

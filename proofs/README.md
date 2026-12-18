@@ -365,7 +365,7 @@ member-until. 49,674 states, about 7 s and 20 MB.
 
 | model | code |
 |---|---|
-| enrol delivery | `owner accept-join` / `join` in cli/src/owner_proof.rs (`seal_mesh_join_bundle`, `mesh-join-bundle`, `mesh-join-ack`, `activate_from_join_bundle`) |
+| enrol delivery | `add --for device` / `join` in cli/src/pair_cmd.rs (`seal_mesh_enrol_grant`, `enrol-grant`, `enrol-ack`, `replace_from_join_bundle`); the former `owner accept-join` flow is deleted |
 | re-send, linger, acknowledgement | today: `ExposeExchange` in crates/filament-peerloop/src/expose.rs, `linger_answering_expose`, for the v1 certificate that step 4 deletes |
 
 Today's accept-join sends the bundle once, waits 5 s for an acknowledgement

@@ -133,22 +133,23 @@ stop_daemon() {
 # $1 = phase dir: two paired config dirs under it.
 pair_dirs() {
   mkdir -p "$1/A" "$1/B" "$1/Adrop" "$1/Bdrop"
-  # Paired with a code, and each enrolled in the other's access store (a
-  # known device on both ends; no grant is needed for the link itself).
-  access_pair "$1/A" boxa "$1/B" boxb >"$1/pair.log" 2>&1 \
+  # boxb is made a device of boxa's mesh by the pair ceremony, once: one mesh
+  # has one owner, so boxa holds the owner key and boxb is a member (no grant is
+  # needed for the link itself).
+  access_identity "$1/A" boxa >"$1/pair.log" 2>&1 \
     && access_allow "$1/A" "$1/B" >>"$1/pair.log" 2>&1 \
-    && access_allow "$1/B" "$1/A" >>"$1/pair.log" 2>&1 \
     || { echo "setup: pairing in $1 failed"; tail -5 "$1/pair.log"; exit 2; }
-  env TUNLION_CONFIG_DIR="$1/A" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
-  env TUNLION_CONFIG_DIR="$1/B" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
 }
 
-# A's links to boxb, sampled every 0.5 s: "<epoch> <direct-flags>", where a
+# A's links to boxb (the link whose authenticated key is B's own key, read from
+# B's config dir: a link is a device's by its key, never by the name it is
+# listed under), sampled every 0.5 s: "<epoch> <direct-flags>", where a
 # control-socket failure is "err" (and counts against the gate, never as "no
 # direct link").
 cat >"$WORK/links.py" <<'PY'
 import json, socket, sys, time
-sock_path, out_path, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+sock_path, out_path, secs, b_dir = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+b_key = open(b_dir + "/overlay.ed25519", "rb").read()[-32:].hex()
 end = time.time() + secs
 with open(out_path, "w") as out:
     while time.time() < end:
@@ -166,7 +167,7 @@ with open(out_path, "w") as out:
                 buf += chunk
             s.close()
             links = [l for l in json.loads(buf.decode()).get("links", [])
-                     if l.get("name", "").lower() == "boxb"]
+                     if l.get("key") == b_key]
             flags = ",".join("d" if l.get("direct") else "w" for l in links) or "-"
         except Exception:
             flags = "err"
@@ -183,7 +184,7 @@ say "negative control: no drop hook, B restarted twice inside the early window"
 N="$WORK/neg"; pair_dirs "$N"
 start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
 start_daemon "$N/A" boxa "$N/Adrop" "$N/upA.log"
-python3 "$WORK/links.py" "$N/A/control.sock" "$N/linksA.txt" 75 &
+python3 "$WORK/links.py" "$N/A/control.sock" "$N/linksA.txt" 75 "$N/B" &
 PN=$!; pids+=($PN)
 direct_up() {  # wait (bounded) for a direct link on A's samples file $1
   local i
@@ -207,7 +208,7 @@ DA="$WORK/A"; DB="$WORK/B"
 start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log" hook
 start_daemon "$DA" boxa "$WORK/Adrop" "$WORK/upA.log" hook
 WINDOW_SECS=200
-python3 "$WORK/links.py" "$DA/control.sock" "$WORK/linksA.txt" "$WINDOW_SECS" &
+python3 "$WORK/links.py" "$DA/control.sock" "$WORK/linksA.txt" "$WINDOW_SECS" "$DB" &
 PL=$!
 pids+=($PL)
 # Restart B (without the hook: a fresh process, a new sid, no flap memory)
@@ -257,7 +258,7 @@ fi
 T_COOL=$(first_at "$A" "DIRECT-COOLDOWN peer=.* level=1 ")
 strikes_before=0
 if [ -n "$T_COOL" ]; then
-  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=name:/' "$A" | wc -l)
+  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=key:/' "$A" | wc -l)
 fi
 if [ -n "$T_COOL" ] && [ "$strikes_before" -eq 1 ]; then
   ok "F1 strike: one strike on the first early death, the cooldown on the second ($(grep -m1 'DIRECT-COOLDOWN peer' "$A" | cut -d' ' -f2-))"

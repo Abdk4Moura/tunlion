@@ -1,0 +1,54 @@
+name: suite-pass
+description: >-
+  Record that a suite PASSED on its input fingerprint (scripts/ci_suite_reuse.py),
+  so a later run with the same inputs may reuse the result. Use it as the LAST
+  step of a job, with `if: success()`; a job that did not pass records nothing.
+  The record names the rustc this job ran (rust suites), and a later run reuses
+  it only while that is still the current stable release.
+inputs:
+  suite:
+    description: The suite name in .github/ci-suites.json
+    required: true
+  fingerprints:
+    description: needs.changes.outputs.fingerprints (JSON); an empty one records nothing
+    required: false
+    default: ""
+  rustc:
+    description: "`rustc -V` of the job(s) that ran the suite, when that was another runner (default: this one's)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: n
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        FPS: ${{ inputs.fingerprints }}
+        RUSTC_V: ${{ inputs.rustc }}
+      run: |
+        PY=python3; python3 -c 1 >/dev/null 2>&1 || PY=python
+        fp=$(FPS="$FPS" "$PY" -c 'import json,os,sys; print((json.loads(os.environ["FPS"] or "{}")).get(sys.argv[1], ""))' "$SUITE" 2>/dev/null || true)
+        if [ -z "$fp" ]; then
+          echo "no fingerprint for $SUITE (reuse off for it, or the classifier failed): nothing recorded"
+          exit 0
+        fi
+        # The record must describe THIS commit's inputs: recompute and compare.
+        now=$("$PY" scripts/ci_suite_reuse.py fingerprint "$SUITE" 2>/dev/null || true)
+        if [ "$now" != "$fp" ]; then
+          echo "::warning::$SUITE fingerprint here ($now) differs from the classifier's ($fp): nothing recorded"
+          exit 0
+        fi
+        name=$("$PY" scripts/ci_suite_reuse.py record-name "$SUITE" "$fp" 2>/dev/null || true)
+        [ -n "$name" ] || { echo "no toolchain version: nothing recorded"; exit 0; }
+        mkdir -p "$RUNNER_TEMP/suite-pass"
+        printf '{"suite":"%s","fingerprint":"%s","run_id":"%s","sha":"%s"}\n' "$SUITE" "$fp" "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$RUNNER_TEMP/suite-pass/record.json"
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        echo "recording $name"
+    - if: steps.n.outputs.name != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.n.outputs.name }}
+        path: ${{ runner.temp }}/suite-pass/record.json
+        retention-days: 14
+        overwrite: true

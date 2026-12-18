@@ -11,17 +11,87 @@ pub fn route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
     conn.link(pid).map(|l| l.direct).unwrap_or(false) || peer_relay_datagrams
 }
 
-/// Is this link one that must prove itself with a `fleet-hello`?
-pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
+/// Is `secret` the secret of one of these pairings (the store's, from
+/// `HostServices::pairings`)? Only a pairing's secret makes a link paired: a
+/// secret that no pairing holds (the fleet rendezvous secret among them) leaves
+/// the link a fleet link, whose standing is the access store's. The one place
+/// that decides it.
+pub fn secret_is_pairing(pairings: &[crate::recv::store::Pairing], secret: Option<&str>) -> bool {
+    secret.is_some_and(|s| pairings.iter().any(|p| p.secret == s))
+}
+
+#[cfg(test)]
+mod secret_is_pairing_tests {
+    use super::secret_is_pairing;
+    use crate::recv::store::Pairing;
+
+    /// A link is paired by a pairing's secret and by nothing else: the fleet
+    /// rendezvous secret, or any other secret no pairing holds, makes none.
+    #[test]
+    fn only_a_secret_a_pairing_holds_makes_a_link_paired() {
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        assert!(secret_is_pairing(&pairings, Some("pair-secret")), "a pairing's secret");
+        assert!(!secret_is_pairing(&pairings, Some("rv-secret")), "the fleet rendezvous secret");
+        assert!(!secret_is_pairing(&pairings, Some("anything-else")), "a secret no pairing holds");
+        assert!(!secret_is_pairing(&pairings, None), "no secret");
+    }
+
+    /// A link needs the fleet hello unless it is trusted or its secret is a
+    /// pairing's: any other bound secret leaves it a fleet link (fail closed).
+    #[test]
+    fn a_link_is_fleet_shaped_unless_a_pairing_holds_its_secret() {
+        use super::link_is_shaped;
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        assert!(!link_is_shaped(false, Some("pair-secret"), &pairings), "a pairing's link");
+        assert!(link_is_shaped(false, Some("rv-secret"), &pairings), "the rendezvous secret");
+        assert!(link_is_shaped(false, Some("some-other-secret"), &pairings), "a secret no pairing holds");
+        assert!(link_is_shaped(false, None, &pairings), "no secret");
+        assert!(!link_is_shaped(true, None, &pairings), "a trusted link");
+    }
+}
+
+/// Is this link one that must prove itself with a `fleet-hello`? Every link
+/// that is not trusted and whose bound secret is not a pairing's (`pairings`:
+/// the store's snapshot, `HostServices::pairings`): a link with no secret, one
+/// on the fleet rendezvous secret, and one on any secret no pairing holds.
+pub fn shaped_link(conn: &Conn, pid: &str, pairings: &[crate::recv::store::Pairing]) -> bool {
     conn.link(pid)
-        .map(|l| {
-            !l.trusted
-                && match &l.expected_secret {
-                    None => true,
-                    Some((_, secret)) => rv == Some(secret.as_str()),
-                }
-        })
+        .map(|l| link_is_shaped(l.trusted, l.expected_secret.as_ref().map(|(_, s)| s.as_str()), pairings))
         .unwrap_or(false)
+}
+
+/// The rule behind [`shaped_link`]. Pure.
+pub fn link_is_shaped(trusted: bool, bound_secret: Option<&str>, pairings: &[crate::recv::store::Pairing]) -> bool {
+    !trusted && !secret_is_pairing(pairings, bound_secret)
+}
+
+/// Does the access store count the key this hello proves on one of these
+/// bindings one of the owner's own devices? The ONE membership question a
+/// hello is admitted by, read from the snapshot published off the loop. The
+/// certificate (the issuer's, or none) does not enter it.
+#[cfg(feature = "fleet")]
+pub fn hello_store_owned(v: &serde_json::Value, bindings: &[Vec<u8>], cache: &crate::access_store::SharedAccessStore) -> bool {
+    bindings
+        .iter()
+        .any(|cb| filament_fleet::proved_key(v, cb).is_ok_and(|key| cache.owner_device_now(&key)))
+}
+
+/// The verdict on a hello for one binding: a key the store counts as the
+/// owner's is proved by possession alone; any other key must carry a
+/// certificate that chains to this device's own owner key.
+#[cfg(feature = "fleet")]
+pub fn check_hello(
+    v: &serde_json::Value,
+    cb: &[u8],
+    owner: Option<[u8; 32]>,
+    store_owned: bool,
+    now: u64,
+) -> anyhow::Result<filament_fleet::Verified> {
+    match owner {
+        _ if store_owned => filament_fleet::store_member_hello(v, cb),
+        Some(owner) => filament_fleet::verify_hello(v, cb, &owner, now),
+        None => Err(anyhow::anyhow!("no owner key")),
+    }
 }
 
 /// What a `fleet-hello` that does not verify for this owner does to its link.
@@ -104,6 +174,20 @@ pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -
         .unwrap_or(true)
 }
 
+/// The dispatch asks the store, and only through the one pair of functions:
+/// a hello is never judged by the issuer of its certificate on this device.
+#[cfg(all(test, feature = "fleet"))]
+mod admission_wiring_tests {
+    #[test]
+    fn the_hello_handler_admits_through_the_store_question_only() {
+        let src = tunlion_source_scan::source!("dispatch/handlers/control_fleet.rs");
+        assert!(src.contains("crate::recv::fleet::hello_store_owned("), "the handler asks the store");
+        assert!(src.contains("crate::recv::fleet::check_hello("), "the verdict is the one function's");
+        assert!(!src.contains(concat!("fleet::verify", "_hello(")), "a certificate issuer decides admission beside the store");
+        assert!(!src.contains("store_member_hello("), "the handler builds its own store verdict");
+    }
+}
+
 #[cfg(test)]
 mod rejected_hello_tests {
     use super::*;
@@ -129,7 +213,7 @@ mod rejected_hello_tests {
             RejectedHello::Unadmit,
             "this owner's failing hello ends the paired link's fleet standing"
         );
-        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("dispatch/handlers/control_fleet.rs");
         let start = src.find("== crate::recv::fleet::RejectedHello::Ignore =>").expect("the ignore arm");
         let arm = &src[start..];
         let end = arm.find("\n                    Err(e) if").expect("the unadmit arm follows");
@@ -154,7 +238,7 @@ mod rejected_hello_tests {
         }
         // Its one effect: the proved key on the link, for the cut sweep.
         assert_eq!(arm.matches("conn.").count(), 1, "one link effect only: {arm}");
-        assert!(arm.contains("conn.note_announced_key(&pid, proved)"), "{arm}");
+        assert!(arm.contains("conn.bind_mesh_member(&pid, proved)"), "{arm}");
         // The vouching is read from the published snapshot, never the store.
         let decide = &src[src.find("let vouched_key").expect("the vouching")..];
         let decide = &decide[..decide.find("let mesh_vouched").expect("its end")];
@@ -162,7 +246,7 @@ mod rejected_hello_tests {
         for blocking in ["with_store", "reload", "PersistentAccessStore", "flock", ".open("] {
             assert!(!decide.contains(blocking), "the vouching touches the store on the loop ({blocking})");
         }
-        assert!(arm.contains("log.say_folded(") && arm.contains("not as one of your devices"), "it says so: {arm}");
+        assert!(!arm.contains("say_folded(") && !arm.contains("another owner"), "a member is never met as a stranger: the arm says nothing: {arm}");
         let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");
         let arm = &src[start..];
         let arm = &arm[..arm.find("\n                    Err(e) => {").expect("the drop arm follows")];
@@ -209,7 +293,7 @@ mod standing_expiry_tests {
         let mut standing = crate::recv::fleet_bind::Standing::default();
         end_standing_on_adoption(&mut verified, &mut standing, "p");
         assert!(!verified.contains("p") && verified.contains("q"));
-        let src = include_str!("dispatch/handlers/links.rs");
+        let src = tunlion_source_scan::source!("dispatch/handlers/links.rs");
         let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
         let after = &src[adopted..adopted + 600];
         assert!(

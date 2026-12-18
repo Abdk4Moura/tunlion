@@ -61,7 +61,7 @@ pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
 pub(crate) fn read_lane_reason(lane: &Value) -> Option<String> {
     match lane["state"].as_str()? {
         "stuck" => Some(format!(
-            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; `tunlion down` then `tunlion up` restarts it",
+            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; restart the daemon (`tunlion status` names how)",
             lane["job"].as_str().unwrap_or("daemon"),
             lane["for_secs"].as_u64().unwrap_or(0),
             lane["held"].as_u64().unwrap_or(0),
@@ -107,10 +107,7 @@ pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
 /// `list-warm` reply (passive: listing never dials or wakes a peer). None
 /// when no daemon answered. Pure.
 pub(crate) fn linked_names(warm: Option<&Value>) -> Option<Vec<String>> {
-    let warm = warm?;
-    let mut names: Vec<String> = crate::warm_device_names(Some(warm)).into_iter().collect();
-    names.sort();
-    Some(names)
+    Some(filament_peerloop::warm_view::WarmView::parse(warm?).names())
 }
 
 /// The refused links in the daemon's `list-warm` reply: (name, reason, unix
@@ -184,6 +181,12 @@ pub(crate) struct DaemonHealth {
 }
 
 impl DaemonHealth {
+    /// What supervises this daemon (systemd, launchd, or nothing): read where
+    /// the pid is, so restart advice and `status` ask the same snapshot.
+    pub(crate) fn supervisor(&self) -> crate::update_cmd::Supervisor {
+        self.pid.map(crate::update_cmd::supervisor_of).unwrap_or(crate::update_cmd::Supervisor::None)
+    }
+
     pub(crate) fn is_serving(&self) -> bool {
         self.state == HealthState::Serving
     }
@@ -384,7 +387,7 @@ impl Daemon {
             Daemon::Suspended(p) => (
                 Tone::Err,
                 "SUSPENDED",
-                format!("pid {p} is stopped (SIGSTOP) and serves nothing; `tunlion down` then `tunlion up` restarts it"),
+                format!("pid {p} is stopped (SIGSTOP) and serves nothing; resume it with `kill -CONT {p}` or restart the daemon (`tunlion status` names how)"),
             ),
             Daemon::NotResponding(p) => (
                 Tone::Err,

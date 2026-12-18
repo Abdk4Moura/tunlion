@@ -115,7 +115,7 @@ S_ENV=(env TUNLION_CONFIG_DIR="$WORK/steady")
 T_MINT=$(now)
 # The owner's grants end where the invitation does: the invitation names the
 # device, the grants are its access.
-ACCESS_UNTIL=$((T_MINT + EXP)) enroll_delegate "$GUEST" --allow shell,transfer --expires "${EXP}s"
+ACCESS_UNTIL=$((T_MINT + EXP)) enroll_delegate "$GUEST" --allow shell,transfer
 start_spoke "$DG" "$GUEST"
 sleep 3
 

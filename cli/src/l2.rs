@@ -104,27 +104,13 @@ pub(crate) use filament_peerloop::l2::MuxMap;
 // so every caller and test here keeps its path.
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{open_stream, open_stream_verified_reason, WarmOpen};
-#[cfg(unix)]
+#[cfg(test)]
+pub(crate) use filament_peerloop::l2::warm::open_stream_verified;
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream, warm_verify_window,
     WarmPtyVerdict,
 };
-
-/// Test-only flattening of the verified open (zombie tests pin this shape).
-#[cfg(all(unix, test))]
-pub(crate) async fn open_stream_verified(
-    mux: &Arc<Mux>,
-    rport: u16,
-    verify: std::time::Duration,
-) -> Result<(u32, PipeItem, mpsc::Receiver<PipeItem>)> {
-    match open_stream_verified_reason(mux, rport, verify).await {
-        WarmOpen::Opened(sid, first, rx) => Ok((sid, first, rx)),
-        WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {reason}")),
-        WarmOpen::Unavailable(why) => Err(anyhow!("warm stream unavailable: {why}")),
-        WarmOpen::Dead(e) => Err(e),
-    }
-}
 
 // ------------------------------------------------------------ INITIATOR side --
 
@@ -545,13 +531,47 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
-/// Why a device known here only through its join key could not be reached:
-/// it has no pair secret to dial, so it is reached only over the link this
-/// device's daemon holds with it, and there was none. Pure.
-pub(crate) fn key_member_unreachable(peer: &str) -> String {
+/// May a verb dial this device cold (a fresh establish with a pair secret)?
+/// A pairing may; a member the owner made has none and never does. Pure.
+pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
+    paired || !member_only
+}
+
+/// Why a device with no pairing here could not be reached: it is reached only
+/// over the link this device's daemon holds with it, and there was none. When
+/// the daemon holds a refusal (`refused`: name, reason), that is the cause, said
+/// first: an unreachable device and a device that REFUSED this one are different
+/// problems, and "check that `tunlion up` runs" sends the person the wrong way.
+/// Pure.
+pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)], cause: &str) -> String {
+    if let Some((by, why, _)) = refused.first() {
+        return format!(
+            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'"
+        );
+    }
     format!(
-        "'{peer}' joined this mesh with a join key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
     )
+}
+
+/// The cause the daemon's own words name, as a clause: no daemon at all, no
+/// link to the peer, or a link that did not deliver. Anything else is said as
+/// the daemon said it. Pure.
+pub(crate) fn member_cause(daemon_said: &str) -> String {
+    match daemon_said {
+        "no daemon answers here" => "no daemon is running here".to_string(),
+        "no warm link to that peer" => "the daemon holds no link to it".to_string(),
+        "warm link unresponsive" => "the link the daemon holds with it did not answer".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// [`key_member_unreachable`] with what the daemon holds now: no daemon, or a
+/// daemon with no link to it.
+pub(crate) async fn key_member_unreachable_now(peer: &str) -> String {
+    let warm = crate::ctl::try_list_warm().await;
+    let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
+    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default(), &cause)
 }
 
 /// The ICE route of the last WebRTC link this process brought up, per peer
@@ -586,7 +606,7 @@ fn note_presence(peer_name: &str, t: &Arc<dyn Transport>) {
     let Some(name) = crate::devices_store::store()
         .devices_records()
         .iter()
-        .filter_map(|r| r["name"].as_str())
+        .filter_map(|r| filament_peerloop::recv::store::record_label(&r))
         .find(|n| n.eq_ignore_ascii_case(peer_name))
         .map(str::to_string)
     else {
@@ -637,10 +657,17 @@ async fn bring_up_to_known_in_span(
     // the daemon dials such peers with. `fleet_mode` matters at the return sites:
     // that secret proves MEMBERSHIP, not identity, so the certificate has to be
     // checked before the link is handed to the caller.
-    let (secret, fleet_mode) = match crate::devices_load()
-        .into_iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(peer_name))
-        .map(|(_, s)| s)
+    let pairing = crate::device_names::pairing_of(peer_name).map(|(_, s)| s);
+    // No verb cold-dials a member: it has no pairing to dial with and is
+    // reached over the link its own daemon holds (`member_stream`). Before the
+    // fleet fallback below, which would meet it on the fleet channel.
+    if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name)) {
+        return Err(crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Unreachable,
+            key_member_unreachable_now(peer_name).await,
+        ));
+    }
+    let (secret, fleet_mode) = match pairing
     {
         Some(s) => (s, false),
         None => {
@@ -679,7 +706,7 @@ async fn bring_up_to_known_in_span(
                     _ if crate::device_names::is_key_member_only(peer_name) => {
                         return Err(crate::exit_codes::err(
                             crate::exit_codes::ExitKind::Unreachable,
-                            key_member_unreachable(peer_name),
+                            key_member_unreachable_now(peer_name).await,
                         ))
                     }
                     _ => bail!(
@@ -697,7 +724,7 @@ async fn bring_up_to_known_in_span(
             crate::exit_codes::err(
                 crate::exit_codes::ExitKind::NoIdentity,
                 format!(
-                    "refusing the fleet dial to '{peer_name}': this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion init` if this device has no identity. No command payload was sent.",
+                    "refusing the fleet dial to '{peer_name}': this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion setup` if this device has no identity. No command payload was sent.",
                     crate::overlay::key_path().display()
                 ),
             )
@@ -1655,7 +1682,7 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
             Ev::Control(_pid, v) => match v["type"].as_str() {
                 Some("l2-close") => {
                     if let Some(sid) = wire_sid(&v) {
-                        mux.on_close(sid, v["err"].as_str()).await;
+                        mux.on_close(sid, filament_peerloop::refusal::Refused::from_close(&v)).await;
                     }
                 }
                 Some("l2-open-ack") => {
@@ -1714,7 +1741,7 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
 #[cfg(feature = "forward-server")]
 pub(crate) enum ForwardProbe {
     Accepted,
-    Refused(String),
+    Refused(filament_peerloop::refusal::Refused),
     Silent,
 }
 
@@ -1770,19 +1797,26 @@ pub(crate) enum ForwardRefusal {
 }
 
 /// Classify a refusal reason as carried in `l2-close{err}`. Policy is decided
-/// by the canonical reasons `refusal::code_from_reason` recognizes, plus the
+/// by the typed code the peer's frame carried, plus the
 /// acceptor's bare "denied" for an untrusted device. A closed target port is
 /// recognized by the OS dial error ("Connection refused" on unix, "actively
 /// refused it" on Windows).
-pub(crate) fn classify_forward_refusal(reason: &str) -> ForwardRefusal {
-    let r = reason.trim();
-    if crate::refusal::code_from_reason(r).is_some() || r == "denied" {
+pub(crate) fn classify_forward_refusal(refused: &filament_peerloop::refusal::Refused) -> ForwardRefusal {
+    let r = refused.reason.trim();
+    if refused.code.is_some() || r == "denied" {
         return ForwardRefusal::Policy;
     }
     if r.to_ascii_lowercase().contains("refused") {
         return ForwardRefusal::NothingListening;
     }
     ForwardRefusal::Transient
+}
+
+/// [`classify_forward_refusal`] for words alone: what the forward's view shows
+/// is never a policy refusal (those end the forward), so no code is needed to
+/// tell a closed port from a transient failure.
+pub(crate) fn classify_forward_words(words: &str) -> ForwardRefusal {
+    classify_forward_refusal(&filament_peerloop::refusal::Refused::plain(words))
 }
 
 /// Exit status of a running `forward` that the peer stopped allowing (grant or
@@ -1835,15 +1869,16 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 
 /// The remedy lines for a policy refusal, when the reason carries a known code.
 #[cfg(feature = "forward-server")]
-fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<String>)> {
-    let code = crate::refusal::code_from_reason(reason)?;
+fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<(String, Option<String>)> {
+    let reason = refused.reason.as_str();
+    let code = refused.code?;
     // A forward asks to connect, never for a shell: a missing grant is the
     // port's (connect) remedy, not the shell one.
     let code = match code {
         crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
         c => c,
     };
-    let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
+    let me = refused.as_name.clone().or_else(|| crate::refusal::name_from_reason(reason)).unwrap_or_else(crate::display_name);
     Some(crate::refusal::remedy_from_reason(code, peer, &me, reason))
 }
 
@@ -1853,9 +1888,9 @@ fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<Strin
 /// shell, also name the route that works for an exposed port: the device name,
 /// directly with a kernel TUN or through the daemon's SOCKS5 proxy. Pure.
 #[cfg(feature = "forward-server")]
-pub(crate) fn forward_exposed_note(peer: &str, rport: u16, reason: &str) -> Option<String> {
+pub(crate) fn forward_exposed_note(peer: &str, rport: u16, refused: &filament_peerloop::refusal::Refused) -> Option<String> {
     use crate::refusal::Code;
-    let code = crate::refusal::code_from_reason(reason)?;
+    let code = refused.code?;
     matches!(
         code,
         Code::ShellOff | Code::TunnelOff | Code::NotGranted | Code::Revoked | Code::Ceiling
@@ -1878,31 +1913,34 @@ pub(crate) fn forward_exposed_note(peer: &str, rport: u16, reason: &str) -> Opti
 fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<ForwardTarget> {
     match probe {
         ForwardProbe::Accepted | ForwardProbe::Silent => Ok(ForwardTarget::Open),
-        ForwardProbe::Refused(reason) => match classify_forward_refusal(&reason) {
+        ForwardProbe::Refused(refused) => match classify_forward_refusal(&refused) {
             ForwardRefusal::Policy => {
-                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
+                let reason = refused.reason.as_str();
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &refused) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
                         format!("tunlion: {first}\n  {files}"),
                     ));
                 }
-                let mut fix = match forward_refusal_fix(peer, &reason) {
+                let mut fix = match forward_refusal_fix(peer, &refused) {
                     Some((text, Some(c))) => format!("\n  {text}\n    {c}"),
                     Some((text, None)) => format!("\n  {text}"),
                     None => String::new(),
                 };
-                if let Some(note) = forward_exposed_note(peer, rport, &reason) {
+                if let Some(note) = forward_exposed_note(peer, rport, &refused) {
                     fix.push_str(&format!("\n  {note}"));
                 }
                 bail!("tunlion: {peer}:{rport} refused the connection: {reason}{fix}");
             }
             ForwardRefusal::NothingListening => {
+                let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
                     "tunlion: {peer}:{rport} refused a test connection: {reason}. Nothing is accepting on port {rport} there right now; connections will fail until something listens on it."
                 ));
                 Ok(ForwardTarget::NothingListening)
             }
             ForwardRefusal::Transient => {
+                let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
                     "tunlion: {peer}:{rport} refused a test connection: {reason}. The forward stays up; connections may fail until that clears."
                 ));
@@ -1941,7 +1979,7 @@ async fn open_mount_stream(
     // silent.
     let caps_value = match outcome {
         OpenOutcome::Opened(v) => v.get("caps").cloned().unwrap_or(serde_json::Value::Null),
-        OpenOutcome::Refused(reason) => return Err(anyhow!("mount denied by {reason}")),
+        OpenOutcome::Refused(refused) => return Err(anyhow!(crate::refusal::bare("mount", &refused.reason))),
         OpenOutcome::ClosedWithoutAck => {
             return Err(anyhow!("mount denied by connection closed by the peer"));
         }
@@ -1964,8 +2002,7 @@ async fn open_mount_stream(
 /// "session over" semantics the cold netcat path has. Its OWN `tokio::io::stdin()`
 /// is fine here because netcat is a single-shot ProxyCommand (one process, one
 /// attach, no reconnect): the singleton is created once and never handed off.
-#[cfg(unix)]
-async fn pump_stdio_over(sock: tokio::net::UnixStream) -> Result<()> {
+async fn pump_stdio_over(sock: tunlion_client::ControlStream) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(sock);
     let writer = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
@@ -1984,7 +2021,6 @@ async fn pump_stdio_over(sock: tokio::net::UnixStream) -> Result<()> {
 /// `netcat`; also an ssh ProxyCommand for an overlay-exposed sshd). Goes through the
 /// local daemon, which resolves the peer to its verified overlay address and dials
 /// it, so it works from a userspace node with no kernel route.
-#[cfg(unix)]
 pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
     match crate::ctl::try_dial(peer, port).await {
         Some(sock) => pump_stdio_over(sock).await,
@@ -1992,11 +2028,6 @@ pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
             "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)"
         ),
     }
-}
-
-#[cfg(not(unix))]
-pub async fn dial_cmd(_peer: &str, _port: u16) -> Result<()> {
-    bail!("tunlion: `forward` needs the local daemon's control socket (unix only)")
 }
 
 /// `tunlion netcat <peer> <rport>`: wire this process's stdio to one L2 stream.
@@ -2007,8 +2038,6 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
     // ride it (no signaling, no establishment, ~1s saved). Skipped under --relay
     // (the user forced a relay path; a warm link may be direct) and self-heals: any
     // miss / no daemon / dead stream falls through to a fresh establish below.
-    // Unix-only: the control socket is a unix-domain socket (no-op elsewhere).
-    #[cfg(unix)]
     if !relay {
         match crate::ctl::try_open_reason(peer, rport).await {
             Ok(sock) => {
@@ -2020,16 +2049,12 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
             // The PEER answered no through the warm link (expired, revoked,
             // not granted): that is definitive, and the cold path would only
             // ask again. Say it and exit as denied.
-            Err(Some(r)) if r.starts_with("refused:") => {
-                let reason = r.trim_start_matches("refused:").trim().to_string();
-                if classify_forward_refusal(&reason) == ForwardRefusal::Policy {
-                    let (code, as_name) = (
-                        crate::refusal::code_from_reason(&reason),
-                        crate::refusal::name_from_reason(&reason),
-                    );
+            Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
+                let refused = crate::refusal::from_client(said);
+                if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
-                        crate::refusal::explain("forward", peer, &reason, code, as_name.as_deref()),
+                        crate::refusal::explain_refused("forward", peer, &refused),
                     ));
                 }
             }
@@ -2125,18 +2150,17 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
     // exit 4 with the reason and its remedy, never the clean exit 0 a refused
     // cold forward used to report with nothing on the terminal. Not waiting on
     // stdin: the stream is over and nothing more will be read from it.
-    if let Some(reason) = mux.take_close_err(sid).await {
+    if let Some(refused) = mux.take_close_err(sid).await {
         reader.abort();
         mux.drop_stream(sid).await;
         pump.abort();
-        if classify_forward_refusal(&reason) == ForwardRefusal::Policy {
-            let (code, as_name) = (crate::refusal::code_from_reason(&reason), crate::refusal::name_from_reason(&reason));
+        if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Denied,
-                crate::refusal::explain("forward", peer, &reason, code, as_name.as_deref()),
+                crate::refusal::explain_refused("forward", peer, &refused),
             ));
         }
-        bail!("forward to {peer}:{rport} closed by {peer}: {reason}");
+        bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason);
     }
     let _ = reader.await;
     mux.drop_stream(sid).await;
@@ -2161,13 +2185,12 @@ fn port_in_use_msg(lport: u16, peer: &str, rport: u16) -> String {
     )
 }
 
-/// Bidirectionally copy an accepted local TCP connection and a warm-reuse unix
-/// socket (the daemon bridges the unix socket to an L2 stream over its existing
-/// link). One copy per direction; either side's EOF ends the pair. Unix-only.
-#[cfg(unix)]
+/// Bidirectionally copy an accepted local TCP connection and a warm-reuse
+/// control stream (the daemon bridges it to an L2 stream over its existing
+/// link). One copy per direction; either side's EOF ends the pair.
 async fn bridge_streams<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut tcp: S,
-    mut unix: tokio::net::UnixStream,
+    mut unix: tunlion_client::ControlStream,
 ) -> std::io::Result<()> {
     tokio::io::copy_bidirectional(&mut tcp, &mut unix)
         .await
@@ -2316,8 +2339,9 @@ impl ForwardActivity {
     /// tell the accept loop to end the process (`FORWARD_DENIED_EXIT`). The
     /// warm path, the cold path and a probe all come through here, so the
     /// forward stops the same way whichever learned it first.
-    fn denied_by_policy(&self, reason: &str) {
-        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, reason) {
+    fn denied_by_policy(&self, refused: &filament_peerloop::refusal::Refused) {
+        let reason = refused.reason.as_str();
+        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, refused) {
             crate::ui::critical(&format!("tunlion: {first}"));
             crate::ui::critical(&format!("  {files}"));
             let _ = self.denied.send(reason.trim().to_string());
@@ -2327,13 +2351,13 @@ impl ForwardActivity {
             "tunlion: {}:{} refused the connection: {reason}",
             self.peer, self.rport
         ));
-        if let Some((text, cmd)) = forward_refusal_fix(&self.peer, reason) {
+        if let Some((text, cmd)) = forward_refusal_fix(&self.peer, refused) {
             crate::ui::critical(&format!("  {text}"));
             if let Some(c) = cmd {
                 crate::ui::critical(&format!("    {c}"));
             }
         }
-        if let Some(note) = forward_exposed_note(&self.peer, self.rport, reason) {
+        if let Some(note) = forward_exposed_note(&self.peer, self.rport, refused) {
             crate::ui::critical(&format!("  {note}"));
         }
         let _ = self.denied.send(reason.trim().to_string());
@@ -2347,12 +2371,13 @@ impl ForwardActivity {
     /// view explains the FIRST refusal (and again when the reason changes),
     /// then only counts, with a periodic "still refused" on a plain stream, a
     /// red Status row with a Hint at a terminal, and the count at exit.
-    fn refused_once(&self, reason: &str) {
-        if classify_forward_refusal(reason) == ForwardRefusal::Policy {
+    fn refused_once(&self, refused: &filament_peerloop::refusal::Refused) {
+        let reason = refused.reason.as_str();
+        if classify_forward_refusal(refused) == ForwardRefusal::Policy {
             // The process is about to end: the panel goes first, so the reason
             // prints as plain lines that stay on screen.
             panel_teardown(&self.view);
-            self.denied_by_policy(reason);
+            self.denied_by_policy(refused);
             return;
         }
         self.view.refused(reason);
@@ -2368,7 +2393,7 @@ impl ForwardActivity {
                 panel_teardown(&self.view);
                 self.denied_by_policy(&r);
             }
-            ForwardProbe::Refused(r) => self.view.probe_refused(&r),
+            ForwardProbe::Refused(r) => self.view.probe_refused(&r.reason),
             ForwardProbe::Silent => {}
         }
     }
@@ -2443,6 +2468,11 @@ pub async fn mount_cmd(
     relay: bool,
     root: &str,
 ) -> Result<crate::mount_proto::MountClient> {
+    // A member is reached over the link its own daemon holds, by the one
+    // member stream every stream verb uses; only a pairing is dialled.
+    if crate::device_names::is_key_member_only(peer) {
+        return mount_member(peer, root).await;
+    }
     let (t, rx, guard, _diag) = bring_up_to_known(server, peer, relay, "mount").await?;
     guard.forget();
     let mux = Mux::new(t.clone(), crate::host_impl::cli_host());
@@ -2450,6 +2480,29 @@ pub async fn mount_cmd(
     let (sid, pipe_rx, caps) = open_mount_stream(&mux, root).await?;
     let client = crate::mount_proto::MountClient::from_mux_v2(t.clone(), sid, pipe_rx, caps);
     Ok(client)
+}
+
+/// `mount_cmd` for a member: the open, the ack with the server's caps and the
+/// stream all come from the daemon's link (`member_stream`).
+async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::MountClient> {
+    use crate::platform::member_stream::Opened;
+    let encoded = crate::mount_proto::path_encode(std::path::Path::new(root));
+    let open = json!({ "type": "mount-open", "root": encoded });
+    let after = |ack: &serde_json::Value| {
+        let caps = crate::mount_proto::parse_mount_caps(ack.get("caps").cloned().unwrap_or(serde_json::Value::Null)).ok()?;
+        Some(json!({ "type": "mount-cap-ack", "binary_frames": caps.protocol_version >= 2 }))
+    };
+    match crate::platform::member_stream::open(peer, &open, after).await {
+        Opened::Stream(s) => {
+            let caps = crate::mount_proto::parse_mount_caps(s.ack.get("caps").cloned().unwrap_or(serde_json::Value::Null))?;
+            Ok(crate::mount_proto::MountClient::from_mux_v2(s.t, s.sid, s.pipe, caps))
+        }
+        Opened::Refused(refused) => Err(anyhow!(crate::refusal::bare("mount", &refused.reason))),
+        Opened::NoPath(why) => Err(crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Unreachable,
+            key_member_unreachable(peer, &[], &member_cause(&why)),
+        )),
+    }
 }
 
 #[cfg(feature = "forward-server")]
@@ -2473,12 +2526,7 @@ pub async fn forward_cmd(
     // Resolve the peer against the paired devices UP FRONT, so an unknown/typo'd
     // target fails immediately with a clear message instead of after a premature
     // "ready" (the warm path used to announce success before ever reaching the peer).
-    if !crate::devices_load()
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(peer))
-        // A member through a join key: reached over the daemon's link.
-        && !crate::device_names::is_key_member_only(peer)
-    {
+    if !crate::device_names::is_reachable_name(peer) {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
              then `tunlion devices` shows who you can reach."
@@ -2515,8 +2563,12 @@ pub async fn forward_cmd(
         !crate::ui::enabled(crate::ui::Level::Info),
         panel_term::foreground(2),
     );
-    let view = ForwardView::new(lport, peer, rport, mode);
-    let ready = crate::forward_view::ready_sentence(lport, peer, rport, crate::forward_view::this_machine());
+    // Requests go by the address `peer` (a key name once the record holds
+    // the device's key); what the forward SAYS names the device by its name,
+    // through the one display edge.
+    let shown = crate::device_names::address_shown(peer);
+    let view = ForwardView::new(lport, &shown, rport, mode);
+    let ready = crate::forward_view::ready_sentence(lport, &shown, rport, crate::forward_view::this_machine());
     // The panel's header line, printed once above it (and again after a resize
     // clears the screen). It names the address only: the panel carries state.
     let header = format!("tunlion: {ready}");
@@ -2529,17 +2581,14 @@ pub async fn forward_cmd(
     // connections are then instant and open NO new presence on the peer (the
     // daemon is the one connected), and the daemon reports its own link state.
     // Probed once, up front.
-    #[cfg(unix)]
     let via_daemon = !relay && crate::ctl::daemon_present().await;
-    #[cfg(not(unix))]
-    let via_daemon = false;
-    let warm = via_daemon; // per-connection warm attempts (unix only)
+    let warm = via_daemon; // per-connection warm attempts
 
     // Cold link (no daemon): managed by a background task that establishes it,
     // WATCHES its liveness, and reconnects on loss, reporting into the view.
     // Published via a watch channel the accept loop reads. Not started on the warm
     // path (that would create the extra presence we are avoiding).
-    let (activity, mut denied_rx) = ForwardActivity::new(peer, rport, view.clone());
+    let (activity, mut denied_rx) = ForwardActivity::new(&shown, rport, view.clone());
     // Set once this process runs its own cold link (the warm-miss fallback), so
     // the daemon watcher stops reporting the daemon's link as the forward's.
     let cold_started = Arc::new(AtomicBool::new(false));
@@ -2550,8 +2599,8 @@ pub async fn forward_cmd(
         // its reason instead of reaching the first client as an empty reply.
         let probe = crate::ctl::forward_probe(peer, rport).await;
         let target = match &probe {
-            Some(Err(reason)) => {
-                forward_probe_verdict_quiet(peer, rport, ForwardProbe::Refused(reason.clone()), &view)?
+            Some(Err(said)) => {
+                forward_probe_verdict_quiet(peer, rport, ForwardProbe::Refused(crate::refusal::from_client(said.clone())), &view)?
             }
             Some(Ok(())) => {
                 view.answered(true);
@@ -2633,9 +2682,12 @@ pub async fn forward_cmd(
                     crate::ui::critical(&header);
                 }
             }
-            Ok(false) => bail!(
-                "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)"
-            ),
+            Ok(false) => {
+                let peer = crate::device_names::shown(&peer);
+                bail!(
+                    "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)"
+                )
+            }
             Err(_) => {
                 // Not reachable yet. Keep listening (it may come up), but close
                 // each connection at once until it does, and say so.
@@ -2732,7 +2784,6 @@ pub async fn forward_cmd(
         let deadline = tokio::time::Instant::now() + cold_link_bound();
         // Warm path: bridge this connection straight to the daemon's link. Retried
         // per connection so it is used whenever the daemon holds a warm link.
-        #[cfg(unix)]
         if warm {
             match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(peer, rport))
                 .await
@@ -2750,10 +2801,10 @@ pub async fn forward_cmd(
                 }
                 // The PEER said no: report it (collapsed; policy ends the
                 // forward exactly as on the cold path) and drop this one.
-                Err(Some(reason)) if reason.starts_with("refused:") => {
+                Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
                     activity.reachable();
                     activity.view.conn_tried();
-                    activity.refused_once(reason.trim_start_matches("refused:").trim());
+                    activity.refused_once(&crate::refusal::from_client(said));
                     drop(sock);
                     continue;
                 }
@@ -2812,15 +2863,15 @@ fn forward_probe_verdict_quiet(
     probe: ForwardProbe,
     view: &crate::forward_view::ForwardView,
 ) -> Result<ForwardTarget> {
-    if let ForwardProbe::Refused(reason) = &probe {
-        match classify_forward_refusal(reason) {
+    if let ForwardProbe::Refused(refused) = &probe {
+        match classify_forward_refusal(refused) {
             ForwardRefusal::Policy => {}
             ForwardRefusal::NothingListening => {
-                view.probe_refused(reason);
+                view.probe_refused(&refused.reason);
                 return Ok(ForwardTarget::NothingListening);
             }
             ForwardRefusal::Transient => {
-                view.probe_refused(reason);
+                view.probe_refused(&refused.reason);
                 return Ok(ForwardTarget::Open);
             }
         }
@@ -2854,7 +2905,7 @@ async fn watch_daemon_link(act: ForwardActivity, linked: bool, probed_at_start: 
                     owe_probe = false;
                     let probe = match crate::ctl::forward_probe(&act.peer, act.rport).await {
                         Some(Ok(())) => ForwardProbe::Accepted,
-                        Some(Err(r)) => ForwardProbe::Refused(r),
+                        Some(Err(r)) => ForwardProbe::Refused(crate::refusal::from_client(r)),
                         None => ForwardProbe::Silent,
                     };
                     act.probe_verdict(probe);
@@ -3021,6 +3072,52 @@ fn panel_teardown(view: &crate::forward_view::ForwardView) {
 }
 
 #[cfg(test)]
+mod cold_dial_tests {
+    use super::dials_cold;
+
+    /// No verb cold-dials a member: a pairing dials, a stranger falls to the
+    /// fleet/unknown paths, a member-only device never reaches a dial.
+    #[test]
+    fn a_member_with_no_pairing_is_never_dialled_cold() {
+        assert!(dials_cold(true, false));
+        assert!(dials_cold(false, false));
+        assert!(!dials_cold(false, true));
+    }
+}
+
+#[cfg(test)]
+mod key_member_unreachable_tests {
+    use super::{key_member_unreachable, member_cause};
+
+    /// A removed device used to be told "check that `tunlion up` runs" for a
+    /// link that was refused on purpose. The daemon holds the refusal; the
+    /// sentence is that refusal.
+    #[test]
+    fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
+        let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
+        assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
+        assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
+    }
+
+    /// The text names the cause it was given, not a guess: no daemon here is
+    /// not "the daemon holds none", and neither is a link that did not deliver.
+    #[test]
+    fn the_text_states_the_real_cause() {
+        for cause in [
+            member_cause("no daemon answers here"),
+            member_cause("no warm link to that peer"),
+            member_cause("warm link unresponsive"),
+        ] {
+            let said = key_member_unreachable("dovm", &[], &cause);
+            assert!(said.contains(&cause), "{said}");
+        }
+        assert_eq!(member_cause("no daemon answers here"), "no daemon is running here");
+        assert_eq!(member_cause("no warm link to that peer"), "the daemon holds no link to it");
+        assert!(!key_member_unreachable("dovm", &[], &member_cause("no daemon answers here")).contains("holds none now"));
+    }
+}
+
+#[cfg(test)]
 mod forward_exposed_note_tests {
     use super::forward_exposed_note;
 
@@ -3029,16 +3126,18 @@ mod forward_exposed_note_tests {
     #[test]
     fn a_shell_refusal_points_to_the_mesh_route_for_exposed_ports() {
         let _config = crate::tests::scratch_config_dir("exposed_note");
-        for reason in [
-            crate::capability::CEILING_REASON,
-            crate::capability::TUNNEL_OFF_REASON,
-            crate::capability::SHELL_OFF_REASON,
-            "shell not granted to 'b' here",
+        use crate::refusal::Code;
+        for (reason, code) in [
+            (crate::capability::CEILING_REASON, Code::Ceiling),
+            (crate::capability::TUNNEL_OFF_REASON, Code::TunnelOff),
+            (crate::capability::SHELL_OFF_REASON, Code::ShellOff),
+            ("shell not granted to 'b' here", Code::NotGranted),
         ] {
-            let n = forward_exposed_note("Alpha", 7777, reason).unwrap_or_else(|| panic!("{reason}"));
+            let refused = filament_peerloop::refusal::Refused::coded(reason, code);
+            let n = forward_exposed_note("Alpha", 7777, &refused).unwrap_or_else(|| panic!("{reason}"));
             assert!(n.contains("alpha:7777") && n.contains("expose 7777") && n.contains("SOCKS5"), "{n}");
         }
-        assert!(forward_exposed_note("alpha", 7777, "connection refused").is_none());
+        assert!(forward_exposed_note("alpha", 7777, &filament_peerloop::refusal::Refused::plain("connection refused")).is_none());
     }
 }
 
@@ -3102,19 +3201,22 @@ mod forward_refusal_tests {
 
     #[test]
     fn policy_refusals_are_classified_as_policy() {
-        for reason in [
-            crate::capability::REVOKED_REASON,
-            crate::capability::TUNNEL_OFF_REASON,
-            crate::capability::SHELL_OFF_REASON,
-            crate::capability::CEILING_REASON,
-            "not authorized: device lacks shell grant",
-            "shell not granted to 'bravo' here",
-            "shell revoked for 'bravo' here",
-            "device revoked",
-            "denied",
+        use crate::refusal::Code;
+        let coded = |reason: &str, code| filament_peerloop::refusal::Refused::coded(reason, code);
+        for refused in [
+            coded(crate::capability::REVOKED_REASON, Code::Revoked),
+            coded(crate::capability::TUNNEL_OFF_REASON, Code::TunnelOff),
+            coded(crate::capability::SHELL_OFF_REASON, Code::ShellOff),
+            coded(crate::capability::CEILING_REASON, Code::Ceiling),
+            coded("not authorized: device lacks shell grant", Code::NotGranted),
+            coded("shell not granted to 'bravo' here", Code::NotGranted),
+            coded("shell revoked for 'bravo' here", Code::Revoked),
+            coded("device revoked", Code::CertRevoked),
+            filament_peerloop::refusal::Refused::plain("denied"),
         ] {
+            let reason = refused.reason.as_str();
             assert_eq!(
-                classify_forward_refusal(reason),
+                classify_forward_refusal(&refused),
                 ForwardRefusal::Policy,
                 "{reason:?} must end the forward"
             );
@@ -3128,7 +3230,7 @@ mod forward_refusal_tests {
             "No connection could be made because the target machine actively refused it. (os error 10061)",
         ] {
             assert_eq!(
-                classify_forward_refusal(reason),
+                classify_forward_words(reason),
                 ForwardRefusal::NothingListening,
                 "{reason:?}"
             );
@@ -3145,7 +3247,7 @@ mod forward_refusal_tests {
             "timed out",
         ] {
             assert_eq!(
-                classify_forward_refusal(reason),
+                classify_forward_words(reason),
                 ForwardRefusal::Transient,
                 "{reason:?} must not stop the forward"
             );
@@ -3166,7 +3268,7 @@ mod forward_refusal_tests {
         let t = forward_probe_verdict(
             "bravo",
             39998,
-            ForwardProbe::Refused("Connection refused (os error 111)".into()),
+            ForwardProbe::Refused(filament_peerloop::refusal::Refused::plain("Connection refused (os error 111)")),
         )
         .expect("a closed port must not end the forward");
         assert_eq!(t, ForwardTarget::NothingListening);
@@ -3182,7 +3284,7 @@ mod forward_refusal_tests {
         let e = forward_probe_verdict(
             "bravo",
             8000,
-            ForwardProbe::Refused(crate::capability::TUNNEL_OFF_REASON.into()),
+            ForwardProbe::Refused(filament_peerloop::refusal::Refused::coded(crate::capability::TUNNEL_OFF_REASON, crate::refusal::Code::TunnelOff)),
         )
         .unwrap_err()
         .to_string();
@@ -3194,27 +3296,28 @@ mod forward_refusal_tests {
     /// what the peer said. It used to answer 0x00 before asking, then hang.
     #[test]
     fn mesh_verdict_maps_the_peers_answer_to_a_socks_reply() {
-        let off = crate::capability::TUNNEL_OFF_REASON;
+        let plain = filament_peerloop::refusal::Refused::plain;
+        let off = filament_peerloop::refusal::Refused::coded(crate::capability::TUNNEL_OFF_REASON, crate::refusal::Code::TunnelOff);
         // Policy refusal (tunnels off, no grant): not allowed by ruleset,
         // whatever the overlay dial said.
         for l3 in [None, Some(OVERLAY_DIAL_TIMED_OUT), Some("overlay dial failed: Connection refused")] {
-            assert_eq!(mesh_verdict(Some(off), l3), Some(MeshFail::NotAllowed), "{l3:?}");
+            assert_eq!(mesh_verdict(Some(&off), l3), Some(MeshFail::NotAllowed), "{l3:?}");
         }
-        assert_eq!(mesh_verdict(Some("denied"), None), Some(MeshFail::NotAllowed));
+        assert_eq!(mesh_verdict(Some(&plain("denied")), None), Some(MeshFail::NotAllowed));
         // Nothing listening on the peer's port.
         assert_eq!(
-            mesh_verdict(Some("Connection refused (os error 111)"), Some(OVERLAY_DIAL_TIMED_OUT)),
+            mesh_verdict(Some(&plain("Connection refused (os error 111)")), Some(OVERLAY_DIAL_TIMED_OUT)),
             Some(MeshFail::Refused)
         );
         // A transient refusal defers to the overlay dial's answer.
-        assert_eq!(mesh_verdict(Some("stream cap"), Some(OVERLAY_DIAL_TIMED_OUT)), Some(MeshFail::TimedOut));
-        assert_eq!(mesh_verdict(Some("stream cap"), Some("overlay dial failed: connection reset")), Some(MeshFail::Refused));
-        assert_eq!(mesh_verdict(Some("stream cap"), None), Some(MeshFail::General));
+        assert_eq!(mesh_verdict(Some(&plain("stream cap")), Some(OVERLAY_DIAL_TIMED_OUT)), Some(MeshFail::TimedOut));
+        assert_eq!(mesh_verdict(Some(&plain("stream cap")), Some("overlay dial failed: connection reset")), Some(MeshFail::Refused));
+        assert_eq!(mesh_verdict(Some(&plain("stream cap")), None), Some(MeshFail::General));
         // B: an EXPOSED port that took the connection and closed it at once
         // (nothing listening behind it) is "connection refused", even when
         // the loopback open was refused by policy (no shell) or never asked.
-        for l2 in [Some(off), Some("stream cap"), None] {
-            assert_eq!(mesh_verdict(l2, Some(OVERLAY_TARGET_CLOSED)), Some(MeshFail::Refused), "{l2:?}");
+        for l2 in [Some(off.clone()), Some(plain("stream cap")), None] {
+            assert_eq!(mesh_verdict(l2.as_ref(), Some(OVERLAY_TARGET_CLOSED)), Some(MeshFail::Refused), "{l2:?}");
         }
         assert_eq!(MeshFail::Refused.socks_rep(), 0x05);
         // The settle wait is bounded both ways.
@@ -3286,13 +3389,13 @@ mod forward_refusal_tests {
         let _config = crate::tests::scratch_config_dir("only_a_policy_refusal_signals_the_accept_loop");
         let view = crate::forward_view::ForwardView::new(8000, "bravo", 8000, crate::forward_view::Mode::Lines);
         let (act, mut rx) = ForwardActivity::new("bravo", 8000, view);
-        act.refused_once("Connection refused (os error 111)");
-        act.refused_once("too many streams");
+        act.refused_once(&filament_peerloop::refusal::Refused::plain("Connection refused (os error 111)"));
+        act.refused_once(&filament_peerloop::refusal::Refused::plain("too many streams"));
         assert!(
             rx.try_recv().is_err(),
             "a non-policy refusal must not stop the forward"
         );
-        act.handle().refused_once(crate::capability::REVOKED_REASON);
+        act.handle().refused_once(&filament_peerloop::refusal::Refused::coded(crate::capability::REVOKED_REASON, crate::refusal::Code::Revoked));
         assert_eq!(rx.try_recv().unwrap(), crate::capability::REVOKED_REASON);
     }
 }

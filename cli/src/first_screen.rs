@@ -224,7 +224,7 @@ fn wait_back_or_close() -> bool {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     let Ok(_guard) = crate::codeentry::RawGuard::enable_inline() else { return false };
     loop {
-        let Ok(Event::Key(key)) = event::read() else { return false };
+        let Ok(Event::Key(key)) = crate::keys::read() else { return false };
         if key.kind == KeyEventKind::Release {
             continue;
         }

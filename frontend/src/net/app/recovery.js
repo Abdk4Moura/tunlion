@@ -34,8 +34,23 @@ export function decideStallEscalation({ reason, relayOnly, relayedCount }) {
 //   'retry'        tear down + rebuild now
 //   'second-wind'  mark failed, then schedule ONE delayed fresh start
 //   'fail'         mark failed, stop
-export function decideStuckRecovery({ attempts, visible, secondWindUsed, maxRetries = 2 }) {
-  if (attempts <= maxRetries) return { action: 'retry' }
+//   'retry-relay'  tear down + rebuild now, relay-preferred (see below)
+//
+// The ladder for a link that never connects is the CLI's: direct for its bound
+// (one watchdog), then the relay. A path that cannot connect (two browsers
+// behind address-hiding host candidates, a peer on another network) would
+// otherwise be rebuilt direct every time. `relayAvailable` is whether the ICE
+// config holds a TURN server; `onRelay` whether the stuck link was already
+// relay-preferred, which stays so on every later retry.
+/// Does this ICE config hold a TURN server (a relay the link can escalate to)?
+export function hasRelayServer(iceServers) {
+  return (iceServers || []).some((s) => [].concat(s && s.urls ? s.urls : []).some((u) => /^turns?:/i.test(String(u))))
+}
+
+export function decideStuckRecovery({ attempts, visible, secondWindUsed, maxRetries = 2, relayAvailable = false, onRelay = false }) {
+  if (attempts <= maxRetries) {
+    return { action: relayAvailable && !onRelay ? 'retry-relay' : 'retry' }
+  }
   if (visible && !secondWindUsed) return { action: 'second-wind' }
   return { action: 'fail' }
 }
@@ -136,4 +151,17 @@ export function reconcileDigest({ peers, present, links, channelPids, misses, th
     else next.set(l.id, n)
   }
   return { adopt, drops, misses: next }
+}
+
+// Which links a room switch closes. A link to a REMEMBERED device (one the
+// server introduced through its secret-derived channel) does not depend on the
+// room, so it stays: closing it only made the next `known-peer` build a second
+// link a few ms later, which the far end saw as a new peer connection replacing
+// the one it was answering. Room peers (and the pairing partner) close.
+//   linkIds   the ids of the live links
+//   knownIds  the ids of the remembered devices currently introduced
+// Returns { close: [ids], keep: [ids] }.
+export function decideRoomSwitchLinks({ linkIds, knownIds }) {
+  const known = new Set(knownIds)
+  return { close: linkIds.filter((id) => !known.has(id)), keep: linkIds.filter((id) => known.has(id)) }
 }

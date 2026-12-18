@@ -7,82 +7,50 @@ impl RecvLoop<'_> {
     /// A request on the control socket, handled as the wait returned it.
     pub(in crate::recv::dispatch) async fn ctl_request(&mut self, req: Option<Req>) {
         let RecvLoop {
-            #[cfg(unix)]
             ref log,
-            #[cfg(unix)]
             ref cleanup,
-            #[cfg(unix)]
             ref host,
             ref mut ports,
             ref mut conn,
-            #[cfg(unix)]
             ref mut sio,
-            #[cfg(unix)]
             ref mut sess,
             ref tx,
             ref mut loop_budget,
-            #[cfg(unix)]
             ref mut l2_enabled,
-            #[cfg(not(unix))]
-            ref mut l2_muxes,
-            #[cfg(unix)]
             ref sync_tasks,
-            #[cfg(unix)]
             ref fleet,
             run: RunArgs {
-                #[cfg(unix)]
                 server,
-                #[cfg(unix)]
                 ref mut dir,
-                #[cfg(unix)]
                 relay,
-                #[cfg(unix)]
-                #[cfg(unix)]
                 ref mut shell_user,
-                #[cfg(unix)]
                 no_proxy_fallback,
-                #[cfg(unix)]
                 ref my_uid,
                 ..
             },
             revoke: Revocation {
-                #[cfg(unix)]
                 ref mut revocation_sweep_now,
-                #[cfg(unix)]
                 ref mut revocation_waiters,
                 ..
             },
             reads: StoreReads {
-                #[cfg(unix)]
                 ref priority_lane,
-                #[cfg(unix)]
                 ref read_lane,
-                #[cfg(unix)]
                 ref access_cache,
-                #[cfg(unix)]
                 ref mut read_seqs,
-                #[cfg(unix)]
                 ref mut held,
-                #[cfg(unix)]
                 ref mut ctl_reads,
-                #[cfg(unix)]
                 ref mut read_losses,
-                #[cfg(unix)]
                 ref mut lane_watch,
-                #[cfg(unix)]
                 ref priority_watch,
-                #[cfg(unix)]
                 ref store_lane,
-                #[cfg(unix)]
                 ref store_watch,
                 ..
             },
             mesh: MeshState {
-                #[cfg(unix)]
                 ref l3,
-                #[cfg(all(unix, feature = "mesh"))]
+                #[cfg(feature = "mesh")]
                 ref l3_verified,
-                #[cfg(unix)]
                 ref mut l3_status_json,
                 ..
             },
@@ -91,12 +59,10 @@ impl RecvLoop<'_> {
         let conn = &mut **conn;
         if let Some(req) = req {
             loop_budget.enter("ctl");
-            #[cfg(unix)]
             loop_budget.event(req.kind.kind());
             // Bootstrap defers its reply (awaits the peer's ack via this
             // loop), so it can't go through the inline handle_warm_req; it
             // stashes the socket in pending_bootstrap instead.
-            #[cfg(unix)]
             {
                 // `tunlion set` live-reconfigure: re-read the changed key
                 // into this loop's live state, then report whether it took
@@ -176,6 +142,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::AccessSync) {
                     let config_dir = host.config_dir();
                     let self_key = host.device_pubkey_bytes();
+                    let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
                         if !matches!(
@@ -205,7 +172,7 @@ impl RecvLoop<'_> {
                             };
                         }
                         match cache.with_store(&config_dir, |ps| {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host_now;
                             let newly_cut_devices = crate::access_store::all_cut_devices(
                                 ps.store(),
                                 self_key.as_ref(),
@@ -219,19 +186,16 @@ impl RecvLoop<'_> {
                                 now,
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
-                            cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            )));
+                            cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
                                 .cloned()
                                 .collect();
+                            // Asking each peer for its own fingerprint: the
+                            // reply to this request waits for them.
                             let gossip_messages =
-                                crate::access_store::build_gossip_fingerprints(
+                                crate::access_store::build_gossip_fingerprints_asking(
                                     ps,
                                     self_key,
                                     &live,
@@ -325,7 +289,7 @@ impl RecvLoop<'_> {
                         && crate::access_store::PersistentAccessStore::exists(&config_dir)
                     {
                         if let Some(self_key) = host.device_pubkey_bytes() {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host.now_secs();
                             let is_eph = match access_cache.decision_snapshot(&config_dir) {
                                 Some(snap) => crate::authkey_access::is_self_ephemeral_key_joined(
                                     &snap.store,
@@ -439,11 +403,19 @@ impl RecvLoop<'_> {
                             Some(m) => {
                                 let m = m.clone();
                                 tokio::spawn(async move {
-                                    let Some(key) = target else {
+                                    // A key prefix resolves to its verified peer; any other
+                                    // name resolves as the OS and `addr` resolve it, through
+                                    // the served zone, whose labels are the owner-signed
+                                    // names (a device an owner enrolled has no pairing
+                                    // record to prove one).
+                                    let addr = match target {
+                                        Some(key) => Some(filament_overlay::addr_from_pubkey(&key)),
+                                        None => m.addr_of(&peer).await,
+                                    };
+                                    let Some(addr) = addr else {
                                         req.reject("unknown or ambiguous overlay peer").await;
                                         return;
                                     };
-                                    let addr = filament_overlay::addr_from_pubkey(&key);
                                     // BOUNDED. A port the peer did not expose can
                                     // black-hole the SYN, and an unbounded dial held
                                     // the proxy's client with no reply at all.
@@ -555,7 +527,7 @@ impl RecvLoop<'_> {
                     if let Some(r) = requests.iter_mut().find(|r| r.id == id && crate::consent::approvable_status(&r.status)) {
                         let peer = r.peer.clone();
                         let cap = r.capability.clone();
-                        if let Some(bar) = host.request_bar(&peer) {
+                        if let Some(bar) = host.request_bar(&peer, r.device_key().as_ref()) {
                             // The gate refuses this device whatever is
                             // granted; never record an approval for it.
                             r.status = REQUEST_WITHDRAWN.to_string();
@@ -621,7 +593,7 @@ impl RecvLoop<'_> {
                     // short, repeated use that should keep one link warm
                     // for the next one; the warm-hold machine owns the
                     // per-peer cap and the dial policy, not each CLI.
-                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } = &req.kind {
+                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } | ReqKind::Stream { peer, .. } = &req.kind {
                         conn.note_warm_use(peer);
                     }
                     // Served against a store read made after it
@@ -631,8 +603,6 @@ impl RecvLoop<'_> {
                     start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
                 }
             }
-            #[cfg(not(unix))]
-            ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
         }
     }
 
@@ -642,16 +612,12 @@ impl RecvLoop<'_> {
             ref log,
             ref host,
             ref mut ports,
-            #[cfg(unix)]
             ref mut conn,
-            #[cfg(unix)]
             ref tx,
             ref mut devices,
             ref mut loop_budget,
-            #[cfg(unix)]
             ref mut l2_muxes,
             fleet: FleetLinks {
-                #[cfg(unix)]
                 ref mut fleet_verified,
                 ..
             },
@@ -674,7 +640,6 @@ impl RecvLoop<'_> {
             },
             ..
         } = *self;
-        #[cfg(unix)]
         let conn = &mut **conn;
         // Settle sweep: re-drive parked shell-class opens whose link proved
         // since parking (same link AND same device key, else the proof is
@@ -689,7 +654,6 @@ impl RecvLoop<'_> {
         loop_budget.enter("ctl-ready");
         // Requests that arrived while a read was in flight get their own.
         start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
-        #[cfg(unix)]
         while let Some((req, view)) = ctl_reads.next_ready() {
             let _view = conn.scope_store_view(Some(view));
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {

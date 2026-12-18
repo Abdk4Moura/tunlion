@@ -865,6 +865,9 @@ export class PeerLink {
         }
         const redial = state.advance(!!this._verified, now)
         const verdict = state.verdict()
+        // Read everything the state holds before any callback runs: a status
+        // callback may close this link, and close() releases the state.
+        const rtt = state.rttMs()
         if (verdict !== this._linkLiveness) {
           rlog.debug('heartbeat state', this.id.slice(-6), verdict)
           // The verdict is the status: up is ready, suspect is away
@@ -879,8 +882,9 @@ export class PeerLink {
             : this._verified ? 'connecting' : 'ready',
           )
         }
+        if (this._closed) return
         this._linkLiveness = verdict
-        this._heartbeatRtt = state.rttMs()
+        this._heartbeatRtt = rtt
         if (redial) this.onHeartbeatSuspect?.()
       }, 250)
       this._heartbeatState = state
@@ -1621,6 +1625,9 @@ export class PeerLink {
     this._upgrade.disarm() // P5: disarm the relay→direct upgrade prober
     if (this._closed) return
     this._closed = true
+    // Who closed this link: the one question a duplicate or vanished link
+    // raises. Debug level, so it costs nothing unless the log is turned up.
+    log.debug('rtc: link closed', String(this.id).slice(-6), String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at /, '')).join(' < '))
     try { this.onClose(this.fingerprints()) } catch {}
     clearTimeout(this._dcTimer)
     clearTimeout(this._watchdog)
@@ -1634,7 +1641,9 @@ export class PeerLink {
     clearTimeout(this._kexDeadline)
     this._heartbeat?.close()
     clearInterval(this._heartbeatTimer)
-    this._heartbeatState?.free()
+    const heartbeatState = this._heartbeatState
+    this._heartbeatState = null // a late handler sees no state, not a released one
+    heartbeatState?.free()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

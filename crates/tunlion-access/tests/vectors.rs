@@ -145,7 +145,7 @@ fn grant(a: &[Value]) -> Grant {
     // ("grant", frm, verb, tgt, until, s) or, made under a pair,
     // ("grant", frm, verb, tgt, until, intro, s)
     let intro = (a.len() == 7).then(|| pair(a[5].as_array().unwrap()));
-    Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), intro, signer: signer(a.last().unwrap()) }
+    Grant { accounts: None, from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), intro, signer: signer(a.last().unwrap()) }
 }
 
 fn pair(a: &[Value]) -> Pair {

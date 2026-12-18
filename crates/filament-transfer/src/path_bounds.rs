@@ -94,12 +94,18 @@ pub fn manifest_paths_are_bounded<'a>(paths: impl IntoIterator<Item = &'a str>) 
     paths.into_iter().all(|p| safe_relpath(p).is_some())
 }
 
+/// What a receiver says of a remote dir that leaves its drop directory. The
+/// one place this sentence is spelled, for every platform's path.
+pub fn outside_drop_dir() -> String {
+    "remote dir is outside this device's drop directory".to_string()
+}
+
 /// Bound the requested root to the drop directory: relative, or absolute under
 /// it; every existing ancestor canonical-within before anything is created,
 /// and the result canonical-within after. With `create` false (a dry run) a
 /// missing root is returned as is and nothing touches the disk.
 pub fn resolve_root(drop_dir: &Path, req: &str, create: bool) -> Result<PathBuf, String> {
-    let outside = || "remote dir is outside this device's drop directory".to_string();
+    let outside = outside_drop_dir;
     let rel = match req.trim() {
         "" | "." => PathBuf::new(),
         r if Path::new(r).is_absolute() => {

@@ -265,6 +265,19 @@ one_attempt() {
   A_NOFLAP=0;  grep -hq "staying on relay (no flap)" "$SENDLOG" "$UPLOG" 2>/dev/null && A_NOFLAP=1
 }
 
+# Evidence for a re-seat: what the attempt's two ends said, and what landed in
+# the drop dir. Printed only on a failed attempt, so a red gate explains itself.
+dump_attempt() {
+  local tag="$1" DG="$WORK/$1-drop"
+  echo "    --- $tag: send rc=$A_RC; drop dir:" >&2
+  ls -la "$DG" 2>&1 | sed 's/^/        /' >&2
+  local f
+  for f in send up; do
+    echo "    --- $tag $f log ($(wc -l <"$WORK/$tag-$f.log") lines; first 120):" >&2
+    head -n 120 "$WORK/$tag-$f.log" 2>&1 | cut -c1-240 | sed 's/^/        /' >&2
+  done
+}
+
 # RUN U: re-seat only when the setup (freeze + fall-to-relay) didn't materialize —
 # the initial direct establishment under a persistent freeze on a multi-homed
 # loopback box is independently flaky (orthogonal to the upgrade under test).
@@ -295,6 +308,7 @@ run_flaky() {
       return 0
     fi
     echo "    (flaky attempt $try: froze=$A_FROZE relayed=$A_RELAYED noflap=$A_NOFLAP upgraded=$A_UPGRADED — re-seating)" >&2
+    [ "$try" -le 1 ] && dump_attempt "$tag"
   done
   return 1
 }

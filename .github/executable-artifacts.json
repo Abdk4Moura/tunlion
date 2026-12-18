@@ -166,6 +166,17 @@
       ]
     },
     {
+      "path": "cli/tests/idle-cpu-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/idle-cpu-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",
@@ -644,7 +655,7 @@
         "cli/tests/pty-resume-gates.sh",
         "cli/tests/pty-revoke-gates.sh",
         "cli/tests/revocation-live-gates.sh",
-        "cli/tests/roster-gates.sh",
+        "cli/tests/membership-gates.sh",
         "cli/tests/shell-exit-gates.sh",
         "cli/tests/shell-hangup-gates.sh",
         "cli/tests/sibling-shell-refusal-gates.sh",
@@ -865,9 +876,9 @@
       "reference": "docs/executable-artifact-registry.md#retired-artifacts"
     },
     {
-      "path": "cli/tests/roster-gates.sh",
+      "path": "cli/tests/membership-gates.sh",
       "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/roster-gates.sh",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/membership-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -1529,19 +1540,6 @@
       ]
     },
     {
-      "path": "cli/tests/join-key-phone-gates.sh",
-      "disposition": "operational",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_KEY_BIN=target/release/join-key TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/join-key-phone-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ],
-      "activation": "manual",
-      "invoked_by": []
-    },
-    {
       "path": "cli/tests/cross-owner-mesh-gates.sh",
       "disposition": "operational",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cross-owner-mesh-gates.sh",
@@ -1553,6 +1551,25 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "cli/tests/lib/ceremony.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh",
+        "cli/tests/lib/fixture.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/login-accounts-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/login-accounts-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     }
   ],
   "verdict_debt": [

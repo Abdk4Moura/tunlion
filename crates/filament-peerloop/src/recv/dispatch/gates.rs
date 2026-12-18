@@ -130,19 +130,28 @@ pub(crate) fn file_offer_gate(
         pid,
         &crate::access_gate::use_ask(tunlion_access::Verb::Files),
     );
+    // The principal the link was admitted as rides along (the same pair the
+    // warm-hold line prints), so a gate can tell a sibling link's refusal
+    // from a paired one's.
+    let (kind, sibling) = conn
+        .links
+        .get(pid)
+        .map(|l| (format!("{:?}", l.principal_kind), l.is_sibling_link()))
+        .unwrap_or_default();
     log.debug(&format!(
-        "transfer-gate: from={sender_name} allowed={} reason={} consent={consent}",
+        "transfer-gate: from={sender_name} allowed={} reason={} consent={consent} principal={kind} sibling={sibling}",
         verdict.allowed,
         verdict.reason.as_str()
     ));
     if verdict.allowed {
         return (true, None);
     }
-    let refusal = crate::refusal::Refusal::from_verdict(verdict, "files", None);
-    if daemon || verdict.reason == tunlion_access::Reason::Freeze {
-        return (false, Some(refusal));
+    match crate::access_gate::offer_after_refusal(verdict.reason, daemon, consent) {
+        crate::access_gate::Offer::Decline => {
+            (false, Some(crate::refusal::Refusal::from_verdict(verdict, "files", None)))
+        }
+        crate::access_gate::Offer::OnConsent => (consent, None),
     }
-    (consent, None)
 }
 
 /// Is this the peer a transfer's explicit consent names, for identity

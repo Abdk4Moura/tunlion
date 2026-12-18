@@ -2,7 +2,6 @@
 
 #[cfg(feature = "forward-server")]
 use super::ForwardActivity;
-#[cfg(unix)]
 use super::bridge_streams;
 use super::{
     ForwardRefusal, Mux, WarmOpen, bring_up_to_known, classify_forward_refusal,
@@ -40,8 +39,7 @@ pub(crate) fn proxy_token() -> Result<String> {
     let token = hex::encode(buf);
     if let Some(dir) = path.parent() {
         if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            crate::platform::tighten_new_dir(dir);
+            secret_write::create_private_dir_all(dir)?;
         }
     }
     crate::platform::SecretFile::write_str(&path, &token)?;
@@ -185,10 +183,7 @@ pub async fn proxy_serve(
 ) -> Result<()> {
     let host_example = crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref());
     let usage = proxy_usage_lines(bind, port);
-    #[cfg(unix)]
-    let no_daemon = !crate::ctl::daemon_present().await;
-    #[cfg(not(unix))]
-    let no_daemon = false;
+    let no_daemon = crate::platform::warm_daemon_missing().await;
     crate::render::proxy_serve_banner(&host_example, &usage, no_daemon);
     // Per-peer self-healing cold links, started lazily on first use of a peer (only
     // when the warm daemon path misses), mirroring `forward`'s cold manager.
@@ -622,8 +617,8 @@ impl MeshFail {
 }
 
 /// The reply for a peer's own refusal of an L2 open (its `l2-close{err}`).
-pub(crate) fn mesh_fail_for_refusal(reason: &str) -> MeshFail {
-    match classify_forward_refusal(reason) {
+pub(crate) fn mesh_fail_for_refusal(refused: &filament_peerloop::refusal::Refused) -> MeshFail {
+    match classify_forward_refusal(refused) {
         ForwardRefusal::Policy => MeshFail::NotAllowed,
         ForwardRefusal::NothingListening => MeshFail::Refused,
         ForwardRefusal::Transient => MeshFail::General,
@@ -635,7 +630,7 @@ pub(crate) fn mesh_fail_for_refusal(reason: &str) -> MeshFail {
 /// through, so nothing was learned). `l3` is the daemon's answer to the overlay
 /// dial (None: there was no daemon to ask). `None` means "nothing definitive,
 /// try a cold link"; the peer only gets a verdict when it answered.
-pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFail> {
+pub(crate) fn mesh_verdict(l2: Option<&filament_peerloop::refusal::Refused>, l3: Option<&str>) -> Option<MeshFail> {
     // The peer's exposed port took the connection and closed it: that port IS
     // exposed and nothing listens behind it, whatever the loopback open said
     // (a device without shell is refused there by policy).
@@ -656,18 +651,20 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
     })
 }
 
-/// The mesh member a key name (20 to 64 hex characters) names in this
-/// device's access store, if exactly one does.
+/// The mesh member `peer` names in this device's access store, if exactly one
+/// does: by its signed name, its key name or any prefix of its key, resolved by
+/// the one name-to-key resolver (`resolve_expose_peer_device_key`, which every
+/// verb uses) and then required to be a member. The pair store is not asked: a
+/// device the owner enrolled and this one never paired with is dialled by
+/// membership, and a second, key-name-only reading of "who can I dial" left a
+/// sibling reachable by `exec` and `reach` but not by the proxy.
 fn access_member_for(peer: &str) -> Option<[u8; 32]> {
-    use filament_peerloop::access_store::{PersistentAccessStore, member_by_key_name, member_keys};
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return None;
-    }
-    let ps = PersistentAccessStore::open(&dir).ok()?;
+    use filament_peerloop::access_store::member_keys;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let members = member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs());
-    member_by_key_name(&members, peer)
+    let members = crate::access_book::read_active(|ps| {
+        member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
+    })?;
+    crate::owner_proof::resolve_expose_peer_device_key(peer).filter(|k| members.contains(k))
 }
 
 /// The device label a proxied host names, when it is one: `<label>.<mesh>`,
@@ -712,17 +709,9 @@ async fn mesh_peer_for(host: &str) -> Option<String> {
 /// True when `peer` names a paired device, by name or by the DNS spelling
 /// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
 fn mesh_peer_known(peer: &str) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
-    };
-    let want = norm(peer);
-    crate::devices_load()
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(peer) || norm(n.as_str()) == want)
+    // The one resolver reads a name the way the proxy spells it (sanitized,
+    // case-folded); a member the owner made is reached over the daemon's link.
+    crate::device_names::is_reachable_name(peer)
 }
 
 /// Which proxy protocol is waiting for the CONNECT answer.
@@ -814,18 +803,17 @@ async fn serve_mesh_connect(
     // (which the loopback open cannot reach). Both answers are kept: when the
     // peer refused, that refusal IS the reply, and a cold retry would only turn
     // it into a hang.
-    #[cfg(unix)]
     if crate::ctl::daemon_present().await {
         let deadline = _warm_deadline;
-        let mut l2_refusal: Option<String> = None;
+        let mut l2_refusal: Option<filament_peerloop::refusal::Refused> = None;
         if paired {
             match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(&peer, dport)).await {
                 Ok(Ok(usock)) => {
                     proto.ok(&mut sock).await?;
                     return bridge_streams(sock, usock).await.map_err(Into::into);
                 }
-                Ok(Err(Some(r))) if r.starts_with("refused:") => {
-                    l2_refusal = Some(r.trim_start_matches("refused:").trim().to_string());
+                Ok(Err(Some(tunlion_client::DaemonNo::Peer(said)))) => {
+                    l2_refusal = Some(crate::refusal::from_client(said));
                 }
                 _ => {}
             }
@@ -835,10 +823,13 @@ async fn serve_mesh_connect(
                 proto.ok(&mut sock).await?;
                 return bridge_streams(sock, usock).await.map_err(Into::into);
             }
-            Ok(Err(r)) => r,
+            Ok(Err(r)) => r.map(|no| match no {
+                tunlion_client::DaemonNo::Peer(said) => said.reason,
+                tunlion_client::DaemonNo::Daemon(words) => words,
+            }),
             Err(_) => Some(OVERLAY_DIAL_TIMED_OUT.to_string()),
         };
-        if let Some(f) = mesh_verdict(l2_refusal.as_deref(), l3.as_deref()) {
+        if let Some(f) = mesh_verdict(l2_refusal.as_ref(), l3.as_deref()) {
             crate::ui::debug(&format!(
                 "tunlion: proxy: {peer}:{dport} not carried ({f:?}; peer said {:?}, overlay said {:?})",
                 l2_refusal, l3
@@ -957,7 +948,7 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
             // report the peer unreachable: close this connection now and say
             // why. The listener and the link stay up.
             WarmOpen::Unavailable(why) => {
-                activity.refused_once(&format!("this side could not open the stream ({why})"));
+                activity.refused_once(&filament_peerloop::refusal::Refused::plain(format!("this side could not open the stream ({why})")));
                 return;
             }
             WarmOpen::Dead(_) => {
@@ -1079,7 +1070,11 @@ pub(super) async fn manage_cold_link(
             // A forward stops with the refusal; nothing reconnects to a peer
             // that will refuse every link.
             if let Some(v) = mux.link_revoked() {
-                let reason = v["reason"].as_str().unwrap_or("device revoked").to_string();
+                let reason = filament_peerloop::refusal::Refused {
+                    reason: v["reason"].as_str().unwrap_or("device revoked").to_string(),
+                    code: v["code"].as_str().and_then(crate::refusal::Code::from_wire).or(Some(crate::refusal::Code::CertRevoked)),
+                    as_name: None,
+                };
                 let _ = tx.send(None);
                 match &fwd {
                     #[cfg(feature = "forward-server")]

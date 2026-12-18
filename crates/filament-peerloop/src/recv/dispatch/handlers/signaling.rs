@@ -98,7 +98,7 @@ impl RecvLoop<'_> {
                 let pid = p["id"].as_str().unwrap_or_default().to_string();
                 let (name, secret) = (name.clone(), secret.clone());
                 conn.file_roster_entry(p);
-                conn.start_direct(&pid, &name, &secret).await;
+                conn.start_direct(&pid, &secret).await;
                 // Channel-digest recovery stays outside the room give-up
                 // suppression (`match_adoption_source`); only the bounded
                 // retirement window above holds it back.
@@ -613,16 +613,13 @@ impl RecvLoop<'_> {
             .find(|(_, s)| host.channel_of(s) == v["channel"].as_str().unwrap_or(""))
         {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
-            // WARM-HOLD: a known peer just came online. Under auto-warm, adopt it
+            // WARM-HOLD: a known peer just came online. Adopt it
             // into the auto tier NOW (don't wait up to 10s for the tick) and clear
             // any dormancy/backoff so the reconnect loop owns it from t=0. The
             // start_direct/maybe_adopt below already dial immediately; this makes
             // warm-hold RETRY if that first dial fails or the link later drops.
             // Do NOT add to recent-LRU (that's for ACTUAL use only).
-            let auto_warm = l3.is_some() || host.settings_get_bool("auto-warm");
-            if auto_warm {
-                conn.warm_hold.auto.insert(n.clone());
-            }
+            conn.warm_hold.auto.insert(n.clone());
             if conn.warm_hold.should_connect(n) {
                 conn.warm_hold.resume(n);
                 // Pull the next warm tick forward: the event loop wakes at least every
@@ -672,7 +669,7 @@ impl RecvLoop<'_> {
             // past any slot decision, that push changes nothing: adopting it
             // again was 4 to 14 duplicate ADOPT records per push for one peer.
             if !conn.roster_push_changes_nothing(&pid, &n, &sec, v["uid"].as_str()) {
-                conn.start_direct(&pid, &n, &sec).await;
+                conn.start_direct(&pid, &sec).await;
                 let r = conn.maybe_adopt(&v, true).await;
                 peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
             }
@@ -724,7 +721,7 @@ impl RecvLoop<'_> {
             // device (revocation_live::brokered_dial_name).
             let name = crate::recv::revocation::brokered_dial_name(&broker);
             brokered_pids.insert(pid.clone(), broker.clone());
-            conn.start_direct(&pid, &name, &sec).await;
+            conn.start_direct(&pid, &sec).await;
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "brokered adoption", r, log.as_ref())?;
             if let Some(l) = conn.link_mut(&pid) {
@@ -936,7 +933,7 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
             if data["probe"].as_bool() == Some(true) {
-                conn.answer_upgrade_probe(&from).await;
+                conn.answer_upgrade_probe(&from, ports.identity.fleet_rv().as_deref()).await;
             }
             // A dial on the meeting place of a device forgotten here: it
             // can never be matched, so refuse it now, by name.
@@ -986,9 +983,13 @@ impl RecvLoop<'_> {
                 // Also try to re-arm direct proactively: if we still
                 // know this peer's (name,secret), create the pending
                 // now so the buffered offer is replayed immediately.
-                let known = host.devices_load().into_iter().find(|(n, _)| {
-                    conn.links.get(&from).map(|l| l.name == *n).unwrap_or(false)
-                });
+                // The link's own key finds the pairing, not the name it shows.
+                let known = conn
+                    .links
+                    .get(&from)
+                    .and_then(crate::access_gate::peer_device_key)
+                    .and_then(|k| host.pairing_for_key(&k))
+                    .map(|p| (p.label, p.secret));
                 // The re-arm below can take this peer's arm slot and
                 // still start nothing: `start_direct` declines a peer it
                 // already holds a live transport to. A one-shot fleet
@@ -1008,7 +1009,7 @@ impl RecvLoop<'_> {
                         FLEET_ARM_COOLDOWN,
                     ) {
                         fleet_arm_at.insert(from.clone(), now);
-                        conn.start_direct(&from, &name, &secret).await;
+                        conn.start_direct(&from, &secret).await;
                         rearm_armed_nothing = !conn.direct_pending.contains_key(&from);
                     } else {
                         log.debug(&format!(
@@ -1043,7 +1044,7 @@ impl RecvLoop<'_> {
                         // Bounded like the other arms, and it must not
                         // take over a live pair link.
                         let now = Instant::now();
-                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.devices_load()) {
+                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.secret_holders()) {
                             log.debug(&format!(
                                 "fleet: answer for {from} skipped, it is a live pair link"
                             ));
@@ -1091,7 +1092,7 @@ impl RecvLoop<'_> {
                             conn.direct_pending.contains_key(&from),
                             data["ch"].as_str(),
                             Some(fleet_ch.as_str()),
-                            crate::recv::fleet::shaped_link(&conn, &from, Some(rv.as_str())),
+                            crate::recv::fleet::shaped_link(&conn, &from, &host.pairings()),
                             fleet_pending.contains(&from),
                             conn.my_id.as_str(),
                             from.as_str(),
@@ -1109,16 +1110,30 @@ impl RecvLoop<'_> {
                             // pair link is left alone: the fleet
                             // relationship must not replace it.
                             let now = Instant::now();
-                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.devices_load()) {
+                            // An upgrade probe's offers (`probe: true`) are
+                            // answered on a clock of their own: the probe lives
+                            // for a few seconds and comes once per steady
+                            // interval, so an arm spent by the restart or
+                            // presence arm moments before would leave the
+                            // answer 30 s late, always after the probe's own
+                            // budget (#892 gate F4-F6). Each clock is still one
+                            // arm per window, so the retirement drain stays
+                            // bounded.
+                            let arm_key = if data["probe"].as_bool() == Some(true) {
+                                format!("{from}#probe")
+                            } else {
+                                from.clone()
+                            };
+                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.secret_holders()) {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, it is a live pair link"
                                 ));
                             } else if fleet_arm_allowed(
-                                fleet_arm_at.get(&from).copied(),
+                                fleet_arm_at.get(&arm_key).copied(),
                                 now,
                                 FLEET_ARM_COOLDOWN,
                             ) {
-                                fleet_arm_at.insert(from.clone(), now);
+                                fleet_arm_at.insert(arm_key, now);
                                 log.debug(&format!(
                                     "fleet: arming direct for linked sibling {from}'s transport-offer ({})",
                                     if action == LinkedFleetOffer::ArmDial {
@@ -1355,22 +1370,17 @@ impl RecvLoop<'_> {
                     if let Some(l) = conn.link_mut(&from) {
                         crate::identity::resolve_peer_identity(l);
                     }
-                    if let Some(dk) = conn.link(&from).and_then(|l| l.identity_device_pub) {
+                    if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
                         if super::control_links::check_peer_cut(access_cache, &dk) {
-                            super::control_links::drop_cut_link_on_bind(conn, &from, log.as_ref());
+                            super::control_links::drop_cut_link_on_bind(conn, &from, access_cache, log.as_ref());
                             return Ok(Step::NextPass);
                         }
                     }
-                    let (idev_known, proven) = conn
-                        .link(&from)
-                        .map(|l| {
-                            (
-                                l.identity_device_pub.is_some(),
-                                l.identity_binding == cap::BindingStrength::Proven,
-                            )
-                        })
-                        .unwrap_or((false, false));
-                    if !proven && !idev_known {
+                    // A key the link only claims (inferred from its record
+                    // by the pair secret) is not proven: the challenge goes
+                    // to every link whose key is unproven, known or not.
+                    let proven = conn.link(&from).is_some_and(|l| l.is_proven());
+                    if !proven {
                         if let Some(t) = conn.transport_of(&from) {
                             ports
                                 .identity

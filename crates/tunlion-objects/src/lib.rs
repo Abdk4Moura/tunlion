@@ -40,6 +40,8 @@ mod signed;
 mod store;
 
 pub use object::*;
+#[cfg(feature = "hash-count")]
+pub use signed::hash_count;
 pub use signed::{Alg, Ed25519, PublicKey, Signed, Verifier, MAX_OBJECT, OBJECT_DOMAIN, VERSION};
 pub use store::{Inserted, Ref, Store};
 

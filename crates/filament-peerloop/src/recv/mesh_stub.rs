@@ -15,6 +15,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn my_addr(&self) -> Option<Ipv6Addr>;
     fn my_addr_v4(&self) -> Option<Ipv4Addr>;
     fn is_userspace(&self) -> bool;
+    fn note_link_verdicts(&self, _verdicts: Vec<(String, filament_proto::link_liveness::Liveness)>) {}
     fn identity_addrs(&self) -> Option<(Ipv6Addr, Ipv4Addr)>;
     async fn names_insert(&self, _pid: &str, _name: &str, _v6: Ipv6Addr, _v4: Option<Ipv4Addr>) {}
     async fn refresh_names(&self) {}
@@ -27,6 +28,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn reconcile_routes(&self) {}
     async fn remove_by_pid(&self, _pid: &str) {}
     async fn accept_seq(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
+        false
+    }
+    async fn seq_is_fresh(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
         false
     }
     async fn add_peer(

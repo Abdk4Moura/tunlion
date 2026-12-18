@@ -194,6 +194,37 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.146
+      # BUILD STORE PRODUCER (scripts/ci_build_store.py). Gate Suite runs the
+      # gate scripts against exactly this binary: `cargo build --profile
+      # ci-test --locked` in cli/ plus the Core E2E helpers, same flags, same
+      # toolchain, same commit. The nextest run below needs the same tunlion
+      # unit (cli's only dev-dependency adds no features), so building it
+      # first costs only the helpers. It is stored under a key of its inputs
+      # and Gate Suite's `gate suite (build)` fetches it instead of building
+      # it again; on any mismatch or absence it builds its own.
+      - name: Build store key (gate binaries)
+        id: gate_key
+        run: >-
+          python3 scripts/ci_build_store.py key --variant gate-bins
+          --target x86_64-unknown-linux-gnu --profile ci-test
+          --cmd "cli: cargo build --profile ci-test --locked; cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key"
+      - name: Build the gate binaries
+        run: |
+          set -euo pipefail
+          (cd cli && cargo build --profile ci-test --locked)
+          cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
+          mkdir -p gate-bins
+          for b in tunlion receive-code send-code join-invitation join-key; do
+            cp "target/ci-test/$b" "gate-bins/$b"
+          done
+          python3 scripts/ci_build_store.py seal --variant gate-bins --dir gate-bins
+          sha256sum gate-bins/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.gate_key.outputs.name }}
+          path: gate-bins/
+          if-no-files-found: error
+          retention-days: 3
       - name: Test
         working-directory: cli
         # The tunlion package is a binary only, so it has no doc tests.
@@ -264,8 +295,11 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: crate tests (linux, peerloop)
-    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -389,7 +423,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-source-scan tunlion-source-guards; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -432,7 +466,14 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
-
+      # Reuse record (scripts/ci_suite_reuse.py): this suite passed on
+      # these inputs. Last step, so a failure anywhere above records nothing.
+      - name: Record the pass for reuse
+        if: success()
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: test-crates-peerloop
+          fingerprints: ${{ needs.changes.outputs.fingerprints }}
 
   # The other crates; same steps, its own runner and its own impact output.
   test-crates-rest:
@@ -564,7 +605,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-source-scan tunlion-source-guards; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -607,6 +648,14 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      # Reuse record (scripts/ci_suite_reuse.py): this suite passed on
+      # these inputs. Last step, so a failure anywhere above records nothing.
+      - name: Record the pass for reuse
+        if: success()
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: test-crates-rest
+          fingerprints: ${{ needs.changes.outputs.fingerprints }}
 
   # `l3` is NOT a default peerloop feature, so the crate loop compiles and
   # tests the library WITHOUT the overlay plane. Run the L3 suite explicitly:
@@ -615,7 +664,7 @@ jobs:
   # is the exact-head gate for the library API.
   test-l3:
     needs: changes
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.l3 != 'false') }}
     name: l3 library tests (linux)
     runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
@@ -752,6 +801,14 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      # Reuse record (scripts/ci_suite_reuse.py): this suite passed on
+      # these inputs. Last step, so a failure anywhere above records nothing.
+      - name: Record the pass for reuse
+        if: success()
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: test-l3
+          fingerprints: ${{ needs.changes.outputs.fingerprints }}
 
   # The required check. `always()`, not `!cancelled()`: a skipped required
   # check counts as passed, so this job must run and fail when a shard was
@@ -776,7 +833,7 @@ jobs:
             cli:${{ needs.test.result }}:true
             peerloop:${{ needs.test-crates-peerloop.result }}:${{ needs.changes.outputs.peerloop }}
             rest:${{ needs.test-crates-rest.result }}:${{ needs.changes.outputs.crates_rest }}
-            l3:${{ needs.test-l3.result }}:${{ needs.changes.outputs.peerloop }}
+            l3:${{ needs.test-l3.result }}:${{ needs.changes.outputs.l3 }}
         shell: bash
         run: |
           echo "rust=$RUST"
@@ -1021,6 +1078,22 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
           cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+      # The control channel is a named pipe on Windows: its owner-only
+      # security descriptor (the boundary the unix socket's 0600 is), the
+      # half-close its framing carries, and the hangup probe run only here.
+      - name: Test the control transport (Windows named pipe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/tunlion-client/Cargo.toml
+          cargo test --profile ci-test --locked --doc --manifest-path crates/tunlion-client/Cargo.toml
+      # The interface listing is GetAdaptersAddresses plus the Network List
+      # Manager on Windows: its own enumerator, run only here.
+      - name: Test the interface listing (Windows adapters)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-transport/Cargo.toml 'lan::tests::the_os_listing_has_the_loopback' 'lan::tests::an_adapter_name_reads_as_its_guid'
       # Windows trusts SSL_CERT_FILE / SSL_CERT_DIR by ADDING them to the OS
       # store (Linux replaces the default locations), so the private-CA
       # signaling test has a Windows-only arm that runs nowhere else.
@@ -1033,6 +1106,14 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      # Reuse record (scripts/ci_suite_reuse.py): this suite passed on
+      # these inputs. Last step, so a failure anywhere above records nothing.
+      - name: Record the pass for reuse
+        if: success()
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: test-windows-crates
+          fingerprints: ${{ needs.changes.outputs.fingerprints }}
 
   # The required check for Windows; same rule as `cargo test (linux)`.
   test-windows:
@@ -1401,11 +1482,32 @@ jobs:
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
 
+  # The deploy gate: the rule book on a real mesh (the fixed journeys, including the
+  # fleet-shaped ones that start from the previous build, random sequences) and in the
+  # simulator, with the gate report. A red here is a red run. A pull request runs
+  # the same jobs at a smaller sequence budget; a push to main and a manual run
+  # run the full one.
+  mesh-matrix:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    uses: ./.github/workflows/mesh-matrix.yml
+    # The R2 sccache credentials for its build job (read-only outside main).
+    secrets: inherit
+    # The same sequence budget as before (pull request 2 x 10, main 5 x 20 per
+    # service), cut into more, shorter shards: a 10-sequence shard ran 25 to 28
+    # minutes and a 4-sequence one up to 20 on a red commit (a failing
+    # sequence is minimised), the run's longest jobs. shards x seqs_per_shard is the
+    # budget, and the gate job fails unless every shard reported its full count.
+    with:
+      shards: ${{ github.event_name == 'pull_request' && '10' || '20' }}
+      seqs_per_shard: ${{ github.event_name == 'pull_request' && '2' || '5' }}
+      sim_seqs: ${{ github.event_name == 'pull_request' && '2000' || '10000' }}
+
   # Fail fast on a red push, and re-run what that cancelled once a re-run
   # passes (fail-fast.yml says why this removes nothing a merge needs). The
   # only job here with actions: write; it runs no pull request code.
   fail-fast:
-    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows, mesh-matrix]
     if: ${{ always() && github.event_name == 'pull_request' }}
     permissions:
       actions: write

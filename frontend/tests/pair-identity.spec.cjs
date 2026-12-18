@@ -22,6 +22,7 @@
 //   node frontend/tests/pair-identity.spec.cjs   (dist built same-origin)
 
 const { spawn, spawnSync } = require('child_process');
+const { startTurn, turnEnv, stopTurn } = require('./lib/turn.cjs');
 const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -43,7 +44,10 @@ let backend = null;
 let backendLog = '';
 function fail(msg) { console.error('[pair-identity] FAIL:', msg); cleanup(); process.exit(1); }
 function ok(msg) { console.log('[pair-identity] OK:', msg); }
-function cleanup() { try { backend && backend.kill('SIGKILL'); } catch {} }
+function cleanup() {
+  try { backend && backend.kill('SIGKILL'); } catch {}
+  stopTurn();
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function startBackend() {
@@ -53,6 +57,7 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'pair-identity-test-secret',
+      ...turnEnv(),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -93,14 +98,82 @@ const rowState = async (page, name) => {
   return { label: await r.getAttribute('aria-label'), note: (await r.getByTestId('one-sided-note').count()) > 0 };
 };
 
+// Phase timing: the app's own connection telemetry (the beacons it sends to
+// /api/telemetry: peer status transitions, PAKE steps, the remember offer)
+// merged with the marks this script takes. Printed on pass and on fail, so a
+// slow engine shows WHICH phase was slow, not only that the wait ran out.
+const timeline = [];
+const mark = (who, ev, extra = '') => timeline.push({ t: Date.now(), who, ev, extra });
+async function dumpTimeline(pages, tag) {
+  for (const [, p] of pages) {
+    // The app flushes its queue on a visibility change: wait for that flush
+    // to finish (its telemetry request), not for a fixed time.
+    const flushed = p.waitForEvent('requestfinished', {
+      predicate: (r) => r.url().includes('/api/telemetry'), timeout: 5000,
+    }).catch(() => null);
+    try { await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); } catch {}
+    await flushed;
+  }
+  const t0 = timeline.length ? Math.min(...timeline.map((e) => e.t)) : 0;
+  console.log(`[pair-identity][timing] ${tag}`);
+  for (const e of [...timeline].sort((a, b) => a.t - b.t)) {
+    console.log(`[pair-identity][timing]   +${String(e.t - t0).padStart(6)}ms ${e.who.padEnd(4)} ${e.ev}${e.extra ? ' ' + e.extra : ''}`);
+  }
+}
+const KEEP_EVENTS = /^(session-open|pair-create-click|peer-status|pake-|pair-keep|pair-claim)/;
+
 async function device(browser, ctxOpts, name, route, seedRecords) {
   const ctx = await browser.newContext({ ...ctxOpts, serviceWorkers: 'block' });
+  await ctx.route('**/api/telemetry', async (r) => {
+    try {
+      for (const e of JSON.parse(r.request().postData() || '[]')) {
+        if (KEEP_EVENTS.test(e.ev)) {
+          const { ev, t, s, n, ...rest } = e;
+          mark(name === "Alice's iPad" ? 'A' : 'B', ev, JSON.stringify(rest).replace(/^{}$/, ''));
+          timeline[timeline.length - 1].t = t;
+        }
+      }
+    } catch {}
+    await r.continue();
+  });
   await ctx.addInitScript(([n, key, recs]) => {
     try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', n) } catch {}
     try { if (recs && !localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(recs)) } catch {}
   }, [name, KEY, seedRecords || null]);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name} page-error]`, String(e).slice(0, 300)));
+  // What this page's signalling connection carried, for the phase timeline: the
+  // socket.io event names and the peer-less shape of each frame, never a payload.
+  const who = name === "Alice's iPad" ? 'A' : 'B';
+  const frameEvent = (payload) => {
+    const text = typeof payload === 'string' ? payload : String(payload);
+    const m = /^(\d+)(?:\/[^,]*,)?(\[.*)$/s.exec(text);
+    if (!m) return text.slice(0, 8);
+    try {
+      const arr = JSON.parse(m[2]);
+      const data = arr[1] && typeof arr[1] === 'object' && arr[1].data;
+      const inner = data && data.type;
+      // A candidate's kind and whether its address is an mDNS name or an IP,
+      // never the address itself.
+      let cand = '';
+      const line = data && data.candidate && (data.candidate.candidate || '');
+      if (line) {
+        const f = line.split(' ');
+        const typ = (line.match(/ typ (\w+)/) || [])[1] || '?';
+        const addr = f[4] || '';
+        cand = ` ${f[2] || '?'} ${typ} ${/\.local$/.test(addr) ? 'mdns' : addr.includes(':') ? 'ip6' : 'ip4'}`;
+      }
+      return `${arr[0]}${inner ? ':' + inner : ''}${cand}`;
+    } catch { return text.slice(0, 24); }
+  };
+  page.on('websocket', (ws) => {
+    mark(who, 'ws open', new URL(ws.url()).pathname);
+    ws.on('framesent', (f) => mark(who, 'ws sent', frameEvent(f.payload)));
+    ws.on('framereceived', (f) => mark(who, 'ws recv', frameEvent(f.payload)));
+    ws.on('close', () => mark(who, 'ws closed'));
+  });
+  page.on('requestfailed', (r) => { if (!r.url().includes('/api/telemetry')) mark(who, 'request failed', `${r.url().replace(/^https?:\/\/[^/]+/, '').slice(0, 60)} ${r.failure() && r.failure().errorText}`); });
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') mark(who, `console ${m.type()}`, m.text().slice(0, 140)); });
   await page.goto(`${BASE}${route}`, { waitUntil: 'domcontentloaded' });
   return { ctx, page };
 }
@@ -113,17 +186,29 @@ async function runEngine(engine, browser, ctxOpts) {
   const B = await device(browser, ctxOpts, 'Robin Laptop', '/rooms/pid-' + engine + '-' + Date.now());
   const codeInputSel = narrow ? '#tl-code-n' : '#tl-code-w';
 
+  mark('node', 'A create-code click');
   await A.page.getByTestId('create-code').click();
   const codeEl = A.page.getByTestId('room-code');
   await codeEl.waitFor({ timeout: 40000 });
   const code = (await codeEl.innerText()).trim();
+  mark('node', 'A code shown');
   await B.page.getByRole('radio', { name: 'Remember a device' }).first().click();
   await B.page.locator(codeInputSel).fill(code);
   await B.page.getByTestId('code-connect').first().click();
+  mark('node', 'B code-connect click');
 
   const banner = (p) => p.getByRole('region', { name: 'Remember this device?' }).first();
-  await banner(A.page).waitFor({ timeout: 45000 });
-  await banner(B.page).waitFor({ timeout: 45000 });
+  try {
+    await banner(A.page).waitFor({ timeout: 45000 });
+    mark('node', 'A banner shown');
+    await banner(B.page).waitFor({ timeout: 45000 });
+    mark('node', 'B banner shown');
+  } catch (e) {
+    mark('node', 'banner wait failed', String(e.message).split('\n')[0]);
+    await dumpTimeline([['A', A.page], ['B', B.page]], `${tag} FAILED waiting for the remember banner`);
+    throw e;
+  }
+  await dumpTimeline([['A', A.page], ['B', B.page]], `${tag} remember banner phases`);
   const suggested = await banner(A.page).locator('input').inputValue();
   if (suggested !== 'Robin Laptop 2') fail(`${tag} A's banner suggests ${JSON.stringify(suggested)} (a different device already has "Robin Laptop")`);
   ok(`${tag} the new pairing suggests "Robin Laptop 2", not the taken name`);
@@ -224,6 +309,7 @@ const IPAD = devices['iPad (gen 7)'] || {
     console.log(`[pair-identity] ${engine} PASSED`);
     process.exit(0);
   }
+  startTurn(fail);
   startBackend();
   if (!(await waitHealth(30000))) fail('backend never healthy:\n' + backendLog.slice(-2000));
   for (const engine of (process.env.PID_ENGINES || 'chromium,webkit-ipad').split(',').map((s) => s.trim())) {

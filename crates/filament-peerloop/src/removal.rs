@@ -35,7 +35,7 @@
 //! tunlion keeps no ssh keys on any machine, so a removal has nothing in the
 //! system ssh setup to take back: it claims only the stores it wrote.
 
-use crate::recv::store::{keep_backup, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
+use crate::recv::store::{keep_backup, principal_revoked, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
 use anyhow::{bail, Context, Result};
 use filament_id::DeviceCert;
 use serde_json::{json, Value};
@@ -217,7 +217,7 @@ pub fn plan_removal(
     mode: RemovalMode,
     now: u64,
 ) -> RemovalPlan {
-    let name = record["name"].as_str().unwrap_or_default().to_string();
+    let name = crate::recv::store::record_label(&record).unwrap_or_default().to_string();
     let device_key = cert.map(|cert| cert.device_pub);
     let user_key = cert.map(|cert| cert.user_pub);
     let already_revoked = record_is_revoked(record);
@@ -271,6 +271,21 @@ pub fn plan_removal(
             now,
         },
     }
+}
+
+/// The Forget plan for a device the owner removed (a signed `Remove` with
+/// owner proof, the one owner-removal path): the record goes, and its key,
+/// the record's own (`record_key`, no certificate needed), is refused for
+/// good. A removal is permanent; the block has no end. Pure.
+pub fn plan_forget_removed(record: &Value, owner: [u8; 32], now: u64) -> RemovalPlan {
+    let mut plan = plan_removal(record, None, Some(owner), RemovalMode::Forget, now);
+    if let Some(key) = crate::recv::store::record_key(record) {
+        plan.device_key = Some(key);
+        plan.user_key = Some(owner);
+        plan.refused_until = Some(u64::MAX);
+        plan.write_key_block = true;
+    }
+    plan
 }
 
 /// The Restore plan for a name whose record is already gone. Used by
@@ -482,7 +497,7 @@ fn preflight(plan: &RemovalPlan, current: Option<&Value>) -> Result<()> {
 /// key is a different device.
 fn check_planned_key(plan: &RemovalPlan, record: &Value) -> Result<()> {
     if let Some(device_key) = plan.device_key {
-        let current_key = DeviceCert::from_json(&record["deviceCert"]).map(|cert| cert.device_pub);
+        let current_key = crate::recv::store::record_key(record);
         if current_key != Some(device_key) {
             bail!(
                 "device '{}' no longer holds the planned key; refusing to change it",
@@ -504,7 +519,7 @@ fn remove_record_last(store: &DeviceStore, plan: &RemovalPlan) -> Result<bool> {
     store.with_devices_mut(|records| {
         let Some(index) = records
             .iter()
-            .position(|record| record["name"].as_str() == Some(plan.name.as_str()))
+            .position(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()))
         else {
             return Ok(false);
         };
@@ -518,7 +533,7 @@ fn set_record_revocation(store: &DeviceStore, plan: &RemovalPlan, revoked: bool)
     store.with_devices_mut(|records| {
         let Some(record) = records
             .iter_mut()
-            .find(|record| record["name"].as_str() == Some(plan.name.as_str()))
+            .find(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()))
         else {
             // Restore is idempotent when the record is already gone. Cut off
             // preflights the record, so this arm is only a race.
@@ -535,7 +550,7 @@ fn set_record_revocation(store: &DeviceStore, plan: &RemovalPlan, revoked: bool)
             }
             // Restore returns the device to its pre-revoke state: a lapsed
             // marker from the sweeper stays, the terminal revoke marker goes.
-            if record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED) {
+            if principal_revoked(record) {
                 record["principalState"] = Value::Null;
             }
         }
@@ -579,7 +594,7 @@ impl DeviceStore {
         let records = self.devices_snapshot()?;
         let current = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(plan.name.as_str()));
+            .find(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()));
         preflight(plan, current)?;
         let revocations = crate::recv::store::RevocationStore::open(self.root());
         if plan.write_key_block || plan.lift_key_block {
@@ -698,7 +713,7 @@ mod tests {
 
     fn record(name: &str, cert: &DeviceCert, revoked: bool) -> Value {
         let mut record = json!({
-            "name": name,
+            "label": name,
             "secret": "s".repeat(64),
             "deviceCert": cert.to_json(),
             "caps": ["transfer"],
@@ -710,10 +725,7 @@ mod tests {
     }
 
     fn write_devices(root: &Path, records: &[Value]) {
-        std::fs::write(
-            root.join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string_pretty(&json!(records)).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root, serde_json::to_string_pretty(&json!(records)).unwrap())
         .unwrap();
     }
 
@@ -929,7 +941,7 @@ mod tests {
         let records = read_devices(root.path());
         assert_eq!(records.len(), 1);
         assert_eq!(
-            DeviceCert::from_json(&records[0]["deviceCert"])
+            crate::recv::store::record_cert(&records[0])
                 .unwrap()
                 .device_pub,
             new_cert.device_pub,
@@ -948,7 +960,7 @@ mod tests {
         let store = root.store();
         let owner = [0x22u8; 32];
         let cert = cert(0x11, [0x22u8; 32], 1_000);
-        std::fs::write(root.path().join(crate::recv::store::DEVICES_FILE), "{not json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "{not json").unwrap();
         let plan = plan_removal(
             &record("beta", &cert, false),
             Some(&cert),
@@ -969,10 +981,7 @@ mod tests {
         );
 
         // A corrupt key list also fails closed, and leaves the record in place.
-        std::fs::write(
-            root.path().join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root.path(), serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap())
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
         let error = store.apply_removal(&plan).unwrap_err();
@@ -987,10 +996,10 @@ mod tests {
         let store = root.store();
         write_devices(
             root.path(),
-            &[json!({"name": "beta", "secret": "s".repeat(64)})],
+            &[json!({"label": "beta", "secret": "s".repeat(64)})],
         );
         let plan = plan_removal(
-            &json!({"name": "beta", "secret": "s".repeat(64)}),
+            &json!({"label": "beta", "secret": "s".repeat(64)}),
             None,
             Some([0x22u8; 32]),
             RemovalMode::Forget,
@@ -1036,7 +1045,7 @@ mod tests {
         let cert = cert(0x11, [0x22u8; 32], 1_000);
         // A record whose name says one thing and whose cert says another still
         // plans by the key.
-        let stale_name = json!({"name": "renamed", "deviceCert": cert.to_json()});
+        let stale_name = json!({"label": "renamed", "deviceCert": cert.to_json()});
         let plan = plan_removal(
             &stale_name,
             Some(&cert),
@@ -1048,5 +1057,27 @@ mod tests {
         assert_eq!(plan.device_key, Some([0x11u8; 32]));
         assert_eq!(plan.refused_until, Some(1_000));
         assert_eq!(plan.refused_days(), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod forget_removed_tests {
+    use super::*;
+
+    /// Forgetting a device the owner removed refuses its key for good: the
+    /// record's own key (no certificate needed), with no end.
+    #[test]
+    fn a_removed_members_forget_refuses_its_key_for_good() {
+        let key = [0x42u8; 32];
+        let owner = [9u8; 32];
+        let record = serde_json::json!({"label": "spoke", "secret": "s", "deviceKey": hex::encode(key)});
+        let plan = plan_forget_removed(&record, owner, 100);
+        assert_eq!(plan.mode, RemovalMode::Forget);
+        assert_eq!(plan.device_key, Some(key));
+        assert_eq!(plan.refused_until, Some(u64::MAX), "the removal is permanent, not timed");
+        assert!(plan.write_key_block && plan.remove_record);
+        // A record with no key has nothing to block: refused, not a keyless block.
+        let keyless = serde_json::json!({"label": "x", "secret": "s"});
+        assert!(!plan_forget_removed(&keyless, owner, 100).write_key_block);
     }
 }

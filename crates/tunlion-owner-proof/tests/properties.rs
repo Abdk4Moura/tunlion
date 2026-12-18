@@ -76,7 +76,7 @@ fn pending() -> Vec<BatchItem> {
     vec![
         BatchItem { queued_by: MAC, object: Object::Freeze { device: [9; 32] } },
         BatchItem { queued_by: POP, object: Object::Remove { device: [8; 32] } },
-        BatchItem { queued_by: MAC, object: Object::Enrol { device: [7; 32], until: None } },
+        BatchItem { queued_by: MAC, object: Object::Enrol { device: [7; 32], until: None, name: None } },
     ]
 }
 

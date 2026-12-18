@@ -60,6 +60,7 @@ sim = ["filament-signal/sim"]
 # static on its own.)
 
 [dependencies]
+secret-write = { path = "../secret-write", version = "0.1.4" }
 # Versions copied verbatim from cli/Cargo.toml, so behaviour is byte-identical.
 anyhow = "1.0.102"
 async-trait = "0.1.89"
@@ -90,3 +91,19 @@ filament-pair = { path = "../filament-pair", version = "0.1.3" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Windows: the interface listing (GetAdaptersAddresses) and each network's
+# category (Network List Manager), so a Public network is never announced on.
+# The `windows` crate is already in the graph (winfsp); these are features.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Networking_NetworkListManager",
+    "Win32_System_Com",
+] }
+
+[dev-dependencies]
+tunlion-source-scan = { path = "../tunlion-source-scan" }

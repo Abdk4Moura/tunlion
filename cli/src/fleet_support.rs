@@ -11,13 +11,13 @@
 use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
-use crate::device_view::device_cert_for;
+use crate::device_names::cert_named;
 use crate::devices_store;
 use crate::display_name;
 use crate::fleet;
 use crate::identity;
 use crate::platform;
-use crate::recv_files::{IncomingFile, RecvReport, finalize_incoming};
+use crate::recv_files::{IncomingFile, RecvReport};
 use crate::session;
 use crate::settings;
 use crate::ui;
@@ -60,6 +60,9 @@ pub(crate) enum ForgetVerdict {
     /// A live certificate, already revoked: carry the revocation over to the
     /// key list, then remove the record.
     KeepRevocationThenRemove { days_left: u64 },
+    /// One of the owner's devices, removed with owner proof (a signed
+    /// `Remove`) before its record goes: its key is refused for good.
+    Removed,
 }
 
 pub(crate) fn forget_verdict(
@@ -84,6 +87,7 @@ impl ForgetVerdict {
     pub(crate) fn detail(&self) -> Option<String> {
         match self {
             ForgetVerdict::Remove => None,
+            ForgetVerdict::Removed => Some("removed, key refused for good".to_string()),
             ForgetVerdict::RevokeThenRemove { days_left }
             | ForgetVerdict::KeepRevocationThenRemove { days_left } => {
                 Some(format!("key refused for {}", days(*days_left)))
@@ -201,7 +205,14 @@ mod key_revocation_lift_tests {
 /// failure to record it leaves the record (and with it the revocation or the
 /// live certificate) exactly where it was. Returns the facts to print.
 pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
-    if !crate::device_record_exists(name) {
+    forget_device_as(name, now, false)
+}
+
+/// [`forget_device`], for a device the owner has just removed (`removed`):
+/// its record goes and its key is refused for good
+/// (`removal::plan_forget_removed`).
+pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<ForgetOutcome> {
+    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_none() {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     }
     // Read the record once: its name is presentation, its certificate's device
@@ -212,20 +223,17 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
     let record = store
         .devices_records()
         .into_iter()
-        .find(|record| record["name"].as_str() == Some(name));
+        .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
     let Some(record) = record else {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     };
-    let cert = identity::DeviceCert::from_json(&record["deviceCert"]);
+    let cert = filament_peerloop::recv::store::record_cert(&record);
     let was_revoked = crate::device_view::record_is_revoked(&record);
     let owner = fleet::my_owner_pub();
-    let plan = removal::plan_removal(
-        &record,
-        cert.as_ref(),
-        owner,
-        RemovalMode::Forget,
-        now,
-    );
+    let plan = match (removed, owner) {
+        (true, Some(owner)) => removal::plan_forget_removed(&record, owner, now),
+        _ => removal::plan_removal(&record, cert.as_ref(), owner, RemovalMode::Forget, now),
+    };
     // The ordering (key block FIRST, then the record LAST) is the shared
     // service's, not this caller's. tunlion keeps no ssh keys anywhere, so a
     // removal has nothing in the system ssh setup to take back.
@@ -235,7 +243,7 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
     // dialled and recognized on the LAN. Presence-key rotation is a separate
     // spec SHOULD; this removes the record now.
     filament_transport::lan::LanStore::new(&crate::settings::config_dir()).forget(name);
-    let verdict = forget_verdict(cert.as_ref(), was_revoked, owner, now);
+    let verdict = if removed { ForgetVerdict::Removed } else { forget_verdict(cert.as_ref(), was_revoked, owner, now) };
     Ok(ForgetOutcome { name: name.to_string(), verdict })
 }
 
@@ -245,15 +253,15 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
 /// that run the printed re-link chains.
 pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
     crate::devices_store::with_devices_mut(|arr| {
-        if !arr.iter().any(|d| d["name"].as_str() == Some(old)) {
+        if !arr.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(old)) {
             anyhow::bail!("no device named '{old}', see `tunlion devices`");
         }
-        if arr.iter().any(|d| d["name"].as_str() == Some(new)) {
+        if arr.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(new)) {
             anyhow::bail!("'{new}' already exists, forget it first or pick another name");
         }
         for d in arr.iter_mut() {
-            if d["name"].as_str() == Some(old) {
-                d["name"] = json!(new);
+            if filament_peerloop::recv::store::record_label(&d) == Some(old) {
+                filament_peerloop::recv::store::set_record_label(d, new);
             }
         }
         Ok(())
@@ -341,8 +349,7 @@ pub(crate) fn fleet_identity_pending(
 
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
-        d["name"]
-            .as_str()
+        filament_peerloop::recv::store::record_label(d)
             .map(|n| n.eq_ignore_ascii_case(name))
             .unwrap_or(false)
             && d["secret"].as_str().is_none()
@@ -433,58 +440,3 @@ pub(crate) async fn apply_reconfigure(
 }
 
 
-/// G-k completion sweep: file-end delivery is best-effort. A stream can
-/// receive every expected byte yet have its file-end LOST when the sender's
-/// PeerConnection tears down first (observed under load). The bytes are whole
-/// (held in `inc.received`; `finalize_incoming` flushes the BufWriter before
-/// rename so the on-disk file is complete), but the stream is stranded in
-/// `by_sid` with no live link to ever deliver file-end, and that non-empty
-/// `by_sid` plus `completed == 0` blocks the quiet-exit while the dead link
-/// spins through the reconnect-retry loop to the 120s ceiling. Finalize any
-/// fully received stream whose link is gone. `received == size` is exactly the
-/// bar the file-end handler itself checks, so this can never claim a genuine
-/// partial (received < size stays parked for resume, gate 2) and never
-/// touches the offer-stage corruption guard (gate 3). Called both at top-of-
-/// loop and right after a link is dropped in the Stuck/GraceExpired handlers,
-/// so the bail on `completed == 0` sees the finalized file.
-pub(crate) async fn sweep_completed_streams(
-    by_sid: &mut HashMap<(String, u32), IncomingFile>,
-    conn: &Conn,
-    dir: &Path,
-    output: &Option<String>,
-    to_stdout: bool,
-    daemon: bool,
-    report: &RecvReport,
-    completed: &mut usize,
-) -> Result<()> {
-    let done_sids: Vec<(String, u32)> = by_sid
-        .iter()
-        .filter(|((pid, _), inc)| {
-            inc.received.load(Ordering::Relaxed) == inc.size && !conn.links.contains_key(pid)
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    for key in done_sids {
-        if let Some(inc) = by_sid.remove(&key) {
-            if to_stdout {
-                let f = inc.file.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = f.sync_all();
-                })
-                .await;
-                *completed += 1;
-                continue;
-            }
-            let rename_to = if *completed == 0 {
-                output.clone()
-            } else {
-                None
-            };
-            crate::render::orphan_transfer_finalized(&inc.name);
-            if finalize_incoming(inc, dir, rename_to.as_deref(), daemon, "", report).await? {
-                *completed += 1;
-            }
-        }
-    }
-    Ok(())
-}

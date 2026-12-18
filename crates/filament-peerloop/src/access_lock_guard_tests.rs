@@ -25,12 +25,8 @@ const UNBOUNDED_HELPERS: &[(&str, usize, &str)] = &[
 ];
 
 fn production_text(path: &std::path::Path) -> String {
-    let text = std::fs::read_to_string(path).expect("readable source");
     // Only the code: a file's own test module names the calls freely.
-    match text.find(concat!("\n#[cfg(test)]\n", "mod ")) {
-        Some(at) => text[..at].to_string(),
-        None => text,
-    }
+    tunlion_source_scan::production(&tunlion_source_scan::read(path))
 }
 
 fn count_in_sources(needles: &[&str]) -> Vec<(String, usize)> {

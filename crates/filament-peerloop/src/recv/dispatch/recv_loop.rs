@@ -45,14 +45,12 @@ pub(super) struct RunArgs<'a> {
     pub(super) keep_open: bool,
     pub(super) timeout: Option<u64>,
     pub(super) expect_sha256: Option<String>,
-    // Read only by the control socket's live reconfigure (Unix).
-    #[cfg(unix)]
+    // Read only by the control socket's live reconfigure.
     pub(super) relay: bool,
     pub(super) remember: Option<String>,
     pub(super) daemon: bool,
     pub(super) output: Option<String>,
     pub(super) shell_user: Option<String>,
-    #[cfg(unix)]
     pub(super) no_proxy_fallback: bool,
     pub(super) transport_context: filament_transport::TransportContext,
     pub(super) report: RecvReport,
@@ -112,6 +110,10 @@ pub(super) struct FleetLinks {
     pub(super) fleet_indexing: HashSet<[u8; 32]>,
     pub(super) cert_renewing: HashSet<[u8; 32]>,
     pub(super) exposing: HashSet<String>,
+    /// Links whose proof wrote a provisional identity record (`peer-<sid>`):
+    /// the record lives as long as its link, and the loop clears it when the
+    /// link ends (`fleet_gates`).
+    pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
     pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
     pub(super) fleet_standing: fleet_bind::Standing,
@@ -121,6 +123,54 @@ pub(super) struct FleetLinks {
 }
 
 /// Forgets and revokes: what the last sweep saw, who waits for the next,
+/// A membership change being CONFIRMED (CLI `access-sync`): the request is
+/// answered when every link the daemon told has sent back a fingerprint equal
+/// to its own (the member applied the change), or the link is gone. No timer:
+/// the two events are the only ways it ends.
+pub(super) struct AccessSyncWaiter {
+    pub(super) req: Req,
+    /// The links told and not yet heard from: pid -> the device's key.
+    pub(super) pending: std::collections::BTreeMap<String, [u8; 32]>,
+    pub(super) confirmed: Vec<[u8; 32]>,
+    pub(super) lost: Vec<[u8; 32]>,
+    /// Links the sync closed (members it cut).
+    pub(super) closed: usize,
+}
+
+impl AccessSyncWaiter {
+    /// `pid` sent a fingerprint that equals ours: its member holds the change.
+    pub(super) fn note_covered(&mut self, pid: &str) {
+        if let Some(key) = self.pending.remove(pid) {
+            self.confirmed.push(key);
+        }
+    }
+
+    /// A link that cannot carry the change now ends its wait: Down or gone (no
+    /// link is Down), or Dialing (no transport: a member whose daemon stopped
+    /// is redialled, never answered). That member learns the change when it
+    /// reconnects (gossip), and is reported so. Proving, Up and Suspect links
+    /// hold a transport and are still waited on. No timer: the verdict decides.
+    pub(super) fn note_verdicts(&mut self, verdict: impl Fn(&str) -> filament_proto::link_liveness::Liveness) {
+        use filament_proto::link_liveness::Liveness;
+        let ended = |v: Liveness| !v.usable_for_continuity() || matches!(v, Liveness::Dialing);
+        let gone: Vec<String> = self.pending.keys().filter(|p| ended(verdict(p))).cloned().collect();
+        for pid in gone {
+            if let Some(key) = self.pending.remove(&pid) {
+                self.lost.push(key);
+            }
+        }
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn reply_json(&self) -> Value {
+        let hexes = |keys: &[[u8; 32]]| keys.iter().map(hex::encode).collect::<Vec<_>>();
+        json!({ "ok": true, "closed": self.closed, "confirmed": hexes(&self.confirmed), "lost": hexes(&self.lost) })
+    }
+}
+
 /// and the channels, secrets and peers it ended.
 pub(super) struct Revocation {
     pub(super) revocation_snap: Option<(String, String)>,
@@ -130,6 +180,7 @@ pub(super) struct Revocation {
     pub(super) forgotten_channels: HashSet<String>,
     pub(super) unrecognized_pids: HashSet<String>,
     pub(super) revocation_waiters: Vec<Req>,
+    pub(super) access_sync_waiters: Vec<AccessSyncWaiter>,
     pub(super) revocation_reads: Arc<dyn crate::recv::ports::RevocationReads>,
 }
 
@@ -168,6 +219,8 @@ pub(super) struct StoreReads {
     pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    /// The last gossip fingerprint each link sent: a changed one is new state.
+    pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
     pub(super) denied_history_rate: HashMap<[u8; 32], Instant>,
     pub(super) authkey_admitter: std::sync::Arc<std::sync::Mutex<crate::authkey_access::AdmitterState>>,
@@ -217,6 +270,10 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// The announce sequence last judged again for a peer that was no member
+    /// when it announced (`l3_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_rejudged: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
@@ -247,17 +304,18 @@ pub(super) struct Ticks {
     pub(super) last_link_health: Instant,
     pub(super) last_liveness_observe: Instant,
     pub(super) last_sweep: Instant,
-    pub(super) sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>>,
+    pub(super) sweep_job: Option<tokio::task::JoinHandle<usize>>,
     pub(super) lan_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) lan_round_planning: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
-    pub(super) delisted_problem_said: bool,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
-    pub(super) last_roster_push: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,
+    /// The transport each link was last sent a fingerprint hello on: one
+    /// hello per link instance, decided in one place (`link_sync`).
+    pub(super) hello_sent: std::collections::HashMap<String, u64>,
     pub(super) settle_ticks: u32,
 }
 
@@ -326,6 +384,9 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        if let Some(l3) = self.mesh.l3.as_ref() {
+            l3.note_link_verdicts(self.conn.link_verdicts());
+        }
         for intent in &intents {
             if self.conn.heartbeat_redial_is_current(intent) {
                 self.log.debug(&format!(
@@ -334,6 +395,7 @@ impl RecvLoop<'_> {
                 ));
             }
         }
+        let retired_any = !intents.is_empty();
         for intent in intents {
             // Pending-switch pids are owned by the prober tick's finish
             // step later this pass (rollback to the held relay or release
@@ -343,6 +405,19 @@ impl RecvLoop<'_> {
                 continue;
             }
             self.conn.act_on_redial(&intent).await;
+        }
+        // A member with no pairing has no binding to redial on, so the redial
+        // above leaves its return to presence. Dial the ones that now hold no
+        // link here, through the one function the registry and warm tick use.
+        if retired_any {
+            super::dial_unlinked_members(
+                &mut self.conn,
+                &self.reads.authkey_channels,
+                &self.reads.mesh_root_channel,
+                &self.reads.mesh_backoff,
+                self.log.as_ref(),
+            )
+            .await?;
         }
         let ev = match woke {
             Woke::Ctl(req) => {
@@ -375,8 +450,8 @@ impl RecvLoop<'_> {
         self.wg_reconcile().await;
         self.route_reconcile().await;
         self.cert_renewal().await;
-        self.roster_push();
         self.note_link_attempts();
+        self.link_sync();
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
@@ -390,5 +465,103 @@ impl RecvLoop<'_> {
         self.state_ping();
         self.owner_ask_push().await;
         Ok(())
+    }
+}
+
+/// Answer the `access-sync` requests that have nothing left to wait for: every
+/// link told has answered or is gone.
+pub(super) fn answer_finished_access_syncs(
+    waiters: &mut Vec<AccessSyncWaiter>,
+    conn: &crate::conn::Conn,
+) {
+    for w in waiters.iter_mut() {
+        w.note_verdicts(|pid| conn.link_liveness(pid));
+    }
+    let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(AccessSyncWaiter::done);
+    *waiters = waiting;
+    for w in done {
+        let body = w.reply_json();
+        tokio::spawn(async move { w.req.reply(&body).await });
+    }
+}
+
+#[cfg(test)]
+mod access_sync_waiter_tests {
+    use super::*;
+    use filament_proto::link_liveness::Liveness;
+
+    /// A partitioned member's link goes Down by the verdict: the wait for it
+    /// ends (the member learns on reconnect) instead of lasting until the
+    /// transport is torn down. Up and Suspect links are still waited on.
+    /// A member whose daemon stopped is redialled (Dialing, no transport): it
+    /// cannot answer, so the wait for it ends (fuzz: grant with the member
+    /// offline timed out).
+    #[tokio::test]
+    async fn a_dialing_link_ends_its_wait() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let a = [1u8; 32];
+        let pending = [("pa".to_string(), a)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_verdicts(|_| Liveness::Dialing);
+        assert!(w.done());
+        assert_eq!(w.lost, vec![a]);
+    }
+
+    #[tokio::test]
+    async fn a_link_the_verdict_holds_down_ends_its_wait() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let pending = [("pa".to_string(), a), ("pb".to_string(), b)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_verdicts(|_| Liveness::Up { rtt_ms: 3 });
+        assert!(!w.done(), "live links are waited on");
+        w.note_verdicts(|p| if p == "pb" { Liveness::Proving } else { Liveness::Up { rtt_ms: 3 } });
+        assert!(!w.done(), "a Proving link holds a transport: still waited on");
+        w.note_verdicts(|p| if p == "pb" { Liveness::Down } else { Liveness::Suspect });
+        assert!(!w.done(), "a Suspect link is still usable: still waited on");
+        assert_eq!(w.lost, vec![b], "the Down link ends its wait: told on reconnect");
+        w.note_covered("pa");
+        assert!(w.done());
+    }
+
+    /// A membership change is confirmed by the members' answers or ended by
+    /// their links' death, nothing else: a link that dies before answering is
+    /// reported lost (not told), one that answered is confirmed, and the
+    /// request is not finished while a live link has not answered.
+    #[tokio::test]
+    async fn a_link_that_dies_before_it_answers_is_not_told() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let pending = [("pa".to_string(), a), ("pb".to_string(), b), ("pc".to_string(), c)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_covered("pa");
+        // pb's link is Down (or gone); pc's is Suspect: silent, still usable.
+        w.note_verdicts(|p| if p == "pb" { Liveness::Down } else { Liveness::Suspect });
+        assert!(!w.done(), "a live link that has not answered is still waited on");
+        assert_eq!(w.confirmed, vec![a]);
+        assert_eq!(w.lost, vec![b]);
+        w.note_covered("pc");
+        assert!(w.done());
+        let body = w.reply_json();
+        assert_eq!(body["confirmed"], serde_json::json!([hex::encode(a), hex::encode(c)]));
+        assert_eq!(body["lost"], serde_json::json!([hex::encode(b)]));
     }
 }

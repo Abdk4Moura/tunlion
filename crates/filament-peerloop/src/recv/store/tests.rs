@@ -10,14 +10,14 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     let write = |name: &str, at: u64| {
         std::fs::write(
             dir.join(format!("provisional_{name}.json")),
-            serde_json::json!({"name": name, "storedAt": at}).to_string(),
+            serde_json::json!({"label": name, "storedAt": at}).to_string(),
         )
         .unwrap();
     };
     write("peer-old", now - PROVISIONAL_TTL_SECS - 1);
     write("peer-older", 1);
     write("peer-fresh", now - 5);
-    std::fs::write(dir.join(DEVICES_FILE), b"[]").unwrap();
+    crate::recv::store::write_devices_json(&dir, b"[]").unwrap();
     assert_eq!(sweep_stale_provisional(&dir, now), 2);
     assert!(
         dir.join("provisional_peer-fresh.json").exists(),
@@ -147,10 +147,7 @@ mod receive_history_tests {
         assert_eq!(store.prune_held(&mut held).len(), 2);
         assert!(held.is_empty());
 
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"a","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into()), ("b".into(), "s-b".into())];
         assert_eq!(
@@ -163,16 +160,13 @@ mod receive_history_tests {
 
         // A rename of the same secret follows the current name; it is not a
         // removal and must not leave the old name authorizing the new record.
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"renamed","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"renamed","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert!(store.prune_held(&mut held).is_empty());
         assert_eq!(held, vec![("renamed".to_string(), "s-a".to_string())]);
 
-        std::fs::write(root.path().join(DEVICES_FILE), "not-json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "not-json").unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert_eq!(store.revocation_snapshot(), None);
         assert!(store.prune_held(&mut held).is_empty());
@@ -209,7 +203,7 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "base", "secret": "s0"}));
+                arr.push(json!({"label": "base", "secret": "s0"}));
                 Ok(())
             })
             .unwrap();
@@ -223,7 +217,7 @@ mod store_guards {
                 barrier.wait();
                 store
                     .with_devices_mut(|arr| {
-                        arr.push(json!({"name": format!("w{i}"), "secret": format!("s{i}")}));
+                        arr.push(json!({"label": format!("w{i}"), "secret": format!("s{i}")}));
                         Ok(())
                     })
                     .unwrap();
@@ -235,7 +229,7 @@ mod store_guards {
         let names: Vec<String> = store
             .devices_records()
             .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .filter_map(|d| d["label"].as_str().map(str::to_string))
             .collect();
         assert!(names.contains(&"base".to_string()));
         assert!(names.contains(&"w0".to_string()));
@@ -273,7 +267,7 @@ mod store_guards {
             if role == "verb" {
                 store
                     .with_devices_mut(|arr| {
-                        let d = arr.iter_mut().find(|d| d["name"] == "bravo").unwrap();
+                        let d = arr.iter_mut().find(|d| d["label"] == "bravo").unwrap();
                         d["writes"] = json!(d["writes"].as_u64().unwrap() + 1);
                         Ok(())
                     })
@@ -300,8 +294,8 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "bravo", "secret": "sb", "writes": 0}));
-                arr.push(json!({"name": "charlie", "secret": "sc"}));
+                arr.push(json!({"label": "bravo", "secret": "sb", "writes": 0}));
+                arr.push(json!({"label": "charlie", "secret": "sc"}));
                 Ok(())
             })
             .unwrap();
@@ -358,7 +352,7 @@ mod store_guards {
         let writes = store
             .devices_records()
             .iter()
-            .find(|d| d["name"] == "bravo")
+            .find(|d| d["label"] == "bravo")
             .and_then(|d| d["writes"].as_u64());
         assert_eq!(
             writes,
@@ -374,7 +368,7 @@ mod store_guards {
         std::fs::create_dir_all(&root).unwrap();
         let p = root.join(DEVICES_FILE);
         let garbage = b"{garbage";
-        std::fs::write(&p, garbage).unwrap();
+        crate::recv::store::write_devices_json(p.parent().unwrap(), garbage).unwrap();
         let store = DeviceStore::open(&root);
         let error = store.devices_remove("alpha").unwrap_err();
         assert!(error.downcast_ref::<CorruptStore>().is_some());
@@ -392,17 +386,17 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         let p = store.devices_path();
         let (gone, kept) = ("ab".repeat(32), "cd".repeat(32));
-        std::fs::write(&p, serde_json::to_string(&json!([
-            {"name": "declinedev", "secret": gone},
-            {"name": "laptop", "secret": kept},
-            {"name": "browser-only"},
+        crate::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
+            {"label": "declinedev", "secret": gone},
+            {"label": "laptop", "secret": kept},
+            {"label": "browser-only"},
         ])).unwrap()).unwrap();
         store.devices_remove("declinedev").unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(!bak.contains(&gone) && !bak.contains("declinedev"), "{bak}");
         assert!(bak.contains(&kept) && bak.contains("browser-only"), "the rest is still the last good copy: {bak}");
         // A rename keeps the secret, so the record stays restorable.
-        store.with_devices_mut(|arr| { arr[0]["name"] = json!("laptop-2"); Ok(()) }).unwrap();
+        store.with_devices_mut(|arr| { arr[0]["label"] = json!("laptop-2"); Ok(()) }).unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(bak.contains(&kept) && bak.contains("\"laptop\""), "{bak}");
         let _ = std::fs::remove_dir_all(&root);
@@ -453,7 +447,7 @@ mod store_guards {
         let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = DeviceCert::certify_with(&user, [7u8; 32], now_secs(), 60).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "joined", "cert": cert.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "joined", "cert": cert.to_json()}))
             .unwrap();
         assert_eq!(
             store.owner_pub_for_resources(None),
@@ -1182,14 +1176,14 @@ mod store_guards {
     }
 }
 
-#[cfg(test)]
-mod sibling_roster_revocation {
-    //! Fleet auto-mesh revocation on a JOINED device: the owner's signed roster
-    //! is the only voice that can withdraw a sibling, and it can only narrow.
+mod sibling_mesh_standing {
+    //! Fleet siblings on a JOINED device: the access store held here is the
+    //! only voice on whether a sibling is a member. A roster file is not read.
     use super::super::*;
     use filament_id::DeviceCert;
-    use ring::signature::KeyPair;
     use serde_json::json;
+    use tunlion_objects::{owner_fingerprint, CredKind, Credential, Object, PublicKey, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
 
     fn unique(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1210,10 +1204,18 @@ mod sibling_roster_revocation {
         store: DeviceStore,
         owner: ring::signature::Ed25519KeyPair,
         sib: [u8; 32],
+        phrase: RecoveryPhrase,
     }
 
-    /// A joined device: its own certificate from `owner`, and one sibling
-    /// indexed the way a verified fleet-hello writes it (no pair secret).
+    fn sign(phrase: &RecoveryPhrase, obj: Object) -> Signed {
+        let sk = phrase.signing_key();
+        let pk: PublicKey = sk.public_key();
+        Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// A joined device: its own certificate from `owner`, one sibling indexed
+    /// the way a verified fleet-hello writes it (no pair secret), and an
+    /// access store that enrols this device and the sibling.
     fn joined(tag: &str) -> Joined {
         let root = unique(tag);
         let store = DeviceStore::open(&root);
@@ -1221,499 +1223,208 @@ mod sibling_roster_revocation {
         let now = now_secs();
         let me = DeviceCert::certify_with(&owner, [1u8; 32], now, 3600).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "me", "cert": me.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "me", "cert": me.to_json()}))
             .unwrap();
         let sib = [2u8; 32];
         let sib_cert = DeviceCert::certify_with(&owner, sib, now, 3600).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
+                {"label": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
             ]))
             .unwrap(),
         )
         .unwrap();
-        Joined { root, store, owner, sib }
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let pk = phrase.signing_key().public_key();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
+        ps.set_root(owner_fingerprint(&pk)).unwrap();
+        for o in [
+            sign(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } }),
+            sign(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign(&phrase, Object::Enrol { device: [1u8; 32], until: None, name: Some("me".into()) }),
+            sign(&phrase, Object::Enrol { device: sib, until: None, name: Some("sib".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&[1u8; 32]).unwrap();
+        Joined { root, store, owner, sib, phrase }
     }
 
-    fn write_roster(j: &Joined, owner_pub: [u8; 32], listed: &[[u8; 32]]) {
-        let devices: Vec<Value> = listed
-            .iter()
-            .map(|d| json!({"device_pub": hex::encode(d), "petname": "x"}))
-            .collect();
-        std::fs::write(
-            j.root.join(ROSTER_FILE),
-            serde_json::to_string(&json!({
-                "owner_pub": hex::encode(owner_pub),
-                "epoch": 3, "valid_until": 1, "received_at": 0,
-                "devices": devices,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn listed_sibling_is_admissible_and_not_revoked() {
-        let j = joined("listed");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
-        assert!(j.store.sibling_admissible(&j.sib));
-        assert!(!j.store.device_cert_revoked(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    /// #932: local discovery dials exactly the siblings fleet-hello would
-    /// admit (one predicate), never a paired record and never a sibling the
-    /// owner delisted.
-    #[test]
-    fn the_dial_plan_names_only_siblings_the_admission_would_take() {
-        let j = joined("dialnames");
-        let mut records: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(j.store.devices_path()).unwrap()).unwrap();
-        records.push(json!({"name": "paired", "secret": "aa", "caps": []}));
-        std::fs::write(j.store.devices_path(), serde_json::to_string(&records).unwrap()).unwrap();
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
-        assert_eq!(j.store.sibling_dial_names(), vec!["sib".to_string()]);
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(j.store.sibling_dial_names().is_empty(), "a delisted sibling is not dialed");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn a_sibling_the_owner_delisted_is_refused_and_reads_revoked() {
-        let j = joined("delisted");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(!j.store.sibling_admissible(&j.sib));
-        assert!(j.store.device_cert_revoked(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn no_roster_means_no_sibling_admission() {
-        // Fail closed: with no roster there is no way a revocation could
-        // reach this device, so a sibling is not admitted.
-        let j = joined("none");
-        assert!(!j.store.sibling_admissible(&j.sib));
-        assert!(j.store.device_cert_revoked(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn a_roster_from_another_owner_lists_no_one() {
-        let j = joined("foreign");
-        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[22u8; 32]).unwrap();
-        write_roster(&j, other.public_key().as_ref().try_into().unwrap(), &[j.sib]);
-        assert!(!j.store.sibling_admissible(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn paired_and_cross_owner_records_are_never_governed_by_the_roster() {
-        let j = joined("exempt");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[]);
-        let now = now_secs();
-        // A device we PAIRED with (it has a pair secret): our own decision.
-        let paired_pub = [3u8; 32];
-        let paired = DeviceCert::certify_with(&j.owner, paired_pub, now, 3600).unwrap();
-        // A device certified by a DIFFERENT owner, no secret.
-        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[23u8; 32]).unwrap();
-        let foreign_pub = [4u8; 32];
-        let foreign = DeviceCert::certify_with(&other, foreign_pub, now, 3600).unwrap();
-        std::fs::write(
-            j.store.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
-                {"name": "foreign", "deviceCert": foreign.to_json()},
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(!j.store.device_cert_revoked(&paired_pub));
-        assert!(!j.store.device_cert_revoked(&foreign_pub));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    fn write_owner_genesis(root: &Path) -> ring::signature::Ed25519KeyPair {
-        use ring::signature::KeyPair;
-        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
-        let phrase_sk = phrase.signing_key();
-        let phrase_pk = phrase_sk.public_key();
-        let cred = tunlion_objects::Credential {
-            kind: tunlion_objects::CredKind::Phrase,
-            key: phrase_pk.clone(),
-            label: "recovery phrase".into(),
-            held_on: None,
-        };
-        let obj = tunlion_objects::Object::Genesis { cred };
-        let signed = tunlion_objects::Signed::sign(obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec());
-        let mut ps = crate::access_store::PersistentAccessStore::open(root).unwrap();
-        ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
-        ps.insert_signed(&signed).unwrap();
-        let self_dev = OverlayKey::new(root.join(OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
-        let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
-        ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
-        ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
-        let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
-        let dev_cred = tunlion_objects::Credential {
-            kind: tunlion_objects::CredKind::Device,
-            key: pk,
-            label: "owner-device".into(),
-            held_on: Some(self_dev),
-        };
-        let add_obj = tunlion_objects::Object::CredAdd { cred: dev_cred };
-        let add_signed = tunlion_objects::Signed::sign(add_obj, phrase_pk, |m| phrase_sk.sign(m).to_vec());
-        ps.insert_signed(&add_signed).unwrap();
-        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
-        std::fs::write(root.join("access").join("owner-device.pkcs8"), doc.as_ref()).unwrap();
-        kp
-    }
-
-    #[test]
-    fn the_owner_device_is_never_governed_by_a_roster() {
-        let j = joined("owner");
-        write_owner_genesis(&j.root);
-        // Even with no roster at all, the owner admits by its own records.
-        assert!(j.store.sibling_admissible(&j.sib));
-        assert!(!j.store.device_cert_revoked(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
+    fn remove_sibling(j: &Joined) {
+        let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
+        ps.insert_signed(&sign(&j.phrase, Object::Remove { device: j.sib })).unwrap();
     }
 
     fn names(store: &DeviceStore) -> Vec<String> {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
+    /// Membership is judged at the CALLER's clock: the daemon passes the wall
+    /// clock, the simulator its own, and a replay judges every object's window
+    /// at the same instant. Far past the mesh window with nothing heard since,
+    /// the same store, the same key, gives a different answer.
     #[test]
-    fn a_sibling_the_owner_delisted_is_removed_from_the_list() {
-        let j = joined("prune-delisted");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
-        assert!(names(&j.store).is_empty(), "a delisted sibling must not stay listed");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn removing_a_delisted_sibling_record_keeps_its_revocation() {
-        let j = joined("prune-tombstone");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(j.store.device_cert_revoked(&j.sib), "delisted while the record is present");
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
-        assert!(names(&j.store).is_empty(), "the record itself is still removed");
-        // The decision point: no record, and the key is STILL refused.
+    fn membership_is_judged_at_the_callers_now() {
+        let j = joined("callers-now");
+        let temp = [3u8; 32];
+        let t0 = now_secs();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
+        ps.insert_signed(&sign(&j.phrase, Object::Enrol { device: temp, until: Some(t0 + 3600), name: None })).unwrap();
+        drop(ps);
+        assert!(j.store.sibling_admissible(&temp, t0), "inside its window it is admitted");
         assert!(
-            j.store.device_cert_revoked(&j.sib),
-            "removing a delisted sibling's record erased its revocation"
+            !j.store.sibling_admissible(&temp, t0 + 7200),
+            "the same store and key at a later caller's clock are outside the window"
         );
-        // A second sweep keeps the entry (idempotent), and an unrelated
-        // unknown key is not refused by it.
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0);
-        assert!(j.store.device_cert_revoked(&j.sib));
-        assert!(!j.store.device_cert_revoked(&[9u8; 32]));
-        // Positive control: the owner lists it again, and the entry lifts.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
-        assert!(!j.store.device_cert_revoked(&j.sib));
+        assert!(j.store.sibling_admissible(&j.sib, t0), "an open-ended enrolment is unaffected");
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
-    fn write_delisted(j: &Joined, entries: &Value) {
+    /// The membership functions take `now`; none reads a clock of its own.
+    #[test]
+    fn no_membership_function_reads_a_clock() {
+        let src = tunlion_source_scan::source!("../store.rs");
+        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_targets", "device_cert_revoked", "device_record_revoked", "devices_records_at", "listed", "sibling_record_delisted"] {
+            let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
+            let sig_end = src[at..].find('{').unwrap() + at;
+            assert!(src[at..sig_end].contains("now: u64"), "{name} takes the caller's now");
+            // The body runs to the next `    pub fn ` / `    fn ` at this indent.
+            let rest = &src[sig_end..];
+            let end = rest.find("\n    pub fn ").into_iter().chain(rest.find("\n    fn ")).min().unwrap_or(rest.len());
+            let body = &rest[..end];
+            for clock in [concat!("now", "_secs()"), "SystemTime", "Instant::now"] {
+                assert!(!body.contains(clock), "{name} reads a clock (`{clock}`) instead of its `now`");
+            }
+        }
+    }
+
+    #[test]
+    fn an_enrolled_sibling_is_admissible_recognized_dialed_and_not_revoked() {
+        let j = joined("enrolled");
+        assert!(j.store.sibling_admissible(&j.sib, now_secs()));
+        assert!(j.store.sibling_recognized(&j.sib, now_secs()));
+        assert_eq!(j.store.sibling_dial_targets(now_secs()), vec![("sib".to_string(), j.sib)]);
+        assert!(!j.store.device_cert_revoked(&j.sib, now_secs()));
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    /// One reading of "this record is revoked": the certificate marker or a
+    /// durable device revoke. A record revoked only by its principal state
+    /// reads revoked by its key too.
+    #[test]
+    fn a_record_revoked_by_its_principal_state_alone_reads_revoked_by_key() {
+        let j = joined("principal-revoked");
+        let mut arr: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(j.store.devices_path()).unwrap()).unwrap();
+        arr[0]["principalState"] = json!(PRINCIPAL_STATE_REVOKED);
+        std::fs::write(j.store.devices_path(), serde_json::to_string(&arr).unwrap()).unwrap();
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "revoked by principal state, no certRevoked marker");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    /// A device with no device file at all (a member known only by its key) is
+    /// still cut by the owner's removal: no records is no record to refuse it
+    /// by, and the store answers.
+    #[test]
+    fn a_removed_key_reads_revoked_even_with_no_device_file() {
+        let j = joined("removed-no-file");
+        std::fs::remove_file(j.store.devices_path()).unwrap();
+        remove_sibling(&j);
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store cut it; there is no record either way");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
+    fn a_sibling_the_owner_removed_is_refused_and_reads_revoked_with_a_valid_certificate() {
+        let j = joined("removed");
+        remove_sibling(&j);
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "the store cut it; its certificate is still valid");
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()));
+        assert!(j.store.sibling_dial_targets(now_secs()).is_empty(), "a removed sibling is not dialed");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
+    fn a_removed_sibling_leaves_the_list_the_moment_the_store_says_so() {
+        let j = joined("listed");
+        assert_eq!(names(&j.store), vec!["sib"]);
+        remove_sibling(&j);
+        // No sweep ran: the listing is a function of the store.
+        assert!(names(&j.store).is_empty(), "a removed sibling is still listed: {:?}", names(&j.store));
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
+    fn a_removed_sibling_stays_revoked_after_its_record_is_swept() {
+        let j = joined("removed-swept");
+        remove_sibling(&j);
+        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
+        assert!(names(&j.store).is_empty(), "a removed sibling must not stay listed");
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store, not the record, keeps it out");
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
+    fn a_device_with_no_access_store_admits_no_sibling_and_prunes_nothing() {
+        let j = joined("nostore");
+        let _ = std::fs::remove_dir_all(j.root.join("access"));
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
+        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0, "no store is not 'removed'");
+        assert_eq!(names(&j.store), vec!["sib"]);
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
+    fn a_roster_file_is_never_read() {
+        let j = joined("rosterfile");
+        remove_sibling(&j);
         std::fs::write(
-            j.root.join(DELISTED_SIBLINGS_FILE),
-            serde_json::to_string(entries).unwrap(),
+            j.root.join("roster.json"),
+            serde_json::to_string(&json!({
+                "owner_pub": hex::encode(ring::signature::KeyPair::public_key(&j.owner).as_ref()),
+                "epoch": 3, "valid_until": u64::MAX, "received_at": 0,
+                "devices": [{"device_pub": hex::encode(j.sib), "petname": "sib"}],
+            }))
+            .unwrap(),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn tombstone_is_visible_for_known_paired_key_without_changing_global_pair_policy() {
-        let j = joined("tomb-known-pair");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        let mut records = j.store.devices_records();
-        records[0]["secret"] = json!("held-pair-secret");
-        std::fs::write(j.store.devices_path(), serde_json::to_string(&records).unwrap()).unwrap();
-        write_delisted(&j, &json!([{
-            "devicePub": hex::encode(j.sib),
-            "ownerPub": hex::encode(j.owner.public_key().as_ref()),
-            "certExpires": now_secs() + 3600,
-        }]));
-        assert!(j.store.delisted_sibling_tombstoned(&j.sib));
-        assert!(!j.store.device_cert_revoked(&j.sib), "global pair policy changed");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
-        assert!(!j.store.delisted_sibling_tombstoned(&j.sib));
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "a roster that lists a removed device admits nothing");
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
     #[test]
-    fn an_unparseable_delisted_store_refuses_unknown_keys_only_and_says_so() {
-        let j = joined("tomb-corrupt");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
-        std::fs::write(j.root.join(DELISTED_SIBLINGS_FILE), "{garbage").unwrap();
-        // Unknown key: fail closed. Known (recorded, listed) key: its record
-        // decides, the damaged file does not.
-        assert!(j.store.device_cert_revoked(&[9u8; 32]));
-        assert!(!j.store.device_cert_revoked(&j.sib));
-        let why = j.store.delisted_siblings_problem().expect("a damaged store is reported");
-        assert!(why.contains(DELISTED_SIBLINGS_FILE), "{why}");
-        // And it is never written over: a sweep that would add an entry
-        // fails, keeping the record, and leaves the damage for a person.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0);
-        assert_eq!(names(&j.store), vec!["sib"], "the record stays when its revocation cannot be kept");
-        assert_eq!(
-            std::fs::read_to_string(j.root.join(DELISTED_SIBLINGS_FILE)).unwrap(),
-            "{garbage"
-        );
-        // The failed write is reported too, for this store's path.
-        let why = j.store.delisted_siblings_problem().unwrap();
-        assert!(why.contains("could not be kept"), "{why}");
-        assert!(why.contains("cannot be parsed"), "{why}");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn delisted_recovery_names_the_backup_when_there_is_one() {
-        let j = joined("tomb-recovery");
-        let p = j.root.join(DELISTED_SIBLINGS_FILE);
-        let none = delisted_recovery(&p);
-        assert!(none.contains("move it aside"), "{none}");
-        assert!(!none.contains("cp "), "{none}");
-        std::fs::write(backup_path(&p), "[]").unwrap();
-        let with = delisted_recovery(&p);
-        assert!(with.contains("cp ") && with.contains(".bak"), "{with}");
-        assert!(with.contains(&p.display().to_string()), "{with}");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn only_a_settled_file_may_be_served_from_the_cache() {
-        let now = SystemTime::now();
-        assert!(!delisted_cache_trusted(None, now));
-        assert!(!delisted_cache_trusted(Some(now), now), "written in the same tick as the read");
-        assert!(delisted_cache_trusted(
-            Some(now - std::time::Duration::from_secs(60)),
-            now
-        ));
-    }
-
-    fn set_mtime(path: &Path, t: SystemTime) {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
-    }
-
-    #[test]
-    fn a_rewritten_delisted_store_is_read_again_even_at_the_same_length() {
-        let j = joined("tomb-rewrite");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        let (a, b) = ([8u8; 32], [9u8; 32]);
-        let expires = now_secs() + 3600;
-        let owner_hex = hex::encode(j.owner.public_key().as_ref());
-        let entry = |k: [u8; 32]| {
-            json!([{"devicePub": hex::encode(k), "ownerPub": owner_hex, "certExpires": expires}])
-        };
-        let path = j.root.join(DELISTED_SIBLINGS_FILE);
-        write_delisted(&j, &entry(a));
-        let m0 = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert!(j.store.device_cert_revoked(&a) && !j.store.device_cert_revoked(&b));
-        // Rewritten at the same length, and the mtime PINNED back to the first
-        // write's: (mtime, length) cannot tell the two apart, so this passes
-        // only because a recently written file is never served from the cache.
-        write_delisted(&j, &entry(b));
-        set_mtime(&path, m0);
-        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, entry(a).to_string().len());
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), m0);
-        assert!(!j.store.device_cert_revoked(&a) && j.store.device_cert_revoked(&b));
-        // A settled file is cached; an external in-place rewrite lands on a
-        // later mtime, so it is read again rather than served stale.
-        set_mtime(&path, SystemTime::now() - std::time::Duration::from_secs(60));
-        assert!(j.store.device_cert_revoked(&b));
-        write_delisted(&j, &entry(a));
-        assert!(j.store.device_cert_revoked(&a), "a stale cache kept the old entry");
-        assert!(!j.store.device_cert_revoked(&b));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    /// The cache-hit path, observed: a SETTLED file whose (mtime, length) are
-    /// unchanged is served from the cache without a read. This also pins the
-    /// documented limit: content rewritten under a preserved old mtime and the
-    /// same length is not seen until the file changes again.
-    #[test]
-    fn a_settled_unchanged_delisted_store_is_served_from_the_cache() {
-        let j = joined("tomb-cache-hit");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        let (a, b) = ([8u8; 32], [9u8; 32]);
-        let expires = now_secs() + 3600;
-        let owner_hex = hex::encode(j.owner.public_key().as_ref());
-        let entry = |k: [u8; 32]| {
-            json!([{"devicePub": hex::encode(k), "ownerPub": owner_hex, "certExpires": expires}])
-        };
-        let path = j.root.join(DELISTED_SIBLINGS_FILE);
-        let old = SystemTime::now() - std::time::Duration::from_secs(60);
-        write_delisted(&j, &entry(a));
-        set_mtime(&path, old);
-        // First read fills a trusted entry (settled for 60s).
-        assert!(j.store.device_cert_revoked(&a));
-        // Same length, same (preserved) mtime: served from the cache.
-        write_delisted(&j, &entry(b));
-        set_mtime(&path, old);
-        assert!(j.store.device_cert_revoked(&a), "the hit path re-read the file");
-        assert!(!j.store.device_cert_revoked(&b));
-        // Any mtime change ends the hit.
-        set_mtime(&path, old + std::time::Duration::from_secs(1));
-        assert!(j.store.device_cert_revoked(&b));
-        assert!(!j.store.device_cert_revoked(&a));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn a_roster_listed_sibling_is_recognized_without_its_index_record() {
-        let j = joined("recognized");
-        let k = [9u8; 32];
-        // Neither recorded nor listed: not recognized (fails closed).
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(!j.store.sibling_recognized(&k));
-        // Listed by the owner's roster, no index record (a failed index
-        // write): recognized, so a proof keeps its sibling kind.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], k]);
-        assert!(j.store.sibling_recognized(&k));
-        // Recorded (the fixture's sibling), whatever the roster says.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(j.store.sibling_recognized(&j.sib));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn on_the_owner_device_only_a_record_makes_a_sibling_recognized() {
-        let j = joined("recognized-owner");
-        let k = [9u8; 32];
-        // Even a roster listing the key does not stand in for a record here.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], k]);
-        // Control: as a joined device the listing recognizes it.
-        assert!(j.store.sibling_recognized(&k));
-        write_owner_genesis(&j.root);
-        // The owner admits every key (`sibling_admissible`), and that must not
-        // make an unrecorded key a recognized sibling.
-        assert!(j.store.sibling_admissible(&k));
-        assert!(!j.store.sibling_recognized(&k), "no record on the owner means not recognized");
-        assert!(j.store.sibling_recognized(&j.sib), "a recorded key still is");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn the_owner_device_ignores_delisted_entries() {
-        let j = joined("tomb-owner");
-        let k = [9u8; 32];
-        write_delisted(
-            &j,
-            &json!([{"devicePub": hex::encode(k), "ownerPub": hex::encode(j.owner.public_key().as_ref()), "certExpires": now_secs() + 3600}]),
-        );
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        // Control: on the joined device the entry refuses the key.
-        assert!(j.store.device_cert_revoked(&k));
-        write_owner_genesis(&j.root);
-        assert!(!j.store.device_cert_revoked(&k), "the owner's own records decide");
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn an_expired_delisted_entry_refuses_nothing() {
-        let j = joined("tomb-expired");
-        let k = [9u8; 32];
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        write_delisted(
-            &j,
-            &json!([{"devicePub": hex::encode(k), "ownerPub": hex::encode(j.owner.public_key().as_ref()), "certExpires": now_secs() - 1}]),
-        );
-        // The roster still omits the key, and the certificate behind the entry
-        // has run out: not revoked (the expired certificate is refused anyway).
-        assert!(!j.store.device_cert_revoked(&k));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn a_delisted_entry_from_an_earlier_owner_lifts_when_the_current_owner_lists_the_key() {
-        let j = joined("tomb-owner-change");
-        let k = [9u8; 32];
-        let earlier = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[44u8; 32]).unwrap();
-        write_delisted(
-            &j,
-            &json!([{"devicePub": hex::encode(k), "ownerPub": hex::encode(earlier.public_key().as_ref()), "certExpires": now_secs() + 3600}]),
-        );
-        // Control: the current owner's roster omits it, so it is refused.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32]]);
-        assert!(j.store.device_cert_revoked(&k));
-        // The current owner lists it: lifted, whatever the entry's owner was.
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], k]);
-        assert!(!j.store.device_cert_revoked(&k));
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn a_listed_sibling_stays_and_one_whose_cert_expired_goes() {
+    fn a_sibling_whose_certificate_expired_goes() {
         let j = joined("prune-expired");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[[1u8; 32], j.sib]);
         let now = now_secs();
-        // The positive control: listed and certified, so it stays.
         assert_eq!(j.store.devices_sweep_lapsed(now), 0);
         assert_eq!(names(&j.store), vec!["sib"]);
-        // Its certificate (3600 s) has run out: listed or not, it is gone.
         assert_eq!(j.store.devices_sweep_lapsed(now + 3601), 1);
         assert!(names(&j.store).is_empty());
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
     #[test]
-    fn without_a_roster_nothing_is_pruned_for_delisting() {
-        // No roster means "not heard yet", not "delisted": keep the record.
-        let j = joined("prune-noroster");
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0);
-        assert_eq!(names(&j.store), vec!["sib"]);
-        let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn paired_revoked_and_owner_side_records_are_never_pruned_as_siblings() {
+    fn paired_and_revoked_records_are_never_pruned_as_siblings() {
         let j = joined("prune-exempt");
-        write_roster(&j, j.owner.public_key().as_ref().try_into().unwrap(), &[]);
+        remove_sibling(&j);
         let now = now_secs();
         let paired = DeviceCert::certify_with(&j.owner, [3u8; 32], now, 3600).unwrap();
         let revoked = DeviceCert::certify_with(&j.owner, [5u8; 32], now, 3600).unwrap();
         std::fs::write(
             j.store.devices_path(),
             serde_json::to_string(&json!([
-                {"name": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
-                {"name": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
+                {"label": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
+                {"label": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
             ]))
             .unwrap(),
         )
         .unwrap();
         assert_eq!(j.store.devices_sweep_lapsed(now), 0);
         assert_eq!(names(&j.store), vec!["paired", "revoked"]);
-        // On the OWNER device its own records decide; nothing is a sibling.
-        write_owner_genesis(&j.root);
-        let sib = DeviceCert::certify_with(&j.owner, j.sib, now, 3600).unwrap();
-        std::fs::write(
-            j.store.devices_path(),
-            serde_json::to_string(&json!([{"name": "sib", "deviceCert": sib.to_json()}])).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(j.store.devices_sweep_lapsed(now), 0);
-        assert_eq!(names(&j.store), vec!["sib"]);
         let _ = std::fs::remove_dir_all(&j.root);
-    }
-
-    #[test]
-    fn the_roster_file_name_matches_the_roster_module() {
-        #[cfg(feature = "dispatch")]
-        assert_eq!(crate::recv::roster::ROSTER_FILE, ROSTER_FILE);
     }
 }
 
@@ -1760,7 +1471,7 @@ mod ephemeral_records {
             let self_dev = OverlayKey::new(root.join(OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
             let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-            let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+            let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None, name: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
             let pub_bytes: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
             let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
@@ -1818,7 +1529,7 @@ mod ephemeral_records {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
@@ -1916,10 +1627,8 @@ mod forget_admission_precedence {
         let store = DeviceStore::open(&root);
         let key = [0x5au8; 32];
         let now = now_secs();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
+                {"label": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -1928,14 +1637,14 @@ mod forget_admission_precedence {
         std::fs::write(
             revocations.path(),
             serde_json::to_string(&json!([
-                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
+                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "label": "guest"},
             ]))
             .unwrap(),
         )
         .unwrap();
 
         let forgotten = revocations.device_key_revoked(&key, now);
-        let revoked = store.device_cert_revoked(&key);
+        let revoked = store.device_cert_revoked(&key, now_secs());
         assert!(forgotten, "the block names the key");
         assert!(
             revoked,
@@ -1945,11 +1654,9 @@ mod forget_admission_precedence {
         // A device revoked in place: the record stays, marked
         // certRevoked, and no block is written. That is still a revocation.
         std::fs::remove_file(revocations.path()).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {
-                    "name": "guest",
+                    "label": "guest",
                     "deviceCert": {"devicePub": hex::encode(key)},
                     "certRevoked": true,
                     "caps": [],
@@ -1959,7 +1666,7 @@ mod forget_admission_precedence {
         )
         .unwrap();
         let forgotten = revocations.device_key_revoked(&key, now);
-        let revoked = store.device_cert_revoked(&key);
+        let revoked = store.device_cert_revoked(&key, now_secs());
         assert!(!forgotten, "no block was written");
         assert!(revoked, "the kept record is marked revoked");
         let _ = std::fs::remove_dir_all(&root);
@@ -2162,5 +1869,294 @@ fn concurrent_overlay_mints_converge_on_one_persistent_key() {
         let persisted = OverlayKey::new(&path).public_key_bytes().unwrap();
         assert_eq!(persisted, keys[0], "round {round}: enrolled key is the persisted key");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+mod pairing_by_key {
+    use super::*;
+
+    fn paired(store: &DeviceStore, name: &str, key: u8, secret: &str) -> [u8; 32] {
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let device_pub = [key; 32];
+        let cert = DeviceCert::certify_with(&owner, device_pub, 1_000, 10_000).unwrap();
+        store
+            .devices_upsert_atomic(name, Some(secret), Some(&cert), Some(&["transfer".to_string()]), Some(0x01), None, None, false)
+            .unwrap();
+        device_pub
+    }
+
+    /// A pairing is found by the peer's device key and carries the secret, so
+    /// a device whose name changes is still the same pairing.
+    #[test]
+    fn a_pairing_is_found_by_the_device_key_not_by_its_label() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let key = paired(&store, "laptop", 0x11, &"ab".repeat(32));
+        let p = store.pairing_for_key(&key).expect("the key finds its pairing");
+        assert_eq!(p.secret, "ab".repeat(32));
+        assert_eq!(p.label, "laptop");
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "another key finds nothing");
+        assert_eq!(store.pairings().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pending record becomes a pairing when a ceremony proves its key, and
+    /// that key may belong to one record only.
+    #[test]
+    fn proving_a_key_promotes_a_pending_record_once() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let (s1, s2) = ("ab".repeat(32), "cd".repeat(32));
+        store.devices_store_new("page", &s1, None).unwrap();
+        store.devices_store_new("other", &s2, None).unwrap();
+        assert!(store.pairings().is_empty(), "no key proven yet");
+        assert_eq!(store.pending_records().len(), 2);
+        store.devices_set_remembered_cert("page", &s1, &cert(0x11)).unwrap();
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert_eq!(store.pending_records(), vec![("other".to_string(), s2.clone())]);
+        // The same key may not become a second record's key.
+        assert!(
+            store.devices_set_remembered_cert("other", &s2, &cert(0x11)).is_err(),
+            "one key, one pairing"
+        );
+        assert!(store.pairing_for_key(&[0x11; 32]).is_some_and(|p| p.label == "page"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Binding happens once. A second key that knows the pair secret cannot take
+    /// a record that is already bound; the first key keeps it.
+    #[test]
+    fn a_bound_pairing_is_not_rebound_by_another_key_that_knows_the_secret() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let secret = "ab".repeat(32);
+        store.devices_store_new("page", &secret, None).unwrap();
+        store.devices_set_remembered_cert("page", &secret, &cert(0x11)).unwrap();
+        assert!(store.devices_set_remembered_cert("page", &secret, &cert(0x22)).is_err(), "another key knows the secret");
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "the second key holds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pending_json(name: &str, secret: &str, since: u64) -> serde_json::Value {
+        json!({"label": name, "secret": secret, "pendingSince": since})
+    }
+
+    /// A pending record lives for the pairing ceremony's one lifetime. Past it,
+    /// the sweep removes it and a key cannot bind to it; a bound record is not
+    /// touched, and a record newer than the lifetime is kept.
+    #[test]
+    fn a_pending_record_expires_with_its_ceremony_and_cannot_bind() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-expire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let now = 5_000_000u64;
+        let (old, fresh, bound) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000_000).unwrap();
+        write_devices_json(
+            &dir,
+            serde_json::to_string(&json!([
+                pending_json("old", &old, now - PAIR_CEREMONY_SECS - 1),
+                pending_json("fresh", &fresh, now - 5),
+                {"label": "bound", "secret": bound, "deviceCert": cert(0x33).to_json(), "pendingSince": 1},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store.devices_set_remembered_cert("old", &old, &cert(0x11)).is_err(),
+            "an expired ceremony binds nothing"
+        );
+        assert_eq!(store.devices_sweep_lapsed(now), 1, "one expired pending record");
+        let names: Vec<String> = store.devices_load().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["fresh".to_string(), "bound".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record with no proven device key (a browser pairing, or a secret
+    /// written before its certificate) is not a pairing yet: it is not listed
+    /// and no key finds it.
+    #[test]
+    fn a_record_without_a_proven_key_is_not_visible_as_a_pairing() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-nokey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("page", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod store_format {
+    use super::*;
+
+    fn old_store(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        // Written by hand, without the marker a current store carries.
+        std::fs::write(
+            dir.join(DEVICES_FILE),
+            serde_json::json!([{"label": "laptop", "secret": "ab".repeat(32), "caps": ["transfer"]}]).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A `devices.json` written before pairings were keyed by device key is
+    /// not read: no record of it is visible, and the refusal is one sentence
+    /// that names `tunlion add`.
+    #[test]
+    fn an_old_store_is_refused_in_one_sentence_naming_tunlion_add() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        let why = store.format_refusal().expect("an old store is refused");
+        assert!(why.contains("tunlion add"), "{why}");
+        assert_eq!(why.matches('.').count(), 1, "one sentence: {why}");
+        assert!(store.devices_records().is_empty(), "no reader for the old shape");
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pairing again starts a new store. The old file is moved aside, not
+    /// deleted, and the new record is the only one visible.
+    #[test]
+    fn pairing_again_starts_a_new_store_and_keeps_the_old_file_aside() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("new", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.format_refusal().is_none());
+        assert_eq!(store.devices_load(), vec![("new".to_string(), "cd".repeat(32))]);
+        assert!(dir.join(OLD_FORMAT_ASIDE).exists(), "the old store is kept aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_or_current_store_is_not_refused() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        assert!(store.format_refusal().is_none(), "no file, nothing to refuse");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The pairings are one shared snapshot until a write changes the records: the
+/// second ask is the same one, and a write is seen by the next.
+#[test]
+fn the_pairings_snapshot_is_shared_until_a_write_changes_the_records() {
+    let dir = std::env::temp_dir().join(format!("fil-st-pairings-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::recv::store::write_devices_json(&dir, b"[]").unwrap();
+    let store = DeviceStore::open(&dir);
+    let first = store.pairings_shared();
+    let second = store.pairings_shared();
+    assert!(Arc::ptr_eq(&first, &second), "no write between: the same snapshot");
+    assert!(first.is_empty());
+
+    let key = "ab".repeat(32);
+    crate::recv::store::write_devices_json(
+        &dir,
+        format!(r#"[{{"label":"laptop","secret":"pair-secret","deviceKey":"{key}"}}]"#),
+    )
+    .unwrap();
+    let third = store.pairings_shared();
+    assert!(!Arc::ptr_eq(&first, &third), "a write: a fresh read");
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].secret, "pair-secret");
+}
+
+/// One key, one relationship, from the pairing side: a device the owner has
+/// already enrolled is reached as a member, so a pairing bound to its key is
+/// not kept. The remember ceremony says so in one sentence; any other write
+/// that binds the key leaves no pairing.
+mod enrolled_keys_are_not_paired {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use tunlion_objects::{Object, Signed};
+
+    /// This device's own key in the fixture mesh.
+    const ME: [u8; 32] = [0x30; 32];
+
+    fn kp() -> Ed25519KeyPair {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// A store whose mesh already enrols `member`; returns its dir.
+    fn mesh_enrolling(member: [u8; 32]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fil-st-enrolled-{}-{}", std::process::id(), member[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Phrase,
+            key: pk.clone(),
+            label: "phrase".into(),
+            held_on: None,
+        };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: member, until: None, name: Some("member".into()) },
+            Object::Enrol { device: ME, until: None, name: Some("this device".into()) },
+        ] {
+            ps.insert_signed(&Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec())).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&ME).unwrap();
+        // This device is ME, an enrolled member: only a member retires a pairing.
+        DeviceStore::open(&dir)
+            .write_local_device_cert_record(&serde_json::json!({"name": "me", "cert": cert_for(ME).to_json()}))
+            .unwrap();
+        dir
+    }
+
+    fn cert_for(device: [u8; 32]) -> DeviceCert {
+        DeviceCert::certify_with(&kp(), device, now_secs(), 3_600).unwrap()
+    }
+
+    #[test]
+    fn a_remember_for_an_enrolled_key_is_refused_with_one_sentence() {
+        let member = [0x31u8; 32];
+        let dir = mesh_enrolling(member);
+        let store = DeviceStore::open(&dir);
+        let name = store.devices_store("laptop", "secret-laptop").unwrap();
+        let err = store.devices_set_remembered_cert(&name, "secret-laptop", &cert_for(member)).unwrap_err().to_string();
+        assert!(err.contains("already a member of your mesh"), "{err}");
+        assert!(!err.contains('\n'), "one sentence: {err}");
+        assert!(store.pairing_for_key(&member).is_none(), "no pairing is written for a member");
+    }
+
+    #[test]
+    fn any_other_write_that_binds_an_enrolled_key_leaves_no_pairing() {
+        let member = [0x32u8; 32];
+        let other = [0x33u8; 32];
+        let dir = mesh_enrolling(member);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("laptop", Some("secret-laptop"), Some(&cert_for(member)), None, None, None, None, false)
+            .unwrap();
+        store
+            .devices_upsert_atomic("phone", Some("secret-phone"), Some(&cert_for(other)), None, None, None, None, false)
+            .unwrap();
+        assert!(store.pairing_for_key(&member).is_none(), "the enrolled key keeps no pairing");
+        assert!(store.pairing_for_key(&other).is_some(), "a device the mesh does not enrol is paired as before");
     }
 }

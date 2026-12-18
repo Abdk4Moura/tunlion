@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
-use crate::owner_proof::{open_initialized_store, persist_counter_update, sign_with_owner_auth, verifier_from_args};
+use crate::owner_proof::{open_initialized_store, persist_counter_update, verifier_from_args};
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
 
@@ -60,6 +60,46 @@ pub(crate) fn key_expiry(raw: &str, now: u64) -> Result<u64> {
     }
 }
 
+/// How long a key for one of your own devices lives when `--expires` is not
+/// given, and the longest it may: it makes an owner device, so it is short.
+pub(crate) const OWNED_DEFAULT_EXPIRES: &str = "1h";
+pub(crate) const OWNED_MAX_SECS: u64 = 7 * 86_400;
+
+/// When an owned key made at `now` stops admitting: `--expires`, else 1h, and
+/// never more than 7 days out. Pure.
+pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
+    let end = key_expiry(raw.unwrap_or(OWNED_DEFAULT_EXPIRES), now)?;
+    if end > now.saturating_add(OWNED_MAX_SECS) {
+        bail_usage!("--expires {}: a key for your own devices lasts at most 7d", raw.unwrap_or_default());
+    }
+    Ok(end)
+}
+
+/// The name an owned key gives the device that joins with it, bound when the
+/// owner signs the key: a usable label that no device of the mesh holds now.
+/// Pure over the names `taken`.
+pub(crate) fn owned_key_name(input: &str, taken: &[String]) -> Result<String> {
+    let Some(label) = filament_peerloop::device_name::label(input) else {
+        bail_usage!("--name '{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. build-2");
+    };
+    if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {
+        bail_usage!("--name '{label}' is shaped like a device key name; give it a name with other letters, e.g. build-2");
+    }
+    if taken.iter().any(|t| t.eq_ignore_ascii_case(&label)) {
+        bail_usage!("--name {label}: a device of this mesh already has that name");
+    }
+    Ok(label)
+}
+
+/// The Touch ID prompt's words for an owned key: it names the device it
+/// makes, so one touch never makes a different key than the person read.
+pub(crate) fn owned_key_reason(name: &str, expires: u64) -> String {
+    let until = chrono::DateTime::from_timestamp(expires as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M").to_string())
+        .unwrap_or_default();
+    format!("{KEY_REASON} for one of your own devices, named {name}: 1 device, until {until}")
+}
+
 /// Group names a key may carry: non-empty, no whitespace, at most 64 bytes,
 /// no duplicates. Pure.
 pub(crate) fn key_groups(groups: &[String]) -> Result<Vec<String>> {
@@ -84,6 +124,7 @@ fn summary_json(k: &AuthKeySummary) -> Value {
     json!({
         "key_id": k.key_id,
         "groups": k.groups,
+        "owned": k.owned,
         "uses": k.uses,
         "used": k.used,
         "devices": k.devices,
@@ -175,6 +216,7 @@ pub(crate) const GROUP_QUESTION: &str =
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
     groups: Vec<String>,
+    own: Option<String>,
     uses: Option<u64>,
     reusable: bool,
     expires: Option<String>,
@@ -187,7 +229,7 @@ pub(crate) async fn key_create_cmd(
     crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
     // From the main menu (or typed bare) at a terminal: ask for the group
     // instead of refusing. Without a terminal, --group stays required.
-    let groups = if groups.is_empty() && !json_output && interactive_allowed() {
+    let groups = if own.is_none() && groups.is_empty() && !json_output && interactive_allowed() {
         let g = crate::prompt_line(GROUP_QUESTION)?;
         let g = g.trim();
         if g.is_empty() {
@@ -198,10 +240,22 @@ pub(crate) async fn key_create_cmd(
     } else {
         groups
     };
-    let groups = key_groups(&groups)?;
-    let uses = key_uses(uses, reusable)?;
+    // ONE EXPLICIT CHOICE at creation: group members, or one of your own
+    // devices. Neither is a default, and they share no flags.
+    let owned_name = match &own {
+        Some(raw) => {
+            let taken: Vec<String> = crate::device_names::taken_names_here().into_values().collect();
+            Some(owned_key_name(raw, &taken)?)
+        }
+        None => None,
+    };
+    let groups = if owned_name.is_some() { Vec::new() } else { key_groups(&groups)? };
+    let uses = if owned_name.is_some() { Some(1) } else { key_uses(uses, reusable)? };
     let now = now_utc_secs();
-    let expires_at = key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?;
+    let expires_at = match owned_name {
+        Some(_) => owned_expiry(expires.as_deref(), now)?,
+        None => key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?,
+    };
     if auth.challenge {
         bail_usage!(
             "join-key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
@@ -221,13 +275,21 @@ pub(crate) async fn key_create_cmd(
     let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
     let root = *ps.store().root();
     let token = AuthKeyToken::generate(&root)?;
-    let object = Object::AuthKey {
-        key_id: token.key_id,
-        public: token.public_key()?,
-        groups: groups.clone(),
-        uses,
-        expires: expires_at,
-        ephemeral,
+    let object = match &owned_name {
+        Some(name) => Object::OwnedKey {
+            key_id: token.key_id,
+            public: token.public_key()?,
+            name: name.clone(),
+            expires: expires_at,
+        },
+        None => Object::AuthKey {
+            key_id: token.key_id,
+            public: token.public_key()?,
+            groups: groups.clone(),
+            uses,
+            expires: expires_at,
+            ephemeral,
+        },
     };
     // Without a terminal (`--json`, the desktop app) and with no proof
     // named on the command line, only the Secure Enclave key signs: it asks a
@@ -256,23 +318,26 @@ pub(crate) async fn key_create_cmd(
             crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none()
         });
     let (signed, counter) = if use_phone {
-        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
     } else if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
         }
-        let reason = key_reason(&groups, uses, expires_at, ephemeral);
+        let reason = match &owned_name {
+            Some(name) => owned_key_reason(name, expires_at),
+            None => key_reason(&groups, uses, expires_at, ephemeral),
+        };
         let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason)
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
     } else {
-        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
     };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     // A running daemon starts listening for joiners of this key now.
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     let key_id = filament_peerloop::access_store::key_id_str(&token.key_id);
     let tlk = Zeroizing::new(token.encode());
     if json_output {
@@ -283,6 +348,7 @@ pub(crate) async fn key_create_cmd(
             "key_id": key_id,
             "token": tlk.as_str(),
             "groups": groups,
+            "owned": owned_name,
             "uses": uses,
             "expires": expires_at,
             "ephemeral": ephemeral,
@@ -292,7 +358,10 @@ pub(crate) async fn key_create_cmd(
         ui::say(&format!(
             "{} Join key {key_id} for {} ({}, expires {}{})",
             ui::paint(ui::Tone::Ok, "ok"),
-            groups.join(", "),
+            match &owned_name {
+                Some(name) => format!("your own device {name}"),
+                None => groups.join(", "),
+            },
             match uses {
                 Some(n) => format!("{n} use{}", if n == 1 { "" } else { "s" }),
                 None => "reusable".to_string(),
@@ -322,7 +391,7 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if keys.is_empty() {
-        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>`.");
+        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>` (members of a group) or `--own-devices --name <name>` (one of your own devices).");
         return Ok(());
     }
     for k in &keys {
@@ -330,7 +399,10 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
             "{}  {:<9} {}  {}  expires {}{}",
             k.key_id,
             state_text(k),
-            k.groups.join(","),
+            match &k.owned {
+                Some(name) => format!("own device {name}"),
+                None => k.groups.join(","),
+            },
             uses_text(k),
             crate::ask_window::end_text(k.expires),
             if k.ephemeral { "  ephemeral" } else { "" },
@@ -360,10 +432,10 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
         return crate::owner_proof::print_or_json_challenge(&object, Some(&ps), &auth, &verifier, json_output, None, None);
     }
     // Revoking only narrows, so any owner proof may sign it.
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, true, true, &verifier)?;
+    let (signed, counter) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,
@@ -396,21 +468,14 @@ pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option
 /// Whether this device is a member only through an ephemeral join key, so
 /// `tunlion down` should tell the mesh it is leaving.
 pub(crate) fn self_ephemeral() -> bool {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return false;
-    }
-    let (Ok(ps), Ok(self_key)) =
-        (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes())
-    else {
-        return false;
-    };
-    filament_peerloop::authkey_access::is_self_ephemeral_key_joined(
+    let Ok(self_key) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    crate::access_book::read_active(|ps| filament_peerloop::authkey_access::is_self_ephemeral_key_joined(
         ps.store(),
         &self_key,
         ps.local_state(),
         now_utc_secs(),
-    )
+    ))
+    .unwrap_or(false)
 }
 
 /// Record in this device's own store that it left its mesh now (`down` on a
@@ -438,34 +503,23 @@ pub(crate) fn departed_refusal(departed_at: Option<u64>) -> Option<anyhow::Error
 /// When this device left its mesh, from its own store; `None` when it has
 /// not, or holds no store.
 pub(crate) fn departed_at() -> Option<u64> {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return None;
-    }
-    PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
+    crate::access_book::read_active(|ps| ps.local_state().departed_at).flatten()
 }
 
 /// Was this device ever a mesh member here (owner enrolment, a join key, or
 /// a recorded departure)? False without an access store.
 pub(crate) fn ever_a_member() -> bool {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return false;
-    }
-    let (Ok(ps), Ok(self_key)) = (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes()) else {
-        return false;
-    };
-    filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+    let Ok(self_key) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    crate::access_book::read_active(|ps| {
+        filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+    })
+    .unwrap_or(false)
 }
 
 /// This device as a member of its mesh, with the mesh's ID (the 16 hex `up`
 /// prints when it joins). `None`: no access store, no readable device key,
 /// or not a member now (removed, frozen, lapsed, departed).
 pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::SelfMembership, String)> {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return None;
-    }
     let of = |ps: &PersistentAccessStore| {
         let self_key = crate::overlay::overlay_pubkey_bytes().ok()?;
         let m = filament_peerloop::authkey_access::self_membership(ps.store(), &self_key, ps.local_state(), now_utc_secs())?;
@@ -475,7 +529,17 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
     if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
         return listed.flatten();
     }
-    of(&PersistentAccessStore::open(&config_dir).ok()?)
+    crate::access_book::read_active(of).flatten()
+}
+
+/// The owner key of the mesh this device holds the access store of: the
+/// store's root. `None` with no store.
+pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
+    let of = |ps: &PersistentAccessStore| Some(*ps.store().root());
+    if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
+        return listed.flatten();
+    }
+    crate::access_book::read_active(of).flatten()
 }
 
 /// `up` was given a key it could not use where it would have mattered: said,
@@ -530,18 +594,9 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         )?;
         if !json_output {
             ui::say("  already a member of this key's mesh; the join key is not needed");
-            // A temporary member with no open ask may still ask, once more,
-            // to be one of the owner's devices (after an expiry or a decline).
-            if still_temporary_unasked(&config_dir) && ask_mine()? {
-                file_mine(&config_dir);
-            }
         }
         return Ok(());
     }
-    // The join-time choice: one of my devices, or temporary. Asked only of a
-    // person at a terminal, before anything is sent; Enter, a pipe and
-    // `--json` are temporary, as a key join always was.
-    let mine = !json_output && ask_mine()?;
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     // No key, device or mesh ID in this output: `up` runs in CI logs. `status
     // --json` names them for a caller that needs them.
@@ -563,81 +618,93 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     .await
     .map_err(|e| err(ExitKind::Denied, format!("key join refused: {e}")))?;
     if !json_output {
-        ui::say(&format!(
-            "  {} joined the key's mesh (groups: {}{})",
-            ui::paint(ui::Tone::Ok, "ok"),
-            outcome.groups.join(", "),
-            if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
-        ));
-        if mine {
-            file_mine(&config_dir);
+        if outcome.groups.is_empty() {
+            // An owned key: one of the owner's devices, under the name the
+            // owner signed. There is nothing left to choose.
+            let name = crate::device_names::given_names_here().get(&self_key).cloned().unwrap_or_default();
+            ui::say(&format!(
+                "  {} joined as one of your own devices{}",
+                ui::paint(ui::Tone::Ok, "ok"),
+                if name.is_empty() { String::new() } else { format!(": {name}") },
+            ));
+        } else {
+            ui::say(&format!(
+                "  {} joined the key's mesh (groups: {}{})",
+                ui::paint(ui::Tone::Ok, "ok"),
+                outcome.groups.join(", "),
+                if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
+            ));
+            // A group key makes a temporary member and nothing else: the one
+            // way to an own device is an owned key or `owner add`.
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, group_join_next_step())));
         }
     }
     Ok(())
 }
 
-/// The join-time choice, only with a person at the prompt: one of my devices
-/// or temporary. Enter picks Temporary, as a key join always was; Esc too.
-fn ask_mine() -> Result<bool> {
-    if !crate::policy::interactive_allowed() {
-        return Ok(false);
+/// What a device that joined with a group key is told about becoming one of
+/// the owner's own devices: there is no ask to file; the owner makes an owned
+/// key for it or adds it. Pure.
+fn group_join_next_step() -> &'static str {
+    "to make this one of your own devices, the owner runs `tunlion join-key create --own-devices --name NAME` or `tunlion owner add`"
+}
+
+#[cfg(test)]
+mod owned_key_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parses(words: &[&str]) -> bool {
+        crate::Cli::try_parse_from(std::iter::once("tunlion").chain(words.iter().copied())).is_ok()
     }
-    let items = mine_choices();
-    let picked = crate::codeentry::pick_opts(MINE_HEADER, &items, crate::codeentry::PickOpts { initial: 1, ..Default::default() })
-        .context("the join-time choice")?;
-    match picked {
-        crate::codeentry::Picked::Item(i) => Ok(i == 0),
-        crate::codeentry::Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
-        _ => Ok(false),
+
+    /// The choice at creation is explicit and exclusive: `--own-devices` takes
+    /// a name and none of the group-key flags (single use, no ephemeral, no
+    /// count), and `--name` means nothing without it.
+    #[test]
+    fn an_owned_key_is_its_own_choice_with_none_of_the_group_flags() {
+        assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2"]));
+        assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2", "--expires", "2h"]));
+        assert!(parses(&["join-key", "create", "--group", "ci", "--reusable"]));
+        assert!(!parses(&["join-key", "create", "--own-devices"]), "the name is bound at creation");
+        assert!(!parses(&["join-key", "create", "--name", "build-2"]));
+        for refused in [["--group", "ci"], ["--uses", "3"], ["--reusable", ""], ["--ephemeral", ""]] {
+            let mut w = vec!["join-key", "create", "--own-devices", "--name", "build-2"];
+            w.extend(refused.iter().filter(|x| !x.is_empty()));
+            assert!(!parses(&w), "{refused:?} is refused with --own-devices");
+        }
     }
-}
 
-/// The join-time choice's heading.
-const MINE_HEADER: &str = "THIS DEVICE IS";
-
-/// The join-time choice's two answers, in this order: one of my devices,
-/// then Temporary (the default). Pure.
-fn mine_choices() -> Vec<String> {
-    vec![
-        "One of my devices \u{b7} once the owner approves it, asked on their phone first".to_string(),
-        "Temporary \u{b7} a member of the key's groups only".to_string(),
-    ]
-}
-
-/// Whether this device is a temporary member with no join ask waiting.
-fn still_temporary_unasked(config_dir: &std::path::Path) -> bool {
-    use filament_peerloop::join_mine::{mine, AskState};
-    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
-    let now = now_utc_secs();
-    let temporary = !filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now)
-        && !filament_peerloop::authkey_access::is_self_ephemeral_key_joined(ps.store(), &me, ps.local_state(), now);
-    temporary && !matches!(mine(config_dir, now), Some((_, AskState::Waiting | AskState::Approved)))
-}
-
-/// File the ask to be one of the owner's devices and say what happens next.
-/// The join itself already succeeded, so a refusal here is said, not an
-/// error: the device stays temporary.
-fn file_mine(config_dir: &std::path::Path) {
-    match filament_peerloop::join_mine::file(config_dir, now_utc_secs()) {
-        Ok(filed) => ui::say(&format!("  {}", filament_peerloop::join_mine::words::waiting(&filed))),
-        Err(e) => ui::say(&format!("  {e:#}. This device stays temporary.")),
+    #[test]
+    fn an_owned_key_is_short_lived_and_named_once() {
+        assert_eq!(owned_expiry(None, 1_000).unwrap(), 1_000 + 3_600, "one hour by default");
+        assert_eq!(owned_expiry(Some("7d"), 1_000).unwrap(), 1_000 + 7 * 86_400);
+        assert!(owned_expiry(Some("8d"), 1_000).is_err(), "never more than 7 days");
+        assert_eq!(owned_key_name("Build 2", &[]).unwrap(), "build-2");
+        assert!(owned_key_name("build-2", &["Build-2".to_string()]).is_err(), "a name a device holds is refused");
+        assert!(owned_key_name("???", &[]).is_err());
+        assert!(owned_key_name(&"ab".repeat(10), &[]).is_err(), "not shaped like a key name");
+        assert!(owned_key_reason("build-2", 2_000_000_000).contains("one of your own devices, named build-2"));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A group key joins a temporary member and files nothing: the one
+    /// next step names two commands the real parser accepts, and the join
+    /// path holds no picker and no ask filing.
     #[test]
-    fn the_join_time_choice_offers_mine_then_temporary_and_enter_is_temporary() {
-        let items = super::mine_choices();
-        assert_eq!(items.len(), 2);
-        assert!(items[0].starts_with("One of my devices"), "{items:?}");
-        assert!(items[0].contains("owner approves"), "{items:?}");
-        assert!(items[1].starts_with("Temporary"), "{items:?}");
-        // `ask_mine` opens the picker on row 1: Enter alone keeps a key join
-        // temporary, as it always was.
-        let src = include_str!("auth_keys.rs").replace("\r\n", "\n");
-        assert!(src.contains(concat!("PickOpts { initial", ": 1,")), "Enter must pick Temporary");
+    fn a_group_key_join_files_no_ask_and_names_the_commands_that_make_an_own_device() {
+        let said = group_join_next_step();
+        assert!(said.contains("--own-devices") && said.contains("owner add"), "{said}");
+        let src = tunlion_source_scan::source!("auth_keys.rs");
+        let join = &src[src.find("pub(crate) async fn up_join").unwrap()..src.find("fn group_join_next_step").unwrap()];
+        for gone in ["ask_mine", "file_mine", "join_mine", "pick_opts"] {
+            assert!(!join.contains(gone), "the join path still reaches {gone}");
+        }
+        use clap::Parser;
+        assert!(crate::Cli::try_parse_from(["tunlion", "join-key", "create", "--own-devices", "--name", "n"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["tunlion", "owner", "add"]).is_ok());
     }
 
     use super::*;
@@ -690,7 +757,7 @@ mod tests {
             }))
             .unwrap();
             ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None, name: None })).unwrap();
             ps.insert_signed(&sign(Object::AuthKey {
                 key_id: token.key_id,
                 public: token.public_key().unwrap(),

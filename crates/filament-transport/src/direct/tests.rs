@@ -139,6 +139,35 @@ async fn primary_datagram_reader_echoes_heartbeat_without_consuming_ip() {
     assert_eq!(packet.as_ref(), ip);
 }
 
+/// A heartbeat ack means the daemon behind the transport is alive. The
+/// datagram reader runs on a task of its own, so before the loop's pass was
+/// tied to it a daemon whose receive loop was wedged kept acking and read Up
+/// for as long as its process lived.
+#[tokio::test]
+async fn a_wedged_receive_loop_stops_its_transport_acking_heartbeats() {
+    let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
+    // b's loop makes a pass: it answers.
+    b.note_loop_progress();
+    a.send_heartbeat(1).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a live loop's transport did not ack");
+    // b's loop wedges: its transport stays connected and silent.
+    tokio::time::sleep(std::time::Duration::from_millis(crate::heartbeat::LOOP_ANSWER_BOUND_MS + 300)).await;
+    a.send_heartbeat(2).expect("send probe");
+    assert!(
+        !within(|| a.take_heartbeat_ack().is_some(), 1_000).await,
+        "a transport whose loop made no pass for the bound still acked"
+    );
+    // The loop recovers: the next probe is answered again.
+    b.note_loop_progress();
+    a.send_heartbeat(3).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a recovered loop's transport did not ack");
+}
+
 /// A peer that stays connected but stops reading must not freeze every
 /// other write on the link. Before the bound, the data writer parked on flow
 /// control holding the send lock, and a control send (what the daemon's event

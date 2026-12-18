@@ -16,11 +16,11 @@ pub const REMEMBER_LIFETIME_SECS: u64 = 24 * 3600;
 /// has now (`current`, [`crate::conn::proof_fps`]). A proof not bound to this
 /// link names no key here.
 pub fn link_bound_key(link: &Link, current: Option<&(String, String)>) -> Option<[u8; 32]> {
-    if link.identity_binding != BindingStrength::Proven {
+    if !link.is_proven() {
         return None;
     }
     let (proven, now) = (link.identity_proven_fps.as_ref()?, current?);
-    crate::conn::same_fps((&proven.0, &proven.1), (&now.0, &now.1)).then_some(link.identity_device_pub).flatten()
+    crate::conn::same_fps((&proven.0, &proven.1), (&now.0, &now.1)).then_some(link.proved_key()).flatten()
 }
 
 /// The certificate a remember records for link `link`: the one whose key

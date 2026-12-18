@@ -31,7 +31,6 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         "TUNLION_SERVER",
         "TUNLION_SHELL",
         "TUNLION_WARM_PEERS",
-        "TUNLION_AUTO_WARM",
         "TUNLION_WARM_MAX",
         "TUNLION_AUTO_PROXY",
         "TUNLION_LOG",
@@ -61,6 +60,17 @@ fn bare_set_from_a_pipe_prints_tab_separated_rows_and_never_a_menu() {
         assert_eq!(row.split('\t').count(), 4, "key<TAB>value<TAB>scope<TAB>help: {row:?}");
     }
     assert!(rows.iter().any(|r| r.starts_with("relay\tauto\tglobal\t")), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every online paired peer is kept warm, always: there is no setting for it.
+#[test]
+fn there_is_no_auto_warm_setting() {
+    let dir = temp_config("nowarmsetting");
+    let listed = text(&run(&dir, &["set"]).stdout);
+    assert!(!listed.contains("auto-warm") && !listed.contains("warm-all"), "{listed}");
+    let set = run(&dir, &["set", "auto-warm", "off"]);
+    assert_ne!(set.status.code(), Some(0), "an unknown setting is refused");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
