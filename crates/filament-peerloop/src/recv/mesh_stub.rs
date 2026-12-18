@@ -33,7 +33,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn seq_is_fresh(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
         false
     }
-    async fn add_peer(
+    async fn attach_peer(
         &self,
         _pid: &str,
         _who: &str,
@@ -43,6 +43,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
         _t: Arc<dyn Transport>,
     ) {
     }
+    async fn route_host(&self, _pid: &str, _v6: IpAddr, _v4: Option<Ipv4Addr>, _t: Arc<dyn Transport>) {}
     async fn set_peer_subnets(&self, _pid: &str, _t: &Arc<dyn Transport>, _cidrs: &[String]) {}
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

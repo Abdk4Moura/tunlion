@@ -163,13 +163,7 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     let decision = links
         .iter()
         .filter(|l| serves_requests(l, peer))
-        .max_by(|a, b| {
-            a.direct
-                .cmp(&b.direct)
-                .then_with(|| age_rank(a).cmp(&age_rank(b)))
-                // Reversed so `max_by` picks the SMALLEST pid on a full tie.
-                .then_with(|| b.pid.cmp(a.pid))
-        })
+        .max_by(|a, b| link_order(a, b))
         .map(|l| Placement::Reuse { pid: l.pid.to_string() })
         .unwrap_or(Placement::Establish);
 
@@ -227,6 +221,44 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
         Some(first) => ids.any(|k| k != first),
         None => false,
     }
+}
+
+/// THE order between two links to one device, for everything that picks one
+/// of them ([`place`], [`route_link`]): a direct link over a relayed one, then
+/// the longest-lived, then the smallest pid, so the same link set always
+/// yields the same choice. `max_by` with this picks the preferred link. Pure.
+pub fn link_order(a: &LinkObs<'_>, b: &LinkObs<'_>) -> std::cmp::Ordering {
+    a.direct
+        .cmp(&b.direct)
+        .then_with(|| age_rank(a).cmp(&age_rank(b)))
+        // Reversed so `max_by` picks the SMALLEST pid on a full tie.
+        .then_with(|| b.pid.cmp(a.pid))
+}
+
+/// THE link that carries device `key`'s overlay host route: among the links
+/// that recorded a verified announce binding for `key` on their own channel
+/// (`bound`) and that serve now (alive, and a relayed one not gone quiet), the
+/// one [`link_order`] prefers. `None`: no link may carry it.
+///
+/// Which link carries the route used to be a side effect of which announce was
+/// accepted last. After a daemon restart two devices hold two links at once
+/// (the local-network one and the direct one); the second link's announce
+/// could be refused as a stale sequence, and when the link the route rode
+/// died nothing moved it (mesh-matrix fleet_mixed, step 10). Announce
+/// acceptance only records a link's binding now; the route is this function's
+/// answer, derived again whenever a link's verdict or a binding changes. Pure.
+pub fn route_link(key: &[u8; 32], links: &[LinkObs<'_>], bound: impl Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    links
+        .iter()
+        .filter(|l| {
+            bound(l.pid) == Some(*key)
+                && l.device_key.is_none_or(|k| k == *key)
+                && l.has_transport
+                && l.alive
+                && (l.direct || l.idle_ms < WARM_RELAY_STALE_MS)
+        })
+        .max_by(|a, b| link_order(a, b))
+        .map(|l| l.pid.to_string())
 }
 
 /// A link's lifetime for placement. Unknown ranks as youngest (0 ms), so it
@@ -604,6 +636,50 @@ mod tests {
             peer_daemon: true,
             device_key: None,
         }
+    }
+
+    /// The route to a device is ONE answer over its bound links, in the
+    /// placement order: two Up links whose bindings were both recorded (one
+    /// link's announce was refused as a stale sequence, its binding still
+    /// verified on its own channel) carry the route on the preferred one
+    /// whichever announce was accepted; when that link stops serving the
+    /// answer is the other; a link bound to another key, or bound to none,
+    /// never carries it.
+    #[test]
+    fn the_route_rides_the_preferred_bound_link_and_follows_it_down() {
+        let k = [7u8; 32];
+        let other = [8u8; 32];
+        let mut lan = keyed("lan-1", k);
+        lan.direct = true;
+        lan.age_ms = Some(2_000);
+        let mut quic = keyed("q-1", k);
+        quic.direct = true;
+        quic.age_ms = Some(9_000);
+        let relay = keyed("r-1", k);
+        let stranger = keyed("s-1", other);
+        let bound = |p: &str| match p {
+            "lan-1" | "q-1" | "r-1" => Some(k),
+            "s-1" => Some(other),
+            _ => None,
+        };
+        let links = [lan.clone(), quic.clone(), relay.clone(), stranger.clone()];
+        assert_eq!(route_link(&k, &links, bound).as_deref(), Some("q-1"), "direct, longest-lived");
+        // The same answer in any order of the links.
+        let rev = [stranger.clone(), relay.clone(), quic.clone(), lan.clone()];
+        assert_eq!(route_link(&k, &rev, bound).as_deref(), Some("q-1"));
+        // The preferred link goes Down: the route follows to the next.
+        let down = LinkObs { alive: false, ..quic.clone() };
+        assert_eq!(route_link(&k, &[lan.clone(), down.clone(), relay.clone()], bound).as_deref(), Some("lan-1"));
+        // Only a relayed link left: it carries the route while it is heard.
+        let lan_down = LinkObs { alive: false, ..lan.clone() };
+        assert_eq!(route_link(&k, &[lan_down.clone(), down.clone(), relay.clone()], bound).as_deref(), Some("r-1"));
+        let quiet = LinkObs { idle_ms: WARM_RELAY_STALE_MS, ..relay.clone() };
+        assert_eq!(route_link(&k, &[lan_down, down, quiet], bound), None);
+        // No binding for the key on a link: it never carries the route.
+        assert_eq!(route_link(&k, &[lan.clone()], |_| None), None);
+        // A link that proved another device's key is never this device's route.
+        let crossed = LinkObs { device_key: Some(other), ..lan };
+        assert_eq!(route_link(&k, &[crossed], bound), None);
     }
 
     /// A key-joined runner's link: no name proved, no pair trust, only the

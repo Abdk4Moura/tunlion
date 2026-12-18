@@ -89,6 +89,8 @@ impl RecvLoop<'_> {
                 ref mut l3_seen,
                 #[cfg(feature = "mesh")]
                 ref mut l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 ..
             },
             ticks: Ticks {
@@ -201,9 +203,20 @@ impl RecvLoop<'_> {
                                 // address rollback (see `accept_seq`).
                                 if !l3.accept_seq(&ann.pubkey, ann.seq).await {
                                     log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(ann.seq).log_text(&pid));
+                                    // Stale for the sequence, still this link's own
+                                    // proof of a key admitted on another link: its
+                                    // binding is recorded (the route is route_link's).
+                                    if super::super::handlers::record_binding_of_admitted_key(
+                                        l3_verified, &pid, &ann, &cb,
+                                    ) {
+                                        let v4 = ann.addr_v4();
+                                        l3.attach_peer(&pid, &l3_name, ip.into(), Some(v4), Some(ann.pubkey), transport.clone())
+                                            .await;
+                                        l3_route.binding_changed();
+                                    }
                                     continue;
                                 }
-                                l3.add_peer(
+                                l3.attach_peer(
                                     &pid,
                                     &l3_name,
                                     ip.into(),
@@ -220,6 +233,7 @@ impl RecvLoop<'_> {
                                     true,
                                 ) {
                                     conn.note_announced_key(&pid, ann.pubkey);
+                                    l3_route.binding_changed();
                                 }
                                 log.say_folded(&format!(
                                     "  {} L3 peer {l3_name} ({ip} / {v4})",

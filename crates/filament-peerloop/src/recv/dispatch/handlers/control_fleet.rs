@@ -1017,6 +1017,10 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 ..
             },
             reads: StoreReads {
@@ -1069,6 +1073,17 @@ impl RecvLoop<'_> {
                                     log.debug(&why.log_text(&pid));
                                     if let Some(step) = why.fleet_step() {
                                         fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                                    }
+                                    // Refused only for its sequence: this link's
+                                    // binding of a key admitted on another link is
+                                    // still recorded; the route is route_link's.
+                                    if matches!(why, super::super::announce_gate::AnnounceRefusal::StaleSequence(_))
+                                        && record_binding_of_admitted_key(l3_verified, &pid, &ann, &cb)
+                                    {
+                                        let name = crate::mesh::l3_peer_name(anchor_name(conn.link(&pid)).as_deref(), &ann.pubkey);
+                                        l3.attach_peer(&pid, &name, ip.into(), Some(ann.addr_v4()), Some(ann.pubkey), t.clone())
+                                            .await;
+                                        l3_route.binding_changed();
                                     }
                                     return Ok(Step::NextPass);
                                 }
@@ -1372,6 +1387,24 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
 #[cfg(feature = "mesh")]
 pub(crate) fn anchor_name(link: Option<&crate::conn::Link>) -> Option<String> {
     link.and_then(|l| l.verified_name.clone())
+}
+
+/// An announce that verified on link `pid`'s own channel binding and was
+/// refused ONLY for its sequence (another link of the same device carried a
+/// newer one first) is still this link's proof of the key. When the key is
+/// admitted on another link, the binding is recorded: which link carries the
+/// device's route is `link_manager::route_link`'s answer, not which announce
+/// won (mesh-matrix fleet_mixed, step 10). The sequence is not moved, so no
+/// route content (subnets) rolls back.
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn record_binding_of_admitted_key(
+    l3_verified: &mut HashMap<String, [u8; 32]>,
+    pid: &str,
+    ann: &Announce,
+    cb: &[u8],
+) -> bool {
+    let admitted = l3_verified.iter().any(|(p, k)| p != pid && *k == ann.pubkey);
+    record_verified_announce_if(l3_verified, pid, ann, cb, admitted)
 }
 
 #[cfg(feature = "mesh")]

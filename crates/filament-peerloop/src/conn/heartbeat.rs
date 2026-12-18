@@ -156,6 +156,9 @@ impl Conn {
                 lines.push(format!("link verdict {prev} -> {kind} ({cause}): {facts}"));
             }
         }
+        if !lines.is_empty() {
+            self.bump_link_epoch();
+        }
         for l in lines {
             self.log.note(&l);
         }

@@ -31,6 +31,8 @@ pub struct SimMesh {
     last_seq: Mutex<HashMap<[u8; 32], u64>>,
     /// Link id -> the admitted peer.
     routes: Mutex<BTreeMap<String, SimRoute>>,
+    /// Overlay address -> the link its host route rides.
+    hosts: Mutex<HashMap<IpAddr, String>>,
 }
 
 impl SimMesh {
@@ -40,6 +42,7 @@ impl SimMesh {
             seq: AtomicU64::new(1),
             last_seq: Mutex::new(HashMap::new()),
             routes: Mutex::new(BTreeMap::new()),
+            hosts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -118,7 +121,10 @@ impl MeshTunnel for SimMesh {
         let g = self.last_seq.lock().unwrap_or_else(|e| e.into_inner());
         !matches!(g.get(pubkey), Some(&last) if seq <= last)
     }
-    async fn add_peer(
+    async fn route_host(&self, pid: &str, v6: IpAddr, _v4: Option<Ipv4Addr>, _t: Arc<dyn Transport>) {
+        self.hosts.lock().unwrap_or_else(|e| e.into_inner()).insert(v6, pid.to_string());
+    }
+    async fn attach_peer(
         &self,
         pid: &str,
         who: &str,

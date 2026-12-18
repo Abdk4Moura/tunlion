@@ -1006,6 +1006,9 @@ pub struct Conn {
     pass_gap: heartbeat::PassGap,
     /// The verdicts as the loop last said them, for sessions detached from it.
     pub(crate) verdict_board: heartbeat::VerdictBoard,
+    /// Moves whenever a link's verdict changes or a link leaves: what the
+    /// overlay route ([`Conn::l3_route_link`]) is derived again on.
+    link_epoch: u64,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1231,6 +1234,15 @@ impl StoreView {
 }
 
 impl Conn {
+    /// Moves whenever a link's verdict changes or a link leaves.
+    pub fn link_epoch(&self) -> u64 {
+        self.link_epoch
+    }
+
+    pub(crate) fn bump_link_epoch(&mut self) {
+        self.link_epoch += 1;
+    }
+
     /// Handle what follows against `view` until the returned scope is
     /// dropped. One scope at a time: a view is never stacked on another.
     pub fn scope_store_view(&self, view: Option<Arc<StoreView>>) -> StoreViewScope {
@@ -1496,6 +1508,13 @@ pub fn link_reaches_in(
     })
 }
 
+/// The link that carries device `key`'s overlay host route now
+/// ([`crate::link_manager::route_link`] over every link as placement observes
+/// it); `bound` is each link's verified announce binding.
+pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    with_link_observations(conn, &[], &|_| false, |links| crate::link_manager::route_link(key, links, bound))
+}
+
 /// Observe every link once, as placement sees it, and hand the observations
 /// to `f`.
 fn with_link_observations<R>(
@@ -1602,6 +1621,7 @@ impl Conn {
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
             verdict_board: VerdictBoard::default(),
+            link_epoch: 0,
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -2738,6 +2758,9 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if old.is_some() {
+            self.link_epoch += 1;
+        }
         if let Some(l) = old.as_ref() {
             // Every link leaves through here, so this is the one place a
             // close says why.
