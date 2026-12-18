@@ -37,6 +37,9 @@ pub(super) enum StoreDone {
     },
     /// The store read warm-link control requests wait for: read `seq`.
     CtlRead { seq: super::held_reads::ReadSeq, view: crate::conn::StoreView },
+    /// The arm gate's reads: the enrollment channel of the owner key (none on
+    /// a device that holds no owner key) and whether any invitation is armed.
+    ArmGateRead { channel: Option<String>, armed: bool },
     /// The store read the held events wait for (held_reads.rs): read `seq`,
     /// the view they are handled against and the prune of the held pairs.
     HeldRead {

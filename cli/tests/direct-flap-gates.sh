@@ -70,6 +70,7 @@ bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
 
 pids=()
 a_pid= b_pid=
+a_log= b_log=
 cleanup() {
   for p in "$a_pid" "$b_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
@@ -110,7 +111,7 @@ start_daemon() {
     TUNLION_DIRECT_COOLDOWN_MS=$COOLDOWN_MS \
     TUNLION_TRANSPORTS=direct,relay \
     "$BIN" up --dir "$3" --server "$SERVER" > >(python3 -u "$WORK/stamp.py" >>"$4") 2>&1 &
-  case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
+  case "$2" in boxa) a_pid=$! a_log=$4 ;; boxb) b_pid=$! b_log=$4 ;; esac
   local i
   for i in $(seq 1 20); do
     [ -S "$1/control.sock" ] && break
@@ -127,6 +128,8 @@ stop_daemon() {
   case "$1" in boxa) a_pid= ;; boxb) b_pid= ;; esac
   if [ "$rc" -ne 143 ]; then
     echo "FAIL: $1 did not shut down cleanly (exit $rc); work: $WORK"
+    local lg; case "$1" in boxa) lg=$a_log ;; boxb) lg=$b_log ;; esac
+    echo "  $1's log, last 40 lines:"; tail -40 "$lg" 2>&1 | cut -c1-240
     exit 1
   fi
 }
