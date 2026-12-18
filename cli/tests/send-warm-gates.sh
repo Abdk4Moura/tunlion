@@ -113,10 +113,11 @@ landed() {
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # Sentences name a device by its given name (device_names::address_shown).
 WARM="riding the local daemon's warm link to 'boxb'"
-# The send never looked boxb up on the server: the line it would print names
-# the device as shown (DeviceAddr::shown), by name or, before its name
-# reaches A, by key; neither may appear.
-SERVER_LOOK="on the tunlion server, connecting"
+# The line a send prints when it looks the device up on the server names it
+# as shown (DeviceAddr::shown): "found 'boxb' on the tunlion server". S1
+# proves the send never looked boxb up (it rode the daemon's link): neither
+# that line nor any server-lookup line carrying boxb's key may appear.
+SERVER_LOOK="found 'boxb' on the tunlion server"
 MEMBER_REASON="is a member of this mesh without a pairing here"
 
 # ===================================================================== S1 ======
@@ -128,6 +129,7 @@ rc=$?
 echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed s1.bin "$WORK/s1.bin" \
    && grep -q "$WARM" "$WORK/s1.err" && ! grep -q "$SERVER_LOOK" "$WORK/s1.err" \
+   && ! grep "on the tunlion server" "$WORK/s1.err" | grep -q "$BKEY" \
    && "$PYV" - "$WORK/s1.json" "$(sha "$WORK/s1.bin")" <<'PY'
 import json, sys
 lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
