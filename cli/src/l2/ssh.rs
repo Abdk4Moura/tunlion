@@ -51,7 +51,7 @@ async fn shell_bootstrap(
         .unwrap_or(45);
     let (t, mut rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer.address_form(), relay, "bootstrap"),
+        bring_up_to_known(server, &peer, relay, "bootstrap"),
     )
     .await
     {
@@ -730,7 +730,7 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
 
     let outcome = run_ssh(
         server,
-        &crate::device_names::DeviceAddr::new(peer.address_form()),
+        &peer,
         relay,
         &info.host,
         &info.login,
@@ -744,12 +744,12 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
     if outcome.code == 255 && info.took_fast_path {
-        crate::render::reauthenticating(&crate::device_names::DeviceAddr::new(peer.address_form()));
+        crate::render::reauthenticating(&peer);
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
         let outcome = run_ssh(
             server,
-            &crate::device_names::DeviceAddr::new(peer.address_form()),
+            &peer,
             relay,
             &retry.host,
             &retry.login,
@@ -784,7 +784,7 @@ fn ssh_failed_hint(peer: &crate::device_names::DeviceAddr, outcome: &SshOutcome)
     if outcome.auth_refused {
         crate::render::line(&own_key_refusal(peer));
     } else {
-        crate::render::ssh_shell_tip(&crate::device_names::DeviceAddr::new(peer.address_form()));
+        crate::render::ssh_shell_tip(&peer);
     }
 }
 

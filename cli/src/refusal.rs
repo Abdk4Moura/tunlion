@@ -552,9 +552,9 @@ pub(crate) fn ended_text(verb: &str, peer: &crate::device_names::DeviceAddr, act
 /// does. Pure.
 pub(crate) fn ended_remedy(verb: &str, peer: &crate::device_names::DeviceAddr, action: &str) -> (String, String) {
     let ask = if action == "shell" && verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new(peer.address_form())))
+        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(&peer))
     } else if action == "shell" {
-        crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new(peer.address_form()))
+        crate::access_ask::ask_cmd(&peer)
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'", peer = peer.shown())
     };

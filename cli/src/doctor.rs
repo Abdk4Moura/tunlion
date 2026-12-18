@@ -70,7 +70,7 @@ async fn probe_mode(
     match crate::ping::how_reached(device, relay).await {
         crate::ping::Reached::Daemon(v) => return daemon_link_mode(device, &shown, v, runs, json_out).await,
         crate::ping::Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(&crate::device_names::DeviceAddr::new(device.address_form())).await;
+            let (kind, why) = crate::l2::key_member_error_now(&device).await;
             let why = crate::ping::shown_text(&why);
             if json_out {
                 ui::json_out(&json!({
@@ -100,7 +100,7 @@ async fn probe_mode(
         if !json_out {
             ui::say(&probe_progress_line(&shown, crate::l2::doctor_probe_secs(timeout)));
         }
-        let outcome = crate::l2::establish_probe_within(server, device.address_form(), relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, &device, relay, timeout).await?;
         if json_out {
             ui::json_out(&single_json(&shown, &outcome));
         } else {
@@ -118,7 +118,7 @@ async fn probe_mode(
         if !json_out {
             ui::say(&format!("tunlion doctor: probe {}/{} to '{shown}'...", i + 1, runs));
         }
-        let outcome = crate::l2::establish_probe_within(server, device.address_form(), relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, &device, relay, timeout).await?;
         if !json_out {
             // A compact per-run line so the user sees progress, with its verdict.
             let v = verdict(&outcome);
@@ -277,7 +277,7 @@ fn probe_progress_line(shown: &str, secs: u64) -> String {
 /// machine that was running fine.
 fn print_reset_hint(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
     let names: Vec<String> = crate::devices_store::paired_labels();
-    if let Some(hint) = reset_hint_for(&crate::device_names::DeviceAddr::new(device.address_form()), o, &names, own) {
+    if let Some(hint) = reset_hint_for(&device, o, &names, own) {
         ui::say(&format!("  {}", crate::ping::shown_text(&hint)));
     }
 }
@@ -512,13 +512,13 @@ const PHASES: &[Phase] = &[
     Phase::L2Open,
 ];
 
-fn single_json(device: &str, o: &crate::l2::ProbeOutcome) -> Value {
+fn single_json(shown: &str, o: &crate::l2::ProbeOutcome) -> Value {
     let v = verdict(o);
     json!({
         // `ok` is the answer: the peer was reached. Exit code agrees (6 if not).
         "ok": o.established,
         "kind": "tunlion-doctor-probe",
-        "device": device,
+        "device": shown,
         "established": o.established,
         "total_ms": o.total_ms,
         "phases": o.timings.iter().map(timing_json).collect::<Vec<_>>(),
@@ -536,7 +536,7 @@ fn single_json(device: &str, o: &crate::l2::ProbeOutcome) -> Value {
     })
 }
 
-fn repeat_json(device: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
+fn repeat_json(shown: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
     let n = outcomes.len();
     let established = outcomes.iter().filter(|o| o.established).count();
     let mut phases = Vec::new();
@@ -574,12 +574,12 @@ fn repeat_json(device: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
         "ok": established == n,
         "error": error,
         "kind": "tunlion-doctor-repeat",
-        "device": device,
+        "device": shown,
         "runs": n,
         "established": established,
         "unhealthy": unhealthy,
         "phases": phases,
-        "runs_detail": outcomes.iter().map(|o| single_json(device, o)).collect::<Vec<_>>(),
+        "runs_detail": outcomes.iter().map(|o| single_json(shown, o)).collect::<Vec<_>>(),
     })
 }
 

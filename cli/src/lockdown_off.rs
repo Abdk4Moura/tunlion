@@ -453,7 +453,7 @@ pub(crate) async fn run_remote(device: &crate::device_names::DeviceAddr, json_ou
         crate::ui::json_out(&done_json(Some(device.address_form())));
         return Ok(());
     }
-    crate::render::lockdown_device_off(&crate::device_names::DeviceAddr::new(device.address_form()));
+    crate::render::lockdown_device_off(&device);
     Ok(())
 }
 

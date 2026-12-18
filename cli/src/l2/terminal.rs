@@ -574,7 +574,7 @@ async fn pty_attach_once(
         .unwrap_or(45);
     let (t, rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer.address_form(), relay, role),
+        bring_up_to_known(server, &peer, relay, role),
     )
     .await
     {
@@ -943,7 +943,7 @@ async fn try_warm_pty(
                     Some(why) => Err(anyhow!("{}", crate::refusal::head(&peer, "the shell", &why))),
                 });
             }
-            return Some(Err(crate::access_ask::refused_from("a shell", &crate::device_names::DeviceAddr::new(peer.address_form()), &refused)));
+            return Some(Err(crate::access_ask::refused_from("a shell", &peer, &refused)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
@@ -1254,7 +1254,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // asks). Only before anything opened: a refusal of a REattach
                 // is the session ending, not a question to ask.
                 if !ever_connected && !warm_ended && crate::access_ask::is_askable(&reason) {
-                    return Err(crate::access_ask::refused_from("a shell", &crate::device_names::DeviceAddr::new(peer.address_form()), &reason));
+                    return Err(crate::access_ask::refused_from("a shell", &peer, &reason));
                 }
                 // The peer is up and said no. Nonzero with the reason; never a
                 // false success that would carry a `&&` pipeline forward.

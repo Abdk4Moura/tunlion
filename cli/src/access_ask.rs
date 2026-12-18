@@ -88,7 +88,7 @@ pub(crate) fn is_askable(refused: &filament_peerloop::refusal::Refused) -> bool 
 fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code: Option<Code>, as_name: Option<String>) -> anyhow::Error {
     let request = filament_peerloop::refusal::request_from_reason(reason);
     let reason = filament_peerloop::refusal::strip_request_suffix(reason).to_string();
-    let text = crate::refusal::explain(verb, &crate::device_names::DeviceAddr::new(peer.address_form()), &reason, code, as_name.as_deref());
+    let text = crate::refusal::explain(verb, &peer, &reason, code, as_name.as_deref());
     match code {
         Some(c) if filament_peerloop::refusal::askable(c) => {
             let head = text.lines().next().unwrap_or_default().to_string();

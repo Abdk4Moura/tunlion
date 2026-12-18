@@ -998,7 +998,7 @@ pub(super) async fn manage_cold_link(
         };
         #[cfg(not(feature = "forward-server"))]
         let role = "init";
-        let mux = match bring_up_to_known(&server, &peer, relay, role).await {
+        let mux = match bring_up_to_known(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), relay, role).await {
             Ok((t, rx, guard, mut diag)) => {
                 guard.forget();
                 diag.up("tunnel", "datachannel-or-direct");
