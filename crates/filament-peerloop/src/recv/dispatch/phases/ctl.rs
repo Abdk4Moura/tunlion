@@ -10,6 +10,7 @@ impl RecvLoop<'_> {
             ref log,
             ref cleanup,
             ref host,
+            ref loop_facts,
             ref mut ports,
             ref mut conn,
             ref mut sio,
@@ -157,7 +158,11 @@ impl RecvLoop<'_> {
                         }
                     }
                     let cache = access_cache.clone();
+                    let facts = loop_facts.clone();
                     priority_lane.write("access sync", move || {
+                        // The change the caller made is in the store: the
+                        // loop's facts hold it before this request is answered.
+                        facts.refresh();
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {

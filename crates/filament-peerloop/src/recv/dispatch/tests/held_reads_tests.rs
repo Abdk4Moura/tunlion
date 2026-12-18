@@ -894,3 +894,32 @@ fn a_write_the_lanes_finished_makes_the_loop_facts_due() {
         assert!(rule.contains(&format!("StoreDone::{read}")), "{read} is not excluded: it would rebuild the facts on every read");
     }
 }
+
+/// An access change another process made (`remove`, `revoke`, `freeze`,
+/// `lockdown`) reaches the daemon as an access-sync request, and the CLI
+/// returns when it is answered. The loop's store facts are rebuilt by the job
+/// that request queues, before the reply, so nothing the loop decides after
+/// the CLI returned reads the store as it was before the change.
+#[test]
+fn an_access_sync_rebuilds_the_loop_facts_before_it_answers() {
+    let text = super::source::production();
+    let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
+    let job = &text[sync..];
+    let at = job.find("priority_lane.write(\"access sync\", move || {").expect("the access-sync job");
+    let body = &job[at..at + 400];
+    assert!(body.lines().any(|l| l.trim() == "facts.refresh();"), "the access-sync job does not rebuild the loop facts first: {body}");
+}
+
+/// A revocation sync (`devices forget`, `revoke`) is answered by the devices
+/// scan its request forced. That scan rebuilds the loop's store facts first
+/// when it was forced, so the reply means the loop already holds the change.
+#[test]
+fn a_forced_devices_scan_rebuilds_the_loop_facts_before_it_reads() {
+    let text = super::source::production();
+    let at = text.find("let seq = scan_in_flight.start(").expect("the scan queue");
+    let body = &text[at..at + 700];
+    assert!(
+        body.lines().any(|l| l.trim() == "if forced { facts.refresh(); }"),
+        "a forced devices scan does not rebuild the loop facts: {body}"
+    );
+}

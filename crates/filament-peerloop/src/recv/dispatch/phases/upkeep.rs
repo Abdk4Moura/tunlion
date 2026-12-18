@@ -923,6 +923,7 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref log,
             ref host,
+            ref loop_facts,
             ref mut ports,
             ref mut conn,
             ref mut devices,
@@ -1022,9 +1023,15 @@ impl RecvLoop<'_> {
             };
             let seq = scan_in_flight.start(&mut *read_seqs, (forced, waiters));
             let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
-            read_lane.read(ReadLost::Scan(seq), move || StoreDone::DevicesScanned {
+            let facts = loop_facts.clone();
+            read_lane.read(ReadLost::Scan(seq), move || {
+                // Asked for by a revocation sync: the loop's facts hold the
+                // change before the reply that follows this scan.
+                if forced { facts.refresh(); }
+                StoreDone::DevicesScanned {
                 seq,
                 facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
+                }
             });
         }
     }
