@@ -340,6 +340,24 @@ pub(crate) fn tier_for(
     }
 }
 
+/// How a listed device is a member here, as `devices --json` says it
+/// (`membership.by`): the SAME decision as the tier its text row files under,
+/// read from that tier and from nothing else. FLEET ("your devices") is the
+/// store's owner Enrol ([`tier_for`]), so it is "owner"; every other tier of a
+/// stored device is "pair". A key member's row says "key" and is built apart
+/// (`devices_view::key_member_row`). The xats bus trusts only "owner": a row
+/// filed under FLEET in the text while the JSON said "pair" took the owner's
+/// own devices off the bus. Pure.
+pub(crate) fn membership_by(tier: fleet_ui::devices::DeviceTier) -> &'static str {
+    match tier {
+        fleet_ui::devices::DeviceTier::Fleet => "owner",
+        fleet_ui::devices::DeviceTier::External
+        | fleet_ui::devices::DeviceTier::NeedsReview
+        | fleet_ui::devices::DeviceTier::Paired
+        | fleet_ui::devices::DeviceTier::Ephemeral => "pair",
+    }
+}
+
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
