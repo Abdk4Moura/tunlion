@@ -497,10 +497,11 @@ impl EnrollmentService {
                 ));
                 // The owner's own device: the join made it a fleet device, not
                 // a member of the mesh. That takes owner proof, which only a
-                // person gives (the pending queue holds its Enrol).
+                // person gives, in the code flow (nothing is queued for it:
+                // `tunlion pending` names the same flow).
                 if own_device_needs_proof(persistent, own_recorded) {
                     self.log.say(&format!(
-                        "  {stored_name} is not in your mesh until you confirm it with your owner proof:  tunlion pending confirm"
+                        "  {stored_name} is not in your mesh yet. To enrol it:  tunlion add --for device, then `tunlion join <code>` on {stored_name}"
                     ));
                 }
             }

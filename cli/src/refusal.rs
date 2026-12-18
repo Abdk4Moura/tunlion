@@ -529,6 +529,15 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
 pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
     let when = filament_peerloop::consent::clock_text(at, now);
     let head = head(peer, verb, &format!("your {action} access on '{peer}' ended at {when}"));
+    let (text, ask) = ended_remedy(verb, peer, action);
+    format!("{head}\n  {text}\n    {ask}")
+}
+
+/// The remedy for access that reached its end: one sentence, then how to ask
+/// again for the grant that ended (`action`), whichever verb met the end. A
+/// forward to a port that rode the shell grant asks for the shell, as exec
+/// does. Pure.
+pub(crate) fn ended_remedy(verb: &str, peer: &str, action: &str) -> (String, String) {
     let ask = if action == "shell" && verb == "exec" {
         format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
     } else if action == "shell" {
@@ -536,7 +545,7 @@ pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'")
     };
-    format!("{head}\n  It reached the end it was given; nothing was revoked. To ask for it again:\n    {ask}")
+    ("It reached the end it was given; nothing was revoked. To ask for it again:".to_string(), ask)
 }
 
 /// [`explain`] from a whole refusal frame: the code, the acceptor's name for

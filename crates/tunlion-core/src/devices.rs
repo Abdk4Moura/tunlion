@@ -494,7 +494,7 @@ fn project_with(
         // A receive question is not the engine's (the receiver's gate asks
         // authenticated link facts): only the record's facts apply to it.
         let engine = if kind == ActionKind::ReceiveInbox {
-            Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None }
+            Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None, ended_on: None }
         } else {
             engine_says(capability)
         };
@@ -899,7 +899,7 @@ mod tests {
         // The access engine allows this key a shell here.
         let granted = |k: &[u8; 32], c: &str| {
             if *k == [7u8; 32] && c == "shell" {
-                Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None }
+                Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None, ended_on: None }
             } else {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
             }

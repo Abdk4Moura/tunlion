@@ -843,6 +843,17 @@ async fn pty_attach_once(
     }
 }
 
+/// The peer's answer to a warm REATTACH: `None` when the session is gone (the
+/// shell exited while the link was down, a clean end), else the reason the
+/// session ended. Pure.
+fn warm_resume_refused(reason: &str) -> Option<&str> {
+    if reason.trim() == NO_SUCH_SESSION {
+        None
+    } else {
+        Some(reason)
+    }
+}
+
 /// How a warm session ended, from the client's side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WarmEnd {
@@ -906,6 +917,7 @@ async fn try_warm_pty(
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
     cooked: &Arc<AtomicBool>,
+    resume_from: Option<u64>,
 ) -> Option<Result<WarmEnd>> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     // `Err(Some(reason))` means the DAEMON answered. A `refused:` reason is the
@@ -914,14 +926,29 @@ async fn try_warm_pty(
     // resolution and reports "can't reach ... may be offline" for a peer that is
     // demonstrably reachable and simply said no.
     let keep = named_session();
-    let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd, keep).await {
+    let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd, keep, resume_from).await {
         Ok(sock) => sock,
         Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
             let refused = crate::refusal::from_client(said);
+            // A reattach that finds no session is the shell having exited
+            // while the link was down: a clean end, as on the cold path. Any
+            // other answer to a reattach is the session ending, never a
+            // question to ask.
+            if resume_from.is_some() {
+                return Some(match warm_resume_refused(&refused.reason) {
+                    None => Ok(WarmEnd::Exited),
+                    Some(why) => Err(anyhow!("{}", crate::refusal::head(peer, "the shell", &why))),
+                });
+            }
             return Some(Err(crate::access_ask::refused_from("a shell", peer, &refused)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
+    if let Some(from) = resume_from {
+        crate::ui::debug(&format!(
+            "tunlion shell: reattached the session over this device's daemon link to '{peer}' ({from} bytes already shown)"
+        ));
+    }
     if interactive {
         crate::ui::trace(&format!(
             "tunlion: reusing warm link to '{peer}' for pty (no establish)"
@@ -1124,6 +1151,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
             &mut pending,
             &mut received,
             &cooked,
+            None,
         )
         .await
         {
@@ -1153,6 +1181,44 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
         // is gone (shell exited cleanly on a prior drop), the acceptor returns
         // "no such session" and we exit cleanly instead of spawning a fresh shell.
         let resume = ever_connected || warm_ended;
+        // A reattach goes over this device's daemon link first, the way the
+        // session opened: a member (a device with no pairing here) has no
+        // cold path at all, so before this a member's dropped session could
+        // never come back, even once the daemon held its link again. A miss
+        // (no daemon, or no link yet) falls through to the cold attach,
+        // which a paired device still has and a member answers at once.
+        if resume && !relay {
+            let from = received;
+            match try_warm_pty(
+                peer,
+                &session_id,
+                &term,
+                &one_shot,
+                interactive,
+                &mut raw,
+                &mut stdin_rx,
+                &mut pending,
+                &mut received,
+                &cooked,
+                Some(from),
+            )
+            .await
+            {
+                Some(Ok(WarmEnd::Exited)) => return Ok(()),
+                Some(Ok(WarmEnd::Ended)) => {
+                    ever_connected = true;
+                    window.mark_up(std::time::Instant::now());
+                    backoff = Duration::from_millis(300);
+                    role = "reconnect";
+                    continue;
+                }
+                Some(Err(e)) => {
+                    drop(raw.take());
+                    return Err(e);
+                }
+                None => {}
+            }
+        }
         match pty_attach_once(
             server,
             peer,
@@ -1334,6 +1400,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     // `send` give for the same "it did not answer" outcome.
                     return Err(crate::exit_codes::exit_with(6));
                 }
+                crate::ui::debug(&format!("tunlion shell: reattach to '{peer}' failed: {e:#}"));
                 // A reconnect attempt failed. Keep trying until the acceptor would
                 // have reaped the detached session (SESSION_DETACHED_IDLE); stop a
                 // bit under that so we don't reattach into a fresh shell. A peer
@@ -1413,6 +1480,17 @@ mod reconnect_window_tests {
         assert!(window.expired(dropped_at + ReconnectWindow::limit() + Duration::from_secs(1)));
         // The old behavior, measured from process start, had already expired.
         assert!(ReconnectWindow::new(start).expired(dropped_at + Duration::from_secs(45)));
+    }
+
+    /// A warm reattach that finds no session is the shell having exited while
+    /// the link was down (a clean end); any other answer ends the session
+    /// with its reason.
+    #[test]
+    fn a_warm_reattach_with_no_session_is_a_clean_end() {
+        use super::{warm_resume_refused, NO_SUCH_SESSION};
+        assert_eq!(warm_resume_refused(NO_SUCH_SESSION), None);
+        assert_eq!(warm_resume_refused(&format!(" {NO_SUCH_SESSION}\n")), None);
+        assert_eq!(warm_resume_refused("device revoked"), Some("device revoked"));
     }
 
     #[test]

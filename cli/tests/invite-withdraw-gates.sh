@@ -75,7 +75,13 @@ start_acceptor "$DA"
 OWNER_PID="${FIX_PIDS[-1]}"
 sleep 2
 
-records() { grep -c "\"name\": *\"$1" "$DA/devices.json" 2>/dev/null || true; }
+# The owner's records of devices filed under a label starting with $1 (a
+# record names its device by `label`: the invitation's name, or that name with
+# a suffix when it is taken).
+records() {
+  python3 -c 'import json,sys; print(sum(1 for d in json.load(open(sys.argv[1])) if str(d.get("label","")).startswith(sys.argv[2])))' \
+    "$DA/devices.json" "$1" 2>/dev/null || echo 0
+}
 
 # =================================================================== GATE W0 ==
 say "W0: a reusable invitation enrols a first device"
@@ -181,7 +187,7 @@ fi
 say "W6: the device that joined before is unaffected"
 W6=$(python3 - "$DA/devices.json" "$NAME" <<'PY'
 import json, sys
-recs = [d for d in json.load(open(sys.argv[1])) if d.get("name") == sys.argv[2]]
+recs = [d for d in json.load(open(sys.argv[1])) if d.get("label") == sys.argv[2]]
 r = recs[0] if recs else {}
 bad = (not recs) or r.get("certRevoked") is True or r.get("principalState") == "revoked"
 print("bad " + json.dumps(r)[:300] if bad else "ok")

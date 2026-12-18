@@ -900,6 +900,15 @@ mod invitee_name_tests {
         let e = invitee_name(Some("a".into()), Some("b".into())).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&e).code(), 2);
     }
+
+    #[test]
+    fn own_device_next_step_names_the_code_flow_not_an_empty_queue() {
+        // An invitation-file join queues nothing (the one code flow), so the
+        // step must not send the owner to `pending confirm`.
+        let line = super::own_device_next_step();
+        assert!(!line.contains("pending confirm"), "{line}");
+        assert!(line.contains("tunlion add --for device, then `tunlion join <code>`"), "{line}");
+    }
 }
 
 /// The step printed after `add --out`: copy the file, then join with it. When
@@ -907,10 +916,13 @@ mod invitee_name_tests {
 /// device what the owner chose (the joiner otherwise names itself after its
 /// hostname, and that is the name the owner's list showed). The owner's store
 /// uses the chosen name either way (`armed::invitee_name`). Pure.
-/// After an invitation file for your own device: its enrolment in your mesh
-/// needs owner proof once it has joined. Pure.
+/// After an invitation file for your own device: joining with it makes it a
+/// paired device of yours, not a member of your mesh. Nothing is queued for it
+/// (`tunlion pending` says the same and names the same flow): a device enters
+/// the mesh by the code flow, where a person at the owner device says yes.
+/// Pure.
 pub(crate) fn own_device_next_step() -> String {
-    "  Once it has joined, make it one of your devices with your owner proof:  tunlion pending confirm".to_string()
+    "  Once it has joined, it is your device but not in your mesh. To enrol it:  tunlion add --for device, then `tunlion join <code>` on it".to_string()
 }
 
 pub(crate) fn join_next_step(file_name: &str, invitee: Option<&str>) -> String {

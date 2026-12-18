@@ -61,39 +61,32 @@ start_backend
 init_owner "$DA"
 
 BDIR="$WORK/bravo"
-# There is no `forward` capability: the canonical set is shell/transfer/mount,
-# and the L2 acceptor gates an l2-open on `trusted` alone (see the TODO(L1-a
-# caps) in l2.rs). Asking for one made `add --for` fail, and enroll_delegate
-# sends its errors to /dev/null, so setup failed silently and every later gate
-# measured a forward that never started.
-# Alpha must be SERVING for a join to complete: `add --for` says so itself
-# ("the always-on receiver is not running; start `tunlion up` before anyone
-# claims this invitation"). Omitting it is why the first run of this gate could
-# not enrol bravo at all.
-start_acceptor "$DA"
-enroll_delegate bravo --allow transfer,mount
-enroll_delegate charlie --allow transfer
-# Each peer's own access store enrols alpha; bravo is not explicit-only (it
-# serves listening ports to its members), charlie is.
-# bravo shares the two ports the forwards below reach on its localhost
-# (expose before setup: the access store publishes them and grants members
-# connect). Rule 6 excludes localhost from LAN-like reach, so an unshared
-# localhost port is refused even to a member.
+# One mesh per owner: a device alpha enrolled holds alpha's store and cannot
+# set up its own, and alpha's own devices are never dialed cold (a member is
+# reached over the link its daemon holds). The cold path this gate is about
+# (serve_cold_connection) is the path between PAIRED devices, so bravo and
+# charlie are other people's devices, each its own owner, paired with alpha
+# (`add --for person` / `join`, lib/access.sh access_pair): the link and its
+# identity, and each peer's own engine decides what alpha may reach on it.
+access_pair "$DA" alpha "$BDIR" bravo || fixture_die "setup: pairing alpha and bravo failed"
+access_pair "$DA" alpha "$WORK/charlie" charlie || fixture_die "setup: pairing alpha and charlie failed"
+# bravo shares the two ports the forwards below reach on its localhost, with
+# alpha (expose: the store publishes them and grants the named peer connect);
+# charlie shares nothing. Rule 6 excludes localhost from LAN-like reach, so an
+# unshared localhost port is refused. bravo is not explicit-only, charlie is.
 for p in 39777 39998; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
-  # design); the store's setup reads the saved binding.
-  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" --peer mine >/dev/null 2>&1
+  # design); the store reads the saved binding.
+  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" --peer "$(access_key "$DA")" >"$WORK/expose-$p.log" 2>&1
   grep -q "\"port\": *$p\b\|\"port\":$p\b" "$WORK/bravo/expose.json" 2>/dev/null \
-    || fixture_die "setup: bravo did not save the share of $p"
+    || fixture_die "setup: bravo did not save the share of $p: $(tail -2 "$WORK/expose-$p.log" | tr '\n' ' ')"
 done
 for d in bravo:off charlie:on; do
   env TUNLION_CONFIG_DIR="$WORK/${d%%:*}" "$BIN" set explicit-only "${d##*:}" >/dev/null 2>&1 \
     || fixture_die "setup: set explicit-only on ${d%%:*} failed"
-  access_allow "$WORK/${d%%:*}" "$DA" >"$WORK/${d%%:*}-access.log" 2>&1 \
-    || fixture_die "setup: ${d%%:*} could not enrol alpha: $(tail -3 "$WORK/${d%%:*}-access.log")"
 done
 
-# ...and then stop it, deliberately. With a local daemon up, `forward` takes the
+# alpha's daemon stays down, deliberately. With a local daemon up, `forward` takes the
 # WARM path (ctl::try_open bridges through the daemon) instead of the cold one,
 # and the refusal reporting under test lives in serve_cold_connection. Leaving
 # the daemon running would exercise a different path from the one being
@@ -107,7 +100,7 @@ sleep 2
 # nothing was listening, which is indistinguishable in the assertion from a
 # fast, correct refusal by the peer.
 if ! env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q bravo; then
-  echo "setup failed: bravo did not enrol, so nothing below would prove anything"
+  echo "setup failed: bravo is not paired with alpha, so nothing below would prove anything"
   sed 's/^/    /' "$WORK/bravo-join.log" 2>/dev/null | tail -5
   exit 2
 fi
