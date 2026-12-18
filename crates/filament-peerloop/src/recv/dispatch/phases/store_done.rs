@@ -52,6 +52,8 @@ impl RecvLoop<'_> {
             ref mut sender_exhausted,
             run: RunArgs {
                 ref mut dir,
+                ref mut shell_user,
+                ref my_uid,
                 #[cfg(feature = "fleet")]
                 ref fleet_trace,
                 ..
@@ -146,6 +148,7 @@ impl RecvLoop<'_> {
             if !matches!(
                 done,
                 StoreDone::FactsRefreshed
+                    | StoreDone::ReconfigureSynced { .. }
                     | StoreDone::ArmGateRead { .. }
                     | StoreDone::HeldRead { .. }
                     | StoreDone::CtlRead { .. }
@@ -1220,6 +1223,16 @@ impl RecvLoop<'_> {
                         .await;
                     }
                     spawn_send_controls(conn, messages);
+                }
+                StoreDone::ReconfigureSynced { req } => {
+                    if let ReqKind::Reconfigure { key, .. } = &req.kind {
+                        let key = key.clone();
+                        let live = ports
+                            .servers
+                            .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio, &my_uid)
+                            .await;
+                        req.reply(&json!({ "ok": true, "live": live })).await;
+                    }
                 }
                 StoreDone::AccessSynced {
                     req,

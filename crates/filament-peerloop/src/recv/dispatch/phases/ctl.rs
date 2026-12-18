@@ -126,13 +126,15 @@ impl RecvLoop<'_> {
                             }
                         }
                     }
-                } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
-                    let key = key.clone();
-                    let live = ports.servers.apply_reconfigure(
-                        &key, &mut *dir, &mut *shell_user,
-                        &mut *sess, &sio, &my_uid,
-                    ).await;
-                    req.reply(&json!({ "ok": true, "live": live })).await;
+                } else if let ReqKind::Reconfigure { .. } = &req.kind {
+                    // The CLI wrote the config in its own process: the loop's
+                    // facts are rebuilt (off the loop) before the key is
+                    // applied and the request answered (`ReconfigureSynced`).
+                    let facts = loop_facts.clone();
+                    priority_lane.write("reconfigure sync", move || {
+                        facts.refresh();
+                        StoreDone::ReconfigureSynced { req }
+                    });
                 } else if matches!(&req.kind, ReqKind::RevocationSync) {
                     // `devices forget` / `revoke`: apply the store NOW.
                     // Parked, and answered by the sweep whose store
@@ -654,7 +656,7 @@ impl RecvLoop<'_> {
         // Warm exec requests held for a link still in flight: served again
         // through the same read as a new request once their link is ready,
         // gone, or the hold ran out.
-        for req in conn.take_ready_execs(filament_transport::clock::Instant::now()) {
+        for req in conn.take_ready_held(filament_transport::clock::Instant::now()) {
             ctl_reads.push(req);
         }
         // Requests that arrived while a read was in flight get their own.

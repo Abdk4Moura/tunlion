@@ -261,6 +261,23 @@ mod tests {
         assert_eq!(after, Some(rv('b')), "a refresh brings the facts forward");
     }
 
+    /// A key an operator edits by hand and the daemon reads when it acts (the
+    /// share root of a mount) is read from the disk at that moment: the file
+    /// has no writer that tells the daemon, so the facts' copy is a refresh old.
+    #[tokio::test]
+    async fn a_hand_edited_config_key_is_read_fresh_on_the_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        std::fs::write(dir.path().join("config"), "name x\n").unwrap();
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        std::fs::write(dir.path().join("config"), "name x\nshare /srv/share\n").unwrap();
+        let (held, now) = scope(facts.clone(), async { (store.config_value("share"), store.config_value_now("share")) }).await;
+        assert_eq!(held, None, "premise: the facts hold the file as it was");
+        assert_eq!(now.as_deref(), Some("/srv/share"), "the share root was read from a held copy");
+    }
+
     /// A file the loop's own task writes is read back as written, without
     /// waiting for a refresh; a write by another task waits for one.
     #[tokio::test]

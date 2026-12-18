@@ -60,6 +60,11 @@ pub struct Device {
     /// What this own device last said of its lockdown (#1089): Some(true)
     /// when it is locked down. Information only.
     pub lockdown: Option<bool>,
+    /// A join-key member's own group, as the CLI counted it (`groupOnline`,
+    /// `groupTotal` on every member row of the group): shown, never counted
+    /// here. None for a device that is not a key member, or an older CLI.
+    pub group_online: Option<u32>,
+    pub group_total: Option<u32>,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -136,6 +141,8 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
                 groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(safe_text)).filter(|g| !g.is_empty()).collect(),
                 lockdown: d["lockdown"].as_bool(),
+                group_online: d["groupOnline"].as_u64().map(|n| n as u32),
+                group_total: d["groupTotal"].as_u64().map(|n| n as u32),
             })
         })
         .collect();
@@ -286,8 +293,14 @@ impl KeyGroup {
         if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
     }
 
-    pub fn online_count(&self) -> usize {
-        self.members.iter().filter(|m| m.online == Some(true)).count()
+    /// How many of the group are online and how many it has, as the CLI
+    /// counted them (every member row of a group carries the same two
+    /// numbers). `online` is None when no member's presence is known. A group
+    /// no count came with (an older CLI) is its member rows, uncounted.
+    pub fn counted(&self) -> (Option<usize>, usize) {
+        let first = self.members.first();
+        let total = first.and_then(|m| m.group_total).map_or(self.members.len(), |t| t as usize);
+        (first.and_then(|m| m.group_online).map(|o| o as usize), total)
     }
 
     /// "group ci", "groups ci, lab", "" for none.
@@ -301,7 +314,8 @@ impl KeyGroup {
 
     /// "7 of 8 online · group ci · through a join key".
     pub fn detail(&self) -> String {
-        let (k, n) = (self.online_count(), self.members.len());
+        let (k, n) = self.counted();
+        let k = k.unwrap_or(0);
         let mut parts = vec![];
         if k > 0 && k < n {
             parts.push(format!("{k} of {n} online"));
@@ -315,14 +329,13 @@ impl KeyGroup {
     }
 
     fn row(&self) -> SideRow {
-        let (k, n) = (self.online_count(), self.members.len());
-        let online = if k > 0 {
-            1
-        } else if self.members.iter().any(|m| m.online == Some(false)) {
-            0
-        } else {
-            -1
+        let (k, n) = self.counted();
+        let online = match k {
+            Some(k) if k > 0 => 1,
+            Some(_) => 0,
+            None => -1,
         };
+        let k = k.unwrap_or(0);
         let right = if k > 0 && k < n {
             format!("{k} of {n} online")
         } else {
@@ -1844,9 +1857,9 @@ mod tests {
             {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay", "routeShown": "relayed"},
             {"name": "phone", "tier": "PAIRED", "online": false},
             {"name": "devbox", "tier": "NEEDS REVIEW", "online": false},
-            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}}
+            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "groupOnline": 1, "groupTotal": 2, "membership": {"groups": ["ci"]}},
+            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "groupOnline": 1, "groupTotal": 2, "membership": {"groups": ["ci"]}},
+            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "groupOnline": 1, "groupTotal": 1, "membership": {"groups": ["servers"]}}
         ]}}))
     }
 
