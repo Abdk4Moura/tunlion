@@ -327,7 +327,7 @@ fn file_result_text(state: &str, path: &str, bytes: u64, reason: Option<&str>) -
 pub(crate) async fn run(
     server: &str,
     local: &Path,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     remote_dir: &str,
     relay: bool,
     opts: SyncOpts,
@@ -401,19 +401,19 @@ pub(crate) async fn run(
 /// The honest end of a sync without `--delete`: files that exist only on the
 /// device were left there. A first-time-user test deleted a file locally,
 /// re-ran sync, and saw nothing say that the device still had it.
-fn kept_on_peer_line(n: u64, peer: &str) -> Option<String> {
+fn kept_on_peer_line(n: u64, peer: &crate::device_names::DeviceAddr) -> Option<String> {
     (n > 0).then(|| {
         format!(
             "  {n} file{} exist{} only on '{peer}' (not deleted; use --delete to remove)",
             if n == 1 { "" } else { "s" },
-            if n == 1 { "s" } else { "" }, peer = crate::device_names::shown(&peer))
+            if n == 1 { "s" } else { "" }, peer = peer.shown())
     })
 }
 
 async fn sync_inner(
     server: &str,
     local: &Path,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     remote_dir: &str,
     relay: bool,
     opts: &SyncOpts,
@@ -429,7 +429,7 @@ async fn sync_inner(
             format!("{} is not a directory", local.display()),
         ));
     }
-    crate::identity_state::require_known_device(peer)
+    crate::identity_state::require_known_device(peer.address_form())
         .map_err(|e| fail(3, "unknown_device", e.to_string()))?;
     let (files, skipped) = walk_manifest(&local)?;
     let total: u64 = files.iter().map(|e| e.size).sum();
@@ -443,7 +443,7 @@ async fn sync_inner(
     };
     // A member is reached over the link its own daemon holds, by the one member
     // stream every stream verb uses (`member_stream`); only a pairing is dialled.
-    let member = crate::device_names::is_key_member_only(peer);
+    let member = crate::device_names::is_key_member_only(peer.address_form());
     let (t, mut rx, mux, sid, mut pipe): (
         Arc<dyn Transport>,
         Option<mpsc::UnboundedReceiver<Ev>>,
@@ -455,7 +455,7 @@ async fn sync_inner(
         {
             let mut frame = json!({ "type": "sync-open" });
             sync_open(&mut frame);
-            match crate::platform::member_stream::open(peer, &frame, |_| None).await {
+            match crate::platform::member_stream::open(peer.address_form(), &frame, |_| None).await {
                 crate::platform::member_stream::Opened::Stream(ms) => {
                     rep.dest = ms.ack["dest"].as_str().map(str::to_string);
                     mux = l2::Mux::new(ms.t.clone(), crate::host_impl::cli_host());
@@ -468,21 +468,21 @@ async fn sync_inner(
                     return Err(fail(
                         4,
                         "denied",
-                        match crate::refusal::lockdown_refusal(peer, &reason) {
+                        match crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
                             Some([first, files]) => format!("{first}\n  {files}"),
-                            None => crate::refusal::head(peer, "sync", &reason.reason),
+                            None => crate::refusal::head(peer.address_form(), "sync", &reason.reason),
                         },
                     ));
                 }
                 crate::platform::member_stream::Opened::NoPath(why) => {
-                    return Err(fail(6, "unreachable", l2::key_member_unreachable(peer, &[], &l2::member_cause(&why))));
+                    return Err(fail(6, "unreachable", l2::key_member_unreachable(peer.address_form(), &[], &l2::member_cause(&why))));
                 }
             }
         }
     } else {
         let (ct, crx, guard, _diag) = match tokio::time::timeout(
             Duration::from_secs(45),
-            l2::bring_up_to_known(server, peer, relay, "sync"),
+            l2::bring_up_to_known(server, peer.address_form(), relay, "sync"),
         )
         .await
         {
@@ -495,7 +495,7 @@ async fn sync_inner(
                 return Err(fail(
                     6,
                     "unreachable",
-                    format!("couldn't reach '{peer}' in 45s", peer = crate::device_names::shown(&peer)),
+                    format!("couldn't reach '{peer}' in 45s", peer = peer.shown()),
                 ))
             }
         };
@@ -521,7 +521,7 @@ async fn sync_inner(
             fail(
                 6,
                 "unreachable",
-                format!("no answer from '{peer}' (is `tunlion up` running there?)", peer = crate::device_names::shown(&peer)),
+                format!("no answer from '{peer}' (is `tunlion up` running there?)", peer = peer.shown()),
             )
         })?;
         match ack {
@@ -529,9 +529,9 @@ async fn sync_inner(
                 return Err(fail(
                     4,
                     "denied",
-                    match crate::refusal::lockdown_refusal(peer, &reason) {
+                    match crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
                         Some([first, files]) => format!("{first}\n  {files}"),
-                        None => crate::refusal::head(peer, "sync", &reason.reason),
+                        None => crate::refusal::head(peer.address_form(), "sync", &reason.reason),
                     },
                 ));
             }
@@ -671,10 +671,10 @@ async fn sync_inner(
 
 /// `peer:/abs/path` as the peer reported it, else the request as typed with
 /// where it is relative to (an older peer does not report the path).
-fn sync_destination(peer: &str, remote_dir: &str, dest: Option<&str>) -> String {
+fn sync_destination(peer: &crate::device_names::DeviceAddr, remote_dir: &str, dest: Option<&str>) -> String {
     match dest {
-        Some(d) => format!("{peer}:{d}", peer = crate::device_names::shown(&peer)),
-        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)", peer = crate::device_names::shown(&peer)),
+        Some(d) => format!("{peer}:{d}", peer = peer.shown()),
+        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)", peer = peer.shown()),
     }
 }
 
@@ -1036,13 +1036,13 @@ mod tests {
 
     #[test]
     fn files_left_on_the_peer_are_reported_not_silent() {
-        assert_eq!(kept_on_peer_line(0, "box"), None);
+        assert_eq!(kept_on_peer_line(0, &crate::device_names::DeviceAddr::new("box")), None);
         assert_eq!(
-            kept_on_peer_line(1, "box").as_deref(),
+            kept_on_peer_line(1, &crate::device_names::DeviceAddr::new("box")).as_deref(),
             Some("  1 file exists only on 'box' (not deleted; use --delete to remove)")
         );
         assert_eq!(
-            kept_on_peer_line(3, "box").as_deref(),
+            kept_on_peer_line(3, &crate::device_names::DeviceAddr::new("box")).as_deref(),
             Some("  3 files exist only on 'box' (not deleted; use --delete to remove)")
         );
     }

@@ -2013,7 +2013,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 json: cli.json && !json_lines,
                 json_lines,
             };
-            match crate::sync_cmd::run(&server, &local, peer, remote_dir, relay, opts).await {
+            match crate::sync_cmd::run(&server, &local, &crate::device_names::DeviceAddr::new(peer), remote_dir, relay, opts).await {
                 0 => Ok(()),
                 code => Err(crate::exit_codes::exit_with(code)),
             }
