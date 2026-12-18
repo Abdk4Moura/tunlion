@@ -2669,7 +2669,8 @@ pub(crate) async fn setup_cmd(
         }
         for (port, peer) in &migration.skipped_expose_peers {
             ui::say(&format!(
-                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh"
+                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh",
+                peer = crate::device_names::shown(&peer)
             ));
         }
         ui::say("  next: tunlion owner list");

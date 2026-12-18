@@ -16,7 +16,7 @@
 /// The newest record that looks like `peer` re-paired under a taken name: the
 /// enrolment suffixes a new key's name as `<name>-2`, `<name>-3`, ... Pure.
 pub(crate) fn successor_of<'a>(peer: &str, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let prefix = format!("{peer}-");
+    let prefix = format!("{peer}-", peer = crate::device_names::address_form(&peer));
     names
         .into_iter()
         .filter_map(|n| {
@@ -36,11 +36,13 @@ pub(crate) fn offline_hint(peer: &str, successor: Option<&str>) -> String {
         Some(s) => {
             let sw = crate::refusal::word(s);
             format!(
-                "{s} is also paired here, under a newer key: if {peer} was reset and joined again, that is the same machine. Send to {s}, and replace the stale record with `tunlion devices forget {pw} -y` then `tunlion devices rename {sw} {pw}`."
+                "{s} is also paired here, under a newer key: if {peer} was reset and joined again, that is the same machine. Send to {s}, and replace the stale record with `tunlion devices forget {pw} -y` then `tunlion devices rename {sw} {pw}`.",
+                peer = crate::device_names::shown(&peer)
             )
         }
         None => format!(
-            "If {peer} was reset (its identity wiped), this key will never come back: drop the old record with `tunlion devices forget {pw} -y`, then pair it again under the same name (`tunlion add {pw}` here, `tunlion join` there)."
+            "If {peer} was reset (its identity wiped), this key will never come back: drop the old record with `tunlion devices forget {pw} -y`, then pair it again under the same name (`tunlion add {pw}` here, `tunlion join` there).",
+            peer = crate::device_names::shown(&peer)
         ),
     }
 }

@@ -550,7 +550,7 @@ const HANGUP_CONFIRM: Duration = Duration::from_millis(1500);
 #[allow(clippy::too_many_arguments)]
 async fn pty_attach_once(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     role: &'static str,
     session_id: &str,
@@ -574,13 +574,13 @@ async fn pty_attach_once(
         .unwrap_or(45);
     let (t, rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer, relay, role),
+        bring_up_to_known(server, peer.address_form(), relay, role),
     )
     .await
     {
         Ok(inner) => inner?,
         Err(_) => {
-            bail!("connect timeout: couldn't reach '{peer}' in {connect_secs}s");
+            bail!("connect timeout: couldn't reach '{peer}' in {connect_secs}s", peer = peer.shown());
         }
     };
     guard.forget();
@@ -667,21 +667,24 @@ async fn pty_attach_once(
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "could not confirm '{peer}' opened a shell (the connection closed before it answered)"
+                    "could not confirm '{peer}' opened a shell (the connection closed before it answered)",
+                    peer = peer.shown()
                 )));
             }
             Ok(Err(_)) => {
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "could not confirm '{peer}' opened a shell (the link closed)"
+                    "could not confirm '{peer}' opened a shell (the link closed)",
+                    peer = peer.shown()
                 )));
             }
             Err(_) => {
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "no answer from '{peer}' - it may be unresponsive or running a build that does not ack shell opens"
+                    "no answer from '{peer}' - it may be unresponsive or running a build that does not ack shell opens",
+                    peer = peer.shown()
                 )));
             }
         }
@@ -907,7 +910,7 @@ impl ReconnectWindow {
 /// warm-link drop -> we exit), or `None` when there is no warm link, so the caller
 /// falls through to the cold resumable path.
 async fn try_warm_pty(
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     session: &str,
     term: &str,
     cmd: &str,
@@ -926,7 +929,7 @@ async fn try_warm_pty(
     // resolution and reports "can't reach ... may be offline" for a peer that is
     // demonstrably reachable and simply said no.
     let keep = named_session();
-    let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd, keep, resume_from).await {
+    let sock = match crate::ctl::try_pty_reason(peer.address_form(), session, cols, rows, term, cmd, keep, resume_from).await {
         Ok(sock) => sock,
         Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
             let refused = crate::refusal::from_client(said);
@@ -937,21 +940,23 @@ async fn try_warm_pty(
             if resume_from.is_some() {
                 return Some(match warm_resume_refused(&refused.reason) {
                     None => Ok(WarmEnd::Exited),
-                    Some(why) => Err(anyhow!("{}", crate::refusal::head(peer, "the shell", &why))),
+                    Some(why) => Err(anyhow!("{}", crate::refusal::head(peer.address_form(), "the shell", &why))),
                 });
             }
-            return Some(Err(crate::access_ask::refused_from("a shell", peer, &refused)));
+            return Some(Err(crate::access_ask::refused_from("a shell", peer.address_form(), &refused)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
     if let Some(from) = resume_from {
         crate::ui::debug(&format!(
-            "tunlion shell: reattached the session over this device's daemon link to '{peer}' ({from} bytes already shown)"
+            "tunlion shell: reattached the session over this device's daemon link to '{peer}' ({from} bytes already shown)",
+            peer = peer.address_form()
         ));
     }
     if interactive {
         crate::ui::trace(&format!(
-            "tunlion: reusing warm link to '{peer}' for pty (no establish)"
+            "tunlion: reusing warm link to '{peer}' for pty (no establish)",
+            peer = peer.address_form()
         ));
         if raw.is_none() {
             scrub_typeahead(stdin_rx.get(), pending);
@@ -994,7 +999,8 @@ async fn try_warm_pty(
     } else {
         // One-shot (scripted): no raw mode, no SIGWINCH, just stream output.
         crate::ui::trace(&format!(
-            "tunlion: reusing warm link to '{peer}' for one-shot pty"
+            "tunlion: reusing warm link to '{peer}' for one-shot pty",
+            peer = peer.address_form()
         ));
         // A scoped close (revoked, expired, forgotten) is still recorded by
         // the daemon bridge even though the socket itself just reaches EOF.
@@ -1021,7 +1027,7 @@ async fn try_warm_pty(
 /// ~90s) no longer loses the session. The session id lives only in THIS process,
 /// so a separate `tunlion shell` run always gets a fresh shell, never this one.
 /// A non-tty stdio (a pipe) keeps the plain cooked, non-resuming bridge.
-pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) -> Result<()> {
+pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay: bool, cmd: Vec<String>) -> Result<()> {
     let one_shot = cmd.join(" ");
     use std::io::IsTerminal;
     let stdin_is_tty = std::io::stdin().is_terminal();
@@ -1248,7 +1254,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // asks). Only before anything opened: a refusal of a REattach
                 // is the session ending, not a question to ask.
                 if !ever_connected && !warm_ended && crate::access_ask::is_askable(&reason) {
-                    return Err(crate::access_ask::refused_from("a shell", peer, &reason));
+                    return Err(crate::access_ask::refused_from("a shell", peer.address_form(), &reason));
                 }
                 // The peer is up and said no. Nonzero with the reason; never a
                 // false success that would carry a `&&` pipeline forward.
@@ -1257,8 +1263,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // a ceiling cannot be widened by one, and a missing grant is not
                 // Lockdown: the spec's two lines replace the wire's, no list
                 // of fixes (requests spec 2.6), exit 4.
-                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
-                    crate::ui::problem(&crate::refusal::refused_by("shell", peer), &format!("{first}\n  {files}"), &[]);
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
+                    crate::ui::problem(&crate::refusal::refused_by("shell", peer.address_form()), &format!("{first}\n  {files}"), &[]);
                     return Err(crate::exit_codes::exit_with(4));
                 }
                 // "serving is off". `refusal` maps each to its one fix, naming
@@ -1270,7 +1276,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                             .clone()
                             .or_else(|| crate::refusal::name_from_reason(&reason.reason))
                             .unwrap_or_else(crate::display_name);
-                        let (text, cmd) = crate::refusal::remedy_from_reason(code, peer, &me, &reason.reason);
+                        let (text, cmd) = crate::refusal::remedy_from_reason(code, peer.address_form(), &me, &reason.reason);
                         match cmd {
                             Some(c) => format!(
                                 "{text} {}",
@@ -1281,14 +1287,14 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     }
                     None => format!(
                         "if this device should have a shell there: {}",
-                        crate::refusal::paint_command(&crate::refusal::shell_remedy_command(peer))
+                        crate::refusal::paint_command(&crate::refusal::shell_remedy_command(peer.address_form()))
                     ),
                 };
                 // A capacity refusal is not a missing grant: its reason already
                 // says what to do, and the grant hint would send the user to fix
                 // a permission they have (#927).
                 let steps = if is_capacity_refusal(&reason.reason) { Vec::new() } else { vec![hint] };
-                crate::ui::problem(&crate::refusal::refused_by("shell", peer), &reason.reason, &steps);
+                crate::ui::problem(&crate::refusal::refused_by("shell", peer.address_form()), &reason.reason, &steps);
                 return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
@@ -1296,7 +1302,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // We could not establish that the peer opened a shell. Say the
                 // weaker true sentence rather than a confident wrong one.
                 crate::ui::problem(
-                    &format!("shell could not be confirmed on '{peer}'"),
+                    &format!("shell could not be confirmed on '{peer}'", peer = peer.shown()),
                     &reason,
                     &[],
                 );
@@ -1347,27 +1353,28 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         // A refused open queues nothing: asking is the person's
                         // choice. Name the command that asks, and the one that
                         // answers an ask on the other side.
-                        let facts = crate::refusal::peer_facts(peer);
+                        let facts = crate::refusal::peer_facts(peer.address_form());
                         crate::ui::problem(
-                            &format!("tunlion shell: {}", crate::refusal::refused_what(peer, "the shell")),
+                            &format!("tunlion shell: {}", crate::refusal::refused_what(peer.address_form(), "the shell")),
                             &reason,
                             &[
                                 format!(
                                     "to ask its owner for shell: {}",
                                     crate::ui::paint(
                                         crate::ui::Tone::Brand,
-                                        &format!("tunlion shell {} --request", crate::refusal::word(peer))
+                                        &format!("tunlion shell {} --request", crate::refusal::word(peer.address_form()))
                                     )
                                 ),
                                 if facts.in_mesh {
                                     format!(
                                         "or its owner grants it outright: {}",
-                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(peer, &facts))
+                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(peer.address_form(), &facts))
                                     )
                                 } else {
                                     format!(
                                         "or '{peer}' pairs this device again, with shell: {}",
-                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --for person --allow transfer,shell")
+                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --for person --allow transfer,shell"),
+                                        peer = peer.shown()
                                     )
                                 },
                             ],
@@ -1376,21 +1383,21 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     }
                     crate::ui::debug(&format!("tunlion shell: connect failed: {e:#}"));
                     crate::ui::problem(
-                        &format!("tunlion shell: can't reach '{peer}'"),
+                        &format!("tunlion shell: can't reach '{peer}'", peer = peer.shown()),
                         &connect_failure_reason(peer, &e),
                         &[
                             format!(
                                 "check it's reachable: {}",
                                 crate::ui::paint(
                                     crate::ui::Tone::Brand,
-                                    &format!("tunlion reach {peer}")
+                                    &format!("tunlion reach {peer}", peer = peer.shown())
                                 )
                             ),
                             format!(
                                 "diagnose the connect: {}",
                                 crate::ui::paint(
                                     crate::ui::Tone::Brand,
-                                    &format!("tunlion doctor {peer}")
+                                    &format!("tunlion doctor {peer}", peer = peer.shown())
                                 )
                             ),
                         ],
@@ -1400,7 +1407,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     // `send` give for the same "it did not answer" outcome.
                     return Err(crate::exit_codes::exit_with(6));
                 }
-                crate::ui::debug(&format!("tunlion shell: reattach to '{peer}' failed: {e:#}"));
+                crate::ui::debug(&format!("tunlion shell: reattach to '{peer}' failed: {e:#}", peer = peer.address_form()));
                 // A reconnect attempt failed. Keep trying until the acceptor would
                 // have reaped the detached session (SESSION_DETACHED_IDLE); stop a
                 // bit under that so we don't reattach into a fresh shell. A peer
@@ -1433,11 +1440,11 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
 /// debugged a link that was healthy). An error that already classifies itself
 /// (an unknown device, an unreachable member) is its own sentence; any other is
 /// said with its real cause. Pure.
-fn connect_failure_reason(peer: &str, e: &anyhow::Error) -> String {
+fn connect_failure_reason(peer: &crate::device_names::DeviceAddr, e: &anyhow::Error) -> String {
     if let Some(c) = e.chain().find_map(|c| c.downcast_ref::<crate::exit_codes::Classified>()) {
         return c.msg.clone();
     }
-    format!("couldn't establish a link to '{peer}': {e:#}")
+    format!("couldn't establish a link to '{peer}': {e:#}", peer = peer.shown())
 }
 
 #[cfg(test)]
@@ -1447,11 +1454,11 @@ mod connect_failure_tests {
     #[test]
     fn a_failure_is_said_with_its_cause_not_an_invented_timeout() {
         let instant = anyhow::anyhow!("no known device named 'x', run `tunlion add` first");
-        let said = connect_failure_reason("x", &instant);
+        let said = connect_failure_reason(&crate::device_names::DeviceAddr::new("x"), &instant);
         assert!(said.contains("no known device named 'x'"), "{said}");
         assert!(!said.contains("45s"), "an instant failure is not a 45 s timeout: {said}");
         let classified = crate::exit_codes::err(crate::exit_codes::ExitKind::Unreachable, "'x' is reached over the daemon link, which is down");
-        assert_eq!(connect_failure_reason("x", &classified), "'x' is reached over the daemon link, which is down");
+        assert_eq!(connect_failure_reason(&crate::device_names::DeviceAddr::new("x"), &classified), "'x' is reached over the daemon link, which is down");
     }
 }
 

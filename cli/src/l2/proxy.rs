@@ -1029,7 +1029,7 @@ pub(super) async fn manage_cold_link(
                     }
                     _ => {
                         let _ = wait;
-                        crate::ui::status(&format!("tunlion: reaching {peer} failed ({e}), retrying..."))
+                        crate::ui::status(&format!("tunlion: reaching {peer} failed ({e}), retrying...", peer = crate::device_names::shown(&peer)))
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
@@ -1083,7 +1083,7 @@ pub(super) async fn manage_cold_link(
                         return;
                     }
                     _ => {
-                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}"));
+                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}", peer = crate::device_names::shown(&peer)));
                         return;
                     }
                 }
@@ -1092,7 +1092,7 @@ pub(super) async fn manage_cold_link(
                 match &fwd {
                     #[cfg(feature = "forward-server")]
                     Some((a, _)) => a.view.link_down(1, None),
-                    _ => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...")),
+                    _ => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...", peer = crate::device_names::shown(&peer))),
                 }
                 let _ = tx.send(None);
                 break;

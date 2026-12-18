@@ -1265,7 +1265,8 @@ pub(crate) fn clamped_line(peer: &str, granted: Option<u64>, held: Option<Option
     }
     Some(format!(
         "It ends earlier, at {}: {peer}'s access here ends then, and the earliest end applies.",
-        format_approval_expiry(t)
+        format_approval_expiry(t),
+        peer = crate::device_names::shown(&peer)
     ))
 }
 
@@ -1300,7 +1301,7 @@ fn approve_can_confirm() -> bool {
 /// grants nothing.
 fn confirm_no_end(peer: &str, cap: &str) -> Result<bool> {
     let what = if cap == "shell" { "OWNER-EQUIVALENT shell" } else { cap };
-    ui::say(&format!("  {peer} asks for {what} with NO END (until you revoke it). Grant with no end?"));
+    ui::say(&format!("  {peer} asks for {what} with NO END (until you revoke it). Grant with no end?", peer = crate::device_names::shown(&peer)));
     let items = ["Grant with no end".to_string(), "Don't grant".to_string()];
     let picked = crate::codeentry::pick_opts(
         "",

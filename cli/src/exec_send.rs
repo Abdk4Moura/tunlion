@@ -207,21 +207,22 @@ const EXEC_OUTPUT_CLOSED: i32 = 141;
 /// The one line a command prints when the shell access it rides ends soon
 /// (the acceptor's `ends`, sent within its 10 minute window), on stderr so a
 /// script's stdout is untouched (#881). Pure.
-pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
+pub(crate) fn ends_soon_line(peer: &crate::device_names::DeviceAddr, ends: u64, now: u64) -> String {
     let mins = ends.saturating_sub(now).div_ceil(60).max(1);
     format!(
         "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
-        crate::access_ask::ask_cmd(peer)
+        crate::access_ask::ask_cmd(peer.address_form()),
+        peer = peer.shown()
     )
 }
 
-pub(crate) fn revoked_mid_session(peer: &str, v: &Value) -> String {
+pub(crate) fn revoked_mid_session(peer: &crate::device_names::DeviceAddr, v: &Value) -> String {
     let reason = v
         .get("reason")
         .and_then(|r| r.as_str())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
-    crate::refusal::head(peer, "to continue", reason)
+    crate::refusal::head(peer.address_form(), "to continue", reason)
 }
 
 /// The shell exit code for a remote refusal that means "could not start the
@@ -244,11 +245,11 @@ pub(crate) fn spawn_refusal_code(reason: &str) -> Option<i32> {
 }
 
 /// Say why the remote command could not start, and return its shell code.
-pub(crate) fn spawn_refused(peer: &str, argv0: &str, reason: &str, code: i32) -> i32 {
+pub(crate) fn spawn_refused(peer: &crate::device_names::DeviceAddr, argv0: &str, reason: &str, code: i32) -> i32 {
     let what = if code == EXEC_NOT_FOUND {
-        format!("'{argv0}' is not on {peer}'s PATH")
+        format!("'{argv0}' is not on {peer}'s PATH", peer = peer.shown())
     } else {
-        format!("'{argv0}' cannot be executed on {peer}")
+        format!("'{argv0}' cannot be executed on {peer}", peer = peer.shown())
     };
     crate::ui::critical(&format!("tunlion exec: {what} ({reason}); exit {code}"));
     code
@@ -264,7 +265,7 @@ pub(crate) fn local_output_failed(e: std::io::Error) -> Result<i32> {
     }
 }
 
-pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOpts) -> Result<i32> {
+pub(crate) async fn exec_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay: bool, opts: ExecOpts) -> Result<i32> {
     // Bounded by BOTH count and wall clock. Measured: the window in which a
     // challenge is unanswered is the peer's own reconnect churn (a daemon
     // restart on either side), which lasts seconds to tens of seconds; three
@@ -276,8 +277,8 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // The owner's removal or freeze is read here, from the one membership
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
-    if let Some(why) = crate::device_names::named_standing_refusal(peer) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&crate::device_names::address_shown(peer), "exec", &why)));
+    if let Some(why) = crate::device_names::named_standing_refusal(peer.address_form()) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&peer.shown(), "exec", &why)));
     }
     let started = std::time::Instant::now();
     let mut attempt = 0;
@@ -335,7 +336,7 @@ pub(crate) type Interrupted = std::pin::Pin<Box<dyn std::future::Future<Output =
 
 async fn exec_once(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     opts: &ExecOpts,
     interrupted: &mut Interrupted,
@@ -348,13 +349,13 @@ async fn exec_once(
     // session is hung up (forwarded signal, then close).
     let bring_up = tokio::time::timeout(
         std::time::Duration::from_secs(45),
-        l2::bring_up_to_known(server, peer, relay, "exec"),
+        l2::bring_up_to_known(server, peer.address_form(), relay, "exec"),
     );
     let (t, mut rx, guard, _diag) = tokio::select! {
         r = bring_up => match r {
             Ok(inner) => inner?,
             Err(_) => {
-                bail!("connect timeout: couldn't reach '{peer}' in 45s");
+                bail!("connect timeout: couldn't reach '{peer}' in 45s", peer = peer.shown());
             }
         },
         (_sig, code) = interrupted.as_mut() => return Ok(code),
@@ -423,7 +424,7 @@ async fn exec_once(
             let ev = match crate::l2::recv_selected_event(&mut rx, t.source_id()).await {
                 Some(ev) => ev,
                 None => {
-                    break Err(format!("'{peer}' closed the exec stream before answering"));
+                    break Err(format!("'{peer}' closed the exec stream before answering", peer = peer.shown()));
                 }
             };
             match ev {
@@ -457,7 +458,7 @@ async fn exec_once(
                         // right device (a missing grant is not "serving is off").
                         // An expiry also carries the re-invite to print.
                         refused_frame = Some(v.clone());
-                        break Err(crate::refusal::explain_frame("exec", peer, &v, "err"));
+                        break Err(crate::refusal::explain_frame("exec", peer.address_form(), &v, "err"));
                     }
                 }
                 crate::net::Ev::Chunk(_pid, got, _offset, data) => {
@@ -476,7 +477,7 @@ async fn exec_once(
     };
     let ack: std::result::Result<Value, String> = ack_wait
     .map_err(|_| {
-        anyhow::anyhow!(filament_peerloop::l2::no_answer_message(peer))
+        anyhow::anyhow!(filament_peerloop::l2::no_answer_message(peer.address_form()))
     })?;
     let ack = match ack {
         Ok(v) => v,
@@ -484,7 +485,7 @@ async fn exec_once(
             Some(code) => return Ok(spawn_refused(peer, opts.argv.first().map(String::as_str).unwrap_or("?"), &reason, code)),
             None => match &refused_frame {
                 // A refusal an approval could lift goes back to the ask flow.
-                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err")),
+                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", peer.address_form(), v, "err")),
                 None => bail!("{reason}"),
             },
         },
@@ -567,14 +568,15 @@ async fn exec_once(
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
                         if mux.transport().is_dead() {
-                            return Err(crate::identity_flow::link_died_error(peer, "during exec (the output stream ended and the connection is closed)", ends_at));
+                            return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
                         // and no `exec-close` carrying a status will follow, so waiting longer can
                         // only wait on a link that is working and a frame that is not coming.
                         remote_ended = true;
                         bail!(
-                            "exec stream ended without an exit status; the peer's close frame did not arrive ('{peer}')"
+                            "exec stream ended without an exit status; the peer's close frame did not arrive ('{peer}')",
+                            peer = peer.shown()
                         );
                     }
                 },
@@ -611,7 +613,7 @@ async fn exec_once(
                             }
                         }
                         if failed {
-                            return Err(crate::identity_flow::link_died_error(peer, "mid-send", ends_at));
+                            return Err(crate::identity_flow::link_died_error(peer.address_form(), "mid-send", ends_at));
                         }
                     }
                     None => { stdin_done = true; }
@@ -658,9 +660,9 @@ async fn exec_once(
                             // reads as "broke, retry").
                             let (code, _) = crate::refusal::from_frame(&v, "err");
                             if code.is_some() {
-                                bail!("{}", crate::refusal::explain_frame("exec", peer, &v, "err"));
+                                bail!("{}", crate::refusal::explain_frame("exec", peer.address_form(), &v, "err"));
                             }
-                            bail!("'{peer}' closed the exec stream: {err}");
+                            bail!("'{peer}' closed the exec stream: {err}", peer = peer.shown());
                         }
                     }
                     Some(crate::net::Ev::Chunk(_pid, got, _offset, data)) => {
@@ -675,7 +677,7 @@ async fn exec_once(
                     // anything else is ignored, with the 2s ticker as backstop.
                     Some(_) => {}
                     None => {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the link's event channel closed)", ends_at));
+                        return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the link's event channel closed)", ends_at));
                     }
                 },
                 _ = ticker.tick() => {
@@ -683,7 +685,7 @@ async fn exec_once(
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
                     if mux.transport().is_dead() {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)", ends_at));
+                        return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the connection is closed)", ends_at));
                     }
                 }
             }
@@ -750,7 +752,7 @@ async fn exec_once(
         // render that as success (contract). A clean remote 0 falls through to Ok.
         match exit_status {
             Some(code) => Ok::<i32, anyhow::Error>(code),
-            None => bail!("'{peer}' closed the exec stream without an exit status"),
+            None => bail!("'{peer}' closed the exec stream without an exit status", peer = peer.shown()),
         }
     };
     let end = tokio::select! {

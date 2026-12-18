@@ -581,15 +581,18 @@ pub(crate) fn expose_unmet_msg(unmet: &filament_peerloop::expose::Unmet, peer: &
     match unmet {
         Unmet::CertMissing => format!(
             "pairing did not finish: {peer} said it would send its device certificate, and it never arrived. \
-             Nothing was stored; run the pairing again with a FRESH code"
+             Nothing was stored; run the pairing again with a FRESH code",
+             peer = crate::device_names::shown(&peer)
         ),
         Unmet::CertRefused(why) => format!(
             "pairing REFUSED: {peer}'s device certificate did not verify ({why}). \
-             Nothing was stored; ask for a FRESH code"
+             Nothing was stored; ask for a FRESH code",
+             peer = crate::device_names::shown(&peer)
         ),
         Unmet::NotAcknowledged => format!(
             "pairing did not finish: {peer} never confirmed it received this device's certificate. \
-             Nothing was stored here; run the pairing again with a FRESH code"
+             Nothing was stored here; run the pairing again with a FRESH code",
+             peer = crate::device_names::shown(&peer)
         ),
     }
 }
@@ -3348,25 +3351,27 @@ pub(crate) fn external_pairing_notice(
 ) -> (String, String, Vec<String>) {
     let peer_w = crate::refusal::word(peer);
     let me_w = crate::refusal::word(me);
-    let headline = format!("'{peer}' was filed as EXTERNAL, not as one of your devices");
+    let headline = format!("'{peer}' was filed as EXTERNAL, not as one of your devices", peer = crate::device_names::shown(&peer));
     let detail = if asked_to_own {
         format!(
-            "'{peer}' already has its own identity, different from this device's, so pairing could not make it yours. External devices are someone else's: time-boxed and deny-by-default."
+            "'{peer}' already has its own identity, different from this device's, so pairing could not make it yours. External devices are someone else's: time-boxed and deny-by-default.",
+            peer = crate::device_names::shown(&peer)
         )
     } else {
         format!(
-            "'{peer}' and this device have different identities, so each is EXTERNAL to the other: time-boxed and deny-by-default."
+            "'{peer}' and this device have different identities, so each is EXTERNAL to the other: time-boxed and deny-by-default.",
+            peer = crate::device_names::shown(&peer)
         )
     };
     let steps = if asked_to_own {
         vec![
-            format!("if '{peer}' is yours, on '{peer}' run: tunlion down --yes && tunlion reset"),
-            format!("then here: tunlion devices forget {peer_w} -y && tunlion add {peer_w} (and do what it prints on '{peer}')"),
+            format!("if '{peer}' is yours, on '{peer}' run: tunlion down --yes && tunlion reset", peer = crate::device_names::shown(&peer)),
+            format!("then here: tunlion devices forget {peer_w} -y && tunlion add {peer_w} (and do what it prints on '{peer}')", peer = crate::device_names::shown(&peer)),
         ]
     } else {
         vec![
-            format!("if this device should be one of '{peer}'s, run here: tunlion down --yes && tunlion reset"),
-            format!("then on '{peer}': tunlion add {me_w} (and do what it prints here)"),
+            format!("if this device should be one of '{peer}'s, run here: tunlion down --yes && tunlion reset", peer = crate::device_names::shown(&peer)),
+            format!("then on '{peer}': tunlion add {me_w} (and do what it prints here)", peer = crate::device_names::shown(&peer)),
         ]
     };
     (headline, detail, steps)

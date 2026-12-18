@@ -165,30 +165,32 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     } else {
         format!("run:\n    {}", ask_cmd(&r.peer))
     };
-    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = r.peer)
+    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = crate::device_names::shown(&r.peer))
 }
 
 /// What the owner runs to answer request `id`. Pure.
 pub(crate) fn queued_text(peer: &str, id: u64) -> String {
     format!(
-        "Request {id} is waiting on '{peer}'. On '{peer}':  tunlion requests approve {id}   (or run `tunlion requests`)"
+        "Request {id} is waiting on '{peer}'. On '{peer}':  tunlion requests approve {id}   (or run `tunlion requests`)",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
 /// The one waiting line. Pure.
 pub(crate) fn waiting_line(peer: &str, ask: Ask) -> String {
-    format!("Asked {peer} for shell ({}) \u{b7} waiting\u{2026} ctrl-c to stop", short(ask))
+    format!("Asked {peer} for shell ({}) \u{b7} waiting\u{2026} ctrl-c to stop", short(ask), peer = crate::device_names::shown(&peer))
 }
 
 /// How a wait ended, as told to the person. Pure.
 pub(crate) fn decided_text(peer: &str, id: u64, status: &str) -> Option<String> {
     match status {
-        "denied" => Some(format!("'{peer}' denied request {id}; nothing was granted.")),
+        "denied" => Some(format!("'{peer}' denied request {id}; nothing was granted.", peer = crate::device_names::shown(&peer))),
         // "approved" and "granted" (settled by a grant) mean the open is about
         // to work: keep retrying.
-        "expired" => Some(format!("request {id} expired on '{peer}' before anyone answered it.")),
+        "expired" => Some(format!("request {id} expired on '{peer}' before anyone answered it.", peer = crate::device_names::shown(&peer))),
         "withdrawn" => Some(format!(
-            "request {id} was withdrawn on '{peer}': this device can no longer be let in there by an approval."
+            "request {id} was withdrawn on '{peer}': this device can no longer be let in there by an approval.",
+            peer = crate::device_names::shown(&peer)
         )),
         _ => None,
     }
@@ -203,7 +205,7 @@ fn choose(peer: &str) -> Result<Option<Ask>> {
     loop {
         // The question is the picker's own header: drawn, erased and kept off
         // a raw terminal by the one menu component.
-        let title = format!("No shell on {peer}. Ask for:");
+        let title = format!("No shell on {peer}. Ask for:", peer = crate::device_names::shown(&peer));
         let picked = crate::codeentry::pick_opts(
             &title,
             &labels,
@@ -339,11 +341,11 @@ where
         let then = if f.in_mesh {
             format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(peer, &f))
         } else {
-            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me))
+            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me), peer = crate::device_names::shown(&peer))
         };
         return Err(err(
             ExitKind::Denied,
-            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
+            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head, peer = crate::device_names::shown(&peer)),
         ));
     };
     // The address stays the device's key name; the sentences say its name.
@@ -365,8 +367,7 @@ where
                 format!(
                     "'{peer}' has not answered request {id} in {}s. It stays waiting there for up to an hour; run this again once it is approved.",
                     wait_window().as_secs(),
-                    peer = shown
-                ),
+                    peer = crate::device_names::shown(&shown)),
             ));
         }
         tokio::select! {

@@ -274,7 +274,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // The local and remote ports are the same number.
                     argv.remove(1);
                     argv.insert(1, "forward".into());
-                    argv.insert(2, format!("{peer}:{rport}"));
+                    argv.insert(2, format!("{peer}:{rport}", peer = crate::device_names::address_form(&peer)));
                     if lport != rport {
                         argv.insert(3, "--lport".into());
                         argv.insert(4, lport);
@@ -688,7 +688,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     code || word.is_some(),
                     word,
                     room,
-                    to,
+                    to.map(crate::device_names::DeviceAddr::new),
                     name,
                     relay,
                     remember,
@@ -860,7 +860,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     crate::refusal::word(&device)
                 );
             }
-            crate::lockdown_off::run_remote(&device, ui_caps.json || cli.json).await
+            crate::lockdown_off::run_remote(&crate::device_names::DeviceAddr::new(device.as_str()), ui_caps.json || cli.json).await
         }
         Cmd::Set {
             key,
@@ -1871,7 +1871,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if opened_flow {
                 eprintln!();
                 eprintln!("  {}", ui::paint(ui::Tone::Brand, "REMOTE TERMINAL"));
-                eprintln!("  device   {peer}");
+                eprintln!("  device   {peer}", peer = crate::device_names::shown(&peer));
                 eprintln!(
                     "  channel  {}",
                     if ssh {
@@ -1895,7 +1895,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if request {
                     crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
                 }
-                l2::ssh_cmd(&server, &peer, &args, relay).await
+                l2::ssh_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), &args, relay).await
             } else {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
@@ -1903,8 +1903,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
-                let (server, peer) = (server.as_str(), peer.as_str());
-                crate::access_ask::with_ask(&ctx, move |_ask| l2::pty_cmd(server, peer, relay, args.clone())).await
+                let (server, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
+                crate::access_ask::with_ask(&ctx, move |_ask| {
+                    let (addr, args) = (addr.clone(), args.clone());
+                    async move { l2::pty_cmd(server, &addr, relay, args).await }
+                })
+                .await
             }
         }
         Cmd::Exec {
@@ -1969,11 +1973,12 @@ pub(crate) async fn async_main() -> Result<()> {
             // The remote status becomes our own exit code (backup.rs precedent).
             // Refusals and link failures bail with the reason instead; one an
             // approval could lift offers to ask (access_ask).
-            let (server_s, peer_s) = (server.as_str(), peer.as_str());
+            let (server_s, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
             let code = crate::access_ask::with_ask(&ctx, move |ask| {
                 let mut o = opts.clone();
                 o.ask = ask;
-                crate::exec_send::exec_cmd(server_s, peer_s, relay, o)
+                let addr = addr.clone();
+                async move { crate::exec_send::exec_cmd(server_s, &addr, relay, o).await }
             })
             .await?;
             match code {
@@ -2008,7 +2013,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 json: cli.json && !json_lines,
                 json_lines,
             };
-            match crate::sync_cmd::run(&server, &local, peer, remote_dir, relay, opts).await {
+            match crate::sync_cmd::run(&server, &local, &crate::device_names::DeviceAddr::new(peer), remote_dir, relay, opts).await {
                 0 => Ok(()),
                 code => Err(crate::exit_codes::exit_with(code)),
             }
@@ -2043,12 +2048,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,
                         // which is the sibling's link, so it needs no branch.
-                        return crate::ping::reach_sibling(&d, json, timeout).await;
+                        return crate::ping::reach_sibling(&crate::device_names::DeviceAddr::new(d.as_str()), json, timeout).await;
                     }
                     if until_direct {
-                        crate::ping::reach_until_direct(&d, timeout.unwrap_or(30), json, relay).await
+                        crate::ping::reach_until_direct(&crate::device_names::DeviceAddr::new(d.as_str()), timeout.unwrap_or(30), json, relay).await
                     } else {
-                        crate::ping::ping_cmd(&server, &d, 1, json, relay, timeout).await
+                        crate::ping::ping_cmd(&server, &crate::device_names::DeviceAddr::new(d.as_str()), 1, json, relay, timeout).await
                     }
                 }
                 None => crate::bail_usage!(
@@ -2095,13 +2100,13 @@ pub(crate) async fn async_main() -> Result<()> {
                     // ssh ProxyCommand contract). `forward` owns the role; --stdio
                     // is the second plumbing.
                     require_known_device(&peer)?;
-                    l2::netcat_cmd(&server, &peer, rport, relay).await
+                    l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 } else if socks {
                     l2::proxy_cmd(&server, &bind, port, http_port, relay, allow_remote).await
                 } else {
                     require_known_device(&peer)?;
                     let lport = lport.unwrap_or(rport);
-                    l2::forward_cmd(&server, lport, &peer, rport, relay).await
+                    l2::forward_cmd(&server, lport, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 }
             }
         }
@@ -2125,7 +2130,7 @@ pub(crate) async fn async_main() -> Result<()> {
             #[cfg(feature = "forward-server")]
             {
                 require_known_device(&peer)?;
-                l2::netcat_cmd(&server, &peer, rport, relay).await
+                l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
             }
         }
         Cmd::Expose {
@@ -2157,7 +2162,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if let Some(d) = &device {
                 require_known_device(d)?;
             }
-            doctor::doctor_cmd(&server, device, watch, repeat, json || ui_caps.json, relay, timeout)
+            doctor::doctor_cmd(&server, device.map(crate::device_names::DeviceAddr::new), watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
         Cmd::Grant { from, verb, on, until, auth } => {
@@ -2232,7 +2237,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if let Err(why) = crate::platform::fuse_prerequisites() {
                     bail!("cannot mount here: {why}");
                 }
-                let client = l2::mount_cmd(&server, &plan.peer, relay, &plan.remote).await?;
+                let client = l2::mount_cmd(&server, &crate::device_names::DeviceAddr::new(plan.peer.as_str()), relay, &plan.remote).await?;
                 #[cfg(any(
                     target_os = "linux",
                     all(target_os = "macos", feature = "mount-macos"),
@@ -2269,7 +2274,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } => {
             require_known_device(&peer)?;
             backup::backup_cmd(
-                &server, &peer, &source, &dest, exclude, dry_run, delete, options, relay,
+                &server, &crate::device_names::DeviceAddr::new(peer.as_str()), &source, &dest, exclude, dry_run, delete, options, relay,
             )
             .await
         }
