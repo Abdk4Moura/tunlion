@@ -1016,6 +1016,8 @@ fn decide_or_busy(
     ask: &Ask,
     admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
+    #[cfg(test)]
+    DECISIONS.with(|n| n.set(n.get() + 1));
     let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
         return Ok(Verdict::refused(Reason::Freeze));
@@ -1060,6 +1062,17 @@ fn decide_or_busy(
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
         Err(_) => Ok(Verdict::refused(Reason::NoChain)),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECISIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many access decisions the calling thread made.
+#[cfg(test)]
+pub(crate) fn decisions_in_thread() -> u64 {
+    DECISIONS.with(|n| n.get())
 }
 
 /// The access store was not free within `DECISION_WAIT`.

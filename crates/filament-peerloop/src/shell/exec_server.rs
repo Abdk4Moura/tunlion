@@ -2379,6 +2379,36 @@ process.stdout.write('ok\n');
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An admitted exec-open is decided once, on the loop: the end of the
+    /// grant it rides comes from that decision. It was decided a second time
+    /// for the end alone (a full engine build each), which kept the
+    /// acceptor's loop over its budget on every exec.
+    #[tokio::test]
+    async fn an_admitted_exec_open_is_decided_once() {
+        use crate::access_gate::test_store::TestMesh;
+        const ME: [u8; 32] = [0x61; 32];
+        const PEER: [u8; 32] = [0x62; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().mark_setup_complete_and_activate(&ME).unwrap();
+        let host: Arc<dyn crate::host::HostServices> =
+            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let t = Arc::new(TestTransport::new());
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(PEER), None);
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 5;
+        let open = json!({ "type": "exec-open", "sid": sid, "err_sid": crate::l2::L2_SID_BASE | 6, "argv": ["true"] });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let before = crate::access_gate::decisions_in_thread();
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, Arc::new(NoExec)).await;
+        let decided = crate::access_gate::decisions_in_thread() - before;
+        assert!(opened, "admitted: {:?}", t.controls());
+        assert_eq!(decided, 1, "an admitted exec-open was decided {decided} times");
+    }
+
     #[tokio::test]
     async fn malformed_exec_open_with_valid_sid_refuses_explicitly() {
         let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
