@@ -448,8 +448,9 @@ struct GatherJob {
     done: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
     wake: mpsc::UnboundedSender<Ev>,
     /// rung-3: the TURN servers a relay-to-relay pair may use
-    /// (`relay::servers::relay_to_relay_servers`); empty for no relay rung.
-    relay_servers: Vec<filament_transport::relay::servers::RelayServer>,
+    /// (`relay::servers::relay_to_relay_servers`): `Some(empty)` for no relay
+    /// rung, `None` to read them from `/api/config` here (a cold cache).
+    relay_servers: Option<Vec<filament_transport::relay::servers::RelayServer>>,
 }
 
 /// Gather a direct attempt's candidates, report them to the loop, then send
@@ -497,13 +498,25 @@ async fn gather_and_offer(job: GatherJob) {
     // so a slow or unreachable relay never holds the offer past
     // RELAY_OFFER_WAIT.
     let relay_fut = async {
-        if relay_servers.is_empty() {
-            return None;
-        }
-        tokio::time::timeout(RELAY_OFFER_WAIT, filament_transport::relay::path::allocate_first(relay_servers))
-            .await
-            .ok()
-            .flatten()
+        use filament_transport::relay::servers::{relay_servers as all_relays, relay_to_relay_servers};
+        tokio::time::timeout(RELAY_OFFER_WAIT, async {
+            let servers = match relay_servers {
+                Some(s) => s,
+                // A process with no config yet (a one-shot command's first
+                // dial) reads it here, off the loop, inside the same bound.
+                None => match net::fetch_config(&context, &server).await {
+                    Ok(cfg) => relay_to_relay_servers(&all_relays(&cfg.ice_servers)),
+                    Err(_) => Vec::new(),
+                },
+            };
+            if servers.is_empty() {
+                return None;
+            }
+            filament_transport::relay::path::allocate_first(servers).await
+        })
+        .await
+        .ok()
+        .flatten()
     };
     let ((cands, server_public, srflx), relay) = tokio::join!(async { match local_cands {
         Some(cands) => (cands, None, None),
@@ -1366,27 +1379,21 @@ impl Conn {
     /// rung-3's servers for a new direct attempt: the relay-to-relay capable
     /// servers of the cached `/api/config` (`relay::servers`, the one place
     /// that orders them). None for a same-machine peer, under `--no-relay`,
-    /// or in the simulator. A cold cache gives none this attempt and is
-    /// refreshed off the loop for the next.
-    fn relay_servers_for(&self, is_local: bool) -> Vec<filament_transport::relay::servers::RelayServer> {
+    /// or in the simulator. `None` with a cold cache: the gathering task
+    /// reads `/api/config` itself, off the loop.
+    fn relay_servers_for(&self, is_local: bool) -> Option<Vec<filament_transport::relay::servers::RelayServer>> {
         if is_local || self.host.relay_forbidden() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         #[cfg(feature = "sim")]
         if self.transport_context.direct_backend().is_some() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let cached = super::builds::lock_ice(&self.builds.ice_cache).cfg.clone();
-        match cached {
-            Some((_, cfg)) => {
-                use filament_transport::relay::servers::{relay_servers, relay_to_relay_servers};
-                relay_to_relay_servers(&relay_servers(&cfg.ice_servers))
-            }
-            None => {
-                self.refresh_ice_config_off_loop();
-                Vec::new()
-            }
-        }
+        cached.map(|(_, cfg)| {
+            use filament_transport::relay::servers::{relay_servers, relay_to_relay_servers};
+            relay_to_relay_servers(&relay_servers(&cfg.ice_servers))
+        })
     }
 
     pub(super) async fn start_direct_inner(
