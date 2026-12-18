@@ -363,7 +363,11 @@ pub async fn open_pty_stream_verified(
         }
     };
     let answer = tokio::time::timeout(verify, async {
+        // Biased to the ack: a refusal is handed to the waiter before the
+        // pipe closes (`Mux::on_close`), so when both are ready the waiter
+        // holds the answer and the closed pipe says nothing more.
         tokio::select! {
+            biased;
             outcome = acked => match outcome {
                 // Nothing to replay: an empty first frame writes nothing.
                 Ok(crate::l2::mux::OpenOutcome::Opened(_)) => WarmPtyVerdict::Opened(sid, Some(bytes::Bytes::new()), rx),
