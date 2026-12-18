@@ -89,9 +89,11 @@ pub struct ShellControl {
 }
 
 impl ShellControl {
-    /// Resize the pseudoterminal (zero is clamped to one).
+    /// Resize the pseudoterminal (a zero is an unknown dimension:
+    /// `served_size`).
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        (self.resize)(cols.max(1), rows.max(1))
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+        (self.resize)(cols, rows)
     }
 
     /// Kill the shell and reap it.
@@ -116,7 +118,8 @@ pub type ShellPty = (Box<dyn std::io::Read + Send>, Box<dyn std::io::Write + Sen
 pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<ShellPty, String> {
     #[cfg(not(windows))]
     {
-        let size = PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 };
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| format!("pty: {e}"))?;
         // A raised open-file limit is the daemon's, not the shell's:
         // portable-pty takes no pre-exec hook, so /bin/sh puts the original
@@ -196,6 +199,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         let _ = term;
         // Refuse the session exactly like the portable-pty spawn failure; never
         // fall back to the daemon's own token.
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
         let pty = crate::platform::win_pty::spawn(argv, cols, rows).map_err(|e| format!("spawn: {e}"))?;
         // The resize pipe is a *synchronous* Windows pipe: `write_all` blocks once
         // its buffer fills (a relay that stopped draining it, or a wedged shell),
@@ -242,8 +246,9 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
 fn write_pty_resize(resize: &mut std::fs::File, cols: u16, rows: u16) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut buf = [0u8; 4];
-    buf[..2].copy_from_slice(&cols.max(1).to_le_bytes());
-    buf[2..].copy_from_slice(&rows.max(1).to_le_bytes());
+    let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+    buf[..2].copy_from_slice(&cols.to_le_bytes());
+    buf[2..].copy_from_slice(&rows.to_le_bytes());
     resize.write_all(&buf)
 }
 
