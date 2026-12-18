@@ -328,7 +328,8 @@ fi
 # Removed means refused: the moment an access change made on a device by
 # another process returns (the owner freezing m1, on the owner's device), the
 # daemon there refuses m1, with no window. Admissions decide over the loop's
-# facts; the command returns only after the daemon's facts hold its change.
+# facts; an owner-signed change returns only after the daemon answered its
+# access-sync (`membership_confirm::after_change`, from `sign_now_checked`).
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err" \
   || fixture_die "setup: m1 is not admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
 # The owner freezes m1 at the prompt on its own device (confirmed, and signed
