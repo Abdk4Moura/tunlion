@@ -2,7 +2,8 @@
 
 > Status: approved design (2026-12-18). The owner decided every question in
 > section 8; the decisions are recorded there. Implementation follows the plan
-> in section 9, one PR per step.
+> in section 9, one PR per step. Steps 1, 2 and 2b have shipped (#1343 to
+> #1346, #1349 to #1351); section 11 records what 2b changed and measured.
 
 Paths are relative to the repository. `transport/` is
 `crates/filament-transport/src/`, `peerloop/` is `crates/filament-peerloop/src/`.
@@ -180,7 +181,8 @@ packet to that peer, and never sends data as a Send indication. A binding lasts
 indications as well as ChannelData, because the peer's server may deliver a
 packet that arrives before its own binding as a Data indication.
 
-**Which pairs.** Each side holds one allocation and advertises its relayed
+**Which pairs.** (Decided in one place, `relay::leg::race_legs`, as shipped
+in 2b.) Each side holds one allocation and advertises its relayed
 address. Two pair shapes are dialed, and step 0 (section 10) decides why both
 are needed:
 
@@ -199,7 +201,26 @@ are needed:
   is dialed only when both relayed addresses are on a server marked
   relay-to-relay capable, a per-server fact in the one server-order function.
 
-Both shapes are candidates in the same race (4.4), ranked the same (`relay`).
+As shipped:
+
+- The relay candidate in the offer carries `addr`, `via` (the route label)
+  and `r2r` (whether that relay forwards between its own allocations).
+- Our allocation accepts from the peer's plain socket and from its relayed
+  address, at most one of each. Which one a connection is comes from its
+  source address, so both ends rank it alike.
+- Before the race, our allocation installs one permission per peer IP from
+  the offer (host, server-reflexive, server-asserted). They go one per
+  request because a relay refuses a whole request for one address it will
+  not relay to.
+- A relay view receives by those IPs and pins the first address it hears
+  from (`RelaySocket::view_from`).
+- Our shared endpoint dials the peer's relayed address.
+- Our allocation dials the peer's relayed address only when both relays have
+  `r2r`.
+
+Both shapes are candidates in the same race (4.4). Both are `relay` to
+`path_rank`. Within the race, half relay (one hop) ranks above relay to relay
+(two hops).
 
 **One allocation per daemon, not per link.** An allocation can serve many peers
 through many channels (channel numbers 0x4000 to 0x4FFF). The daemon holds one
@@ -210,6 +231,14 @@ establish time, and coturn's `user-quota=12` and port range are spent once per
 daemon instead of once per link. A one-shot command process (`exec`, `send`)
 normally rides the daemon's warm link; when it must dial itself, it allocates on
 demand and releases (`Refresh` lifetime 0) on exit.
+
+As shipped (`relay::pool`), every process holds one allocation, started by its
+first direct attempt that may relay. Relays are tried in config order, one
+relay at a time (`servers::relay_groups`): our coturn first, and Cloudflare
+only when coturn allocated nothing (8.2). An offer never waits for the
+allocation. If the allocation is not ready when the offer goes out, it is
+re-sent the moment it is (trickle), because the peer's race is already
+running and its relay legs wait for it.
 
 **Reuse of the turn crate.** The fork's `turn` crate has a full client
 (`fork/turn/src/client/mod.rs:624`, `Client::allocate`) returning a `RelayConn`
@@ -361,18 +390,35 @@ proto, ch)` today (`peerloop/conn/direct.rs:283-313`). It gains `relay`: our
 relayed address and the TURN server's name for display. No compatibility shim
 (no users): both ends change together.
 
-**Race.** (Step 2 ships the relay as rung 3, raced after rung 1 and rung 2
-have failed, as hole-punching is today: both ends then reach it together and
-the race's own role election picks one connection. Racing it beside rung 1
-with a grace, below, is the follow-up once the sequential rung is proven.)
-Each end dials the peer's relayed address from its relay endpoint
-alongside the direct candidates from the shared endpoint, and accepts on both.
-`pick_preferred` (`transport/direct.rs:1716-1784`) already handles "take a
-non-preferred winner after a grace unless a preferred one authenticates". The
-relay connection is non-preferred, with a grace of 1 s from its authentication:
-on a network where direct works, direct wins; where it does not, the link is up
-over relay about 1 s after the relay handshake, instead of after
-`DIRECT_BUDGET` and then a whole WebRTC establish.
+**Race.** (As shipped in 2b, #1349 to #1351. Step 2 first shipped the relay
+as rung 3, raced only after rung 1 and rung 2 had failed.) One race,
+`direct::race_connect_legs`: the direct candidates from the shared endpoint,
+plus legs that each bring their own endpoint when ready. The legs are the
+punched socket (rung 2, `holepunch::leg`) and the relay shapes
+(`relay::leg::race_legs`, 4.1). Every connection of every leg goes through
+the one `pick_preferred`, ranked by `race_rank(path, preferred direction)`,
+best first:
+
+| Path (`RacePath`) | Route label |
+| --- | --- |
+| Direct: rung 1's candidates | `direct-quic` |
+| Punched | `holepunched` |
+| HalfRelay: our plain socket to the peer's relayed address, or the reverse; one TURN hop | `relay via <relay>` |
+| RelayToRelay: two hops | `relay via <relay>` |
+
+A connection of rank 0 (direct, preferred direction) is taken at once.
+Otherwise the race holds the best so far and takes it at the end of its grace,
+which restarts whenever a better one is taken into hand. For a relayed
+connection the grace is `RELAY_GRACE` (1 s, one lost direct Initial: quinn's
+first PTO at its 333 ms initial RTT estimate) or 4 RTT if that is longer,
+counted from the relayed connection's authentication. The race waits past the
+grace for any better connection whose QUIC handshake has completed
+(`best_answered`). An end cannot finish authenticating a connection the other
+end gave up on before its own handshake completed, so the two ends never take
+different connections. On a network where direct works, direct wins. Where it
+does not, the link is up over the relay about one grace after the relay
+handshake, instead of after `DIRECT_BUDGET` and then a whole WebRTC establish.
+The grace can shrink once a relayed link upgrades itself to direct (step 3b).
 
 **One decision.** Today the preference lives in two places that can disagree:
 the race's `is_preferred` closure, and `link_order`'s `direct` bool
@@ -640,7 +686,7 @@ decision column, the rest by accepting the recommendation.
 | 8.7 | TURN over TCP/TLS on by default as the last resort? | **Yes**, labeled `relay ... over tcp/tls` so the person knows why it is slow. |
 | 8.8 | Cloudflare TURN behaviour unverified: ChannelBind, relay to a relayed address on the same service, `DONT-FRAGMENT`, credential expiry at Refresh. | **Answered by step 0 (section 10).** ChannelBind works on both. Relay to relay does not sustain on Cloudflare, so Cloudflare serves the half-relay shape only (4.1). Cloudflare refuses `DONT-FRAGMENT` (420), coturn grants it. Cloudflare refuses an expired username with `400`, coturn does not. |
 | 8.9 | quinn's `AsyncUdpSocket` is a public but less-travelled API; quinn upgrades may change it. | Accept. The adapter is small and covered by the loopback tests. |
-| 8.10 | Hole-punching is still opt-in (`TUNLION_HOLEPUNCH=1`, `peerloop/holepunch.rs:31-34`). With a fast relay candidate, a pair that could punch rides the relay instead. **Decided: hole-punching on by default when this lands** (step 2), in the same race and ranked by `path_rank`. |
+| 8.10 | Hole-punching is still opt-in (`TUNLION_HOLEPUNCH=1`, `peerloop/holepunch.rs:31-34`). With a fast relay candidate, a pair that could punch rides the relay instead. **Decided: hole-punching on by default when this lands** (step 2), in the same race and ranked by `path_rank`. Shipped in 2b (#1351): on unless `TUNLION_HOLEPUNCH=0`, a leg of rung 1's race ranked between rung 1's candidates and the relay; the offer waits for its STUN at most 200 ms past the candidates. |
 | 8.11 | The TURN operator learns both IPs, timing, volume and that it is tunlion (ALPN in the Initial). | Accept and say so in `doctor`. No padding or ALPN hiding: theatre against an observer that already has the IPs. |
 
 ## 9. Plan
@@ -654,6 +700,8 @@ step builds and tests on build-1 or CI.
 | 0. Verify (done, section 10) | `transport/relay/probe.rs` and its gate, run on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on coturn and Cloudflare, plus the same checks against the in-process `turn::server` as the test fixture; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
 | 1. Relay socket (#1344) | `transport/relay/socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, over the UDP leg. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
 | 2. Candidate and race | server and leg order (coturn first), TCP/TLS legs through `turn_bridge` with a non-ICE trigger; a per-attempt allocation offered as a `relay` candidate and raced as rung 3 after rung 1 and rung 2 (relay to relay on a capable server); `path_rank`; route words. Split out to 2b: hole-punching on by default with the gates it changes, the Cloudflare half-relay shape, and the daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
+| 2b. Beside rung 1 (done, section 11) | The relay raced beside rung 1 with a grace (#1349); the half-relay shape and relay order (#1350); hole-punching on by default as a leg of the same race, with the gates it changes (#1351). | M | relay-quic-gates T3 (relayed cold send within 1.5 s of direct), P1, T4; the half-relay Rust gate |
+| 3b. Relayed to direct | A relayed QUIC link upgrades itself to direct when a direct path appears: make before break, through the handoff and stall-ladder machinery, one link at a time. Then `RELAY_GRACE` can shrink. | M | direct blocked then unblocked: the link ends up direct within a bound, no transfer interrupted |
 | 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
 | 4. Loss and rotation | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. | M | 7.4 green; R8 green |
 | 5. Real fleet | Section 7.5 on the Mac and pop-os, coturn then Cloudflare. | S | Every check in 7.5 passes |
@@ -701,3 +749,41 @@ What changed in the design because of it:
   the 420 fallback is exercised by the gate.
 - 4.6: the expiry behaviour differs by server, and Cloudflare's refusal code is
   `400`, which the failure table now names. Rotation (8.3) stays the one rule.
+
+## 11. Step 2b results
+
+Measured 2026-12-19 on build-1 with `cli/tests/relay-quic-gates.sh`, release
+builds. The TURN fixture is `turn::server` in process, and it is also listed
+as a STUN server, so punching needs no network beyond the host. A cold send
+is 64 KiB to a running daemon (median of 3).
+
+| | #1346 (rung 3) | #1349 (beside rung 1) | #1351 (2b complete) |
+| --- | --- | --- | --- |
+| Cold send, direct blocked (relayed) | 5521 ms | 1576 ms | 1478 ms |
+| Cold send, direct | 540 ms | 574 ms | 435 ms |
+| Direct, TURN configured vs `--no-relay` (T1) | 540 vs 592 ms | 574 vs 574 ms | 435 vs 468 ms |
+| Direct, hole-punching on vs off (T4) | | | 449 vs 462 ms |
+| Direct blocked, defaults (P1) | relay | relay | `holepunched` |
+
+Most of what remains over direct is `RELAY_GRACE` (1 s). It covers a direct
+path whose first flight was lost. It can shrink once step 3b upgrades a
+relayed link to direct, so that a lost Initial no longer leaves a link on the
+relay for its lifetime.
+
+The Cloudflare shape is gated in Rust
+(`relay::race_tests::a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape`).
+Both ends allocate on the in-process server named as a relay that cannot
+carry relay to relay. The link comes out on one relay hop. Before #1350 it
+rode relay to relay.
+
+Gates whose expectations changed with hole-punching on by default each now
+set `TUNLION_HOLEPUNCH=0` where they need every QUIC path to fail, with the
+reason in the gate:
+
+- transport-gates GATE 3
+- lan-discovery natrtc
+- loop-stall and loop-stall-hold
+- promote-mbb M3
+- whoami-candidate
+
+Before, `TUNLION_DIRECT_TEST_BLOCK=1` alone left only WebRTC.
