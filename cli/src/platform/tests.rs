@@ -886,3 +886,16 @@ mod hostile_env_tests {
     }
 }
 
+
+/// A child killed by a signal has no exit code; a shell's `kill` is only a
+/// signal exit on Unix (on Windows it is an ordinary exit status), so the
+/// check lives here, in the adapter.
+#[cfg(unix)]
+#[test]
+fn a_child_killed_by_a_signal_has_no_exit_code() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "kill -9 $$"])
+        .spawn()
+        .unwrap();
+    assert_eq!(crate::status_cmd::exit_code_of(&mut child), None);
+}

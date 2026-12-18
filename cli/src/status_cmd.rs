@@ -1552,7 +1552,7 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
 /// signal", even for the child that lost the single-instance election and
 /// exited with `UP_LOST_ELECTION_EXIT`. Wait for the status: `None` is then a
 /// real signal.
-fn exit_code_of(child: &mut std::process::Child) -> Option<i32> {
+pub(crate) fn exit_code_of(child: &mut std::process::Child) -> Option<i32> {
     child.wait().ok().and_then(|status| status.code())
 }
 
