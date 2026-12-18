@@ -1696,6 +1696,7 @@ async fn recv_run(
             revocation_answers,
             held,
             ctl_reads,
+            ctl_view: None,
             read_losses,
             lane_watch,
             priority_watch,

@@ -47,6 +47,9 @@ pub struct LoopFacts {
     files: Mutex<BTreeSet<PathBuf>>,
     stores: Mutex<BTreeSet<PathBuf>>,
     misses: AtomicU64,
+    /// Bumped each time the facts are published: anything derived from them
+    /// is current while it was derived at this generation.
+    generation: AtomicU64,
 }
 
 impl LoopFacts {
@@ -88,6 +91,7 @@ impl LoopFacts {
             next.access.insert(dir, opened);
         }
         *self.facts.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A file the loop's own task just wrote: its facts hold what is on disk
@@ -101,6 +105,14 @@ impl LoopFacts {
         let mut next = Facts { files: held.files.clone(), access: held.access.clone() };
         next.files.insert(path.to_path_buf(), read);
         *held = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times the facts were published ([`LoopFacts::refresh`], a
+    /// file the loop wrote): what was derived from them at the same
+    /// generation is derived from what they hold now.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Reads the loop made that the facts did not hold.

@@ -210,6 +210,9 @@ pub(super) struct StoreReads {
     pub(super) revocation_answers: held_reads::AfterReads<(Req, Value)>,
     pub(super) held: held_reads::HeldReads,
     pub(super) ctl_reads: held_reads::ReadBatch<Req>,
+    /// The store view warm-link requests are served against on the pass
+    /// they arrive: read from the loop's facts, at their generation.
+    pub(super) ctl_view: Option<(u64, Arc<crate::conn::StoreView>)>,
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
     /// Watches the priority lane's running job (reports only).
