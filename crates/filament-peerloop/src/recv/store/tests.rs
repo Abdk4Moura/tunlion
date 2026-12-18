@@ -2222,5 +2222,10 @@ fn a_liveness_touch_rewrites_the_records_at_most_once_per_period() {
     let now_ino = ino();
     store.devices_touch_at("a", Some("fd00::1".parse().unwrap()), None, t0 + 41).unwrap();
     assert_ne!(ino(), now_ino, "an address change is written at once");
+    // A device with an offline budget is judged on its stamp: every beat.
+    write_devices_json(&dir, r#"[{"label":"r","secret":"s-r","principalMaxOffline":10}]"#).unwrap();
+    store.devices_touch_at("r", None, None, t0).unwrap();
+    store.devices_touch_at("r", None, None, t0 + 5).unwrap();
+    assert_eq!(store.devices_info("r").unwrap().0, t0 + 5, "a budgeted device's stamp moves with every beat");
     let _ = std::fs::remove_dir_all(&dir);
 }

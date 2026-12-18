@@ -1457,8 +1457,13 @@ impl DeviceStore {
                 if record_label(&d) == Some(name) {
                     // Soft state: the stamp moves on disk once per period,
                     // not with every beat (an unchanged record is not
-                    // written at all: `with_json_array_mut_at`).
-                    let stale = d["lastSeen"].as_u64().is_none_or(|seen| now >= seen.saturating_add(LIVENESS_PERSIST_SECS));
+                    // written at all: `with_json_array_mut_at`). Except for
+                    // a device with an offline budget: its `lastSeen` is
+                    // what the budget is judged on, a decision, kept with
+                    // every observation.
+                    let budgeted = d["principalMaxOffline"].as_u64().is_some();
+                    let stale = budgeted
+                        || d["lastSeen"].as_u64().is_none_or(|seen| now >= seen.saturating_add(LIVENESS_PERSIST_SECS));
                     if stale {
                         d["lastSeen"] = json!(now);
                     }
