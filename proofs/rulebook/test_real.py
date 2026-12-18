@@ -40,6 +40,58 @@ class TerminalCommandEnds(unittest.TestCase):
 
 
 
+class OwnerScreenQuestions(unittest.TestCase):
+    """`remove` asks the owner `keep? [y/N]` once per item the removed device
+    added that can be kept, then `Remove X now? [y/N]` (cli/src/freeze_cmd.rs,
+    Ceremony::ask). The driver answers the item questions with their default
+    and the one yes at the end. mesh-matrix fuzz (root, 2) seq 0 step 5 waited
+    for `now?` only and reported "remove never asked" while the screen sat at
+    a `keep?` (a rename the removed device had signed with its owner key)."""
+
+    def _screen(self, items):
+        pid, fd = pty.fork()
+        if pid == 0:
+            import sys
+            for i in range(items):
+                sys.stdout.write("    15e90dd375f%d  rename a to b  keep? [y/N]: " % i)
+                sys.stdout.flush()
+                sys.stdin.readline()
+            sys.stdout.write("  Remove c now? [y/N]: ")
+            sys.stdout.flush()
+            line = sys.stdin.readline().strip()
+            sys.stdout.write("\nasked-yes\n" if line == "y" else "\nasked-other:%s\n" % line)
+            sys.stdout.flush()
+            os._exit(0)
+        return pid, fd
+
+    def test_the_item_questions_are_answered_and_the_one_yes_is_given(self):
+        for items in (0, 1, 3):
+            pid, fd = self._screen(items)
+            try:
+                got, buf = LocalMesh._drive_owner_screen(fd, r"now\? \[y/N\]", 10)
+                self.assertTrue(got, f"{items} item question(s): never reached the final question: {buf[-200:]}")
+                LocalMesh._answer(fd, "y")
+                again, out = LocalMesh._read_until(fd, "asked-yes", 5)
+                self.assertTrue(again, f"the one yes was not what the screen got: {out[-200:]}")
+                self.assertTrue(LocalMesh._ended(pid, fd, 5))
+            finally:
+                os.close(fd)
+
+    def test_a_screen_that_never_asks_is_still_reported(self):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.write(1, b"It added (with its owner key):\n")
+            time.sleep(30)
+            os._exit(0)
+        try:
+            got, buf = LocalMesh._drive_owner_screen(fd, r"now\? \[y/N\]", 1)
+            self.assertFalse(got)
+            self.assertIn("It added", buf)
+        finally:
+            os.kill(pid, 15)
+            os.close(fd)
+
+
 class Classify(unittest.TestCase):
     def test_a_primary_refusing_a_shell_it_did_not_grant_is_not_granted(self):
         # mesh-matrix fleet_mixed step 6, exec b>a: the model says not-granted
