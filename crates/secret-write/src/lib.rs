@@ -355,3 +355,28 @@ fn restrict_dacl(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record for this boot replaces the old file whole, owner-only, and
+    /// leaves no temp beside it.
+    #[test]
+    fn a_boot_record_replaces_the_file_whole_and_private() {
+        let dir = std::env::temp_dir().join(format!("secret-write-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("exec.groups");
+        SecretFile::write_for_this_boot(&path, b"1 a b\n").unwrap();
+        SecretFile::write_for_this_boot(&path, b"2 c d\n3 e f\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"2 c d\n3 e f\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "a temp was left: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
