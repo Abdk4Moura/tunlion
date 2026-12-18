@@ -1515,6 +1515,8 @@ async fn recv_run(
     let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let gossip_owed: HashMap<String, u32> = HashMap::new();
+    let gossip_sent_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let gossip_last_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1689,6 +1691,8 @@ async fn recv_run(
             store_watch,
             access_cache,
             gossip_rate,
+            gossip_owed,
+            gossip_sent_fp,
             gossip_last_fp,
             safety_probe_rate,
             denied_history_rate,

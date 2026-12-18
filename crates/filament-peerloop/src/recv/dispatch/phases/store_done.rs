@@ -80,6 +80,8 @@ impl RecvLoop<'_> {
                 ref mut authkey_channels,
                 ref mut mesh_root_channel,
                 ref mut mesh_backoff,
+                ref mut gossip_owed,
+                ref mut gossip_sent_fp,
                 ..
             },
             mesh: MeshState {
@@ -1041,7 +1043,7 @@ impl RecvLoop<'_> {
                     let mut sends: Vec<(String, Value)> =
                         outgoing.into_iter().map(|m| (pid.clone(), m)).collect();
                     sends.extend(propagate_to);
-                    spawn_send_controls(conn, sends);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, sends);
                     if let Some((dev, kind, seq)) = tamper_alert {
                         log.critical(&format!(
                             "history tamper detected for {dev}: {kind} at seq {seq}"
@@ -1096,7 +1098,7 @@ impl RecvLoop<'_> {
                     let _ = inserted;
                 }
                 StoreDone::GossipOutbound { messages } => {
-                    spawn_send_controls(conn, messages);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, messages);
                 }
                 StoreDone::AccessTick {
                     messages,
@@ -1137,7 +1139,7 @@ impl RecvLoop<'_> {
                         )
                         .await;
                     }
-                    spawn_send_controls(conn, messages);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, messages);
                 }
                 StoreDone::AccessSynced {
                     req,
@@ -1220,7 +1222,7 @@ impl RecvLoop<'_> {
                             Some((pid.clone(), key))
                         })
                         .collect();
-                    spawn_send_controls(conn, gossip_messages);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, gossip_messages);
                     let waiter = AccessSyncWaiter { req, pending: told, confirmed: Vec::new(), lost: Vec::new(), closed };
                     access_sync_waiters.push(waiter);
                     answer_finished_access_syncs(access_sync_waiters, conn);
@@ -1298,7 +1300,7 @@ impl RecvLoop<'_> {
                             m.refresh_access().await;
                         }
                     }
-                    spawn_send_controls(conn, gossip_messages);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, gossip_messages);
                 }
                 StoreDone::AuthKeyDeparted {
                     device,
@@ -1358,7 +1360,7 @@ impl RecvLoop<'_> {
                     if let Some(m) = l3.as_ref() {
                         m.refresh_access().await;
                     }
-                    spawn_send_controls(conn, gossip_messages);
+                    spawn_send_controls(conn, gossip_sent_fp, gossip_owed, gossip_messages);
                 }
             }
         }
@@ -1447,8 +1449,23 @@ async fn send_authkey_reply(
     true
 }
 
-fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
+/// The one way this loop sends control messages it built off the loop. An
+/// access-gossip message is sent only when worth sending (no repeat of an
+/// unasked fingerprint the link has not answered), and each one sent owes the
+/// link a reply past the rate limit.
+fn spawn_send_controls(
+    conn: &Conn,
+    gossip_sent_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    gossip_owed: &mut HashMap<String, u32>,
+    messages: Vec<(String, Value)>,
+) {
     for (pid, msg) in messages {
+        if msg["type"].as_str().is_some_and(|t| t.starts_with("obj-gossip")) {
+            if !crate::recv::dispatch::handlers::gossip_worth_sending(gossip_sent_fp, &pid, &msg) {
+                continue;
+            }
+            crate::recv::dispatch::handlers::note_gossip_sent(gossip_owed, &pid);
+        }
         if let Some(line) = crate::access_store::gossip_trace_line("send", &pid, &msg) {
             conn.log.debug(&line);
         }

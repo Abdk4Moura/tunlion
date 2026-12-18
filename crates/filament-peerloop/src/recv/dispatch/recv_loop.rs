@@ -219,6 +219,10 @@ pub(super) struct StoreReads {
     pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    /// Replies each link is owed: one per gossip message sent to it.
+    pub(super) gossip_owed: HashMap<String, u32>,
+    /// The unasked fingerprint last sent to each link since it last spoke.
+    pub(super) gossip_sent_fp: HashMap<String, tunlion_objects::Hash>,
     /// The last gossip fingerprint each link sent: a changed one is new state.
     pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
