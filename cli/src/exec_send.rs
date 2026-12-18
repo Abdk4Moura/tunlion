@@ -276,7 +276,10 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // The owner's removal or freeze is read here, from the one membership
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
-    if let Some(why) = crate::device_names::named_standing_refusal(peer) {
+    filament_peerloop::test_latmark("exec cli-standing-ask");
+    let standing = crate::device_names::named_standing_refusal(peer);
+    filament_peerloop::test_latmark("exec cli-standing-known");
+    if let Some(why) = standing {
         return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&crate::device_names::address_shown(peer), "exec", &why)));
     }
     let started = std::time::Instant::now();

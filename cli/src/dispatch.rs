@@ -160,6 +160,7 @@ fn is_a_look(cmd: &Cmd) -> bool {
 }
 
 pub(crate) async fn async_main() -> Result<()> {
+    filament_peerloop::test_latmark("exec cli-main");
     // Pick the provider explicitly before anything touches TLS: ring with the
     // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
     // clients use. Kept UNCONDITIONAL on purpose: skipping it for local-only
