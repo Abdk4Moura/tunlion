@@ -292,6 +292,11 @@ segments stay equal-size with the 4-byte header and GSO is possible later. At
 TURN rates (2.5 to 11 MB/s, about 2k to 9k packets a second) syscalls are not the
 bottleneck. Revisit only if the throughput gate says so.
 
+quinn itself ties the two together: it runs path MTU discovery only on a socket
+that says it does not fragment (`allow_mtud = !may_fragment`). So on a server
+that refuses `DONT-FRAGMENT` (Cloudflare, section 10) a relayed link stays at
+1200-byte packets, which costs a few percent of goodput and never black-holes.
+
 **Socket buffers.** The socket to the TURN server gets the same large
 `SO_RCVBUF`/`SO_SNDBUF` as the direct endpoint
 (`transport/direct/handshake.rs:213-246`).
@@ -643,8 +648,8 @@ step builds and tests on build-1 or CI.
 | Step | Contents | Size | Gate |
 | --- | --- | --- | --- |
 | 0. Verify (done, section 10) | `transport/relay/probe.rs` and its gate, run on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on coturn and Cloudflare, plus the same checks against the in-process `turn::server` as the test fixture; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
-| 1. Relay socket | `transport/relay_socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, server and leg order, TCP/TLS through `turn_bridge` with a non-ICE trigger. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
-| 2. Candidate and race | daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
+| 1. Relay socket (#1344) | `transport/relay/socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, over the UDP leg. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
+| 2. Candidate and race | server and leg order (coturn first; Cloudflare for the half-relay shape only), TCP/TLS legs through `turn_bridge` with a non-ICE trigger; daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
 | 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
 | 4. Loss and rotation | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. | M | 7.4 green; R8 green |
 | 5. Real fleet | Section 7.5 on the Mac and pop-os, coturn then Cloudflare. | S | Every check in 7.5 passes |
