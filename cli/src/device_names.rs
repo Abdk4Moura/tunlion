@@ -736,6 +736,27 @@ pub(crate) fn resolve_row_in(
         .unwrap_or(address))
 }
 
+/// The `old` that `devices rename` acts on, as typed `input`. One of the
+/// owner's devices (`owners`, by the key the one resolver gives) is renamed
+/// by a signed `Rename`, so it keeps the address that resolves back to it:
+/// its pairing record's label does not, once a signed name replaced it in
+/// every listing (a second rename then made a local alias of the record). A
+/// record that is no member is renamed as a local alias, under its record's
+/// label ([`resolve_row_in`]). Pure.
+pub(crate) fn rename_target_in(
+    input: &str,
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+    owners: impl Fn(&[u8; 32]) -> bool,
+    record_for_key: impl Fn(&[u8; 32]) -> Option<String>,
+) -> Result<String> {
+    let address = resolve_arg_in(input, known)?;
+    match key_named(known, given, &address) {
+        Some(key) if owners(&key) => Ok(address),
+        _ => resolve_row_in(input, known, record_for_key),
+    }
+}
+
 /// Is `name` (as resolved) a device known here only as a member through an
 /// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
@@ -961,7 +982,13 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
                     name: resolve_row_in(&name, &known(), crate::device_view::device_name_for_pub)?,
                 }),
                 Some(DevicesAction::Rename { old, new }) => Some(DevicesAction::Rename {
-                    old: resolve_row_in(&old, &known(), crate::device_view::device_name_for_pub)?,
+                    old: rename_target_in(
+                        &old,
+                        &known(),
+                        &given_names_here(),
+                        |k| crate::freeze_cmd::is_owners_device(k),
+                        crate::device_view::device_name_for_pub,
+                    )?,
                     new: normalize_new_name(&new)?,
                 }),
                 Some(DevicesAction::Vouch { a, b }) => Some(DevicesAction::Vouch {
@@ -1492,6 +1519,32 @@ mod row_resolver_tests {
         assert_eq!(resolve_row_in(&key_name, &known, rec).unwrap(), "gamma");
         // A name no record holds is left for the verb to refuse in its words.
         assert_eq!(resolve_row_in("nobody", &known, rec).unwrap(), "nobody");
+    }
+
+    /// mesh-matrix fuzz (user, 2): the owner renamed b twice. After the first
+    /// signed rename the listing shows dev-b-r1 while b's fleet record keeps
+    /// its label dev-b. The second `devices rename dev-b-r1 dev-b-r2` was
+    /// turned into the record label dev-b, which the one resolver no longer
+    /// maps to b (the signed name replaced it), so it made a local alias of
+    /// the record instead of a signed rename. The device a rename addresses
+    /// must be the device the person named, by every name the listing shows.
+    #[test]
+    fn a_second_rename_of_a_renamed_device_addresses_that_device() {
+        let b = [0xb0u8; 32];
+        let given: std::collections::HashMap<[u8; 32], String> = [(b, "dev-b-r1".to_string())].into();
+        let known = with_given_names(
+            addressed_by_key(vec![Known { name: "dev-b".into(), key: Some(b), addr: None, is_self: false }]),
+            &given,
+        );
+        let rec = |k: &[u8; 32]| (*k == b).then(|| "dev-b".to_string());
+        let owners = |k: &[u8; 32]| given.contains_key(k);
+        let old = rename_target_in("dev-b-r1", &known, &given, owners, rec).unwrap();
+        assert_eq!(key_named(&known, &given, &old), Some(b), "the rename addresses b, not a record label: {old}");
+        // A record that is no member is still renamed by its record label.
+        let r = [0x77u8; 32];
+        let known = addressed_by_key(vec![Known { name: "printer".into(), key: Some(r), addr: None, is_self: false }]);
+        let rec = |k: &[u8; 32]| (*k == r).then(|| "printer".to_string());
+        assert_eq!(rename_target_in("printer", &known, &given, |_| false, rec).unwrap(), "printer");
     }
 }
 
