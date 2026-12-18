@@ -79,18 +79,23 @@ static BOOK: Mutex<Option<Held>> = Mutex::new(None);
 pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &STORE_FILES);
-    let mut book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(held) = book.as_ref() {
-        if held.dir == dir && held.stamp == stamp {
-            return held.store.clone();
+    {
+        let book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = book.as_ref() {
+            if held.dir == dir && held.stamp == stamp {
+                return held.store.clone();
+            }
         }
     }
+    // Opened with the book unlocked: an open can wait on the store's file
+    // lock behind another process's write, and in the daemon the event loop
+    // asks here too, so it must never wait for a reader on another thread.
     let store = PersistentAccessStore::has_files(&dir)
         .then(|| PersistentAccessStore::open_shared(&dir).ok())
         .flatten();
     // Stamped before the open could have raced a writer: a write that lands
     // while the store is read moves the stamp, and the next read opens again.
-    *book = Some(Held { dir, stamp, store: store.clone() });
+    *BOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Held { dir, stamp, store: store.clone() });
     store
 }
 
@@ -129,14 +134,17 @@ static RECORDS: Mutex<Option<HeldRecords>> = Mutex::new(None);
 pub(crate) fn records() -> Vec<serde_json::Value> {
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &RECORD_FILES);
-    let mut held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(h) = held.as_ref() {
-        if h.dir == dir && h.stamp == stamp {
-            return h.records.clone();
+    {
+        let held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = held.as_ref() {
+            if h.dir == dir && h.stamp == stamp {
+                return h.records.clone();
+            }
         }
     }
+    // Listed with the lock released, for the reason `current` gives.
     let records = crate::devices_store::store().devices_records_in(current().as_deref(), filament_peerloop::access_store::now_utc_secs());
-    *held = Some(HeldRecords { dir, stamp, records: records.clone() });
+    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldRecords { dir, stamp, records: records.clone() });
     records
 }
 
