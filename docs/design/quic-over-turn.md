@@ -1,8 +1,8 @@
 # QUIC over TURN: one link kind between tunlion devices
 
-> Status: proposed design (2026-12-18). Design only; no code in this change.
-> Approved for writing by the owner. Decisions marked **Owner** in section 8
-> are open.
+> Status: approved design (2026-12-18). The owner decided every question in
+> section 8; the decisions are recorded there. Implementation follows the plan
+> in section 9, one PR per step.
 
 Paths are relative to the repository. `transport/` is
 `crates/filament-transport/src/`, `peerloop/` is `crates/filament-peerloop/src/`.
@@ -115,15 +115,17 @@ Every one of these is a property of the WebRTC transport, not of relaying.
 | Measurement | Value | Source |
 | --- | --- | --- |
 | Relay gap after an ICE restart, before #1338 | 14 to 23 s with no byte either way (network gap 2 to 5 s) | turn-stream C8/C9, `d3d8b042b` |
-| coturn on dovm (162.35.114.254) | 0.01 to 0.8 MB/s | today's runs; under investigation separately |
+| coturn on dovm (162.35.114.254), with the per-second policer | 0.01 to 0.8 MB/s | today's runs, before the fix |
+| coturn on dovm, policer removed | 7.97 to 8.00 MB/s, 0 % loss, raw TURN client | PR #1340 (`work/coturn-no-policer`), applied live 2026-12-18 |
 | Cloudflare TURN | 2.5 to 11 MB/s | today's runs |
-| coturn per-session cap | `max-bps=1250000` (10 Mbit/s), whole relay `bps-capacity=12500000` | `deploy/coturn/turnserver.conf:37-41` |
+| coturn bandwidth limits before the fix | `max-bps=1250000`, `bps-capacity=12500000` | `deploy/coturn/turnserver.conf:37-41`, removed by #1340 |
 | coturn allocations per username | `user-quota=12` | `deploy/coturn/turnserver.conf:35` |
 | SCTP on a lossy relay | "a few hundred bytes a second", against 50 to 80 KiB/s for direct QUIC on the same path | `transport/direct.rs:256-258` |
 
-The coturn number is not explained by `max-bps` (that caps at 1.25 MB/s, not
-0.01). It is tracked separately and this design does not depend on it, except
-that the server order in 4.6 should prefer the faster relay until it is fixed.
+The coturn crawl was its bandwidth policer (`max-bps`/`bps-capacity`), which
+dropped packets every second instead of shaping them. PR #1340 removes it, and a
+raw TURN client then measured 7.97 to 8.00 MB/s with no loss. Our coturn is
+therefore first in the server order (4.6).
 
 ## 3. Goals and non-goals
 
@@ -141,7 +143,7 @@ Non-goals:
 
 - Browsers. They keep WebRTC; nothing in `frontend/` changes. WebTransport for
   browsers is a separate question.
-- Fixing coturn throughput (separate investigation).
+- Fixing coturn throughput (done separately in #1340).
 - Multipath QUIC.
 - New CLI verbs or flags. None are needed (section 6).
 
@@ -414,10 +416,10 @@ cannot inject: every packet is authenticated by the connection keys.
 | Cloudflare Realtime TURN | minted by Cloudflare's API with `ttl = FIL_TURN_TTL`, shared until half the TTL passed | 1 h | `backend/config.py:119-163`, `edge/signal/src/config.ts:54-81` |
 
 **Server order.** One function picks the order to try servers in, from the
-config: Cloudflare first while coturn crawls (2.5 to 11 MB/s against 0.01 to
-0.8), then coturn. UDP before TCP before TLS within a server, by the bridge. The
-daemon allocates on the first server that answers and keeps a second allocation
-only if the owner wants warm redundancy across relays (Owner, 8.4).
+config: our coturn first (8 MB/s with no loss since #1340), then Cloudflare
+(owner decision 8.2). UDP before TCP before TLS within a server, by the bridge.
+The daemon allocates on the first server that answers and keeps no second
+allocation (8.4).
 
 **Lifetime and refresh.** A credential matters at every authenticated request:
 Allocate, Refresh, CreatePermission, ChannelBind. The allocation must keep using
@@ -446,8 +448,8 @@ every 48 minutes on every relayed daemon.
 
 `/api/config` is public: any client can mint relay credentials today
 (`deploy/coturn/turnserver.conf:37-38` says so; the limits there are the abuse
-bound). This design does not change that, but it makes relayed CLI traffic ride
-Cloudflare by default, which bills by volume (Owner, 8.5).
+bound). This design does not change that (8.5). Cloudflare, which bills by
+volume, carries CLI relay traffic only when coturn is unreachable or refuses.
 
 ### 4.7 Liveness
 
@@ -591,26 +593,29 @@ The case #1338 fixed for WebRTC, on the new path:
 
 Two owner machines (the Mac and pop-os) with an outbound rule on one that drops
 UDP and TCP to the other's addresses, so only relay works, first through
-Cloudflare, then through coturn. Check `reach`, `devices`, `doctor`, an `exec`
+coturn, then through Cloudflare. Check `reach`, `devices`, `doctor`, an `exec`
 loop, a 1 GiB send, a shell left open for an hour (one credential rotation), and
 the move back to direct when the rule is lifted. Owner rule: the rule is set by a
 self-reverting script with a deadline, never by hand, so it cannot lock the owner
 out.
 
-## 8. Risks and open questions
+## 8. Risks and decisions
 
-| # | Question or risk | Recommendation |
+The owner decided every row on 2026-12-18: 8.1, 8.2 and 8.10 as written in the
+decision column, the rest by accepting the recommendation.
+
+| # | Question or risk | Decision |
 | --- | --- | --- |
-| 8.1 | Delete WebRTC for CLI-to-CLI completely, with no fallback if QUIC over TURN fails? | **Yes**, after step 5's gates pass on the real fleet. A fallback is a second lifecycle kept forever, which is the thing this design removes. Both fail only when no TURN server is reachable, and then WebRTC fails too. |
-| 8.2 | Relay order: Cloudflare first, coturn second? | **Yes, until coturn's throughput is explained.** Revisit the order when the coturn investigation lands; the order is one function. |
+| 8.1 | Delete WebRTC for CLI-to-CLI completely, with no fallback if QUIC over TURN fails? | **Decided: delete, no fallback**, after the real-fleet check (step 5). A fallback is a second lifecycle kept forever, which is the thing this design removes. Both fail only when no TURN server is reachable, and then WebRTC fails too. |
+| 8.2 | Relay order? | **Decided: our coturn first, Cloudflare second.** coturn is fixed (#1340, 7.97 to 8.00 MB/s, 0 % loss). The order is one function. |
 | 8.3 | Credential TTL: keep 1 h and rotate, or raise `FIL_TURN_TTL`? | **Keep 1 h.** Rotation is the same make-before-break path as an unplanned loss, so running it hourly keeps that path tested in production. |
 | 8.4 | A second, warm allocation on the other server (rung (b) warm redundancy for relay)? | **Not at first.** The unplanned-loss gap is bounded by the verdict (under 8 s). Add it only if the real fleet shows allocation loss is common. |
-| 8.5 | `/api/config` is public, and CLI relay traffic will now default to Cloudflare, which bills by volume. | **Keep it public** (browsers need it, coturn has abuse caps) and **set a Cloudflare spend alert and cap**. Gating credentials behind the signaling session is possible later; it is not needed to ship this. |
+| 8.5 | `/api/config` is public, and Cloudflare, the second relay, bills by volume. | **Keep it public** (browsers need it, coturn has abuse caps) and **set a Cloudflare spend alert and cap**. Gating credentials behind the signaling session is possible later; it is not needed to ship this. |
 | 8.6 | coturn `user-quota=12` per username, with one cached credential shared by a daemon. | With one allocation per daemon (4.1) this is not hit. Keep 12. |
 | 8.7 | TURN over TCP/TLS on by default as the last resort? | **Yes**, labeled `relay ... over tcp/tls` so the person knows why it is slow. |
-| 8.8 | Cloudflare TURN behaviour unverified: ChannelBind, relay to a relayed address on the same service, `DONT-FRAGMENT`, credential expiry at Refresh. | Step 0 checks each before any product code. If ChannelBind is missing there, Send indications are not an acceptable fallback (4.2): drop Cloudflare for CLI relay and fix coturn first. |
+| 8.8 | Cloudflare TURN behaviour unverified: ChannelBind, relay to a relayed address on the same service, `DONT-FRAGMENT`, credential expiry at Refresh. | Step 0 checks each, on coturn too, before any product code. If ChannelBind is missing on Cloudflare, Send indications are not an acceptable fallback (4.2): Cloudflare is dropped for CLI relay and coturn alone serves it. |
 | 8.9 | quinn's `AsyncUdpSocket` is a public but less-travelled API; quinn upgrades may change it. | Accept. The adapter is small and covered by the loopback tests. |
-| 8.10 | Hole-punching is still opt-in (`TUNLION_HOLEPUNCH=1`, `peerloop/holepunch.rs:31-34`). With a fast relay candidate, a pair that could punch rides the relay instead. | Separate decision; recommend making it default when this lands, since it slots into the same race and `path_rank`. |
+| 8.10 | Hole-punching is still opt-in (`TUNLION_HOLEPUNCH=1`, `peerloop/holepunch.rs:31-34`). With a fast relay candidate, a pair that could punch rides the relay instead. **Decided: hole-punching on by default when this lands** (step 2), in the same race and ranked by `path_rank`. |
 | 8.11 | The TURN operator learns both IPs, timing, volume and that it is tunlion (ALPN in the Initial). | Accept and say so in `doctor`. No padding or ALPN hiding: theatre against an observer that already has the IPs. |
 
 ## 9. Plan
@@ -621,14 +626,14 @@ step builds and tests on build-1 or CI.
 
 | Step | Contents | Size | Gate |
 | --- | --- | --- | --- |
-| 0. Verify | A throwaway harness on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on Cloudflare and coturn; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
+| 0. Verify | A throwaway harness on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on coturn and Cloudflare, plus the same checks against the in-process `turn::server` as the test fixture; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
 | 1. Relay socket | `transport/relay_socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, server and leg order, TCP/TLS through `turn_bridge` with a non-ICE trigger. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
-| 2. Candidate and race | daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
+| 2. Candidate and race | daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
 | 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
 | 4. Loss and rotation | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. | M | 7.4 green; R8 green |
-| 5. Real fleet | Section 7.5 on the Mac and pop-os, Cloudflare then coturn. | S | Every check in 7.5 passes; owner go for step 6 |
+| 5. Real fleet | Section 7.5 on the Mac and pop-os, coturn then Cloudflare. | S | Every check in 7.5 passes |
 | 6. Delete WebRTC for CLI links | The rows of 4.8: no WebRTC build for a peer not in `webrtc_only`, `establish_relay_rescue` and the relay-only ICE latch for CLI peers, `TUNLION_DIRECT`, CLI-only promotion paths, DataChannel liveness readers on CLI links; the guard tests of section 5. | L | Full gate suite green; guard tests in; browser gates (turn-stream, web shell) unchanged |
 | 7. Proof and sim | `proofs/link_manager_model.py` and the sim gain the relay path and `path_rank`. | S | Model check green |
 
-Steps 1 and 7 can run in parallel with step 0's write-up. Step 6 waits for the
-owner's answer to 8.1.
+Steps 1 and 7 can run in parallel with step 0's write-up. Step 6 follows step 5
+directly (8.1 is decided).
