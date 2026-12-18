@@ -29,6 +29,8 @@
 #   L6 size      a client terminal that reports 0x0 is served 80x24
 #   L7 refused   an exec right after an access change (a freeze) made on the
 #                device by another process returned is refused
+#   L8 same pass a warm exec is served on the member daemon's loop pass its
+#                request arrived in, not after a store read on a later pass
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -241,6 +243,7 @@ def marks(path):
         pass
     return out
 m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+later = []
 for line in open(os.path.join(w, "exec.windows")):
     i, s, e = (int(x) for x in line.split())
     seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
@@ -250,7 +253,23 @@ for line in open(os.path.join(w, "exec.windows")):
     refresh = collections.Counter(who.split()[0] for _, who in seen if who.endswith("FACTS-REFRESH"))
     steps = " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen if not who.endswith("FACTS-REFRESH"))
     print(f"## phases {i} total={(e - s) / 1000:.0f}ms refresh m1={refresh['m1']} m2={refresh['m2']}: {steps}")
+    # Served on the pass its request woke the loop for: no new pass of the
+    # member's loop between waking for the request and sending the open.
+    m1_seen = [who for _, who in seen if who.startswith("m1 ")]
+    if "m1 exec loop-ctl" in m1_seen and "m1 exec daemon-req" in m1_seen:
+        a, b = m1_seen.index("m1 exec loop-ctl"), m1_seen.index("m1 exec daemon-req")
+        if "m1 exec loop-heartbeats" in m1_seen[a:b]:
+            later.append(i)
+    else:
+        later.append(i)
+open(os.path.join(w, "exec.later"), "w").write(" ".join(map(str, later)))
 PY
+later=$(cat "$WORK/exec.later" 2>/dev/null)
+if [ -z "$later" ]; then
+  ok "L8 same pass: each of ${CALLS} warm execs was served on the loop pass its request arrived in"
+else
+  bad "L8 same pass: warm execs served a pass later than their request arrived (or unmarked): calls $later"
+fi
 over=$(for t in "${times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
 if [ "$fails" = 0 ] && [ "$over" = 0 ]; then
   ok "L3 exec: ${CALLS} warm execs each <= ${exec_budget} ms (2 RTT + 50), max $(printf '%s\n' "${times[@]}" | sort -n | tail -1) ms"
@@ -330,6 +349,9 @@ fi
 # daemon there refuses m1, with no window. Admissions decide over the loop's
 # facts; an owner-signed change returns only after the daemon answered its
 # access-sync (`membership_confirm::after_change`, from `sign_now_checked`).
+# An end-to-end guard of the property: it does not isolate that sync. With
+# the sync removed it still passed, because any reload of the owner's store
+# (here, gossip arriving from a member) republishes the cut set too.
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err" \
   || fixture_die "setup: m1 is not admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
 # The owner freezes m1 at the prompt on its own device (confirmed, and signed
