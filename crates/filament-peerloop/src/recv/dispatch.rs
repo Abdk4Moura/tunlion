@@ -1658,6 +1658,7 @@ async fn recv_run(
             provisional_held,
             fleet_deferred_offers,
             fleet_unlisted_hellos,
+            fleet_awaiting_enrol: Default::default(),
             fleet_standing,
             brokered,
             brokered_pids,

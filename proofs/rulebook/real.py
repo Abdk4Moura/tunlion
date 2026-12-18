@@ -744,12 +744,11 @@ class LocalMesh:
                         if r.get("address") in key_label and r.get("tier") in ("FLEET", "KEY")}
                 listing.update({f"{v}>{x}": x in held for x in up if x != v})
             took = round(time.time() - t0, 1)
-            # What gossip carries: a key-joined member lists the owner's devices
-            # only once it has a link to them (their fleet record), so those
-            # rows wait on a link, not on the store, and only the overall bound
-            # holds them.
-            by_store = [k for k in listing if k in want.get("listing", {})
-                        and not (st.d(k.split(">")[0]).hist == m.GROUP and st.d(k.split(">")[1]).hist in m.OWNER_DEVICE)]
+            # Every row the model expects, a group viewer's row of an owner
+            # device included: a member that refused a device's fleet hello
+            # greets it again the moment its enrolment arrives, so no row
+            # waits on a link to be rebuilt later.
+            by_store = [k for k in listing if k in want.get("listing", {})]
             if all(listing[k] == want["listing"][k] for k in by_store):
                 return took
             if took > m.JOIN_SETTLE_BOUND:

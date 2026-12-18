@@ -419,6 +419,13 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                // A redemption this gossip brought is enrolled here at once
+                // when this is an owner device (the key carried the consent).
+                if inserted > 0 {
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
+                }
                 let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
@@ -592,6 +599,7 @@ impl RecvLoop<'_> {
         let transport = self.conn.transport_of(&pid);
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
         let admitter = self.reads.authkey_admitter.clone();
         self.reads.store_lane.write("auth-key proof", move || {
             let now = crate::access_store::now_utc_secs();
@@ -613,6 +621,12 @@ impl RecvLoop<'_> {
                 if reply.get("type").and_then(|x| x.as_str())
                     == Some(crate::authkey_access::AUTHKEY_ACK_TYPE)
                 {
+                    // An owned key's device is enrolled the moment its
+                    // redemption is recorded here, not on the next tick: every
+                    // member then counts it as the owner's at once.
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, Some(&self_key), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
                     let cuts = crate::access_store::all_cut_devices(
                         ps.store(),
                         Some(&self_key),

@@ -436,6 +436,58 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// A device whose fleet hello this member refused for an unknown key is
+    /// greeted again the moment the store vouches for that key (its enrolment
+    /// arrived): dialled when no link holds it, asked for a fresh hello on the
+    /// link that does. Event-driven on the store's state, read lock-free each
+    /// pass; nothing waits for the peer's own redial.
+    pub(in crate::recv::dispatch) async fn regreet_enrolled(&mut self) {
+        if self.fleet.fleet_awaiting_enrol.is_empty() {
+            return;
+        }
+        let (due, gone) = {
+            let cache = &self.reads.access_cache;
+            let conn = &self.conn;
+            let verified = &self.fleet.fleet_verified;
+            crate::recv::fleet::regreet_due(
+                &self.fleet.fleet_awaiting_enrol,
+                |k| cache.mesh_vouches_now(k) || cache.owner_device_now(k),
+                |p| conn.links.contains_key(p),
+                |p| conn.roster.contains_key(p),
+                |p| verified.contains(p),
+            )
+        };
+        for pid in gone {
+            self.fleet.fleet_awaiting_enrol.remove(&pid);
+        }
+        for (pid, how) in due {
+            let Some(key) = self.fleet.fleet_awaiting_enrol.remove(&pid) else { continue };
+            let short = &hex::encode(key)[..16];
+            match how {
+                crate::recv::fleet::Regreet::Dial => {
+                    let Some(presence) = self.conn.roster.get(&pid).cloned() else { continue };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; dialling {pid} again"));
+                    let r = self.conn.maybe_adopt(&presence, true).await;
+                    if let Err(e) = r {
+                        self.log.debug(&format!("fleet: dialling {pid} again failed: {e}"));
+                    }
+                }
+                crate::recv::fleet::Regreet::Hello => {
+                    let (Some(t), Some(nonce)) = (self.conn.transport_of(&pid), self.fleet.bind_ours.get(&pid).cloned()) else {
+                        continue;
+                    };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; asking {pid} for its hello again"));
+                    let _ = t
+                        .send_control(&json!({
+                            "type": "l3-nonce",
+                            "nonce": base64::engine::general_purpose::STANDARD.encode(&nonce),
+                        }))
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
@@ -554,22 +606,8 @@ impl RecvLoop<'_> {
                 // owner device that sees it, with no prompt (the key carried
                 // the owner's consent). A device with no owner key here does
                 // nothing; another owner device will.
-                if let Ok(kp) = crate::owner_authority::load_owner_device_signer_in(&config_dir, ps) {
-                    use ring::signature::KeyPair as _;
-                    if let Ok(public) = <[u8; 32]>::try_from(kp.public_key().as_ref()) {
-                        for dk in crate::authkey_access::enrol_owned_devices(
-                            ps,
-                            self_key.as_ref(),
-                            tunlion_objects::PublicKey::ed25519(public),
-                            |m| kp.sign(m).as_ref().to_vec(),
-                            now,
-                        ) {
-                            log_for_lane.say(&format!(
-                                "enrolled {}, which joined with an owned key",
-                                &crate::access_store::device_id(&dk)[..16]
-                            ));
-                        }
-                    }
+                for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                    log_for_lane.say(&crate::authkey_access::owned_enrol_line(&dk));
                 }
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(

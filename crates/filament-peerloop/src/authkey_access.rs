@@ -657,6 +657,35 @@ pub fn enrol_owned_devices(
     done
 }
 
+/// [`enrol_owned_devices`] signed by this device's owner-device key, when it
+/// holds one: the one call made wherever a redemption can reach an owner
+/// device (it records one, gossip brings one, the access tick), so a device
+/// an owned key admitted is enrolled the moment an owner device holds its
+/// redemption, not on the next tick. Nothing due, or no owner-device key
+/// here: nothing is signed and the key is not read.
+pub fn enrol_owned_devices_here(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    local_device: Option<&DeviceKey>,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    if owned_enrols_due(ps.store(), local_device, ps.local_state(), clock_now).is_empty() {
+        return Vec::new();
+    }
+    let Ok(kp) = crate::owner_authority::load_owner_device_signer_in(config_dir, ps) else {
+        return Vec::new();
+    };
+    let Ok(public) = <[u8; 32]>::try_from(kp.public_key().as_ref()) else {
+        return Vec::new();
+    };
+    enrol_owned_devices(ps, local_device, PublicKey::ed25519(public), |m| kp.sign(m).as_ref().to_vec(), clock_now)
+}
+
+/// The line said for each device [`enrol_owned_devices_here`] enrolled.
+pub fn owned_enrol_line(device: &DeviceKey) -> String {
+    format!("enrolled {}, which joined with an owned key", &device_id(device)[..16])
+}
+
 /// What a redemption of `device` made it, now: a group member (its groups), or
 /// one of the owner's devices (no groups, `true`), or nothing.
 fn admitted_by_key(e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<String>, bool)> {

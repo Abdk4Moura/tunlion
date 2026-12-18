@@ -116,6 +116,10 @@ pub(super) struct FleetLinks {
     pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
     pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
+    /// Links whose fleet hello was refused for a key this store did not know
+    /// yet (pid -> that key): greeted again when the key's enrolment arrives
+    /// (phases/upkeep.rs `regreet_enrolled`).
+    pub(super) fleet_awaiting_enrol: HashMap<String, [u8; 32]>,
     pub(super) fleet_standing: fleet_bind::Standing,
     pub(super) brokered: HashMap<String, (String, crate::recv::revocation::BrokeredBy)>,
     pub(super) brokered_pids: HashMap<String, crate::recv::revocation::BrokeredBy>,
@@ -485,6 +489,7 @@ impl RecvLoop<'_> {
         self.cert_renewal().await;
         self.note_link_attempts();
         self.link_sync();
+        self.regreet_enrolled().await;
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
