@@ -16,6 +16,10 @@
 #                  250 ms).
 #   T2 measured  : a cold send's wall time over the relay (direct blocked)
 #                  against the direct one, printed for the record.
+#   T3 beside    : the relay races beside rung 1 instead of after it, so a
+#                  relayed cold send (direct blocked) costs the direct one plus
+#                  the relay's own setup and the race's relay grace (1 s), not
+#                  rung 1's whole 5 s budget more: within 1500 ms of direct.
 #
 # The TURN server is `turn::server` in process (examples/turn_fixture.rs) with
 # coturn's REST credential rule; the fixture backend hands it out through
@@ -156,11 +160,18 @@ say "T2: a cold send over the relay against the direct one (measured)"
 env TUNLION_CONFIG_DIR="$DB" TUNLION_HOLEPUNCH=0 TUNLION_DIRECT_TEST_BLOCK=1 "$BIN" up --detach --dir "$WORK/tdrop" --server "$SERVER" >>"$WORK/t-up.log" 2>&1
 RELAYED=$(cold_sends "TUNLION_HOLEPUNCH=0 TUNLION_DIRECT_TEST_BLOCK=1" "" 3 | median)
 env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/t-up.log" 2>&1
-echo "  cold send of 64 KiB: ${RELAYED} ms relayed (direct blocked, rung 3), ${WITH} ms direct (median of 3)"
+echo "  cold send of 64 KiB: ${RELAYED} ms relayed (direct blocked), ${WITH} ms direct (median of 3)"
 if [ -n "$RELAYED" ] && ! grep -q "send failed" "$WORK/timing.log"; then
   ok "T2 measured (${RELAYED} ms relayed, ${WITH} ms direct)"
 else
   bad "T2 a relayed cold send failed"
+fi
+
+say "T3: the relay races beside rung 1, not after its budget"
+if [ -n "$RELAYED" ] && [ -n "$WITH" ] && [ "$RELAYED" -le $((WITH + 1500)) ]; then
+  ok "T3 relayed cold send within 1500 ms of direct (${RELAYED} ms vs ${WITH} ms)"
+else
+  bad "T3 relayed cold send waited for rung 1 (${RELAYED} ms vs ${WITH} ms direct)"
 fi
 
 echo
