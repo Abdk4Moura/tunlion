@@ -194,8 +194,9 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
 /// records that name a holder elsewhere).
 #[derive(Clone, PartialEq)]
 struct AnswerInputs {
-    log: (Option<u64>, u64, u64),
-    local: crate::access_store::LocalState,
+    /// The store's decisions ([`PersistentAccessStore::decision_print`]):
+    /// an audit record appended for every served command changes nothing.
+    decisions: tunlion_objects::Hash,
     files: Vec<Option<(u64, Option<std::time::SystemTime>, Option<u64>)>>,
     records: Option<crate::recv::store::StatePrint>,
 }
@@ -213,7 +214,7 @@ impl AnswerInputs {
         let store = DeviceStore::open(dir);
         let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(dir.join(f))).collect();
         files.push(print(store.overlay_key().path().to_path_buf()));
-        AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files, records: store.records_print() }
+        AnswerInputs { decisions: ps.decision_print(), files, records: store.records_print() }
     }
 }
 
