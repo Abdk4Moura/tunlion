@@ -355,7 +355,7 @@ class LocalMesh:
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
-        tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["token"]
+        tok = self._token_of(rc, out)
         env = self.daemon_env(j)
         env["TUNLION_JOIN_KEY"] = tok
         r = subprocess.run(self.prefix(j) + [self.bin_of(j), "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
@@ -363,6 +363,17 @@ class LocalMesh:
         assert r.returncode == 0, r.stdout + r.stderr
         self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
         self._serve_web(j)
+
+    @staticmethod
+    def _token_of(rc, out):
+        """The token `join-key create --json` printed. A create that made none
+        is the product's answer: report its words, never a missing key."""
+        try:
+            tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0].get("token")
+        except ValueError:
+            tok = None
+        assert tok, f"join-key create made no token (exit {rc}): {out[-400:]}"
+        return tok
 
     def _phrase(self, st):
         for l in st.labels:

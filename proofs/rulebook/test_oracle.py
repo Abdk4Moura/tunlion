@@ -66,6 +66,21 @@ class FleetHistories(unittest.TestCase):
         self.assertEqual(m.expect(s)["exec"]["a>c"], "not-member")
         self.assertEqual(m.expect(s)["exec"]["b>c"], "revoked", "the owner that cut it knows it is removed")
 
+    def test_a_reset_group_member_leaves_no_name_behind(self):
+        # mesh-matrix fuzz (root, 1) step 5: setup a, group_join c, reset_device c,
+        # owned_join c. The group member's earlier self never held a signed name,
+        # so the replacement is listed by its plain name, not `name-<key>`.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c")
+
+    def test_a_reset_named_member_still_leaves_its_name_behind(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c" + m.NAME_SUFFIX)
+
     def test_the_oracle_flags_an_owner_action_the_core_does_not_offer(self):
         bad = oracle.compare(self.delegated(), {"owner_actions": {"b": ["remove", "rename"]}})
         self.assertEqual([b["what"] for b in bad], ["owner_actions b"])

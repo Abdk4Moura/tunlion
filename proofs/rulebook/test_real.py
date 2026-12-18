@@ -101,5 +101,19 @@ class Classify(unittest.TestCase):
                "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
         self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
 
+class JoinKeyToken(unittest.TestCase):
+    def test_a_refused_join_key_is_reported_with_the_products_words(self):
+        # fuzz seed 1839 [setup c, code_join b, owner_add b, reset_device c,
+        # owned_join c] died as "KeyError: 'token'": the create answered with
+        # no token and the driver read past it. The product's words are the finding.
+        out = '{"ok": false, "error": "refused: this device holds no owner key"}'
+        with self.assertRaises(AssertionError) as cm:
+            LocalMesh._token_of(1, out)
+        self.assertIn("holds no owner key", str(cm.exception))
+
+    def test_a_created_join_key_gives_its_token(self):
+        self.assertEqual(LocalMesh._token_of(0, 'noise {"ok": true, "token": "tlk-1"}'), "tlk-1")
+
+
 if __name__ == "__main__":
     unittest.main()
