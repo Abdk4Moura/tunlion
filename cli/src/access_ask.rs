@@ -323,7 +323,7 @@ where
                 return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
             }
             crate::render::line(&refused.head);
-            let Some(ask) = choose(&ctx.peer)? else {
+            let Some(ask) = choose(&crate::device_names::address_shown(&ctx.peer))? else {
                 return Err(err(ExitKind::Denied, "Cancelled; nothing was asked."));
             };
             match step(quiet(run(Some(ask), &mut attempt)).await) {

@@ -38,6 +38,7 @@
 //! PLATFORM: the session handler needs the Unix control socket. The routing
 //! table is platform-neutral (it is empty where no session can start).
 
+use crate::link_end::End;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -427,7 +428,7 @@ mod imp {
                     let frame = match read_frame(&mut r).await {
                         Ok(Some(f)) => f,
                         // The client went away (finished, fell back, or died).
-                        Ok(None) | Err(_) => return "the client closed",
+                        Ok(None) | Err(_) => return End::other("the client closed"),
                     };
                     match frame {
                         (WS_CONTROL, payload) => {
@@ -441,7 +442,7 @@ mod imp {
                                 continue;
                             }
                             if t.send_control(&v).await.is_err() {
-                                return crate::link_end::WARM_LINK_DIED;
+                                return End::link_died("while sending");
                             }
                         }
                         (WS_DATA, payload) => {
@@ -457,7 +458,7 @@ mod imp {
                             let mut at = off;
                             for chunk in bytes.chunks(piece) {
                                 if t.send_frame(sid, at, chunk).await.is_err() {
-                                    return crate::link_end::WARM_LINK_DIED;
+                                    return End::link_died("while sending");
                                 }
                                 at += chunk.len() as u64;
                             }
@@ -467,10 +468,10 @@ mod imp {
                             let mut ans = payload.get(..8).unwrap_or(&[0; 8]).to_vec();
                             ans.push(u8::from(ok));
                             if out_tx.send(Out::Frame(WS_FLUSHED, ans)).await.is_err() {
-                                return "the client closed";
+                                return End::other("the client closed");
                             }
                             if !ok {
-                                return crate::link_end::WARM_LINK_DIED;
+                                return End::link_died("while sending");
                             }
                         }
                         _ => {}
@@ -480,17 +481,17 @@ mod imp {
         };
 
         let mut health = tokio::time::interval(HEALTH_EVERY);
-        let why: String = {
+        let why: End = {
             let mut pump = pump;
             loop {
                 tokio::select! {
                     r = &mut pump => {
-                        break r.unwrap_or("the warm send session failed").to_string();
+                        break r.unwrap_or_else(|_| End::other("the warm send session failed"));
                     }
                     Some(v) = in_rx.recv() => {
                         if out_tx.send(Out::Frame(WS_INBOUND, v.to_string().into_bytes())).await.is_err() {
                             pump.abort();
-                            break "the client closed".to_string();
+                            break End::other("the client closed");
                         }
                     }
                     _ = health.tick() => {
@@ -505,7 +506,7 @@ mod imp {
                         let _ = out_tx.send(Out::Frame(WS_HEALTH, h.to_string().into_bytes())).await;
                         if dead {
                             pump.abort();
-                            break crate::link_end::WARM_LINK_DIED.to_string();
+                            break End::link_died("during the send");
                         }
                     }
                 }
@@ -520,7 +521,7 @@ mod imp {
                 .await;
         }
         let _ = out_tx
-            .send(Out::Close(json!({ "type": "warm-error", "err": why })))
+            .send(Out::Close(why.frame()))
             .await;
         drop(out_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
@@ -540,7 +541,8 @@ mod imp {
             .await;
         }
         log.debug(&format!(
-            "warm-send to '{peer}' ended ({why}); {} transfer(s) left for the client to finish",
+            "warm-send to '{peer}' ended ({}); {} transfer(s) left for the client to finish",
+            why.text(),
             unsettled.len()
         ));
     }

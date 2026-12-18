@@ -1,3 +1,4 @@
+import { routeOfCandidateTypes } from './routeKind.js'
 // linkdiag: link-diagnostics / telemetry capture for root-causing terminal
 // "blips" on a real 5G/CGNAT mobile network. This is a debugger-grade TIMELINE,
 // distinct from tel.js (which beacons a small set of lifecycle events to the
@@ -228,7 +229,7 @@ export function attach({ getPc, getMeta }) {
     const remote = cands[pair.remoteCandidateId]
     const lt = local?.candidateType
     const rt = remote?.candidateType
-    const route = lt === 'relay' || rt === 'relay' ? 'relayed' : lt === 'host' && rt === 'host' ? 'local' : 'direct'
+    const route = routeOfCandidateTypes(lt, rt)
 
     // CANDIDATE-PAIR CHANGE: the smoking gun for a NAT rebind. Record the full
     // pair description (local/remote types, protocol, network type) on first

@@ -55,7 +55,13 @@ pub(crate) async fn build(verb: &ReadVerb) -> Result<Value> {
 
 /// `status --json`'s document and the exit code it carries, from the one path.
 pub(crate) async fn answer_status() -> Result<(Value, i32)> {
-    let v = answer(&ReadVerb::Status).await?;
+    // A daemon that runs for this config dir but does not answer its probe
+    // (suspended, wedged) cannot answer the read either, and that silence is
+    // what status reports: the document is built here from the same gather
+    // the text status uses (exit 6), instead of waiting on the daemon's socket.
+    let silent = crate::daemon_alive().is_some()
+        && crate::ctl::daemon_responds(crate::daemon_health::PROBE).await != Some(true);
+    let v = if silent { build(&ReadVerb::Status).await? } else { answer(&ReadVerb::Status).await? };
     Ok((v["document"].clone(), v["code"].as_i64().unwrap_or(1) as i32))
 }
 

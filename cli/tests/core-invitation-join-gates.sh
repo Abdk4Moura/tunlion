@@ -117,7 +117,8 @@ fi
 # --------------------------------------------------------------- J3 owner record
 JOIN_PUB=$(JOINED="$JOINED" "$PYV" -c 'import json, os; print(json.loads(os.environ["JOINED"])["device_pub"])')
 if JSON=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null) \
-   && JSON="$JSON" JOIN_PUB="$JOIN_PUB" DA="$DA" "$PYV" - <<'PY'
+   && RECORD=$(store_records "$DA/devices.json" guest) \
+   && JSON="$JSON" JOIN_PUB="$JOIN_PUB" RECORD="$RECORD" "$PYV" - <<'PY'
 import json, os
 doc = json.loads(os.environ["JSON"])
 rows = {d["name"]: d for d in doc["data"]["devices"]}
@@ -129,8 +130,9 @@ assert guest.get("certExpires"), guest
 assert guest.get("channel"), guest
 # The public view deliberately omits the device key. Read the owner's store
 # to prove the saved certificate names exactly the key the join returned.
-store = json.load(open(os.path.join(os.environ["DA"], "devices.json")))
-record = next(r for r in store if r.get("name") == "guest")
+records = [json.loads(line) for line in os.environ["RECORD"].splitlines()]
+assert len(records) == 1, records
+record = records[0]
 assert record["deviceCert"]["devicePub"] == os.environ["JOIN_PUB"], record
 PY
 then

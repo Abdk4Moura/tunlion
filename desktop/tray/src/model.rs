@@ -136,11 +136,14 @@ fn seen(now: u64, t: Option<u64>) -> String {
     format!("last seen {ago}")
 }
 
-fn route_word(r: &Option<String>) -> &'static str {
-    match r.as_deref() {
-        Some("lan") | Some("local") => "local network",
-        Some("relay") => "online, relayed",
-        _ => "online",
+/// "local network" or "online, relayed" or "online": the route in the one
+/// words (`api_types::route_shown`), with the tray's "online" in front of all
+/// but the local network.
+fn route_word(r: &Option<String>) -> String {
+    match r.as_deref().and_then(tunlion_desktop_common::api_types::route_shown) {
+        Some("local network") => "local network".to_string(),
+        Some(shown) => format!("online, {shown}"),
+        None => "online".to_string(),
     }
 }
 
@@ -258,7 +261,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         .devices
         .iter()
         .map(|d| Item::Action {
-            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route).to_string(), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
+            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
             cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
         })
         .collect();

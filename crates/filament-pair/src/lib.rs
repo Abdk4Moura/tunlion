@@ -36,6 +36,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 type HmacSha256 = Hmac<Sha256>;
 
 pub mod channel;
+pub mod pair_words;
 pub mod words;
 
 

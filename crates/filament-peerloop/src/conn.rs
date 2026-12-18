@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
 mod stall;
@@ -1003,6 +1004,8 @@ pub struct Conn {
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
     pass_gap: heartbeat::PassGap,
+    /// The verdicts as the loop last said them, for sessions detached from it.
+    pub(crate) verdict_board: heartbeat::VerdictBoard,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1592,6 +1595,7 @@ impl Conn {
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
+            verdict_board: VerdictBoard::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,

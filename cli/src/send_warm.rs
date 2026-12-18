@@ -24,6 +24,7 @@
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use filament_peerloop::link_end::End;
 use filament_transport::net::{Ev, SourceId, Transport};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -71,7 +72,7 @@ pub(crate) struct WarmSendTransport {
     reader: Mutex<Option<Reader>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     dead: AtomicBool,
-    why: Mutex<Option<String>>,
+    why: Mutex<Option<End>>,
     health: Mutex<Health>,
     last_data: Mutex<Instant>,
     /// When the daemon last passed on anything the receiver sent this send:
@@ -104,13 +105,13 @@ impl WarmSendTransport {
     }
 
     /// Why the daemon ended the session, when it said.
-    pub(crate) fn end_reason(&self) -> Option<String> {
+    pub(crate) fn end_reason(&self) -> Option<End> {
         self.why.lock().ok().and_then(|g| g.clone())
     }
 
-    fn mark_dead(&self, why: &str) {
+    fn mark_dead(&self, why: End) {
         if let Ok(mut g) = self.why.lock() {
-            g.get_or_insert_with(|| why.to_string());
+            g.get_or_insert(why);
         }
         if self.dead.swap(true, Ordering::SeqCst) {
             return;
@@ -134,7 +135,7 @@ impl WarmSendTransport {
             h.silence = v["silence_ms"].as_u64().map(|ms| (ms, now));
         }
         if v["alive"].as_bool() == Some(false) {
-            self.mark_dead(filament_peerloop::link_end::WARM_LINK_DIED);
+            self.mark_dead(End::link_died("during the send"));
         }
     }
 
@@ -147,17 +148,17 @@ impl WarmSendTransport {
             // The daemon's link died just before this write: its control
             // connection closes and the transport reads dead (see the hook).
             w.take();
-            self.mark_dead(filament_peerloop::link_end::WARM_LINK_DIED);
+            self.mark_dead(End::link_died("during the send"));
             bail!("the warm link to the daemon is closed");
         }
         let Some(w) = w.as_mut() else {
             // Mark it, so the send loop sees a dead link and moves on to the
             // repaired one instead of only this write failing.
-            self.mark_dead("the daemon's control connection closed");
+            self.mark_dead(End::other("the daemon's control connection closed"));
             bail!("the warm link to the daemon is closed");
         };
         if let Err(e) = filament_peerloop::exec_frame::write_frame(w, kind, payload).await {
-            self.mark_dead("the daemon's control connection closed");
+            self.mark_dead(End::other("the daemon's control connection closed"));
             return Err(anyhow::anyhow!("the warm link to the daemon closed: {e}"));
         }
         Ok(())
@@ -182,7 +183,7 @@ impl WarmSendTransport {
                 let (kind, payload) = match frame {
                     Ok(Some(f)) => f,
                     Ok(None) | Err(_) => {
-                        t.mark_dead("the daemon's control connection closed");
+                        t.mark_dead(End::other("the daemon's control connection closed"));
                         return;
                     }
                 };
@@ -215,10 +216,9 @@ impl WarmSendTransport {
                     }
                     WS_CLOSE => {
                         let why = serde_json::from_slice::<Value>(&payload)
-                            .ok()
-                            .and_then(|v| v["err"].as_str().map(str::to_string))
-                            .unwrap_or_else(|| "the daemon ended the warm send".to_string());
-                        t.mark_dead(&why);
+                            .map(|v| End::from_frame(&v, "the daemon ended the warm send"))
+                            .unwrap_or_else(|_| End::other("the daemon ended the warm send"));
+                        t.mark_dead(why);
                         return;
                     }
                     _ => {}
@@ -332,11 +332,11 @@ impl Transport for WarmSendTransport {
     }
 
     fn sever(&self) {
-        self.mark_dead("the send loop judged the warm link unusable");
+        self.mark_dead(End::other("the send loop judged the warm link unusable"));
     }
 
     fn force_close(&self) {
-        self.mark_dead("the send loop dropped the warm link");
+        self.mark_dead(End::other("the send loop dropped the warm link"));
         if let Ok(mut g) = self.reader_task.lock() {
             if let Some(h) = g.take() {
                 h.abort();

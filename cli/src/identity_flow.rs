@@ -283,6 +283,19 @@ pub(crate) fn join_refusal_already_joined() -> String {
     )
 }
 
+/// `setup` on a device that already joined someone. Setup mints an owner key
+/// and a mesh; a joined device holds a certificate from another owner and no
+/// mesh store of its own, so the store check alone let a scripted
+/// `setup ... -y` turn it into the owner of a new mesh. `-y` answers setup's
+/// own prompts; it is not consent to replace an identity.
+pub(crate) fn setup_refusal_already_joined(owner_fp: Option<&str>) -> String {
+    let whose = owner_fp.map(|fp| format!(" {fp}")).unwrap_or_default();
+    format!(
+        "this device already joined identity{whose} (it holds a device certificate from that owner), and setup never replaces an identity; see `tunlion id`. \
+         To start over on this device, first run `tunlion down` then `tunlion reset` ({RESET_DESTROYS}), then run setup again"
+    )
+}
+
 /// What the person handed `join`: the one accept entry takes a code, an
 /// invitation, or the path to an invitation file, and works out which.
 #[derive(Debug, PartialEq, Eq)]
@@ -625,12 +638,17 @@ mod join_input_tests {
 
 #[cfg(test)]
 mod join_refusal_tests {
-    use super::{join_refusal_already_joined, join_refusal_with_identity};
+    use super::{join_refusal_already_joined, join_refusal_with_identity, setup_refusal_already_joined};
 
     /// Both refusals name the command that clears the way, and what it costs.
     #[test]
     fn join_refusals_name_reset_and_what_it_destroys() {
-        for msg in [join_refusal_with_identity("420953f3"), join_refusal_already_joined()] {
+        for msg in [
+            join_refusal_with_identity("420953f3"),
+            join_refusal_already_joined(),
+            setup_refusal_already_joined(Some("420953f3")),
+            setup_refusal_already_joined(None),
+        ] {
             assert!(msg.contains("`tunlion reset`"), "{msg}");
             assert!(msg.contains("`tunlion down`"), "{msg}");
             assert!(msg.contains("identity key") && msg.contains("paired devices"), "{msg}");
