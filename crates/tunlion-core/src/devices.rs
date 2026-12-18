@@ -1184,6 +1184,17 @@ mod tests {
     /// record no Enrol names), so no client shows a cut device as fine.
     #[test]
     fn a_frozen_device_is_listed_as_revoked_even_when_only_a_pairing_record_holds_it() {
+        listed_cut_by(|device| tunlion_objects::Object::Freeze { device }, "frozen");
+    }
+
+    /// Removed is a different cause with its own word: a client that shows
+    /// "frozen" for every cut device says the wrong thing about this one.
+    #[test]
+    fn a_removed_device_is_listed_as_revoked_with_the_word_removed() {
+        listed_cut_by(|device| tunlion_objects::Object::Remove { device }, "removed");
+    }
+
+    fn listed_cut_by(cut_object: impl Fn([u8; 32]) -> tunlion_objects::Object, word: &str) {
         use tunlion_objects::{CredKind, Credential, Object, Signed};
         use tunlion_owner_proof::phrase::RecoveryPhrase;
         let dir = tempfile::tempdir().unwrap();
@@ -1217,13 +1228,13 @@ mod tests {
         .unwrap();
         let core = Core::open(dir.path()).unwrap();
         assert!(!core.devices().unwrap()[0].revoked, "not frozen yet");
-        ps.insert_signed(&by_owner(Object::Freeze { device: legacy })).unwrap();
+        ps.insert_signed(&by_owner(cut_object(legacy))).unwrap();
         drop(ps);
         let list = core.devices().unwrap();
         assert!(list[0].revoked, "the engine cut it, the list says so: {:?}", list[0]);
         assert!(core.device_policy("build-1").unwrap().revoked);
         // The cause is the owner's word for it (`Standing::word`), never a client's.
-        assert_eq!(list[0].cut.as_deref(), Some("frozen"), "{:?}", list[0]);
-        assert_eq!(core.device_policy("build-1").unwrap().cut.as_deref(), Some("frozen"));
+        assert_eq!(list[0].cut.as_deref(), Some(word), "{:?}", list[0]);
+        assert_eq!(core.device_policy("build-1").unwrap().cut.as_deref(), Some(word));
     }
 }
