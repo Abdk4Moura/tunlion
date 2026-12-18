@@ -1195,12 +1195,22 @@ pub fn problem(headline: &str, detail: &str, steps: &[String]) {
 /// worked but left the thing it was aimed at in place must say so, or the
 /// operator loses nothing without being told (#244).
 pub fn caution(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to actually remove it:", steps);
+}
+
+/// The same block for a ceremony that stopped short of what was asked (a pairing
+/// that did not become one of your devices): the steps finish it.
+pub fn unfinished(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to finish it:", steps);
+}
+
+fn shortfall(headline: &str, detail: Option<&str>, steps_heading: &str, steps: &[String]) {
     critical(&format!("{} {}", paint(Tone::Warn, glyph_warn()), paint(Tone::Bold, headline)));
     if let Some(d) = detail.filter(|d| !d.is_empty()) {
         critical(&format!("  {d}"));
     }
     if !steps.is_empty() {
-        critical(&format!("  {}", paint(Tone::Dim, "to actually remove it:")));
+        critical(&format!("  {}", paint(Tone::Dim, steps_heading)));
         for s in steps {
             critical(&format!("    {} {s}", paint(Tone::Brand, "•")));
         }

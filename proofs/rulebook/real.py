@@ -137,12 +137,26 @@ class LocalMesh:
             return {}
 
     # ---------------------------------------------------------------- lifecycle
-    def start(self, labels, previous=()):
+    def _wait_port_free(self, bound):
+        """A backend that was just stopped is still closing its socket for a
+        moment; one that is still serving after `bound` seconds is a leak."""
+        import errno
         import socket
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+        end = time.monotonic() + bound
+        while True:
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                # Only a refusal is a free port: a connect that timed out hit a
+                # backlog that is full, which is a server.
+                if probe.connect_ex(("127.0.0.1", self.port)) == errno.ECONNREFUSED:
+                    return
+            if time.monotonic() >= end:
                 raise RuntimeError(f"port {self.port} is already served: a leaked backend would split the "
                                    "mesh between two servers")
+            time.sleep(0.1)
+
+    def start(self, labels, previous=()):
+        self._wait_port_free(15)
         self.root = tempfile.mkdtemp(prefix="rulebook.")
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):

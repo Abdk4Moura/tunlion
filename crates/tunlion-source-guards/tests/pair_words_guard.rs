@@ -83,3 +83,12 @@ fn the_waiting_line_is_progress_not_a_say() {
     assert!(call.contains("ui::progress(") && !call.contains("ui::say("), "the waiting line is said with ui::say: {call}");
     assert!(text.contains("ui::progress_end()"), "the ceremony never takes its progress line down");
 }
+
+/// A pairing that stopped short says so with its own steps ("to finish it:").
+/// `ui::caution` is the remove verb's block and its steps are headed "to
+/// actually remove it:", which reads as nonsense under a pairing.
+#[test]
+fn a_pairing_shortfall_is_not_worded_as_a_removal() {
+    let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/pair_cmd.rs"));
+    assert!(!text.contains("ui::caution("), "pair_cmd.rs still uses the remove verb's block");
+}
