@@ -504,7 +504,7 @@ mod imp {
                             return;
                         }
                         let any = v["any"].as_bool().unwrap_or(false);
-                        ReqKind::SendLink { peer, ids, any }
+                        ReqKind::SendLink { peer, ids, any, hold_until: None }
                     }
                     Some("bootstrap") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };

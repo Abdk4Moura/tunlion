@@ -1045,7 +1045,7 @@ pub struct Conn {
     /// Moves whenever a link's verdict changes or a link leaves: what the
     /// overlay route ([`Conn::l3_route_link`]) is derived again on.
     link_epoch: u64,
-    /// Warm exec requests held for a link still in flight (`hold_exec`).
+    /// Warm exec requests held for a link still in flight (`hold_request`).
     held_execs: std::sync::Mutex<HeldExecs>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
@@ -1356,11 +1356,11 @@ struct HeldExecs {
 }
 
 impl Conn {
-    /// Hold a warm exec request for a link that is still in flight. It is
-    /// served again (`take_ready_execs`) when a warm path exists or the
+    /// Hold a warm request (an exec or a send) for a link that is still in flight. It is
+    /// served again (`take_ready_held`) when a warm path exists or the
     /// in-flight link is gone, and given up on at `WARM_HOLD`.
-    pub fn hold_exec(&self, mut req: crate::control::Req) {
-        if let crate::control::ReqKind::Exec { hold_until, .. } = &mut req.kind {
+    pub fn hold_request(&self, mut req: crate::control::Req) {
+        if let Some((_, hold_until)) = req.kind.holdable() {
             hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
         }
         let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1370,13 +1370,13 @@ impl Conn {
     }
 
     /// How many requests are held for a link in flight.
-    pub fn held_exec_count(&self) -> usize {
+    pub fn held_count(&self) -> usize {
         self.held_execs.lock().unwrap_or_else(|e| e.into_inner()).held.len()
     }
 
     /// The held requests that can be served again now: a warm path to their
     /// peer exists, nothing is in flight any more, or the hold ran out.
-    pub fn take_ready_execs(&self, now: Instant) -> Vec<crate::control::Req> {
+    pub fn take_ready_held(&self, now: Instant) -> Vec<crate::control::Req> {
         let mut guard = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
         if guard.held.is_empty() {
             return Vec::new();
@@ -1384,19 +1384,21 @@ impl Conn {
         // Looked at again when a link's own state moved (its verdict changed,
         // a link left, its key or caps arrived: the link epoch) or a hold's
         // deadline came, and not otherwise.
-        let deadline = guard.held.iter().any(|req| matches!(&req.kind,
-            crate::control::ReqKind::Exec { hold_until: Some(u), .. } if now >= *u));
+        let deadline = guard.held.iter_mut().any(|req| req.kind.holdable().is_some_and(|(_, u)| u.is_some_and(|u| now >= u)));
         if guard.checked_at == self.link_epoch && !deadline {
             return Vec::new();
         }
         guard.checked_at = self.link_epoch;
         let in_flight = proof_in_flight(self, now);
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut guard.held).into_iter().partition(|req| match &req.kind {
-            crate::control::ReqKind::Exec { peer, hold_until, .. } => {
-                !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some()
-            }
-            _ => true,
-        });
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for mut req in std::mem::take(&mut guard.held) {
+            let serve = match req.kind.holdable() {
+                Some((peer, hold_until)) => !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some(),
+                None => true,
+            };
+            if serve { ready.push(req) } else { waiting.push(req) }
+        }
         guard.held = waiting;
         ready
     }

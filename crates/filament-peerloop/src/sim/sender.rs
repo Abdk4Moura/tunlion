@@ -128,7 +128,7 @@ async fn session(
         .ok_or("no-control-socket")?;
     let (client, server) = ControlStream::pair().await.map_err(|_| "socketpair")?;
     tx.send(Req {
-        kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true },
+        kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true, hold_until: None },
         sock: server,
     })
     .map_err(|_| "daemon-gone")?;

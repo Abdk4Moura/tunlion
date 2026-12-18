@@ -88,7 +88,7 @@ pub async fn handle_warm_exec(
         let held_out = hold_until.is_some_and(|until| now >= until);
         if !held_out && crate::conn::proof_in_flight(conn, now) {
             conn.log.debug(&format!("warm-exec: '{peer}' held, its link is still in flight"));
-            conn.hold_exec(req);
+            conn.hold_request(req);
         } else {
             req.reject("no warm path: no live link to that peer").await;
         }

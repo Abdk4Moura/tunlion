@@ -656,7 +656,7 @@ impl RecvLoop<'_> {
         // Warm exec requests held for a link still in flight: served again
         // through the same read as a new request once their link is ready,
         // gone, or the hold ran out.
-        for req in conn.take_ready_execs(filament_transport::clock::Instant::now()) {
+        for req in conn.take_ready_held(filament_transport::clock::Instant::now()) {
             ctl_reads.push(req);
         }
         // Requests that arrived while a read was in flight get their own.
