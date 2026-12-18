@@ -254,6 +254,8 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/l2.rs", "pub(crate) fn forward_denied_line("),
     ("cli/src/l2.rs", "pub(crate) fn forward_unreachable_line("),
     ("cli/src/l2.rs", "pub(crate) fn forward_exposed_note("),
+    ("cli/src/l2.rs", "pub async fn mount_cmd("),
+    ("cli/src/mount.rs", "pub async fn mount_cmd("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through

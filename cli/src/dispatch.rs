@@ -2237,7 +2237,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if let Err(why) = crate::platform::fuse_prerequisites() {
                     bail!("cannot mount here: {why}");
                 }
-                let client = l2::mount_cmd(&server, &plan.peer, relay, &plan.remote).await?;
+                let client = l2::mount_cmd(&server, &crate::device_names::DeviceAddr::new(plan.peer.as_str()), relay, &plan.remote).await?;
                 #[cfg(any(
                     target_os = "linux",
                     all(target_os = "macos", feature = "mount-macos"),

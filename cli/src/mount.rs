@@ -124,7 +124,7 @@ impl Drop for MountPointGuard {
 
 pub async fn mount_cmd(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     remote: &str,
     local: Option<String>,
     read_only: bool,
@@ -148,7 +148,7 @@ pub async fn mount_cmd(
                 Path::new(&remote_path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| peer.to_string())
+                    .unwrap_or_else(|| peer.address_form().to_string())
             }
         }
     };
@@ -168,9 +168,9 @@ pub async fn mount_cmd(
     #[cfg(unix)]
     if !foreground && crate::ctl::daemon_present().await {
         let port: u16 = std::env::var("TUNLION_SSH_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
-        if let Some(_reply) = crate::ctl::try_mount(peer, &remote_path, &local_path, read_only, auto_restore, port).await {
+        if let Some(_reply) = crate::ctl::try_mount(peer.address_form(), &remote_path, &local_path, read_only, auto_restore, port).await {
             if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-            crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)", peer = crate::device_names::shown(&peer)));
+            crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)", peer = peer.shown()));
             crate::ui::say(&format!("  check with: tunlion mount --check {local_path}"));
             crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
             return Ok(());
@@ -200,20 +200,20 @@ pub async fn mount_cmd(
     // `mount` currently rides sshfs, so it needs a real sshd on the peer, unlike
     // `pty`. If bootstrap fails (typically "no sshd"), say so honestly and point
     // at the paths that work today. (Guard drops here and removes the empty dir.)
-    let info = match crate::l2::ensure_peer_bootstrap(server, &crate::device_names::DeviceAddr::new(peer), relay).await {
+    let info = match crate::l2::ensure_peer_bootstrap(server, peer, relay).await {
         Ok(i) => i,
         Err(e) => {
             crate::ui::say(&format!(
                 "  note: `tunlion mount` currently rides sshfs and needs an sshd on '{peer}'. \
                  A no-sshd mesh-native mount is in progress; for now run an sshd there, set \
                  TUNLION_SSH_PORT, or use `tunlion shell {}` for a shell.",
-                crate::refusal::word(&peer),
-                peer = crate::device_names::shown(&peer)
+                crate::refusal::word(&peer.address_form()),
+                peer = peer.shown()
             ));
             return Err(e);
         }
     };
-    let peer_name = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
+    let peer_name = crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names());
 
     // Build the sshfs command.
     let build_sshfs = |info: &crate::l2::PeerSshInfo, use_l3: bool| -> std::process::Command {
@@ -266,15 +266,15 @@ pub async fn mount_cmd(
         match status {
             Ok(s) if s.code == 0 => {
                 if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-                crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path}", peer = crate::device_names::shown(&peer)));
+                crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path}", peer = peer.shown()));
                 crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
                 Ok(())
             }
             Ok(s) => {
                 let code = s.code;
                 if code == 255 && info.took_fast_path && !s.auth_refused {
-                    crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'...", peer = crate::device_names::shown(&peer)));
-                    let retry = crate::l2::rebootstrap_peer(server, &crate::device_names::DeviceAddr::new(peer), relay).await?;
+                    crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'...", peer = peer.shown()));
+                    let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                     let mut cmd = build_sshfs(&retry, true);
                     cmd.arg(&local_path);
                     if read_only { cmd.arg("-o").arg("ro"); }
@@ -283,12 +283,12 @@ pub async fn mount_cmd(
                     }
                     let s = crate::l2::status_watching_auth(&mut cmd)?;
                     if s.auth_refused {
-                        crate::ui::say(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
+                        crate::ui::say(&crate::l2::own_key_refusal(peer));
                     }
                     return Err(crate::exit_codes::exit_with(s.code));
                 }
                 if s.auth_refused {
-                    crate::ui::say(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
+                    crate::ui::say(&crate::l2::own_key_refusal(peer));
                 }
                 bail!("sshfs exited with code {code}");
             }
@@ -320,7 +320,7 @@ pub async fn mount_cmd(
         })?;
 
         if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-        crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (id: {mount_id})", peer = crate::device_names::shown(&peer)));
+        crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (id: {mount_id})", peer = peer.shown()));
         crate::ui::say(&format!("  check with: tunlion mount --check {mount_id}"));
         crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
 
@@ -433,7 +433,7 @@ pub async fn restore_mounts(server: &str, relay: bool) -> Result<()> {
             continue;
         }
         crate::ui::say(&format!("restoring mount {}:{} at {}", entry.peer, entry.remote, entry.local));
-        if let Err(e) = mount_cmd(server, &entry.peer, &entry.remote, Some(entry.local.clone()), entry.read_only, None, relay, false, entry.auto_restore).await {
+        if let Err(e) = mount_cmd(server, &crate::device_names::DeviceAddr::new(entry.peer.as_str()), &entry.remote, Some(entry.local.clone()), entry.read_only, None, relay, false, entry.auto_restore).await {
             crate::ui::say(&format!("warning: failed to restore {}: {}", entry.local, e));
         } else {
             restored += 1;
@@ -676,7 +676,7 @@ pub async fn apply_profile_cmd(name: &str, server: &str, relay: bool) -> Result<
     let profile = load_profile(name)?;
     crate::ui::say(&format!("applying profile '{}' ({} mount(s))", name, profile.mounts.len()));
     for pm in &profile.mounts {
-        mount_cmd(server, &pm.peer, &pm.remote, Some(pm.local.clone()),
+        mount_cmd(server, &crate::device_names::DeviceAddr::new(pm.peer.as_str()), &pm.remote, Some(pm.local.clone()),
                  pm.read_only, None, relay, false, pm.auto_restore).await?;
     }
     Ok(())
@@ -920,7 +920,7 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
                     };
 
                     println!();
-                    return mount_cmd(server, &name, &remote, Some(local), false, None, relay, false, false).await;
+                    return mount_cmd(server, &crate::device_names::DeviceAddr::new(name.as_str()), &remote, Some(local), false, None, relay, false, false).await;
                 } else if item_type == "profile" {
                     println!();
                     println!("  {}", crate::ui::paint_when(crate::ui::stdout_color(), crate::ui::Tone::Bold, &format!("Applying profile: {name}")));

@@ -288,7 +288,7 @@ pub(crate) async fn mount_fuse_cmd(
 ) -> Result<()> {
     use crate::mount_proto::{MountOp, MountResult};
 
-    let peer = &plan.peer;
+    let peer = &crate::device_names::DeviceAddr::new(plan.peer.as_str());
     let remote = &plan.remote;
     let local = &plan.local;
     client.set_read_only(plan.read_only);
@@ -308,21 +308,21 @@ pub(crate) async fn mount_fuse_cmd(
                 if let Some(code) = e.refusal.as_deref().and_then(crate::refusal::Code::from_wire) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
-                        crate::refusal::explain("mount", peer, &e.msg, Some(code), None),
+                        crate::refusal::explain("mount", peer.address_form(), &e.msg, Some(code), None),
                     ));
                 }
-                bail!("mount refused by {peer}: {} (remote path {remote})", e.msg, peer = crate::device_names::shown(&peer))
+                bail!("mount refused by {peer}: {} (remote path {remote})", e.msg, peer = peer.shown())
             }
         },
         Ok(Err(e)) => bail!(
             "mount to {peer} failed before it started: {e} \
              (peer may be untrusted or the link dropped; nothing was mounted)",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         ),
         Err(_) => bail!(
             "mount to {peer} timed out waiting for the remote filesystem \
              (no response in 10s; nothing was mounted)",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         ),
     }
 
@@ -343,7 +343,7 @@ pub(crate) async fn mount_fuse_cmd(
         } else {
             "read and write"
         },
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     ));
     ui::say(&format!(
         "  {} mounted. unmount with `tunlion mount --off {local}` or ctrl-c",

@@ -2508,16 +2508,16 @@ impl Drop for ConnGuard {
 /// Returns a `MountClient` ready for FUSE or direct operations.
 pub async fn mount_cmd(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     root: &str,
 ) -> Result<crate::mount_proto::MountClient> {
     // A member is reached over the link its own daemon holds, by the one
     // member stream every stream verb uses; only a pairing is dialled.
-    if crate::device_names::is_key_member_only(peer) {
+    if crate::device_names::is_key_member_only(peer.address_form()) {
         return mount_member(peer, root).await;
     }
-    let (t, rx, guard, _diag) = bring_up_to_known(server, peer, relay, "mount").await?;
+    let (t, rx, guard, _diag) = bring_up_to_known(server, peer.address_form(), relay, "mount").await?;
     guard.forget();
     let mux = Mux::new(t.clone(), crate::host_impl::cli_host());
     let _pump = tokio::spawn(pump_initiator(rx, mux.clone()));
@@ -2528,7 +2528,7 @@ pub async fn mount_cmd(
 
 /// `mount_cmd` for a member: the open, the ack with the server's caps and the
 /// stream all come from the daemon's link (`member_stream`).
-async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::MountClient> {
+async fn mount_member(peer: &crate::device_names::DeviceAddr, root: &str) -> Result<crate::mount_proto::MountClient> {
     use crate::platform::member_stream::Opened;
     let encoded = crate::mount_proto::path_encode(std::path::Path::new(root));
     let open = json!({ "type": "mount-open", "root": encoded });
@@ -2536,7 +2536,7 @@ async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::Moun
         let caps = crate::mount_proto::parse_mount_caps(ack.get("caps").cloned().unwrap_or(serde_json::Value::Null)).ok()?;
         Some(json!({ "type": "mount-cap-ack", "binary_frames": caps.protocol_version >= 2 }))
     };
-    match crate::platform::member_stream::open(peer, &open, after).await {
+    match crate::platform::member_stream::open(peer.address_form(), &open, after).await {
         Opened::Stream(s) => {
             let caps = crate::mount_proto::parse_mount_caps(s.ack.get("caps").cloned().unwrap_or(serde_json::Value::Null))?;
             Ok(crate::mount_proto::MountClient::from_mux_v2(s.t, s.sid, s.pipe, caps))
@@ -2544,7 +2544,7 @@ async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::Moun
         Opened::Refused(refused) => Err(anyhow!(crate::refusal::bare("mount", &refused.reason))),
         Opened::NoPath(why) => Err(crate::exit_codes::err(
             crate::exit_codes::ExitKind::Unreachable,
-            key_member_unreachable(peer, &[], &member_cause(&why)),
+            key_member_unreachable(peer.address_form(), &[], &member_cause(&why)),
         )),
     }
 }
