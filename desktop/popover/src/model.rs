@@ -185,6 +185,7 @@ pub fn spoken(a: &Ask, me: &str, focused: bool) -> String {
 /// "1 of 3 online".
 pub fn online_line(r: &RequestsReport) -> String {
     match r.devices.online {
+        _ if r.devices.total == 0 => "no devices of yours yet".into(),
         Some(on) => format!("{on} of {} online", r.devices.total),
         None if r.devices.total == 1 => "1 device".into(),
         None if r.devices.total > 0 => format!("{} devices", r.devices.total),
@@ -277,6 +278,10 @@ mod tests {
         assert_eq!(sub_line(&ask(1, Some("31535999s"))), "asked 2m ago · wants a length it named");
         assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks to open a shell on bench, asked 2m ago, wants 3 days, from the notification");
         assert_eq!(online_line(&report(vec![])), "1 of 2 online");
+        let mut none = report(vec![]);
+        none.devices.online = None;
+        none.devices.total = 0;
+        assert_eq!(online_line(&none), "no devices of yours yet", "no devices of its own is said, not blank");
     }
 
     /// Rows A, B, C; A is answered and the refresh drops it: B and C keep

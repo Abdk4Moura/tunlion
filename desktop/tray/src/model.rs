@@ -173,6 +173,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     let who = c.snap.me.clone().unwrap_or_else(|| "this device".into());
     let line = match c.snap.requests.as_ref().map(|r| &r.devices) {
         Some(d) => match d.online {
+            _ if d.total == 0 => format!("tunlion on {who} · no devices of yours yet"),
             Some(on) => format!("tunlion on {who} · {on} of {} online", d.total),
             None => format!("tunlion on {who} · {} devices", d.total),
         },
