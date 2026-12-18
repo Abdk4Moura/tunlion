@@ -10,6 +10,12 @@
 #                  is offered but never wins.
 #   R3 no-relay  : rung-1 blocked and --no-relay -> no relayed QUIC link (the
 #                  transfer falls back as before, never through TURN).
+#   T1 no delay  : a cold send to an open (direct) peer is not slower with a
+#                  TURN server configured than without one (--no-relay): the
+#                  offer never waits for an allocation (median of 3 each, within
+#                  250 ms).
+#   T2 measured  : a cold send's wall time over the relay (direct blocked)
+#                  against the direct one, printed for the record.
 #
 # The TURN server is `turn::server` in process (examples/turn_fixture.rs) with
 # coturn's REST credential rule; the fixture backend hands it out through
@@ -87,7 +93,10 @@ exact() { [ -f "$CELL_GOT" ] && [ "$(hashof "$CELL_GOT")" = "$H_BIG" ]; }
 
 say "R1: direct paths blocked -> one QUIC link relay to relay"
 transfer r1 "TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0" ""
-if [ "$CELL_RC" -eq 0 ] && exact && grep -q "DIRECT-CONNECT ok (route: relay via tunlion)" "$WORK/r1-send.log"; then
+# The person reads the shared route words (RouteKind::reach_words), the same
+# as reach and doctor print.
+if [ "$CELL_RC" -eq 0 ] && exact && grep -q "DIRECT-CONNECT ok (route: relay via tunlion)" "$WORK/r1-send.log" \
+   && grep -q "route: relay (tunlion)" "$WORK/r1-send.log"; then
   echo "  marker: $(grep -h 'DIRECT-CONNECT ok' "$WORK/r1-send.log" | head -1)"
   ok "R1 relayed QUIC, byte-exact"
 else
@@ -99,7 +108,7 @@ fi
 say "R2: nothing blocked -> direct wins over the offered relay"
 transfer r2 "TUNLION_HOLEPUNCH=0" ""
 if [ "$CELL_RC" -eq 0 ] && exact && grep -q "DIRECT-CONNECT ok (route: direct-quic)" "$WORK/r2-send.log" \
-   && ! grep -q "route: relay via" "$WORK/r2-send.log"; then
+   && ! grep -q "route: relay" "$WORK/r2-send.log"; then
   ok "R2 direct-quic, relay unused"
 else
   bad "R2 direct over relay"
@@ -108,11 +117,50 @@ fi
 
 say "R3: --no-relay with direct blocked -> never a relayed QUIC link"
 transfer r3 "TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0" "--no-relay"
-if ! grep -q "route: relay via" "$WORK/r3-send.log"; then
+if ! grep -q "route: relay\|DIRECT-CONNECT ok (route: relay" "$WORK/r3-send.log"; then
   ok "R3 no relayed QUIC under --no-relay (rc=$CELL_RC)"
 else
   bad "R3 --no-relay rode TURN"
   grep -h "DIRECT-\|route" "$WORK/r3-send.log" | head -20
+fi
+
+# Cold sends of a small file to boxb's daemon, one wall time (ms) per line.
+# $1 env (KEY=VAL ...), $2 flags, $3 count.
+SMALL="$WORK/small.bin"; head -c 65536 /dev/urandom >"$SMALL"
+cold_sends() {
+  local i t0 t1
+  for ((i = 0; i < $3; i++)); do
+    t0=$(date +%s%N)
+    # shellcheck disable=SC2086
+    env TUNLION_CONFIG_DIR="$DA" $1 timeout 75 "$BIN" -v $2 send "$SMALL" --to boxb --server "$SERVER" >>"$WORK/timing.log" 2>&1 || echo "send failed" >>"$WORK/timing.log"
+    t1=$(date +%s%N)
+    echo $(( (t1 - t0) / 1000000 ))
+  done
+}
+median() { sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
+
+say "T1: a TURN server configured does not slow a direct cold send"
+mkdir -p "$WORK/tdrop"
+env TUNLION_CONFIG_DIR="$DB" TUNLION_HOLEPUNCH=0 "$BIN" up --detach --dir "$WORK/tdrop" --server "$SERVER" >"$WORK/t-up.log" 2>&1
+WITH=$(cold_sends "TUNLION_HOLEPUNCH=0" "" 3 | median)
+WITHOUT=$(cold_sends "TUNLION_HOLEPUNCH=0" "--no-relay" 3 | median)
+echo "  cold send, direct: ${WITH} ms with TURN configured, ${WITHOUT} ms without (median of 3)"
+if [ -n "$WITH" ] && [ -n "$WITHOUT" ] && [ "$WITH" -le $((WITHOUT + 250)) ] && ! grep -q "send failed" "$WORK/timing.log"; then
+  ok "T1 no delay from the relay (${WITH} ms vs ${WITHOUT} ms)"
+else
+  bad "T1 the relay delayed a direct send (${WITH} ms vs ${WITHOUT} ms)"
+fi
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/t-up.log" 2>&1
+
+say "T2: a cold send over the relay against the direct one (measured)"
+env TUNLION_CONFIG_DIR="$DB" TUNLION_HOLEPUNCH=0 TUNLION_DIRECT_TEST_BLOCK=1 "$BIN" up --detach --dir "$WORK/tdrop" --server "$SERVER" >>"$WORK/t-up.log" 2>&1
+RELAYED=$(cold_sends "TUNLION_HOLEPUNCH=0 TUNLION_DIRECT_TEST_BLOCK=1" "" 3 | median)
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/t-up.log" 2>&1
+echo "  cold send of 64 KiB: ${RELAYED} ms relayed (direct blocked, rung 3), ${WITH} ms direct (median of 3)"
+if [ -n "$RELAYED" ] && ! grep -q "send failed" "$WORK/timing.log"; then
+  ok "T2 measured (${RELAYED} ms relayed, ${WITH} ms direct)"
+else
+  bad "T2 a relayed cold send failed"
 fi
 
 echo

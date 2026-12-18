@@ -114,7 +114,7 @@ runs:
       run: |
         set -uo pipefail
         declare -A EXPECT=(
-          [cli/tests/relay-quic-gates.sh]=4
+          [cli/tests/relay-quic-gates.sh]=6
           [cli/tests/membership-gates.sh]=8
           [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
