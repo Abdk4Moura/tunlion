@@ -30,7 +30,7 @@ const STORE_FILES: [&str; 4] =
 /// The files the device records are read from: the records themselves, and
 /// what decides which of them are listed (the access store, this device's
 /// key and certificate, the owner signer it may hold).
-const RECORD_FILES: [&str; 10] = {
+const RECORD_FILES: [&str; 6] = {
     let a = filament_peerloop::owner_authority::AUTHORITY_FILES;
     [
         filament_peerloop::recv::store::DEVICES_FILE,
@@ -39,10 +39,6 @@ const RECORD_FILES: [&str; 10] = {
         a[0],
         a[1],
         a[2],
-        "access/objects.log",
-        "access/local.json",
-        "access/log.gen",
-        "access/active",
     ]
 };
 
@@ -133,6 +129,9 @@ mod tests;
 struct HeldRecords {
     dir: PathBuf,
     stamp: Stamp,
+    /// The access store's decisions the listing was judged on
+    /// (`decision_print`): an audit record appended to the log is not one.
+    decisions: Option<tunlion_objects::Hash>,
     records: Vec<serde_json::Value>,
 }
 
@@ -145,17 +144,19 @@ static RECORDS: Mutex<Option<HeldRecords>> = Mutex::new(None);
 pub(crate) fn records() -> Vec<serde_json::Value> {
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &RECORD_FILES);
+    let store = current();
+    let decisions = store.as_ref().map(|ps| ps.decision_print());
     {
         let held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = held.as_ref() {
-            if h.dir == dir && h.stamp == stamp {
+            if h.dir == dir && h.stamp == stamp && h.decisions == decisions {
                 return h.records.clone();
             }
         }
     }
     // Listed with the lock released, for the reason `current` gives.
-    let records = crate::devices_store::store().devices_records_in(current().as_deref(), filament_peerloop::access_store::now_utc_secs());
-    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldRecords { dir, stamp, records: records.clone() });
+    let records = crate::devices_store::store().devices_records_in(store.as_deref(), filament_peerloop::access_store::now_utc_secs());
+    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldRecords { dir, stamp, decisions, records: records.clone() });
     records
 }
 
