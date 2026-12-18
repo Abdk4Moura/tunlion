@@ -212,7 +212,7 @@ pub(crate) fn ends_soon_line(peer: &crate::device_names::DeviceAddr, ends: u64, 
     format!(
         "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
-        crate::access_ask::ask_cmd(peer.address_form()),
+        crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new(peer.address_form())),
         peer = peer.shown()
     )
 }
@@ -222,7 +222,7 @@ pub(crate) fn revoked_mid_session(peer: &crate::device_names::DeviceAddr, v: &Va
         .get("reason")
         .and_then(|r| r.as_str())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
-    crate::refusal::head(peer.address_form(), "to continue", reason)
+    crate::refusal::head(&peer, "to continue", reason)
 }
 
 /// The shell exit code for a remote refusal that means "could not start the
@@ -278,7 +278,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &crate::device_names::DeviceAdd
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
     if let Some(why) = crate::device_names::named_standing_refusal(peer.address_form()) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&peer.shown(), "exec", &why)));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(peer, "exec", &why)));
     }
     let started = std::time::Instant::now();
     let mut attempt = 0;
@@ -458,7 +458,7 @@ async fn exec_once(
                         // right device (a missing grant is not "serving is off").
                         // An expiry also carries the re-invite to print.
                         refused_frame = Some(v.clone());
-                        break Err(crate::refusal::explain_frame("exec", peer.address_form(), &v, "err"));
+                        break Err(crate::refusal::explain_frame("exec", &peer, &v, "err"));
                     }
                 }
                 crate::net::Ev::Chunk(_pid, got, _offset, data) => {
@@ -485,7 +485,7 @@ async fn exec_once(
             Some(code) => return Ok(spawn_refused(peer, opts.argv.first().map(String::as_str).unwrap_or("?"), &reason, code)),
             None => match &refused_frame {
                 // A refusal an approval could lift goes back to the ask flow.
-                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", peer.address_form(), v, "err")),
+                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", &crate::device_names::DeviceAddr::new(peer.address_form()), v, "err")),
                 None => bail!("{reason}"),
             },
         },
@@ -660,7 +660,7 @@ async fn exec_once(
                             // reads as "broke, retry").
                             let (code, _) = crate::refusal::from_frame(&v, "err");
                             if code.is_some() {
-                                bail!("{}", crate::refusal::explain_frame("exec", peer.address_form(), &v, "err"));
+                                bail!("{}", crate::refusal::explain_frame("exec", &peer, &v, "err"));
                             }
                             bail!("'{peer}' closed the exec stream: {err}", peer = peer.shown());
                         }

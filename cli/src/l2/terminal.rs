@@ -940,10 +940,10 @@ async fn try_warm_pty(
             if resume_from.is_some() {
                 return Some(match warm_resume_refused(&refused.reason) {
                     None => Ok(WarmEnd::Exited),
-                    Some(why) => Err(anyhow!("{}", crate::refusal::head(peer.address_form(), "the shell", &why))),
+                    Some(why) => Err(anyhow!("{}", crate::refusal::head(&peer, "the shell", &why))),
                 });
             }
-            return Some(Err(crate::access_ask::refused_from("a shell", peer.address_form(), &refused)));
+            return Some(Err(crate::access_ask::refused_from("a shell", &crate::device_names::DeviceAddr::new(peer.address_form()), &refused)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
@@ -1254,7 +1254,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // asks). Only before anything opened: a refusal of a REattach
                 // is the session ending, not a question to ask.
                 if !ever_connected && !warm_ended && crate::access_ask::is_askable(&reason) {
-                    return Err(crate::access_ask::refused_from("a shell", peer.address_form(), &reason));
+                    return Err(crate::access_ask::refused_from("a shell", &crate::device_names::DeviceAddr::new(peer.address_form()), &reason));
                 }
                 // The peer is up and said no. Nonzero with the reason; never a
                 // false success that would carry a `&&` pipeline forward.
@@ -1263,8 +1263,8 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // a ceiling cannot be widened by one, and a missing grant is not
                 // Lockdown: the spec's two lines replace the wire's, no list
                 // of fixes (requests spec 2.6), exit 4.
-                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
-                    crate::ui::problem(&crate::refusal::refused_by("shell", peer.address_form()), &format!("{first}\n  {files}"), &[]);
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(&peer, &reason) {
+                    crate::ui::problem(&crate::refusal::refused_by("shell", &peer), &format!("{first}\n  {files}"), &[]);
                     return Err(crate::exit_codes::exit_with(4));
                 }
                 // "serving is off". `refusal` maps each to its one fix, naming
@@ -1276,7 +1276,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                             .clone()
                             .or_else(|| crate::refusal::name_from_reason(&reason.reason))
                             .unwrap_or_else(crate::display_name);
-                        let (text, cmd) = crate::refusal::remedy_from_reason(code, peer.address_form(), &me, &reason.reason);
+                        let (text, cmd) = crate::refusal::remedy_from_reason(code, &peer, &me, &reason.reason);
                         match cmd {
                             Some(c) => format!(
                                 "{text} {}",
@@ -1287,14 +1287,14 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                     }
                     None => format!(
                         "if this device should have a shell there: {}",
-                        crate::refusal::paint_command(&crate::refusal::shell_remedy_command(peer.address_form()))
+                        crate::refusal::paint_command(&crate::refusal::shell_remedy_command(&peer))
                     ),
                 };
                 // A capacity refusal is not a missing grant: its reason already
                 // says what to do, and the grant hint would send the user to fix
                 // a permission they have (#927).
                 let steps = if is_capacity_refusal(&reason.reason) { Vec::new() } else { vec![hint] };
-                crate::ui::problem(&crate::refusal::refused_by("shell", peer.address_form()), &reason.reason, &steps);
+                crate::ui::problem(&crate::refusal::refused_by("shell", &peer), &reason.reason, &steps);
                 return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
@@ -1355,7 +1355,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                         // answers an ask on the other side.
                         let facts = crate::refusal::peer_facts(peer.address_form());
                         crate::ui::problem(
-                            &format!("tunlion shell: {}", crate::refusal::refused_what(peer.address_form(), "the shell")),
+                            &format!("tunlion shell: {}", crate::refusal::refused_what(&peer, "the shell")),
                             &reason,
                             &[
                                 format!(
@@ -1368,7 +1368,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                                 if facts.in_mesh {
                                     format!(
                                         "or its owner grants it outright: {}",
-                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(peer.address_form(), &facts))
+                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(&peer, &facts))
                                     )
                                 } else {
                                     format!(

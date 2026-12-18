@@ -72,11 +72,11 @@ pub(crate) fn told_end_reached(told_end: Option<u64>, now: u64) -> Option<u64> {
 pub(crate) fn link_died_error(peer: &str, detail: &str, told_end: Option<u64>) -> anyhow::Error {
     let now = identity::now_secs();
     if let Some(at) = own_access_ended_at(now) {
-        return anyhow::anyhow!(crate::refusal::head(peer, "to continue", &crate::capability::expired_reason_for(at, None)));
+        return anyhow::anyhow!(crate::refusal::head(&crate::device_names::DeviceAddr::new(peer), "to continue", &crate::capability::expired_reason_for(at, None)));
     }
     // Only an exec asks this: the end it was told is its shell grant's.
     match told_end_reached(told_end, now) {
-        Some(at) => anyhow::anyhow!(crate::refusal::head(peer, "to continue", &filament_peerloop::refusal::owner_grant_ended_reason("shell", at))),
+        Some(at) => anyhow::anyhow!(crate::refusal::head(&crate::device_names::DeviceAddr::new(peer), "to continue", &filament_peerloop::refusal::owner_grant_ended_reason("shell", at))),
         None => anyhow::anyhow!("link to '{peer}' died {detail}", peer = crate::device_names::shown(&peer)),
     }
 }

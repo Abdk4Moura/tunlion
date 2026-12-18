@@ -308,7 +308,7 @@ pub(crate) async fn mount_fuse_cmd(
                 if let Some(code) = e.refusal.as_deref().and_then(crate::refusal::Code::from_wire) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
-                        crate::refusal::explain("mount", peer.address_form(), &e.msg, Some(code), None),
+                        crate::refusal::explain("mount", &peer, &e.msg, Some(code), None),
                     ));
                 }
                 bail!("mount refused by {peer}: {} (remote path {remote})", e.msg, peer = peer.shown())

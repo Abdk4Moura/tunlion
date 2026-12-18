@@ -468,9 +468,9 @@ async fn sync_inner(
                     return Err(fail(
                         4,
                         "denied",
-                        match crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
+                        match crate::refusal::lockdown_refusal(&peer, &reason) {
                             Some([first, files]) => format!("{first}\n  {files}"),
-                            None => crate::refusal::head(peer.address_form(), "sync", &reason.reason),
+                            None => crate::refusal::head(&peer, "sync", &reason.reason),
                         },
                     ));
                 }
@@ -529,9 +529,9 @@ async fn sync_inner(
                 return Err(fail(
                     4,
                     "denied",
-                    match crate::refusal::lockdown_refusal(peer.address_form(), &reason) {
+                    match crate::refusal::lockdown_refusal(&peer, &reason) {
                         Some([first, files]) => format!("{first}\n  {files}"),
-                        None => crate::refusal::head(peer.address_form(), "sync", &reason.reason),
+                        None => crate::refusal::head(&peer, "sync", &reason.reason),
                     },
                 ));
             }

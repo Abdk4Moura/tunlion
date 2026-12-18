@@ -134,7 +134,7 @@ async fn shell_bootstrap(
                 // reaches for when the first attempt fails.
                 Some("l2-close") => {
                     if let Some(why) = v["err"].as_str() {
-                        break Err(anyhow!("{}: {why}", crate::refusal::refused_by("shell", peer.address_form())));
+                        break Err(anyhow!("{}: {why}", crate::refusal::refused_by("shell", &peer)));
                     }
                     continue;
                 }
@@ -186,7 +186,7 @@ fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Valu
     if code.is_some() {
         return anyhow!(
             "{}",
-            crate::refusal::explain("a shell", peer.address_form(), why, code, as_name.as_deref())
+            crate::refusal::explain("a shell", &peer, why, code, as_name.as_deref())
         );
     }
     // Same trap as the non-ssh path: a grant cannot widen an enrolment
@@ -200,9 +200,9 @@ fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Valu
     } else if why == crate::capability::SHELL_OFF_REASON {
         String::new()
     } else {
-        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer.address_form()), peer = peer.shown())
+        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(&peer), peer = peer.shown())
     };
-    anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", peer.address_form()))
+    anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", &peer))
 }
 
 /// What this device's daemon answered to a relayed `shell-bootstrap`: the host
