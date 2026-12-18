@@ -353,7 +353,10 @@ enum JsonArrayBackup {
 
 fn read_json_array_checked(path: &Path, label: &str) -> Result<Vec<Value>> {
     crate::test_hooks::trace_store_read("read_json_array_checked");
-    match std::fs::read_to_string(path) {
+    // Through the one reader, never a thread's snapshot: a writer calls this
+    // under the file's lock, where the file's identity is exact (every writer
+    // replaces it by a rename under that lock).
+    match read_state_text(path) {
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|e| CorruptStore::new(path.to_path_buf(), e.to_string()).into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
