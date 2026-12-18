@@ -410,6 +410,24 @@ class LocalMesh:
             return self.devs[d].current_name
         return self._name_seen(viewer, d)
 
+    @classmethod
+    def _drive_owner_screen(cls, fd, final, bound):
+        """Read an owner screen to its one final question. A screen that lists
+        items the removed device added asks `keep? [y/N]` for each keepable one
+        first; a person takes the default (Enter), and so does this. Returns
+        (match of `final` or None, everything read)."""
+        end, seen = time.time() + bound, ""
+        item = r"keep\? \[y/N\]"
+        while time.time() < end:
+            got, buf = cls._read_until(fd, rf"{final}|{item}", max(0.3, end - time.time()))
+            seen += buf
+            if not got:
+                return None, seen
+            if re.search(final, got.group(0)):
+                return got, seen
+            cls._answer(fd, "")
+        return None, seen
+
     def _ceremony(self, owner, argv, question, what):
         """An owner action as a person does it on a primary: at a terminal,
         the screen, `y` to the ONE question, and the owner key signs (no
@@ -417,7 +435,7 @@ class LocalMesh:
         confirm` (F35), so the oracle drives the terminal ceremony the product
         has, and asserts it asks nothing else."""
         pid, fd = self._pty(owner, argv)
-        got, buf = self._read_until(fd, question, 60)
+        got, buf = self._drive_owner_screen(fd, question, 60)
         assert got, f"{what} never asked: " + buf[-300:]
         self._answer(fd, "y")
         got, buf = self._read_until(fd, r"Sign with", 6)

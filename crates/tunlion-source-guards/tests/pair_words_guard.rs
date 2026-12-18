@@ -52,3 +52,21 @@ fn the_browser_page_looks_the_words_up() {
         assert!(!page.contains(old), "old browser wording left in the page: {old}");
     }
 }
+
+/// A refused code reaches the feedback typed (`{ failure, text }`): the
+/// feedback picks its action by the key and never reads the sentence.
+#[test]
+fn the_feedback_is_keyed_by_the_failure_not_matched_on_the_sentence() {
+    let feedback = tunlion_source_scan::workspace_read("frontend/src/ui/codeFeedback.js");
+    assert!(feedback.contains("ps.failure"), "codeFeedback must read the typed failure");
+    let page = tunlion_source_scan::workspace_read("frontend/src/lib/useTunlion.js");
+    assert!(page.contains("failure: pairFailureKey("), "the hook must set the typed failure on a pair-error");
+    // No pattern in the feedback is one of the table's words: nothing there
+    // classifies a refusal by its sentence.
+    for f in ALL {
+        for part in [seen(f), remedy(f)] {
+            let lead = part.split(". ").next().unwrap_or(part);
+            assert!(!feedback.contains(lead), "codeFeedback spells a table sentence: {lead}");
+        }
+    }
+}
