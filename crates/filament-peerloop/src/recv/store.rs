@@ -76,6 +76,12 @@ pub use records::{
 
 /// The device store's file name, relative to the root.
 pub const DEVICES_FILE: &str = "devices.json";
+/// How often a liveness stamp (a record's `lastSeen`, the access store's
+/// `last_heard` and `seen`) moves on disk at most. They are soft state:
+/// losing the last period of them to a crash changes nothing a decision or a
+/// person relies on, and writing them with every beat put an fsync in front
+/// of every command the device served.
+pub const LIVENESS_PERSIST_SECS: u64 = 30;
 /// Marks a `devices.json` written once pairings were keyed by device key.
 const FORMAT_FILE: &str = "devices.format";
 const FORMAT_CURRENT: &str = "pairings-by-key-1";
@@ -1476,7 +1482,18 @@ impl DeviceStore {
         self.with_devices_mut(|arr| {
             for d in arr.iter_mut() {
                 if record_label(&d) == Some(name) {
-                    d["lastSeen"] = json!(now);
+                    // Soft state: the stamp moves on disk once per period,
+                    // not with every beat (an unchanged record is not
+                    // written at all: `with_json_array_mut_at`). Except for
+                    // a device with an offline budget: its `lastSeen` is
+                    // what the budget is judged on, a decision, kept with
+                    // every observation.
+                    let budgeted = d["principalMaxOffline"].as_u64().is_some();
+                    let stale = budgeted
+                        || d["lastSeen"].as_u64().is_none_or(|seen| now >= seen.saturating_add(LIVENESS_PERSIST_SECS));
+                    if stale {
+                        d["lastSeen"] = json!(now);
+                    }
                     if let Some(v6) = v6 {
                         d["overlayV6"] = json!(v6.to_string());
                     }

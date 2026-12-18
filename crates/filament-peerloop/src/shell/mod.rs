@@ -172,3 +172,19 @@ mod tests {
         assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "--", "nobody"]);
     }
 }
+
+/// The window a served terminal gets when its client could not tell its own
+/// (a pipe, a terminal that reports 0x0): the classic 80x24.
+pub const UNKNOWN_SIZE: (u16, u16) = (80, 24);
+
+/// The `(cols, rows)` to serve for a requested window: a zero is an unknown
+/// dimension and takes [`UNKNOWN_SIZE`]'s, never one column or row (line
+/// editing in a one-column terminal echoes nothing usable). The one rule for
+/// every side that sizes a terminal.
+pub fn served_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        if cols == 0 { UNKNOWN_SIZE.0 } else { cols },
+        if rows == 0 { UNKNOWN_SIZE.1 } else { rows },
+    )
+}
+

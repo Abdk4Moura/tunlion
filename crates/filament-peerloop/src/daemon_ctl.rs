@@ -267,7 +267,10 @@ pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> Str
 /// Reading a link's selected ICE pair is local state, not a peer round trip,
 /// but it is bounded, not instant, so the routes are read and the reply sent
 /// from a task: the event loop only takes the snapshot.
-pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
+/// `view`: the host's answers about this device's access store for the
+/// command that asked (the CLI's `daemon_view`), computed off the event loop
+/// beside the route reads and sent as `view`; `None` sends none.
+pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListWarmView>) {
     let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
@@ -322,6 +325,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     // link (the client gives up after a second).
     tokio::spawn(async move {
         let (mut links, facts): (Vec<Value>, Vec<RouteFacts>) = held.into_iter().unzip();
+        // Store work: on a blocking thread, never the event loop or a worker
+        // the transports run on.
+        let view = view.map(tokio::task::spawn_blocking);
         let mut reads = tokio::task::JoinSet::new();
         for (i, f) in facts.into_iter().enumerate() {
             reads.spawn(async move { (i, link_route(f).await) });
@@ -337,16 +343,24 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // Diagnostics: inbound opens whose sid was in this end's half (a link
         // whose two ends did not take opposite sid roles). Accepted, counted.
         let our_half_sid_opens = crate::l2::our_half_sid_opens();
-        req.reply(&json!({
+        let mut reply = json!({
             "ok": true,
             "links": links,
             "refused": refused,
             "sibling_lockdown": sibling_lockdown,
             "our_half_sid_opens": our_half_sid_opens,
-        }))
-        .await;
+        });
+        if let Some(view) = view {
+            if let Ok(Some(v)) = view.await {
+                reply["view"] = v;
+            }
+        }
+        req.reply(&reply).await;
     });
 }
+
+/// What a host answers about this device's access store with `list-warm`.
+pub type ListWarmView = Box<dyn FnOnce() -> Option<Value> + Send + 'static>;
 
 /// The name `list-warm` lists a link under: the petname a link PROVED,
 /// whether by pair proof (`trusted`, which may hold no device key) or by
@@ -883,8 +897,8 @@ pub async fn handle_warm_pty(
     let log = conn.log.clone();
     let verify = crate::l2::warm_verify_window();
     // SELF-HEALING warm pty, same shape as handle_warm_open: VERIFY the held link
-    // delivers (the shell prompt / replayed buffer, sent unprompted, is the first
-    // frame) BEFORE recording the session and accepting the terminal. On a zombie
+    // delivers (the acceptor's pty-open-ack, or output if it comes first)
+    // BEFORE recording the session and accepting the terminal. On a zombie
     // link we DROP it and REJECT, so the client falls straight through to a cold
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).

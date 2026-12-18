@@ -608,7 +608,7 @@ async fn pty_attach_once(
     // ioctl), NOT the COLUMNS/LINES shell vars which are usually unexported and
     // leave a TUI rendering at a stale size. Fall back to env/defaults for a pipe.
     let (cols, rows) = if interactive {
-        crossterm::terminal::size().unwrap_or((80, 24))
+        crate::platform::terminal_size().unwrap_or(filament_peerloop::shell::UNKNOWN_SIZE)
     } else {
         (
             std::env::var("COLUMNS")
@@ -712,7 +712,7 @@ async fn pty_attach_once(
                 Err(_) => return,
             };
             while sig.recv().await.is_some() {
-                if let Ok((c, r)) = crossterm::terminal::size() {
+                if let Some((c, r)) = crate::platform::terminal_size() {
                     let _ = t_resize
                         .send_control(
                             &json!({ "type": "pty-resize", "sid": sid, "cols": c, "rows": r }),
@@ -919,7 +919,7 @@ async fn try_warm_pty(
     cooked: &Arc<AtomicBool>,
     resume_from: Option<u64>,
 ) -> Option<Result<WarmEnd>> {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = crate::platform::terminal_size().unwrap_or(filament_peerloop::shell::UNKNOWN_SIZE);
     // `Err(Some(reason))` means the DAEMON answered. A `refused:` reason is the
     // PEER's answer relayed back, and it is definitive: returning None here would
     // send the caller down the cold path, which for a fleet peer dies at name
@@ -974,7 +974,7 @@ async fn try_warm_pty(
                     Err(_) => return,
                 };
                 while sig.recv().await.is_some() {
-                    if let Ok((c, r)) = crossterm::terminal::size() {
+                    if let Some((c, r)) = crate::platform::terminal_size() {
                         crate::ctl::try_resize(&session_owned, c, r).await;
                     }
                 }

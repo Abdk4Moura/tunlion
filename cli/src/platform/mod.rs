@@ -501,6 +501,14 @@ fn openssh_default_shell() -> Option<String> {
 
 /// The data of `name` in `reg query` output (`    name    REG_SZ    data`).
 #[allow(dead_code)] // Windows only, tested everywhere
+/// This terminal's window as `(cols, rows)`, or `None` when it cannot tell
+/// (no terminal, or one that reports a zero dimension). A caller that must
+/// send a size sends `filament_peerloop::shell::UNKNOWN_SIZE`; a resize with
+/// no size is not sent.
+pub fn terminal_size() -> Option<(u16, u16)> {
+    crossterm::terminal::size().ok().filter(|(c, r)| *c > 0 && *r > 0)
+}
+
 pub fn parse_reg_sz(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let l = l.trim();

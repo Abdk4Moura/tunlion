@@ -3230,6 +3230,16 @@ pub struct AccessLock {
     _file: File,
 }
 
+/// How many `access.lock`s this process holds right now. While it holds one
+/// no other process can (the lock is exclusive), which is what lets an
+/// admission tell its own process's write from another's.
+static LOCKS_HELD_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Does this process hold an `access.lock` right now?
+pub fn access_lock_held_here() -> bool {
+    LOCKS_HELD_HERE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// How long a DECISION waits for the access store (its in-process cache and
 /// the cross-process `access.lock`). Decisions run on async threads, the
 /// daemon's event loop among them; a lock held by another process (a CLI
@@ -3414,12 +3424,14 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
+        LOCKS_HELD_HERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Some(AccessLock { _file: file }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
+        LOCKS_HELD_HERE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -3650,6 +3662,18 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
+    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A write in flight that changes no access decision; see
+/// [`SharedAccessStore::soft_write`].
+pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SoftWrite {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SharedAccessStore {
@@ -4030,6 +4054,9 @@ impl SharedAccessStore {
             }
             return Err(e);
         }
+        // What other processes wrote is published before this write runs,
+        // so an admission made while it holds the store decides on it.
+        self.publish_decision(ps);
         match f(ps) {
             Ok(v) => {
                 self.publish_decision(ps);
@@ -4040,6 +4067,31 @@ impl SharedAccessStore {
                 *guard = None;
                 Err(e)
             }
+        }
+    }
+
+    /// Mark a write this process makes that changes no access decision (a
+    /// history record of what was admitted, the liveness stamps) for as long
+    /// as the returned guard lives. An admission does not wait behind it.
+    pub fn soft_write(&self) -> SoftWrite {
+        self.soft_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SoftWrite(self.soft_writes.clone())
+    }
+
+    /// Is a write that changes no decision in flight in this process?
+    pub fn soft_write_in_flight(&self) -> bool {
+        self.soft_writes.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// The decisions last published, whatever the files say now. Only for an
+    /// admission while this process holds the store for a write that changes
+    /// no decision: every change made before that write began was published
+    /// when the write reloaded the store (`with_guard`), so these are the
+    /// current decisions.
+    pub fn published_decision(&self) -> Option<Arc<DecisionSnapshot>> {
+        match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -4579,7 +4631,8 @@ impl PersistentAccessStore {
     pub fn record_heard(&mut self, now: u64) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
-        if now <= self.local_state.last_heard {
+        // Soft state: moved on disk once per period at most.
+        if now < self.local_state.last_heard.saturating_add(crate::recv::store::LIVENESS_PERSIST_SECS) {
             return Ok(());
         }
         self.local_state.last_heard = self.local_state.last_heard.max(now);
@@ -4607,7 +4660,9 @@ impl PersistentAccessStore {
         for (dk, at) in seen {
             let at = &at.saturating_add(shift);
             let id = device_id(dk);
-            if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
+            // Soft state: a stamp moves on disk once per period at most (a
+            // device first seen is written at once).
+            if self.local_state.seen.get(&id).is_none_or(|t| *at >= t.saturating_add(crate::recv::store::LIVENESS_PERSIST_SECS)) {
                 self.local_state.seen.insert(id, *at);
                 dirty = true;
             }
@@ -4919,7 +4974,10 @@ impl PersistentAccessStore {
         let mut audit = None;
         if scope == GossipPeerScope::OwnerEnrolled && step.exchange_valid {
             let mut local_dirty = false;
-            if now > self.local_state.last_heard {
+            // Liveness stamps are soft state: moved on disk once per period
+            // at most (`LIVENESS_PERSIST_SECS`), not with every message.
+            let period = crate::recv::store::LIVENESS_PERSIST_SECS;
+            if now >= self.local_state.last_heard.saturating_add(period) {
                 self.local_state.last_heard = now;
                 local_dirty = true;
             }
@@ -4929,7 +4987,7 @@ impl PersistentAccessStore {
                 let (_, restamped) = self.restamp_seen_for_floor(self_key, now);
                 local_dirty |= restamped;
                 let heard = effective_now(now, &self.store, self_key, &self.local_state);
-                if self.local_state.seen.get(&id).is_none_or(|t| heard > *t) {
+                if self.local_state.seen.get(&id).is_none_or(|t| heard >= t.saturating_add(period)) {
                     self.local_state.seen.insert(id, heard);
                     local_dirty = true;
                 }
@@ -8885,6 +8943,57 @@ mod tests {
         let after = row(&ps);
         assert!(after.signer_live && !after.revoked && !after.ended, "{after:?}");
         assert!(after.subject_cut && !after.counts(), "{after:?}");
+    }
+
+    /// Owner-run: a removed (or reset) device's owner credential stayed listed
+    /// live. Removing the device retires every credential held on it, in the
+    /// same batch, signed by the phrase doing the removal.
+    #[test]
+    fn removing_a_device_retires_the_owner_credentials_held_on_it() {
+        let dir = TempDir::new("remove-retires-credentials");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv_dev) = gen_ed25519();
+        let (_, mac_owner_pub) = gen_ed25519();
+        let (_, mac_dev) = gen_ed25519();
+        let (_, other_owner_pub) = gen_ed25519();
+        let (_, other_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } },
+        ))
+        .unwrap();
+        for d in [srv_dev, mac_dev, other_dev] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
+        }
+        let cred = |pk: [u8; 32], on: [u8; 32]| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pk),
+            label: "x".into(),
+            held_on: Some(on),
+        };
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(mac_owner_pub, mac_dev) })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(other_owner_pub, other_dev) })).unwrap();
+
+        let retired = crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev);
+        assert_eq!(retired, vec![PublicKey::ed25519(mac_owner_pub)], "only the credential held on that device");
+
+        let objects = crate::owner_plan::removal_objects(mac_dev, &retired, &[], &[]);
+        assert!(matches!(objects[0], Object::Remove { .. }));
+        assert!(matches!(&objects[1], Object::CredRm { key, keep } if *key == PublicKey::ed25519(mac_owner_pub) && keep.is_empty()));
+        assert!(crate::owner_plan::needs_rank2(&objects), "a credential removal is rank 2");
+        for o in &objects {
+            ps.insert_signed(&sign_phrase(&phrase, o.clone())).unwrap();
+        }
+        let b = ps.bridge(Some(&srv_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+        let e = Engine::new(&b.objects, &b.local, &b.world, 100);
+        let (live, _) = e.credential(&cred_id(&PublicKey::ed25519(mac_owner_pub)));
+        assert!(!live, "the removed device's credential is retired");
+        let (other_live, _) = e.credential(&cred_id(&PublicKey::ed25519(other_owner_pub)));
+        assert!(other_live, "another device's credential is untouched");
+        assert!(crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev).is_empty(), "nothing left to retire");
     }
 
     #[test]

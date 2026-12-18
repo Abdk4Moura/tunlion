@@ -860,7 +860,7 @@ impl RecvDaemon for CoreDaemon {
     /// The engine's passive snapshot of links whose peer is present now (the
     /// one `tunlion devices` reads for "online"); it probes nothing.
     async fn list_warm(&mut self, req: filament_peerloop::control::Req, conn: &Conn) {
-        filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await;
+        filament_peerloop::daemon_ctl::handle_list_warm(conn, req, None).await;
     }
     async fn mount(&mut self, req: filament_peerloop::control::Req, _server: &str, _relay: bool) {
         Self::reject(req, "mount");

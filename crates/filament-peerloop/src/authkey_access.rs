@@ -87,7 +87,9 @@ pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
 /// Whether `device` is a member now of the mesh in `store`, and the store is
 /// this token's mesh: `up` with the key has nothing left to do. A device that
 /// holds the store but whose membership ended (removed, cut, or its key
-/// lapsed) is not.
+/// lapsed) is not. The key's own record need not be here: a mesh's other
+/// primary may have minted it and this store not seen it yet; the token says
+/// which mesh it was made in, and that is what is compared.
 pub fn already_member_of_key_mesh(
     store: &Store,
     device: &DeviceKey,
@@ -95,7 +97,7 @@ pub fn already_member_of_key_mesh(
     token: &AuthKeyToken,
     now: u64,
 ) -> bool {
-    store_holds_key(store, token)
+    token.made_in(store.root())
         && crate::access_store::member_keys(store, Some(device), local_state, now).contains(device)
 }
 

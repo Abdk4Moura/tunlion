@@ -826,9 +826,29 @@ pub fn superseded_daemon_links(
     out
 }
 
+/// [`superseded_daemon_links`] with each link's route: (sid, key, daemon,
+/// lan). A LAN link proving a key never retires another LAN link of that key:
+/// two daemons that discovered each other dial at once and hold two local
+/// links, each end proves them in its own order, so "the earlier one" names a
+/// different connection on each end and both die. Which of the two stays is
+/// the LAN duplicate rule's alone (`lan_glue::lan_duplicates_for`, the link
+/// the lower key dialed), the one answer both ends compute. Pure.
+pub fn superseded_daemon_links_lan(
+    links: &[(String, Option<[u8; 32]>, bool, bool)],
+    proven: &str,
+    key: &[u8; 32],
+) -> Vec<String> {
+    let proven_lan = links.iter().any(|(sid, _, _, lan)| sid == proven && *lan);
+    let plain: Vec<(String, Option<[u8; 32]>, bool)> = links.iter().map(|(s, k, d, _)| (s.clone(), *k, *d)).collect();
+    superseded_daemon_links(&plain, proven, key)
+        .into_iter()
+        .filter(|old| !(proven_lan && links.iter().any(|(sid, _, _, lan)| sid == old && *lan)))
+        .collect()
+}
+
 #[cfg(test)]
 mod superseded_daemon_links_tests {
-    use super::superseded_daemon_links;
+    use super::{superseded_daemon_links, superseded_daemon_links_lan};
 
     #[test]
     fn a_daemon_proving_a_key_replaces_the_earlier_daemon_links_of_that_key_only() {
@@ -845,6 +865,23 @@ mod superseded_daemon_links_tests {
         // A command process proving the key replaces nothing.
         let cmd = vec![("cmd".to_string(), Some(k), false), ("old".to_string(), Some(k), true)];
         assert!(superseded_daemon_links(&cmd, "cmd", &k).is_empty());
+    }
+
+    /// Two local-discovery links that the two daemons dialed at each other
+    /// prove the same key in either order on either end. Which one stays is
+    /// the LAN duplicate rule's (`lan_duplicates_for`: the one the lower key
+    /// dialed, the same answer on both ends); retiring "the earlier one" here
+    /// kept a different connection on each end, and both died (the pty-resume
+    /// V1 setup after a stopped daemon re-linked).
+    #[test]
+    fn a_lan_link_never_supersedes_another_lan_link_of_the_same_key() {
+        let k = [7u8; 32];
+        let links = vec![
+            ("lan-new".to_string(), Some(k), true, true),
+            ("lan-old".to_string(), Some(k), true, true),
+            ("wan-old".to_string(), Some(k), true, false),
+        ];
+        assert_eq!(superseded_daemon_links_lan(&links, "lan-new", &k), ["wan-old"]);
     }
 }
 

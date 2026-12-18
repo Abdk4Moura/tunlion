@@ -123,9 +123,106 @@ pub fn table_json() -> String {
     format!("{{\n  \"words\": {{\n{}\n  }},\n  \"cases\": [\n{}\n  ]\n}}\n", words.join(",\n"), cases.join(",\n"))
 }
 
+// -------------------------------------------------------- how a ceremony ended
+// The sentences a pairing ceremony ends in when it stopped short of the owner's
+// devices. The CLI prints them; nothing else spells them.
+
+/// A ceremony that did not end as one of the owner's devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shortfall {
+    /// Owner side, asked for one of its devices: the peer did not become one.
+    NotEnrolled { offer_seen: bool, failed_proof: bool },
+    /// Owner side: certified, but the device never said it stored it.
+    Unconfirmed,
+    /// Owner side: certified, and the device said it could not store it.
+    RefusedByDevice(String),
+    /// Device side: offered its key, nobody answered.
+    NoAnswer,
+    /// Device side: a certificate arrived and was refused.
+    GrantRefused(String),
+}
+
+/// What is said about a shortfall: the headline, one line of why, the steps
+/// that finish it, and the sentence the exit status carries (when it fails).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortfallWords {
+    pub headline: String,
+    pub detail: Option<String>,
+    pub steps: Vec<String>,
+    pub exit: Option<String>,
+}
+
+/// `peer` is the other device's shown name; `peer_word` and `own_word` are the
+/// names as they are typed after `tunlion add` (the peer's, and this device's).
+pub fn shortfall_words(s: &Shortfall, peer: &str, peer_word: &str, own_word: &str) -> ShortfallWords {
+    match s {
+        Shortfall::NotEnrolled { offer_seen, failed_proof } => ShortfallWords {
+            headline: format!("{peer} is paired, but it did NOT become one of your devices"),
+            detail: Some(if *failed_proof {
+                format!("{peer} offered its key, but the offer did not prove it holds that key, so nothing was signed")
+            } else if *offer_seen {
+                format!("{peer} offered its key, but it was not certified")
+            } else {
+                format!("{peer} never offered its device key (it may run an older tunlion, or the connection dropped)")
+            }),
+            steps: vec![format!("update tunlion on {peer}, then run `tunlion add {peer_word}` here and `tunlion join <code>` on {peer}")],
+            exit: Some(format!("{peer} is paired, but it did not become one of your devices")),
+        },
+        Shortfall::Unconfirmed => ShortfallWords {
+            headline: format!("{peer} was certified here, but it did not confirm it stored the certificate"),
+            detail: Some("if `tunlion devices` on it does not list this device under your devices, add it again".into()),
+            steps: vec![format!("`tunlion add {peer_word}` here, then `tunlion join <code>` on {peer}")],
+            exit: None,
+        },
+        Shortfall::RefusedByDevice(why) => ShortfallWords {
+            headline: format!("{peer} was certified here, but {why}"),
+            detail: Some("it is not one of your devices yet".into()),
+            steps: vec![format!("fix that on {peer}, then `tunlion add {peer_word}` here and `tunlion join <code>` on {peer}")],
+            exit: None,
+        },
+        Shortfall::NoAnswer => ShortfallWords {
+            headline: format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
+            detail: None,
+            steps: vec![format!("to make it one: on {peer} run `tunlion add {own_word}`, then the `tunlion join` line it prints, here")],
+            exit: None,
+        },
+        Shortfall::GrantRefused(why) => ShortfallWords {
+            headline: format!("{peer} sent a certificate this device could not accept, so this is only a pairing"),
+            detail: Some(why.clone()),
+            steps: vec![format!("on {peer}: `tunlion add {own_word}`, then the `tunlion join` line it prints, here")],
+            exit: Some(format!("{peer} sent a certificate this device could not accept")),
+        },
+    }
+}
+
+/// `up` with a join key made in another mesh than the one this device holds:
+/// refused before anything is signed, and what to do.
+pub const JOIN_KEY_OTHER_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; to join that mesh instead, run `tunlion reset` here first (this removes this device's own mesh), then join again";
+
+/// The owner answered no: the pairing stays, without a certificate.
+pub const KEPT_AS_PAIRING: &str = "kept as a pairing: files only, no owner certificate";
+
+/// A browser is paired and cannot join a fleet: said as a success, in one line.
+pub fn browser_paired(peer: &str) -> String {
+    format!("{peer} is paired \u{b7} a browser reaches this device through what this pairing granted it, but cannot join your fleet, so it is not one of your devices")
+}
+
+/// Said by a reset on a device that held an owner credential of its own: the
+/// credential stays listed in the mesh until another owner device removes this
+/// one, and the command to run there.
+pub fn reset_credential_stays_listed(own_name: &str) -> String {
+    format!("this device's owner credential stays listed until another owner device removes this device; run `tunlion remove {own_name}` there")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_names_the_command_that_retires_the_credential_it_leaves_listed() {
+        let w = reset_credential_stays_listed("pop-os");
+        assert!(w.contains("`tunlion remove pop-os`") && w.contains("another owner device"), "{w}");
+    }
 
     #[test]
     fn a_refusal_says_what_was_seen_and_that_nothing_was_joined() {
@@ -153,6 +250,30 @@ mod tests {
         for (e, w) in [("invalid", "unknown"), ("invalid", "sender-gone"), ("slow-down", ""), ("?", "")] {
             assert!(!pair_error_sentence(e, w).starts_with(CODE_ALREADY_USED), "{e} {w}");
         }
+    }
+
+    /// Every shortfall names the peer, says what to do, and a shortfall that
+    /// fails the run carries its own exit sentence.
+    #[test]
+    fn every_shortfall_names_the_peer_and_what_to_do() {
+        let all = [
+            Shortfall::NotEnrolled { offer_seen: false, failed_proof: false },
+            Shortfall::NotEnrolled { offer_seen: true, failed_proof: false },
+            Shortfall::NotEnrolled { offer_seen: true, failed_proof: true },
+            Shortfall::Unconfirmed,
+            Shortfall::RefusedByDevice("it could not store it".into()),
+            Shortfall::NoAnswer,
+            Shortfall::GrantRefused("expired".into()),
+        ];
+        for sf in all {
+            let w = shortfall_words(&sf, "pop", "pop", "me");
+            assert!(w.headline.contains("pop"), "{sf:?}");
+            assert!(w.steps.iter().all(|t| t.contains("tunlion ")), "{sf:?}: {:?}", w.steps);
+            assert!(!w.headline.contains("remove"), "a pairing shortfall is not a removal: {}", w.headline);
+        }
+        assert!(shortfall_words(&Shortfall::NoAnswer, "pop", "pop", "me").exit.is_none());
+        assert!(shortfall_words(&Shortfall::GrantRefused("x".into()), "pop", "pop", "me").exit.is_some());
+        assert!(browser_paired("web").starts_with("web is paired"));
     }
 
     #[test]

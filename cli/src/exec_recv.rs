@@ -49,7 +49,12 @@ fn persist_served_groups(groups: &std::collections::BTreeMap<u32, String>) {
         return;
     }
     let body: String = groups.values().map(|l| format!("{l}\n")).collect();
-    if let Err(e) = crate::platform::SecretFile::write_str(&path, &body) {
+    // Replaced atomically, not forced to disk: the record is for a daemon
+    // that was killed (the page cache keeps the rename), and after a crash
+    // of the machine every group it names is gone and its boot token no
+    // longer matches (`leftover_group`). The command it names waits for
+    // this write before it runs, so an fsync here was paid by every exec.
+    if let Err(e) = crate::platform::SecretFile::write_for_this_boot(&path, body.as_bytes()) {
         crate::ui::trace(&format!(
             "exec: could not record served process groups in {}: {e}",
             path.display()

@@ -85,6 +85,8 @@ pub mod lifecycle;
 pub mod loop_budget;
 #[cfg(feature = "dispatch")]
 pub mod membership;
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+pub mod l3_route;
 #[cfg(not(feature = "mesh"))]
 pub mod mesh_stub;
 #[cfg(feature = "dispatch")]
