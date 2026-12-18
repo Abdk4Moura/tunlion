@@ -56,6 +56,8 @@ class Dev:
     reset_clean: bool = True         # config dir state after the last reset
     ghost: bool = False              # an earlier incarnation, reset and not removed, still holds this name
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
+    ghost_cred: bool = False         # reset while holding an owner credential: that credential stays live until the old device is removed
+    ghost_name: str = ""             # the name the old device is listed by, and removed by
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,7 @@ class State:
     grants: frozenset = frozenset()  # (a, b): a may open a shell on b
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
+    cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -190,7 +193,8 @@ def r_remove(s, d):
     others = [x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online]
     _need(others, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g)
+    cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)    # the credential held on the device is cut with it
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut)
 
 
 def r_grant(s, a, b):
@@ -239,7 +243,18 @@ def r_reset_device(s, d):
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=s.d(d).hist != GROUP)), grants=g)
+    was = s.d(d)
+    return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0, ghost=was.hist != GROUP,
+                                         ghost_cred=was.hist == PRIMARY, ghost_name=was.name if was.hist == PRIMARY else "")), grants=g)
+
+
+def r_remove_ghost(s, d):
+    # The owner removes the OLD device a reset left behind (listed under the name
+    # it had): its credential, live until now, is cut with it.
+    _need(s.d(d).ghost_cred, f"{d} left no owner credential behind")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    cut = s.cut_creds + 1
+    return replace(s.with_dev(d, replace(s.d(d), ghost_cred=False, ghost_name="")), cut_creds=cut)
 
 
 def _probe(s, a, b):
@@ -257,6 +272,7 @@ RULES = {
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
     "remove": (("d",), r_remove),
+    "remove_ghost": (("d",), r_remove_ghost),
     "grant": (("a", "b"), r_grant),
     "revoke": (("a", "b"), r_revoke),
     "restart": (("d",), r_restart),
@@ -389,7 +405,15 @@ def expect(s: State) -> dict:
     # What the owner is offered for a device the mesh does not count: only what
     # the core's one rule offers for a legacy record (remove; unfreeze when frozen).
     owner_actions = {b: ["remove"] for b in ls if s.d(b).hist == DELEGATED}
+    # `owner list` on an owner-key device: `credentials: N/M live`. The phrase,
+    # each owner-key device and each reset owner device not yet removed are live;
+    # each credential a removal cut counts in the total. Unobservable while a
+    # partition or an offline member keeps a viewer from hearing the others.
+    live = 1 + sum(1 for _, x in s.devs if x.hist == PRIMARY) + sum(1 for _, x in s.devs if x.ghost_cred)
+    heard = not s.partition and all(s.d(l).online for l in members)
+    creds = {a: f"{live}/{live + s.cut_creds}" for a in on if s.d(a).hist == PRIMARY} if heard else {}
     return {
+        "creds": creds,
         "members": members,
         "owner_actions": owner_actions,
         "listing": listing, "notice": notice, "ignored": ignored,
@@ -397,6 +421,8 @@ def expect(s: State) -> dict:
         "names": names,
         "exec": execs, "send": sends,
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+        # A reset device that held an owner credential says it stays listed.
+        "reset_says": {l: s.d(l).ghost_cred for l in ls if s.d(l).hist == FRESH},
         # A look (status, devices, id, ...) makes nothing on a fresh device.
         "looks_empty": {l: True for l in ls if s.d(l).hist == FRESH},
     }
