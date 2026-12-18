@@ -881,15 +881,24 @@ fn the_arm_gate_reads_the_owner_key_and_the_armed_set_off_the_loop() {
 
 /// A write finished on a store lane changes what the loop's facts hold. The
 /// facts are rebuilt on the next pass, not within their cadence: every
-/// finished item sets the rebuild due, except the reads (which change
-/// nothing) and the rebuild itself (which would then never rest).
+/// finished item sets the rebuild due (`StoreDone::marks_facts_due`), except
+/// the reads (which change nothing), the rebuild itself (which would then
+/// never rest), and a record whose kind changes no decision (the History
+/// record every served command appends).
 #[test]
 fn a_write_the_lanes_finished_makes_the_loop_facts_due() {
     let text = super::source::production();
-    let at = text.find("// A write the lanes finished changed what the loop's facts hold").expect("the rule");
-    let end = at + text[at..].find("match done {").expect("the dispatch on a finished item");
+    assert!(
+        text.contains("if done.marks_facts_due() {\n                *facts_read = None;"),
+        "a finished write does not make the facts due"
+    );
+    let at = text.find("pub(super) fn marks_facts_due(&self) -> bool {").expect("the rule");
+    let end = at + text[at..].find("\n    }\n").expect("its end");
     let rule = &text[at..end];
-    assert!(rule.contains("*facts_read = None;"), "a finished write does not make the facts due");
+    assert!(
+        rule.contains("StoreDone::Recorded { kind, .. }") && rule.contains("crate::access_store::changes_decisions(*kind)"),
+        "a record is not judged by whether its kind changes decisions"
+    );
     for read in ["FactsRefreshed", "ArmGateRead", "HeldRead", "CtlRead", "WarmRead", "DevicesScanned", "LanDialPlanned", "ReadLost"] {
         assert!(rule.contains(&format!("StoreDone::{read}")), "{read} is not excluded: it would rebuild the facts on every read");
     }
