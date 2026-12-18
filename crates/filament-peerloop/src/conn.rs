@@ -1902,6 +1902,9 @@ impl Conn {
         // The registry's verdict, and nothing read off the transport here: Up
         // means the peer's daemon answered a heartbeat within the window, and
         // a transport that is closed, dead or half-closed is never Up.
+        // Answering, not merely usable: a fresh link replacing a Suspect one
+        // is an "is the peer answering now" decision, so a link that missed
+        // its heartbeat is replaced.
         let usable = self.link_liveness(pid).answering();
         if !usable {
             return false;
@@ -2567,6 +2570,8 @@ impl Conn {
         // refusals, impostors, identity-mismatch drops), OwnerCut and
         // ReplacementProven, plus the test-only repro; everything else needs
         // the verdict below Up.
+        // Answering: a drop of a link whose peer answers now is refused; one
+        // that stopped answering (Suspect) may be dropped for its repair.
         if !reason.immediate()
             && self.link_liveness(pid).answering()
         {
