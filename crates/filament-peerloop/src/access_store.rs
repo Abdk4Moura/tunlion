@@ -2229,18 +2229,38 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 }
 
 /// A key-joined device sees the mesh objects it needs, but never history, and
-/// of the auth-key records only the ones it redeemed: a record's public key
-/// is what finds the members answering for that key. Another key's
-/// redemption is then not shown either: its check needs that record
-/// ([`insert_needs`], applied to every scope by [`visible_set_at`]).
+/// of the key records the ones it redeemed plus every auth key of a group it
+/// is in: members of one group see each other whichever key admitted them
+/// (the owner's rule), and a record's public key is what finds the members
+/// answering for that key. A redemption is shown only with its key's record
+/// ([`insert_needs`], applied to every scope by [`visible_set_at`]), so the
+/// members of another group, and the owner's own keys, stay hidden.
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
-        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
-            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
-        }),
+        Object::AuthKey { key_id, groups, .. } => {
+            redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+        }
+        Object::OwnedKey { key_id, .. } => redeemed_by(store, key_id, peer),
         _ => true,
     }
+}
+
+/// Whether `peer` redeemed the key `key_id`. Pure.
+fn redeemed_by(store: &Store, key_id: &KeyId, peer: &DeviceKey) -> bool {
+    store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| matches!(&r.object, Object::Redeem { device, .. } if device == peer))
+}
+
+/// The groups of the auth keys `peer` redeemed. Pure.
+fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<String> {
+    store
+        .of_kind(Kind::AuthKey)
+        .filter_map(|(_, s)| match &s.object {
+            Object::AuthKey { key_id, groups, .. } if redeemed_by(store, key_id, peer) => Some(groups.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
@@ -6989,6 +7009,48 @@ mod tests {
         let [GossipMsg::Fingerprint { want_fp: false, .. }] = answered.outgoing.as_slice() else {
             panic!("one plain fingerprint expected: {:?}", answered.outgoing);
         };
+    }
+
+    /// A member through a join key sees the other members of its group,
+    /// whichever key admitted them: two runners joined with two keys of the
+    /// group `ci` list each other (mesh-matrix fuzz, user lane, seed 1943).
+    /// A key of another group, and its members, stay hidden.
+    #[test]
+    fn a_key_joined_member_sees_its_groups_members_through_other_keys() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (mac_kp, _mac) = gen_ed25519();
+        let (_a_kp, a) = gen_ed25519();
+        let (_c_kp, c) = gen_ed25519();
+        let (_d_kp, d) = gen_ed25519();
+        let (k1_kp, k1_pub) = gen_ed25519();
+        let (k2_kp, k2_pub) = gen_ed25519();
+        let (k3_kp, k3_pub) = gen_ed25519();
+        let (k1, k2, k3): (KeyId, KeyId, KeyId) = ([0x41; 8], [0x42; 8], [0x43; 8]);
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let key = |key_id, public, group: &str| {
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![group.into()] })
+        };
+        let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
+            let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
+            sign_ed(&mac_kp, Object::Redeem { key_id, device, nonce: 1, at: 50, proof })
+        };
+        let (key1, key2, key3) = (key(k1, k1_pub, "ci"), key(k2, k2_pub, "ci"), key(k3, k3_pub, "other"));
+        let (a_in, c_in, d_in) = (redeem(&k1_kp, k1, a), redeem(&k2_kp, k2, c), redeem(&k3_kp, k3, d));
+        let mut st = Store::new(owner_fingerprint(&phrase_pk));
+        for o in [&genesis, &key1, &key2, &key3, &a_in, &c_in, &d_in] {
+            st.insert(&o.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let shown = visible_set_at(&st, GossipPeerScope::KeyJoined(a), 100);
+        for (what, o) in [("its own key", &key1), ("its own redemption", &a_in), ("the group's other key", &key2), ("c's redemption", &c_in)] {
+            assert!(shown.contains(&o.hash()), "a member of ci is shown {what}");
+        }
+        for (what, o) in [("a key of another group", &key3), ("its member's redemption", &d_in)] {
+            assert!(!shown.contains(&o.hash()), "a member of ci is not shown {what}");
+        }
     }
 
     /// A key-joined member confirms a membership change like any other: what a

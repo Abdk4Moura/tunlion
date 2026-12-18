@@ -1486,13 +1486,17 @@ mod tests {
         }
 
         fn key(&self, uses: Option<u64>, expires: u64, ephemeral: bool) -> (AuthKeyToken, Signed) {
+            self.key_in("ci", uses, expires, ephemeral)
+        }
+
+        fn key_in(&self, group: &str, uses: Option<u64>, expires: u64, ephemeral: bool) -> (AuthKeyToken, Signed) {
             let tok = AuthKeyToken::generate(&self.root).unwrap();
             let rec = sign_phrase(
                 &self.phrase,
                 Object::AuthKey {
                     key_id: tok.key_id,
                     public: tok.public_key().unwrap(),
-                    groups: vec!["ci".into()],
+                    groups: vec![group.into()],
                     uses,
                     expires,
                     ephemeral,
@@ -2594,16 +2598,21 @@ mod tests {
         assert_eq!(ok["type"], AUTHKEY_CHALLENGE_TYPE);
     }
 
+    /// A joiner is handed its own key's record and the other keys of its
+    /// groups (members of one group see each other, the owner's rule), at the
+    /// join and by gossip alike, and no key of another group.
     #[test]
-    fn a_key_joined_device_holds_only_the_record_of_the_key_it_redeemed() {
+    fn a_key_joined_device_holds_its_keys_record_and_is_shown_only_its_groups_keys() {
         let (adm_kp, adm) = gen_ed25519();
         let (j_kp, j) = gen_ed25519();
         let mesh = Mesh::new(&[adm]);
         let d = TempDir::new("vis");
         let mut ps = mesh.store(&d.0);
         let (tok, rec) = mesh.key(None, 20_000, false);
-        let (_other, other_rec) = mesh.key(None, 20_000, false);
+        let (_mate, mate_rec) = mesh.key(None, 20_000, false);
+        let (_other, other_rec) = mesh.key_in("other", None, 20_000, false);
         ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&mate_rec).unwrap();
         ps.insert_signed(&other_rec).unwrap();
         let mut state = AdmitterState::default();
         let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j_kp, &j), "v", 1000);
@@ -2611,11 +2620,15 @@ mod tests {
         let dj = TempDir::new("vis-j");
         apply_redeem_ack(&dj.0, &j, &root.unwrap(), &ack, 1001).unwrap();
         let js = PersistentAccessStore::open(&dj.0).unwrap();
-        assert_eq!(js.store().of_kind(Kind::AuthKey).count(), 1, "only the redeemed key's record");
+        let held: Vec<Hash> = js.store().of_kind(Kind::AuthKey).map(|(h, _)| *h).collect();
+        assert!(held.contains(&rec.hash()), "the redeemed key's record");
+        assert!(held.contains(&mate_rec.hash()), "its group's other key");
+        assert!(!held.contains(&other_rec.hash()), "no key of another group");
         // The same rule holds for gossip to that device.
         let scope = crate::access_store::GossipPeerScope::KeyJoined(j);
         let shown = crate::access_store::visible_hashes(ps.store(), scope);
         assert!(shown.contains(&rec.hash()));
-        assert!(!shown.contains(&other_rec.hash()));
+        assert!(shown.contains(&mate_rec.hash()), "another key of its group");
+        assert!(!shown.contains(&other_rec.hash()), "a key of another group");
     }
 }
