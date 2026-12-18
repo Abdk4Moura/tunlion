@@ -892,14 +892,16 @@ fn presence_glyph(
     log: &dyn LogSink,
 ) -> (&'static str, Tone, &'static str) {
     use crate::link_manager::liveness::Liveness;
-    match verdict {
-        Liveness::Up { .. } => match p {
+    if verdict.answering() {
+        return match p {
             Presence::Away => ("●", Tone::Warn, "away"),
             _ => (log.glyph_ok(), Tone::Ok, ""),
-        },
+        };
+    }
+    match verdict {
         Liveness::Suspect => ("●", Tone::Warn, "not answering"),
         Liveness::Down => ("◌", Tone::Warn, "reconnecting..."),
-        Liveness::Dialing | Liveness::Proving => ("◌", Tone::Dim, "connecting..."),
+        _ => ("◌", Tone::Dim, "connecting..."),
     }
 }
 
