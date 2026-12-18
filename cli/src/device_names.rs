@@ -224,13 +224,15 @@ pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> 
 }
 
 /// Of `enrolled`, the ones no row lists yet: no record holds their key (as
-/// `deviceCert.devicePub`). Pure.
-pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value]) -> Vec<[u8; 32]> {
+/// `deviceCert.devicePub`) and no record's row resolved to it (`listed`: the
+/// key each record's row is about, a certless pairing's included). A device
+/// is its key, so one device is one row. Pure.
+pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value], listed: &[[u8; 32]]) -> Vec<[u8; 32]> {
     enrolled
         .iter()
         .filter(|d| {
             let hex = hex::encode(d);
-            !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
+            !listed.contains(d) && !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .copied()
         .collect()
@@ -1268,6 +1270,25 @@ pub(crate) fn addr_facts(
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
         None => (seen, v6, v4),
+    }
+}
+
+#[cfg(test)]
+mod one_row_tests {
+    use super::*;
+
+    /// A pairing made by a code holds no certificate, so the record's own key
+    /// is empty; the device is still the owner's `mac` (an Enrol). `devices`
+    /// listed it twice ("mac unknown", "mac online"): the record's row and the
+    /// enrolled device's row. A row the records already resolved to that key
+    /// leaves nothing unlisted.
+    #[test]
+    fn a_certless_pairing_and_the_enrolled_device_it_is_are_one_row() {
+        let mac = [5u8; 32];
+        let other = [6u8; 32];
+        let record = serde_json::json!({ "name": "mac", "secret": "s" });
+        assert_eq!(enrolled_unlisted(&[mac, other], &[record.clone()], &[mac]), vec![other]);
+        assert_eq!(enrolled_unlisted(&[mac], &[record], &[]), vec![mac], "nothing claimed it: it is listed");
     }
 }
 
