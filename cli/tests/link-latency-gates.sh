@@ -24,6 +24,9 @@
 #                each one <= 2 RTT + 50 ms
 #   L4 echo      a keystroke typed into a warm `shell <member>` is echoed
 #                within RTT + 20 ms, 20 keystrokes
+#   L5 silent    a warm shell running a command that prints nothing until
+#                typed to (`cat`) opens and carries input
+#   L6 size      a client terminal that reports 0x0 is served 80x24
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -269,6 +272,59 @@ sys.exit(0 if 'error' not in d and len(ms)==$CALLS and max(ms) <= $echo_budget e
   ok "L4 echo: ${CALLS} keystrokes each echoed within ${echo_budget} ms (RTT + 20)"
 else
   bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
+fi
+
+# ----------------------------------------------------------------- L5, L6 --
+# L5: a warm shell running a command that prints nothing until it is typed to
+# opens (the open is the acceptor's ack, not the command's first output).
+# L6: a client terminal that cannot tell its size (0x0) is served 80x24.
+cat >"$WORK/pty.py" <<'PY'
+import os, pty, select, sys, time, json, fcntl, termios, struct
+mode, argv = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    if mode == "silent":
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    os.execvp(argv[0], argv)
+buf = b""
+def until(want, secs):
+    global buf
+    end = time.monotonic() + secs
+    while want not in buf:
+        left = end - time.monotonic()
+        if left <= 0: return False
+        r, _, _ = select.select([fd], [], [], left)
+        if r:
+            try: c = os.read(fd, 65536)
+            except OSError: return False
+            if not c: return False
+            buf += c
+    return True
+if mode == "silent":
+    # cat answers a typed line with the line: once echoed, once from cat.
+    t = time.monotonic()
+    os.write(fd, b"ping\r")
+    ok = until(b"ping\r\nping", 15)
+    print(json.dumps({"ok": ok, "ms": round((time.monotonic() - t) * 1000), "seen": buf[-200:].decode(errors="replace")}))
+    os.write(fd, b"\x04")
+else:
+    # `stty size` prints "rows cols" and the shell ends: the output, or EOF.
+    ok = until(b"24 80", 15)
+    print(json.dumps({"ok": ok, "seen": buf[-200:].decode(errors="replace")}))
+PY
+sout=$(timeout 60 python3 "$WORK/pty.py" silent "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 cat 2>"$WORK/silent.err")
+echo "## warm shell running cat: $sout"
+if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$sout" 2>/dev/null; then
+  ok "L5 silent: a warm shell running a command that prints nothing opens and carries input"
+else
+  bad "L5 silent: a warm shell running cat did not open: $sout"
+fi
+zout=$(timeout 60 python3 "$WORK/pty.py" size "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 stty size 2>"$WORK/size.err")
+echo "## remote size for a 0x0 terminal: $zout"
+if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$zout" 2>/dev/null; then
+  ok "L6 size: a terminal that cannot tell its size is served 80x24"
+else
+  bad "L6 size: a 0x0 terminal was not served 80x24: $zout"
 fi
 
 # LINK_LATENCY_HOLD=1 keeps the fleet up for a person to look (until the
