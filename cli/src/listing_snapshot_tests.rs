@@ -188,6 +188,7 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
     crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
     let before = opens_in_process();
+    let asked = crate::access_book::reads_in_thread();
     assert_eq!(peer_of(crate::device_names::canonicalize_cmd_with(exec(), None).unwrap()), resolved);
     crate::identity_state::require_known_device(resolved.as_deref().unwrap()).unwrap();
     assert_eq!(crate::device_names::known_devices(), known);
@@ -195,7 +196,10 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     assert_eq!(crate::device_names::own_standing_here(), own);
     assert_eq!(crate::identity_state::principal_ceiling_for("dev-03"), ceiling);
     assert_eq!(crate::device_names::given_names_here(), given);
+    // The labels a command resolves members by (`known_labelled`).
+    let _ = crate::dispatch::devices_view::member_labels_here(None);
     assert_eq!(opens_in_process() - before, 0, "a command the daemon answered opened the access store");
+    assert_eq!(crate::access_book::reads_in_thread() - asked, 0, "a command the daemon answered asked for the access store");
 }
 
 /// A name a removed device held is free for a new device; a frozen device's is

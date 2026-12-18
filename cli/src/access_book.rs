@@ -73,10 +73,21 @@ struct Held {
 
 static BOOK: Mutex<Option<Held>> = Mutex::new(None);
 
+thread_local! {
+    static BOOK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread asked for the access store (cached or
+/// not): what a guard counts to hold a command the daemon answered to none.
+pub(crate) fn reads_in_thread() -> u64 {
+    BOOK_READS.with(|n| n.get())
+}
+
 /// The store as the files hold it now: `None` when this device has no access
 /// store files, or they do not open. Opened at most once while the files stay
 /// as they are.
 pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
+    BOOK_READS.with(|n| n.set(n.get() + 1));
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &STORE_FILES);
     {

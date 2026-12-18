@@ -31,6 +31,8 @@ pub(crate) struct View {
     pub enrolled_members: Vec<[u8; 32]>,
     /// The members through a join key (other than this device).
     pub key_member_keys: Vec<[u8; 32]>,
+    /// Those members as the store answers them (key, groups, end).
+    pub key_members: Vec<filament_peerloop::authkey_access::KeyMember>,
     /// The device records as a reader lists them.
     pub records: Vec<Value>,
 }
@@ -62,8 +64,8 @@ impl View {
         let records = crate::access_book::records();
         let given_names = crate::device_names::given_names_here();
         let enrolled_members = crate::device_names::enrolled_members_here();
-        let key_member_keys: Vec<[u8; 32]> =
-            crate::device_names::key_members_here().iter().map(|m| m.device).collect();
+        let key_members = crate::device_names::key_members_here();
+        let key_member_keys: Vec<[u8; 32]> = key_members.iter().map(|m| m.device).collect();
         let mut keys: Vec<[u8; 32]> = vec![me];
         keys.extend(enrolled_members.iter().copied());
         keys.extend(key_member_keys.iter().copied());
@@ -76,7 +78,7 @@ impl View {
         keys.sort();
         keys.dedup();
         let standings = keys.into_iter().map(|k| (k, crate::device_names::standing_here(&k))).collect();
-        Some(View { me, standings, given_names, enrolled_members, key_member_keys, records })
+        Some(View { me, standings, given_names, enrolled_members, key_member_keys, key_members, records })
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -87,6 +89,13 @@ impl View {
             "given_names": self.given_names.iter().map(|(k, n)| (hex::encode(k), json!(n))).collect::<serde_json::Map<_, _>>(),
             "enrolled_members": hexes(&self.enrolled_members),
             "key_members": hexes(&self.key_member_keys),
+            "key_member_terms": self.key_members.iter().map(|m| json!({
+                "device": hex::encode(m.device),
+                "key_id": m.key_id,
+                "groups": m.groups,
+                "until": m.until,
+                "ephemeral": m.ephemeral,
+            })).collect::<Vec<_>>(),
             "records": self.records,
         })
     }
@@ -113,6 +122,19 @@ impl View {
             given_names,
             enrolled_members: keys(&v["enrolled_members"])?,
             key_member_keys: keys(&v["key_members"])?,
+            key_members: v["key_member_terms"]
+                .as_array()?
+                .iter()
+                .map(|m| {
+                    Some(filament_peerloop::authkey_access::KeyMember {
+                        device: key_of(m["device"].as_str()?)?,
+                        key_id: m["key_id"].as_str()?.to_string(),
+                        groups: m["groups"].as_array()?.iter().map(|g| g.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?,
+                        until: m["until"].as_i64()?,
+                        ephemeral: m["ephemeral"].as_bool()?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
             records: v["records"].as_array()?.clone(),
         })
     }

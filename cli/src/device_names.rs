@@ -37,6 +37,9 @@ pub(crate) use filament_peerloop::device_name::Known;
 /// empty when this device holds no access store.
 pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMember> {
     use filament_peerloop::access_store::PersistentAccessStore;
+    if let Some(view) = crate::daemon_view::get() {
+        return view.key_members.clone();
+    }
     if let Some(members) = crate::listing_snapshot::key_members_but_me(crate::identity::now_secs()) {
         return members;
     }
