@@ -57,6 +57,11 @@ impl View {
     /// The answers over this process's own store (the daemon's). `None` when
     /// this device has no key or no active access store: nothing to answer.
     pub(crate) fn compute() -> Option<View> {
+        Self::compute_at(crate::identity::now_secs())
+    }
+
+    /// [`compute`](Self::compute) as of `now` (unix seconds).
+    pub(crate) fn compute_at(now: u64) -> Option<View> {
         use filament_peerloop::access_store::PersistentAccessStore;
         let me = crate::overlay::existing_pubkey_bytes()?;
         let dir = crate::settings::config_dir();
@@ -68,12 +73,12 @@ impl View {
         // not one), the device records and this device's key; and judged
         // again at least every few seconds, as a standing is judged at a time.
         type Key = ([u8; 32], tunlion_objects::Hash, Option<filament_peerloop::recv::store::StatePrint>);
-        static LAST: std::sync::Mutex<Option<(Key, std::time::Instant, View)>> = std::sync::Mutex::new(None);
-        const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+        static LAST: std::sync::Mutex<Option<(Key, u64, View)>> = std::sync::Mutex::new(None);
+        const FRESH_SECS: u64 = 5;
         let decisions = PersistentAccessStore::open_shared(&dir).ok()?.decision_print();
         let key: Key = (me, decisions, filament_peerloop::recv::store::DeviceStore::open(&dir).records_print());
         if let Some((seen, at, view)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if *seen == key && at.elapsed() < FRESH {
+            if *seen == key && now < at + FRESH_SECS {
                 return Some(view.clone());
             }
         }
@@ -81,7 +86,7 @@ impl View {
         filament_peerloop::test_latmark("exec view-compute");
         let view = Self::computed(me)?;
         filament_peerloop::test_latmark("exec view-computed");
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, std::time::Instant::now(), view.clone()));
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, now, view.clone()));
         Some(view)
     }
 

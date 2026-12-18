@@ -226,6 +226,23 @@ fn an_audit_record_does_not_make_the_daemon_compute_its_answers_again() {
     assert_eq!(crate::daemon_view::views_computed_in_thread() - computed, 0, "an audit record made the daemon compute its answers again");
 }
 
+/// With nothing it is drawn from changed and no standing due to end, the
+/// daemon's answers are not computed again as time passes. They were judged
+/// again every 5 s, a full computation (tens of ms) in front of whichever
+/// command came next.
+#[test]
+fn the_daemons_answers_are_not_computed_again_while_nothing_changes() {
+    let _cfg = crate::tests::scratch_config_dir("daemon-view-time");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let t = crate::identity::now_secs();
+    let first = crate::daemon_view::View::compute_at(t).expect("answers");
+    let computed = crate::daemon_view::views_computed_in_thread();
+    let later = crate::daemon_view::View::compute_at(t + 600).expect("answers");
+    assert_eq!(later, first, "the answers are the same");
+    assert_eq!(crate::daemon_view::views_computed_in_thread() - computed, 0, "the answers were computed again with nothing changed");
+}
+
 /// A name a removed device held is free for a new device; a frozen device's is
 /// not. The names the CLI shows and resolves still include the removed one's
 /// (a verb naming it says why it is out).
