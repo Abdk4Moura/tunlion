@@ -154,9 +154,8 @@ fn a_command_that_names_a_device_opens_the_access_store_once() {
 
 /// With the daemon's answers (its `list-warm` reply's `view`), a command that
 /// names a device reads no access store at all: the answers are the ones the
-/// store gives, and this process neither opens nor verifies the log. The
-/// store is taken off the disk after the daemon answered, so only the answers
-/// can be what resolves the device.
+/// store gives, and this process neither opens the log nor asks the access
+/// book for it (a cached ask would hide an open, so the asks are counted).
 #[test]
 fn a_command_the_daemon_answered_reads_no_access_store() {
     use filament_peerloop::access_store::opens_in_process;
@@ -184,8 +183,8 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     let own = crate::device_names::own_standing_here();
     let ceiling = crate::identity_state::principal_ceiling_for("dev-03");
     let given = crate::device_names::given_names_here();
-    std::fs::remove_dir_all(dir.join("access")).unwrap();
-    std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
+    // The store stays on disk: a reader that went around the answers would
+    // find it, and the count below would see the ask.
     crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
     let before = opens_in_process();
     let asked = crate::access_book::reads_in_thread();
