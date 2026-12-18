@@ -15,7 +15,10 @@
 //!   (the live check, an ignored test fed from a credentials file).
 
 pub mod probe;
+pub mod socket;
 pub mod turn_client;
 
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod tests;

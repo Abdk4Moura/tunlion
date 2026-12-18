@@ -176,7 +176,166 @@ pub fn decode_channel_data(buf: &[u8]) -> Option<(u16, &[u8])> {
         .map(|d| (channel, d))
 }
 
-fn method_name(m: Method) -> &'static str {
+/// The long-term auth state learned from the server's first 401.
+struct Auth {
+    realm: String,
+    nonce: String,
+    integrity: MessageIntegrity,
+}
+
+/// The long-term credential and what the server told us about it (realm and
+/// nonce): builds authenticated requests and reads their answers. Shared by
+/// [`TurnClient`] and the relay socket's control task, which own the I/O.
+pub struct Session {
+    creds: Credentials,
+    auth: Option<Auth>,
+}
+
+impl Session {
+    pub fn new(creds: Credentials) -> Session {
+        Session { creds, auth: None }
+    }
+
+    /// A request with a fresh transaction id, authenticated once the server
+    /// has told us its realm and nonce.
+    pub fn build(
+        &self,
+        method: Method,
+        attrs: &[Box<dyn Setter + Send>],
+    ) -> Result<Message, TurnError> {
+        let mut m = Message::new();
+        m.build(&[]).map_err(proto)?;
+        TransactionId::new().add_to(&mut m).map_err(proto)?;
+        MessageType::new(method, CLASS_REQUEST)
+            .add_to(&mut m)
+            .map_err(proto)?;
+        for a in attrs {
+            a.add_to(&mut m).map_err(proto)?;
+        }
+        if let Some(a) = &self.auth {
+            TextAttribute::new(ATTR_USERNAME, self.creds.username.clone())
+                .add_to(&mut m)
+                .map_err(proto)?;
+            TextAttribute::new(ATTR_REALM, a.realm.clone())
+                .add_to(&mut m)
+                .map_err(proto)?;
+            TextAttribute::new(ATTR_NONCE, a.nonce.clone())
+                .add_to(&mut m)
+                .map_err(proto)?;
+            a.integrity.add_to(&mut m).map_err(proto)?;
+        }
+        FINGERPRINT.add_to(&mut m).map_err(proto)?;
+        Ok(m)
+    }
+
+    /// Read the answer to a request. `Ok(Some(msg))`: success, integrity
+    /// checked. `Ok(None)`: send the request again, built anew (a 401 taught
+    /// us the realm and nonce, or a 438 a fresh nonce; at most twice per
+    /// request, counted in `retries`). `Err`: refused or unreadable.
+    pub fn answer(
+        &mut self,
+        method: Method,
+        res: Message,
+        retries: &mut u8,
+    ) -> Result<Option<Message>, TurnError> {
+        let name = method_name(method);
+        if res.typ.class == CLASS_SUCCESS_RESPONSE {
+            if let Some(a) = &self.auth {
+                let mut checked = res.clone();
+                a.integrity
+                    .check(&mut checked)
+                    .map_err(|e| proto(format!("{name}: integrity: {e}")))?;
+            }
+            return Ok(Some(res));
+        }
+        let mut code = ErrorCodeAttribute::default();
+        code.get_from(&res).map_err(proto)?;
+        let reason = String::from_utf8_lossy(&code.reason).into_owned();
+        let c = code.code.0;
+        let fresh_nonce = TextAttribute::get_from_as(&res, ATTR_NONCE)
+            .ok()
+            .map(|n| n.text);
+        let want_auth = c == 401 && self.auth.is_none();
+        if (want_auth || c == 438) && *retries < 2 {
+            if let Some(nonce) = fresh_nonce {
+                let realm = match TextAttribute::get_from_as(&res, ATTR_REALM) {
+                    Ok(r) => r.text,
+                    Err(_) => self
+                        .auth
+                        .as_ref()
+                        .map(|a| a.realm.clone())
+                        .unwrap_or_default(),
+                };
+                let integrity = MessageIntegrity::new_long_term_integrity(
+                    self.creds.username.clone(),
+                    realm.clone(),
+                    self.creds.password.clone(),
+                );
+                self.auth = Some(Auth {
+                    realm,
+                    nonce,
+                    integrity,
+                });
+                *retries += 1;
+                return Ok(None);
+            }
+        }
+        Err(TurnError::Refused {
+            method: name,
+            code: c,
+            reason,
+        })
+    }
+}
+
+/// A Data indication's peer address and payload, or `None` when `buf` is not one.
+pub fn parse_data_indication(buf: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+    let mut m = Message::new();
+    m.unmarshal_binary(buf).ok()?;
+    if m.typ.method != METHOD_DATA || m.typ.class != CLASS_INDICATION {
+        return None;
+    }
+    let mut from = PeerAddress::default();
+    let mut data = Data::default();
+    from.get_from(&m).ok()?;
+    data.get_from(&m).ok()?;
+    Some((SocketAddr::new(from.ip, from.port), data.0))
+}
+
+/// A response to a request (success or error), or `None`.
+pub fn parse_response(buf: &[u8]) -> Option<Message> {
+    let mut m = Message::new();
+    m.unmarshal_binary(buf).ok()?;
+    (m.typ.class == CLASS_SUCCESS_RESPONSE || m.typ.class == CLASS_ERROR_RESPONSE).then_some(m)
+}
+
+/// The attributes of a ChannelBind request.
+pub fn channel_bind_attrs(channel: u16, peer: SocketAddr) -> Vec<Box<dyn Setter + Send>> {
+    vec![
+        Box::new(ChannelNumber(channel)),
+        Box::new(PeerAddress {
+            ip: peer.ip(),
+            port: peer.port(),
+        }),
+    ]
+}
+
+/// The attributes of a CreatePermission request.
+pub fn permission_attrs(peers: &[IpAddr]) -> Vec<Box<dyn Setter + Send>> {
+    peers
+        .iter()
+        .map(|ip| Box::new(PeerAddress { ip: *ip, port: 0 }) as Box<dyn Setter + Send>)
+        .collect()
+}
+
+/// The lifetime a Refresh or Allocate answer granted.
+pub fn granted_lifetime(res: &Message) -> Option<Duration> {
+    let mut l = Lifetime::default();
+    l.get_from(res).ok().map(|_| l.0)
+}
+
+/// The name of a request method, for errors.
+pub fn method_name(m: Method) -> &'static str {
     match m {
         METHOD_ALLOCATE => "Allocate",
         METHOD_REFRESH => "Refresh",
@@ -186,19 +345,11 @@ fn method_name(m: Method) -> &'static str {
     }
 }
 
-/// The long-term auth state learned from the server's first 401.
-struct Auth {
-    realm: String,
-    nonce: String,
-    integrity: MessageIntegrity,
-}
-
 /// One allocation's client. Owns its socket, connected to the TURN server.
 pub struct TurnClient {
     sock: UdpSocket,
     server: SocketAddr,
-    creds: Credentials,
-    auth: Option<Auth>,
+    session: Session,
     inbound: VecDeque<Inbound>,
     buf: Vec<u8>,
     out: Vec<u8>,
@@ -219,8 +370,7 @@ impl TurnClient {
         Ok(TurnClient {
             sock,
             server,
-            creds,
-            auth: None,
+            session: Session::new(creds),
             inbound: VecDeque::new(),
             buf: vec![0; 65_536],
             out: Vec::new(),
@@ -234,8 +384,14 @@ impl TurnClient {
     /// Replace the credential (a fresh `/api/config`). The server keeps the
     /// username an allocation was made with, so this is for a NEW allocation.
     pub fn set_credentials(&mut self, creds: Credentials) {
-        self.creds = creds;
-        self.auth = None;
+        self.session = Session::new(creds);
+    }
+
+    /// Give up the socket and the authenticated session (after an Allocate),
+    /// with any peer packets that arrived during the transactions: the relay
+    /// socket carries on with them.
+    pub fn into_parts(self) -> (UdpSocket, Session, Vec<Inbound>) {
+        (self.sock, self.session, self.inbound.into())
     }
 
     /// Allocate a UDP relay. With `dont_fragment`, ask for DONT-FRAGMENT; a
@@ -345,21 +501,7 @@ impl TurnClient {
                 data: data.to_vec(),
             });
         }
-        let mut m = Message::new();
-        if m.unmarshal_binary(b).is_err() {
-            return None;
-        }
-        if m.typ.method != METHOD_DATA || m.typ.class != CLASS_INDICATION {
-            return None;
-        }
-        let mut from = PeerAddress::default();
-        let mut data = Data::default();
-        from.get_from(&m).ok()?;
-        data.get_from(&m).ok()?;
-        Some(Inbound::Indication {
-            from: SocketAddr::new(from.ip, from.port),
-            data: data.0,
-        })
+        parse_data_indication(b).map(|(from, data)| Inbound::Indication { from, data })
     }
 
     fn hold(&mut self, p: Inbound) {
@@ -369,95 +511,21 @@ impl TurnClient {
         self.inbound.push_back(p);
     }
 
-    /// One authenticated request: learns realm and nonce from a 401, follows a
-    /// 438 stale nonce once, and checks the answer's integrity.
+    /// One authenticated request (see [`Session::answer`]).
     async fn request(
         &mut self,
         method: Method,
         attrs: Vec<Box<dyn Setter + Send>>,
     ) -> Result<Message, TurnError> {
         let name = method_name(method);
-        let mut nonce_retries = 0;
+        let mut retries = 0;
         loop {
-            let msg = self.build(method, &attrs)?;
+            let msg = self.session.build(method, &attrs)?;
             let res = self.transact(&msg, name).await?;
-            if res.typ.class == CLASS_SUCCESS_RESPONSE {
-                if let Some(a) = &self.auth {
-                    let mut checked = res.clone();
-                    a.integrity
-                        .check(&mut checked)
-                        .map_err(|e| proto(format!("{name}: integrity: {e}")))?;
-                }
-                return Ok(res);
+            if let Some(ok) = self.session.answer(method, res, &mut retries)? {
+                return Ok(ok);
             }
-            let mut code = ErrorCodeAttribute::default();
-            code.get_from(&res).map_err(proto)?;
-            let reason = String::from_utf8_lossy(&code.reason).into_owned();
-            let c = code.code.0;
-            let fresh_nonce = TextAttribute::get_from_as(&res, ATTR_NONCE)
-                .ok()
-                .map(|n| n.text);
-            let want_auth = c == 401 && self.auth.is_none();
-            if (want_auth || c == 438) && nonce_retries < 2 {
-                if let Some(nonce) = fresh_nonce {
-                    let realm = match TextAttribute::get_from_as(&res, ATTR_REALM) {
-                        Ok(r) => r.text,
-                        Err(_) => self
-                            .auth
-                            .as_ref()
-                            .map(|a| a.realm.clone())
-                            .unwrap_or_default(),
-                    };
-                    let integrity = MessageIntegrity::new_long_term_integrity(
-                        self.creds.username.clone(),
-                        realm.clone(),
-                        self.creds.password.clone(),
-                    );
-                    self.auth = Some(Auth {
-                        realm,
-                        nonce,
-                        integrity,
-                    });
-                    nonce_retries += 1;
-                    continue;
-                }
-            }
-            return Err(TurnError::Refused {
-                method: name,
-                code: c,
-                reason,
-            });
         }
-    }
-
-    fn build(
-        &self,
-        method: Method,
-        attrs: &[Box<dyn Setter + Send>],
-    ) -> Result<Message, TurnError> {
-        let mut m = Message::new();
-        m.build(&[]).map_err(proto)?;
-        TransactionId::new().add_to(&mut m).map_err(proto)?;
-        MessageType::new(method, CLASS_REQUEST)
-            .add_to(&mut m)
-            .map_err(proto)?;
-        for a in attrs {
-            a.add_to(&mut m).map_err(proto)?;
-        }
-        if let Some(a) = &self.auth {
-            TextAttribute::new(ATTR_USERNAME, self.creds.username.clone())
-                .add_to(&mut m)
-                .map_err(proto)?;
-            TextAttribute::new(ATTR_REALM, a.realm.clone())
-                .add_to(&mut m)
-                .map_err(proto)?;
-            TextAttribute::new(ATTR_NONCE, a.nonce.clone())
-                .add_to(&mut m)
-                .map_err(proto)?;
-            a.integrity.add_to(&mut m).map_err(proto)?;
-        }
-        FINGERPRINT.add_to(&mut m).map_err(proto)?;
-        Ok(m)
     }
 
     /// Send `msg` and wait for the response with its transaction id, resending
