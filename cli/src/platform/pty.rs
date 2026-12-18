@@ -246,3 +246,41 @@ fn write_pty_resize(resize: &mut std::fs::File, cols: u16, rows: u16) -> std::io
     buf[2..].copy_from_slice(&rows.max(1).to_le_bytes());
     resize.write_all(&buf)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The size the shell's terminal reports for a requested size (`stty
+    /// size` prints "rows cols").
+    fn remote_size(cols: u16, rows: u16) -> String {
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "stty size".to_string()];
+        let (mut out, _input, mut control) = spawn_shell(&argv, cols, rows, "xterm").unwrap();
+        let mut text = Vec::new();
+        let mut buf = [0u8; 256];
+        // The shell prints one line and exits; the pty then reads EOF (or EIO).
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            text.extend_from_slice(&buf[..n]);
+            if text.contains(&b'\n') {
+                break;
+            }
+        }
+        control.end();
+        String::from_utf8_lossy(&text).trim().to_string()
+    }
+
+    /// A client that cannot tell its terminal's size sends 0x0. That is an
+    /// unknown size, served as 80x24: it was clamped to one column and one
+    /// row, where line editing echoes nothing usable.
+    #[test]
+    fn an_unknown_size_is_served_as_80_by_24_never_one_column() {
+        assert_eq!(remote_size(0, 0), "24 80");
+        assert_eq!(remote_size(0, 40), "40 80");
+        assert_eq!(remote_size(120, 0), "24 120");
+        assert_eq!(remote_size(100, 30), "30 100");
+    }
+}
