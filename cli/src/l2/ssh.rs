@@ -37,7 +37,7 @@ struct BootstrapInfo {
 
 async fn shell_bootstrap(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     ssh_port: u16,
 ) -> Result<BootstrapInfo> {
@@ -51,28 +51,28 @@ async fn shell_bootstrap(
         .unwrap_or(45);
     let (t, mut rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer, relay, "bootstrap"),
+        bring_up_to_known(server, peer.address_form(), relay, "bootstrap"),
     )
     .await
     {
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion shell --ssh: can't reach '{peer}'", peer = crate::device_names::shown(&peer)),
+                &format!("tunlion shell --ssh: can't reach '{peer}'", peer = peer.shown()),
                 &format!(
                     "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
-                    peer = crate::device_names::shown(&peer)
+                    peer = peer.shown()
                 ),
                 &[
                     format!(
                         "check it's reachable: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = crate::device_names::shown(&peer)))
+                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = peer.shown()))
                     ),
                     format!(
                         "diagnose the connect: {}",
                         crate::ui::paint(
                             crate::ui::Tone::Brand,
-                            &format!("tunlion doctor {peer}", peer = crate::device_names::shown(&peer))
+                            &format!("tunlion doctor {peer}", peer = peer.shown())
                         )
                     ),
                 ],
@@ -111,7 +111,7 @@ async fn shell_bootstrap(
             break Err(anyhow!(
                 "shell bootstrap timed out with no answer from '{peer}'. If it is running \
                  `tunlion up`, this device may hold no shell grant there.",
-                 peer = crate::device_names::shown(&peer)
+                 peer = peer.shown()
             ));
         }
         match tokio::time::timeout(remaining, recv_selected_event(&mut rx, t.source_id())).await {
@@ -134,7 +134,7 @@ async fn shell_bootstrap(
                 // reaches for when the first attempt fails.
                 Some("l2-close") => {
                     if let Some(why) = v["err"].as_str() {
-                        break Err(anyhow!("{}: {why}", crate::refusal::refused_by("shell", peer)));
+                        break Err(anyhow!("{}: {why}", crate::refusal::refused_by("shell", peer.address_form())));
                     }
                     continue;
                 }
@@ -176,7 +176,7 @@ async fn shell_bootstrap(
 /// The error for an acceptor's `shell-bootstrap-deny` frame (`reason`, and on a
 /// peer of this build `code` and `as`): one sentence, one remedy. The cold
 /// path and the answer this device's daemon relays read the same.
-fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
+fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Value) -> anyhow::Error {
     let why = v["reason"]
         .as_str()
         .unwrap_or("shell capability not granted");
@@ -186,7 +186,7 @@ fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
     if code.is_some() {
         return anyhow!(
             "{}",
-            crate::refusal::explain("a shell", peer, why, code, as_name.as_deref())
+            crate::refusal::explain("a shell", peer.address_form(), why, code, as_name.as_deref())
         );
     }
     // Same trap as the non-ssh path: a grant cannot widen an enrolment
@@ -195,20 +195,20 @@ fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
     let fix = if why == crate::capability::CEILING_REASON {
         format!(
             " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
-            crate::identity_state::reenrol_steps(&crate::display_name(), peer, "shell", &[])
+            crate::identity_state::reenrol_steps(&crate::display_name(), peer.address_form(), "shell", &[])
         )
     } else if why == crate::capability::SHELL_OFF_REASON {
         String::new()
     } else {
-        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer), peer = crate::device_names::shown(&peer))
+        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer.address_form()), peer = peer.shown())
     };
-    anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", peer))
+    anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", peer.address_form()))
 }
 
 /// What this device's daemon answered to a relayed `shell-bootstrap`: the host
 /// keys (granted), the acceptor's refusal (an error to show, never a miss), or
 /// nothing (a miss: no warm link, no answer, an older peer).
-fn warm_bootstrap_answer(peer: &str, v: &serde_json::Value) -> Option<Result<BootstrapInfo>> {
+fn warm_bootstrap_answer(peer: &crate::device_names::DeviceAddr, v: &serde_json::Value) -> Option<Result<BootstrapInfo>> {
     if v["denied"].as_bool() == Some(true) {
         return Some(Err(bootstrap_denied(peer, v)));
     }
@@ -237,18 +237,19 @@ fn warm_bootstrap_answer(peer: &str, v: &serde_json::Value) -> Option<Result<Boo
 /// remaining cold establish in the ssh path.
 async fn bootstrap_key(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     ssh_port: u16,
 ) -> Result<BootstrapInfo> {
     if !relay {
-        if let Some(answer) = crate::ctl::try_bootstrap(peer, ssh_port, crate::login_target::requested().as_deref())
+        if let Some(answer) = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref())
             .await
             .and_then(|v| warm_bootstrap_answer(peer, &v))
         {
             if answer.is_ok() {
                 crate::ui::trace(&format!(
-                    "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)"
+                    "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
+                    peer = peer.address_form()
                 ));
             }
             return answer;
@@ -331,12 +332,12 @@ async fn run_ssh(
 /// sentence, naming the shells that need no ssh setup at all. Printed only
 /// when ssh itself said the login was refused (see [`auth_refused_in`]), never
 /// for a tunnel refusal or a changed host key.
-pub(crate) fn own_key_refusal(peer: &str) -> String {
+pub(crate) fn own_key_refusal(peer: &crate::device_names::DeviceAddr) -> String {
     format!(
         "tunlion: '{peer}' refused the ssh login. No ssh keys are installed and sshd is never \
          changed on devices, so ssh needs your own key authorized there; for a shell that needs \
          no ssh setup use `tunlion shell {peer}` or the browser shell.",
-         peer = crate::device_names::shown(&peer)
+         peer = peer.shown()
     )
 }
 
@@ -572,11 +573,11 @@ fn peer_from_ssh_host_alias(host: &str) -> &str {
 
 pub(crate) async fn ensure_peer_bootstrap(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
-    let _host = ssh_host_alias(peer);
+    let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
+    let _host = ssh_host_alias(peer.address_form());
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -590,16 +591,16 @@ pub(crate) async fn ensure_peer_bootstrap(
 /// everything needed to spawn sshfs/rsync/ssh. Installs nothing on the peer.
 pub(crate) async fn ensure_peer_bootstrap_port(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     rport: u16,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
-    let host = ssh_host_alias(peer);
+    let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
+    let host = ssh_host_alias(peer.address_form());
 
     // What the acceptor reports is per account asked for: `root@dev` must
     // never reuse what `dev` answered for its default account.
-    let cache_key = login_cache_key(peer, crate::login_target::requested().as_deref());
+    let cache_key = login_cache_key(peer.address_form(), crate::login_target::requested().as_deref());
     let cached = if crate::sshkeys::host_pinned(&host) {
         crate::sshkeys::bootstrap_cache_get(&cache_key)
     } else {
@@ -627,15 +628,15 @@ pub(crate) async fn ensure_peer_bootstrap_port(
 }
 
 /// Invalidate bootstrap cache and re-bootstrap a peer (for retry after exit 255).
-pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
-    let host = ssh_host_alias(peer);
+pub(crate) async fn rebootstrap_peer(server: &str, peer: &crate::device_names::DeviceAddr, relay: bool) -> Result<PeerSshInfo> {
+    let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
+    let host = ssh_host_alias(peer.address_form());
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(22);
 
-    let cache_key = login_cache_key(peer, crate::login_target::requested().as_deref());
+    let cache_key = login_cache_key(peer.address_form(), crate::login_target::requested().as_deref());
     crate::sshkeys::bootstrap_cache_clear(&cache_key);
     let info = shell_bootstrap(server, peer, relay, rport).await?;
     ensure_sshd(peer, rport, info.sshd).await?;
@@ -716,8 +717,8 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
     None
 }
 
-pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) -> Result<()> {
-    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
+pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra: &[String], relay: bool) -> Result<()> {
+    let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
 
     // The bootstrap fetches host keys + sshd status only and installs NOTHING
     // on the peer; ssh authenticates with the user's own keys.
@@ -729,7 +730,7 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
 
     let outcome = run_ssh(
         server,
-        peer,
+        peer.address_form(),
         relay,
         &info.host,
         &info.login,
@@ -743,12 +744,12 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
     if outcome.code == 255 && info.took_fast_path {
-        crate::render::reauthenticating(peer);
+        crate::render::reauthenticating(peer.address_form());
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
         let outcome = run_ssh(
             server,
-            peer,
+            peer.address_form(),
             relay,
             &retry.host,
             &retry.login,
@@ -776,14 +777,14 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
 /// out, auth) - distinct from a remote command's non-zero exit. A refused login
 /// gets the own-key sentence; any other 255 points at the tunlion-native shell,
 /// which needs no sshd and survives repairs.
-fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
+fn ssh_failed_hint(peer: &crate::device_names::DeviceAddr, outcome: &SshOutcome) {
     if outcome.code != 255 {
         return;
     }
     if outcome.auth_refused {
         crate::render::line(&own_key_refusal(peer));
     } else {
-        crate::render::ssh_shell_tip(peer);
+        crate::render::ssh_shell_tip(peer.address_form());
     }
 }
 
@@ -793,7 +794,7 @@ fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
 /// (`None`) fall back to a quick client-side probe over the warm link, which works
 /// regardless of the peer's version. Only a DEFINITE "no sshd" stops us; an
 /// inconclusive probe proceeds (never make ssh worse than before).
-async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
+async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
     let sshd = match reported {
         Some(b) => Some(b),
         None => probe_sshd_warm(peer, rport).await,
@@ -802,20 +803,20 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::
         return Ok(());
     }
     crate::ui::problem(
-        &format!("tunlion shell --ssh: no sshd on '{peer}'", peer = crate::device_names::shown(&peer)),
+        &format!("tunlion shell --ssh: no sshd on '{peer}'", peer = peer.shown()),
         &format!(
             "'{peer}' is reachable, but nothing is listening on localhost:{rport} for ssh. \
              (sshd may be bound to a non-localhost address like the mesh ULA; \
-             `tunlion shell --ssh` connects to localhost:{rport} on the peer.)", peer = crate::device_names::shown(&peer)),
+             `tunlion shell --ssh` connects to localhost:{rport} on the peer.)", peer = peer.shown()),
         &[
-            format!("start an sshd on '{peer}' listening on localhost (or all interfaces)", peer = crate::device_names::shown(&peer)),
+            format!("start an sshd on '{peer}' listening on localhost (or all interfaces)", peer = peer.shown()),
             format!(
                 "set {} to a different port",
                 crate::ui::paint(crate::ui::Tone::Brand, "TUNLION_SSH_PORT")
             ),
             format!(
                 "use {} for a shell that needs no sshd",
-                crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion shell {peer}", peer = crate::device_names::shown(&peer)))
+                crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion shell {peer}", peer = peer.shown()))
             ),
         ],
     );
@@ -828,9 +829,9 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::
 /// (no listener); any bytes (the SSH banner) mean a listener is there. No warm
 /// link or no banner in time -> `None` (unknown, caller proceeds). Works against
 /// any peer version, since it relies only on the old l2-open/l2-close path.
-async fn probe_sshd_warm(peer: &str, rport: u16) -> Option<bool> {
+async fn probe_sshd_warm(peer: &crate::device_names::DeviceAddr, rport: u16) -> Option<bool> {
     use tokio::io::AsyncReadExt;
-    let mut s = crate::ctl::try_open(peer, rport).await?;
+    let mut s = crate::ctl::try_open(peer.address_form(), rport).await?;
     let mut buf = [0u8; 8];
     match tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf)).await {
         Ok(Ok(0)) => Some(false),  // refused: stream closed before any byte
@@ -921,13 +922,13 @@ mod warm_bootstrap_answer_tests {
             "as": "boxc"
         });
         let relayed = json!({ "ok": false, "denied": true, "reason": frame["reason"], "code": frame["code"], "as": frame["as"] });
-        let got = warm_bootstrap_answer("boxb", &relayed).expect("a refusal is an answer");
-        let cold = bootstrap_denied("boxb", &frame);
+        let got = warm_bootstrap_answer(&crate::device_names::DeviceAddr::new("boxb"), &relayed).expect("a refusal is an answer");
+        let cold = bootstrap_denied(&crate::device_names::DeviceAddr::new("boxb"), &frame);
         assert_eq!(got.err().map(|e| e.to_string()), Some(cold.to_string()));
         // A miss (no warm link) is still no answer.
-        assert!(warm_bootstrap_answer("boxb", &json!({ "ok": false, "err": "no warm link to that peer" })).is_none());
+        assert!(warm_bootstrap_answer(&crate::device_names::DeviceAddr::new("boxb"), &json!({ "ok": false, "err": "no warm link to that peer" })).is_none());
         // A grant is the host keys.
         let ack = json!({ "ok": true, "hostkeys": ["ssh-ed25519 AAAA"], "user": "u", "sshd": true });
-        assert!(warm_bootstrap_answer("boxb", &ack).is_some_and(|r| r.is_ok()));
+        assert!(warm_bootstrap_answer(&crate::device_names::DeviceAddr::new("boxb"), &ack).is_some_and(|r| r.is_ok()));
     }
 }

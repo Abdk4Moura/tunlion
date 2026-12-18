@@ -240,6 +240,10 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/doctor.rs", "pub async fn doctor_cmd("),
     ("cli/src/exec_send.rs", "pub(crate) async fn exec_cmd("),
     ("cli/src/exec_warm.rs", "pub(crate) async fn try_exec("),
+    ("cli/src/l2/terminal.rs", "pub async fn pty_cmd("),
+    ("cli/src/l2/ssh.rs", "pub async fn ssh_cmd("),
+    ("cli/src/l2/ssh.rs", "pub(crate) async fn ensure_peer_bootstrap("),
+    ("cli/src/l2/ssh.rs", "pub(crate) async fn rebootstrap_peer("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through

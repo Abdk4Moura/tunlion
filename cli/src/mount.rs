@@ -200,7 +200,7 @@ pub async fn mount_cmd(
     // `mount` currently rides sshfs, so it needs a real sshd on the peer, unlike
     // `pty`. If bootstrap fails (typically "no sshd"), say so honestly and point
     // at the paths that work today. (Guard drops here and removes the empty dir.)
-    let info = match crate::l2::ensure_peer_bootstrap(server, peer, relay).await {
+    let info = match crate::l2::ensure_peer_bootstrap(server, &crate::device_names::DeviceAddr::new(peer), relay).await {
         Ok(i) => i,
         Err(e) => {
             crate::ui::say(&format!(
@@ -274,7 +274,7 @@ pub async fn mount_cmd(
                 let code = s.code;
                 if code == 255 && info.took_fast_path && !s.auth_refused {
                     crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'...", peer = crate::device_names::shown(&peer)));
-                    let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
+                    let retry = crate::l2::rebootstrap_peer(server, &crate::device_names::DeviceAddr::new(peer), relay).await?;
                     let mut cmd = build_sshfs(&retry, true);
                     cmd.arg(&local_path);
                     if read_only { cmd.arg("-o").arg("ro"); }
@@ -283,12 +283,12 @@ pub async fn mount_cmd(
                     }
                     let s = crate::l2::status_watching_auth(&mut cmd)?;
                     if s.auth_refused {
-                        crate::ui::say(&crate::l2::own_key_refusal(peer));
+                        crate::ui::say(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
                     }
                     return Err(crate::exit_codes::exit_with(s.code));
                 }
                 if s.auth_refused {
-                    crate::ui::say(&crate::l2::own_key_refusal(peer));
+                    crate::ui::say(&crate::l2::own_key_refusal(&crate::device_names::DeviceAddr::new(peer)));
                 }
                 bail!("sshfs exited with code {code}");
             }

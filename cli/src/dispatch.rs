@@ -1895,7 +1895,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if request {
                     crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
                 }
-                l2::ssh_cmd(&server, &peer, &args, relay).await
+                l2::ssh_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), &args, relay).await
             } else {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
@@ -1903,8 +1903,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
-                let (server, peer) = (server.as_str(), peer.as_str());
-                crate::access_ask::with_ask(&ctx, move |_ask| l2::pty_cmd(server, peer, relay, args.clone())).await
+                let (server, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
+                crate::access_ask::with_ask(&ctx, move |_ask| {
+                    let (addr, args) = (addr.clone(), args.clone());
+                    async move { l2::pty_cmd(server, &addr, relay, args).await }
+                })
+                .await
             }
         }
         Cmd::Exec {
