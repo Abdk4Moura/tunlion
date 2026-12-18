@@ -135,7 +135,12 @@ pub(crate) fn report(
         access_requests: vec![],
         api_version: api::API_VERSION,
         asks,
-        devices: api::DeviceCounts { online: counts.online, total: counts.total },
+        devices: api::DeviceCounts {
+            online: counts.online,
+            paired: api::Tally { online: counts.paired.online, total: counts.paired.total },
+            temporary: api::Tally { online: counts.temporary.online, total: counts.temporary.total },
+            total: counts.total,
+        },
         ending_soon,
         ok: true,
         owner_asks: vec![],
@@ -206,7 +211,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!(
-                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
+                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"paired":{{"online":null,"total":0}},"temporary":{{"online":null,"total":0}},"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
                 NOW + 3600,
                 NOW + 2 * 86400
             )
@@ -276,7 +281,7 @@ mod tests {
             json!({"name": "old", "tier": "FLEET", "caps": []}),
         ];
         let r = report(&[], None, &devices, &perms, NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
+        assert_eq!((r.devices.online, r.devices.total), (Some(1), 2));
     }
 
     /// On a joined device (a Mac): the owner it paired with, a fleet sibling
@@ -291,7 +296,7 @@ mod tests {
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 3 });
+        assert_eq!((r.devices.online, r.devices.total), (Some(1), 3));
     }
 
     /// A device with none of its own says so: the headline is 0, never filled
@@ -304,14 +309,14 @@ mod tests {
             json!({"name": "ci", "state": "active", "online": true, "ephemeral": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: None, total: 0 });
+        assert_eq!((r.devices.online, r.devices.total), (None, 0));
     }
 
     #[test]
     fn with_no_daemon_online_is_unknown_not_zero() {
         let devices = vec![json!({"name": "a", "state": "active", "tier": "FLEET", "online": null, "caps": []})];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: None, total: 1 });
+        assert_eq!((r.devices.online, r.devices.total), (None, 1));
         assert!(r.asks.is_empty() && r.ending_soon.is_empty());
     }
 }

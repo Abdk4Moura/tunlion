@@ -6,7 +6,7 @@
 fn nothing_counts_online_devices_beside_the_one_tally() {
     let mut seen = 0;
     let mut offenders = Vec::new();
-    for (file, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates/tunlion-core/src"]) {
+    for (file, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates/tunlion-core/src", "desktop"]) {
         if file.contains("tests") {
             continue;
         }
@@ -14,7 +14,13 @@ fn nothing_counts_online_devices_beside_the_one_tally() {
         for (n, line) in tunlion_source_scan::production_keeping_lines(&text).lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
             let compact: String = code.split_whitespace().collect();
-            if compact.contains("DevicePresence::Live).count()") || compact.contains("[\"online\"].as_bool()==Some(true)).count()") {
+            // The core's list, the CLI's rows and the desktop's rows: none counts
+            // `online` itself (the desktop reads `groupOnline` / `online` off the wire).
+            if compact.contains("DevicePresence::Live).count()")
+                || compact.contains("[\"online\"].as_bool()==Some(true)).count()")
+                || compact.contains(".online==Some(true)).count()")
+                || compact.contains("fnonline_count(")
+            {
                 offenders.push(format!("{file}:{}: {}", n + 1, line.trim()));
             }
         }

@@ -1451,7 +1451,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     devs.retain(|d| window_model::is_mine(d));
     devs.push(window_model::Device { name: "pi".into(), tier: "FLEET".into(), online: Some(false), last_seen: Some(now - 30 * 3600), ..Default::default() });
     for i in 0..8 {
-        devs.push(window_model::Device { name: format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i), tier: "KEY".into(), online: Some(i != 7), ephemeral: true, groups: vec!["ci".into()], ..Default::default() });
+        devs.push(window_model::Device { name: format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i), tier: "KEY".into(), online: Some(i != 7), ephemeral: true, groups: vec!["ci".into()], group_online: Some(7), group_total: Some(8), ..Default::default() });
     }
     if key == "devlock"
         && let Some(d) = devs.iter_mut().find(|d| d.name == "studio")
@@ -1549,7 +1549,7 @@ mod tests {
     fn the_popover_glances_at_your_devices() {
         let d = |name: &str, tier: &str, online: Option<bool>| window_model::Device { name: name.into(), tier: tier.into(), online, ..Default::default() };
         let mut devs = vec![d("studio", "FLEET", Some(true)), d("pi", "FLEET", Some(false)), d("jane", "EXTERNAL", Some(true))];
-        devs.push(window_model::Device { ephemeral: true, groups: vec!["ci".into()], ..d("0c4f1a9e2b7d8a3c5e61", "KEY", Some(true)) });
+        devs.push(window_model::Device { ephemeral: true, groups: vec!["ci".into()], group_online: Some(1), group_total: Some(1), ..d("0c4f1a9e2b7d8a3c5e61", "KEY", Some(true)) });
         let closed = pop_devices(&devs, 0, false);
         let names: Vec<String> = closed.iter().map(|p| p.name.to_string()).collect();
         assert_eq!(names, ["studio", "1 offline · 1 temporary"], "people are not in the glance");
