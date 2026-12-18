@@ -128,6 +128,17 @@ class GroupViewerOfOwnerDevices(unittest.TestCase):
         self.assertTrue(m.expect(m.apply(s, "heal", {}))["listing"]["c>b"])
 
 
+class OwnedKeyNameHeld(unittest.TestCase):
+    def test_an_owned_key_is_not_signed_for_a_name_an_earlier_self_holds(self):
+        # fuzz (root, 2) seed 2570: join-key create refused --name dev-b.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"}), ("reset_device", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        with self.assertRaises(m.Refused):
+            m.apply(s, "owned_join", {"d": "b"})
+        m.apply(s, "code_join", {"d": "b"})
+
+
 class JoinSettle(unittest.TestCase):
     def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
         s = m.initial(["a", "b", "c"])
