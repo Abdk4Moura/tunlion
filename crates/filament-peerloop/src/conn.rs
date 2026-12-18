@@ -1006,6 +1006,8 @@ pub struct Conn {
     pass_gap: heartbeat::PassGap,
     /// The verdicts as the loop last said them, for sessions detached from it.
     pub(crate) verdict_board: heartbeat::VerdictBoard,
+    /// Warm exec requests held for a link still in flight (`hold_exec`).
+    held_execs: std::sync::Mutex<Vec<crate::control::Req>>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1294,11 +1296,39 @@ impl Conn {
 /// past this is not about to prove anything.
 pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// The miss a warm request gets while a live daemon link is still proving
-/// which device it is: the target may be behind it. A client may ask again
-/// for a short while (`exec`: up to 3 s) before falling back. It starts with
-/// `no warm path` so an older client takes it as a plain miss.
-pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving its key";
+/// How long the daemon holds a warm exec request for a link still in flight
+/// before it answers "no warm path" (the client's reply wait is 15 s).
+pub const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Conn {
+    /// Hold a warm exec request for a link that is still in flight. It is
+    /// served again (`take_ready_execs`) when a warm path exists or the
+    /// in-flight link is gone, and given up on at `WARM_HOLD`.
+    pub fn hold_exec(&self, mut req: crate::control::Req) {
+        if let crate::control::ReqKind::Exec { hold_until, .. } = &mut req.kind {
+            hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
+        }
+        self.held_execs.lock().unwrap_or_else(|e| e.into_inner()).push(req);
+    }
+
+    /// The held requests that can be served again now: a warm path to their
+    /// peer exists, nothing is in flight any more, or the hold ran out.
+    pub fn take_ready_execs(&self, now: Instant) -> Vec<crate::control::Req> {
+        let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let in_flight = proof_in_flight(self, now);
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *held).into_iter().partition(|req| match &req.kind {
+            crate::control::ReqKind::Exec { peer, hold_until, .. } => {
+                !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some()
+            }
+            _ => true,
+        });
+        *held = waiting;
+        ready
+    }
+}
 
 /// Is a live link to a device's daemon still proving which device it is? A
 /// link re-made after a network change is live seconds before its identity
@@ -1602,6 +1632,7 @@ impl Conn {
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
             verdict_board: VerdictBoard::default(),
+            held_execs: std::sync::Mutex::new(Vec::new()),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,

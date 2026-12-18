@@ -485,7 +485,7 @@ mod imp {
                         let tty = v["tty"].as_bool().unwrap_or(false);
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
-                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account }
+                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account, hold_until: None }
                     }
                     Some("send-link") => {
                         // Bounded like exec: a local 0600 socket, but a list

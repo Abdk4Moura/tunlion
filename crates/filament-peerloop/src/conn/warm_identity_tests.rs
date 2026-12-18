@@ -722,6 +722,51 @@ async fn a_fresh_proven_link_whose_caps_has_not_arrived_is_in_flight() {
     );
 }
 
+/// A warm exec for a peer whose link is still in flight is held by the daemon,
+/// not bounced to the client to ask again: it comes back (`take_ready_execs`)
+/// when the link's caps arrives, and is not given back while it is still
+/// waiting; after the hold it comes back to be told "no warm path".
+#[tokio::test]
+async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "caps-pending";
+    let mut link = direct_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let kn = crate::device_ref::DeviceRef::for_key(&[0x5a; 32], None).key_name;
+
+    let dir = std::env::temp_dir().join(format!("hx-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let _client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Exec { peer: kn, argv: vec![], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock,
+    };
+    conn.hold_exec(req);
+    assert!(conn.take_ready_execs(now).is_empty(), "the link is in flight: the request waits");
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    let ready = conn.take_ready_execs(now);
+    assert_eq!(ready.len(), 1, "the caps arrived: the request is served again");
+    conn.hold_exec(ready.into_iter().next().unwrap());
+    conn.links.get_mut(pid).unwrap().peer_daemon = false;
+    assert!(conn.take_ready_execs(now).is_empty(), "in flight again: waits");
+    let late = now + crate::conn::WARM_HOLD + Duration::from_secs(1);
+    assert_eq!(conn.take_ready_execs(late).len(), 1, "the hold ran out: it comes back to be answered");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
 /// that had proven a device key, or held sibling or owner standing, keeps
 /// none of it when the LAN binding no longer resolves, and a LAN pair is
