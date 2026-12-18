@@ -22,6 +22,11 @@
     "windows.installer_mb": "-setup.exe 16.42 -> 16.51: +0.09 measured (16.34 -> 16.43), same cause; installed 57.6 still fits 58.1",
     "darwin.installer_mb": ".dmg 20.01 -> 20.09: +0.08 measured (19.94 -> 20.02), same cause; installed 41.3 still fits 41.6"
   },
+  "_raised_2026_12_18_8a3c1120": {
+    "_how": "Raised again 2026-12-18, same ruling (old budget plus measured growth). Baseline: the de888bc3 measurement above; measured: the desktop-weight run on 8a3c1120 (PR #1336 with fresh-mesh cb47fa1c merged and this PR's held-name rule, re-greet on enrolment and signed re-rename). Only the CLI sidecar grew: Linux 31.25 -> 31.36 MB; desktop, tray and popover unchanged. No dependency was added; product code.",
+    "linux.installed_mb": "56.9 -> 57.0: +0.1 measured (56.9 -> 57.0)",
+    "linux.installer_mb": ".deb 25.92 -> 25.97 (+0.05 measured, 25.91 -> 25.96) and .rpm 25.93 -> 25.98 (+0.05 measured, 25.92 -> 25.97)"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -30,10 +35,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 56.9,
+    "installed_mb": 57.0,
     "installer_mb": {
-      ".deb": 25.92,
-      ".rpm": 25.93,
+      ".deb": 25.97,
+      ".rpm": 25.98,
       ".AppImage": 100
     }
   },
