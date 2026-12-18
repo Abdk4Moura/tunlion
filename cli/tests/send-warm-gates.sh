@@ -31,6 +31,11 @@
 #       delivery-ack: rc 0, byte-exact.
 #   S5  NO DAEMON: with A's daemon gone, a send to a member is refused with the
 #       member reason naming the cause (no daemon here): rc 6, nothing landed.
+#   S7  A PAIRING FOUND THROUGH THE SERVER: boxp, a device only paired with
+#       boxb (a person pairing, files both ways), sends to boxb cold through
+#       the server. The line that says it found boxb there names it the way a
+#       person knows it ("found 'boxb' on the tunlion server") and never by
+#       its key: rc 0, the file lands byte-exact.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -180,6 +185,29 @@ if [ "$ra" = 0 ] && [ "$rb" = 0 ] && landed s3a.bin "$WORK/s3a.bin" && landed s3
 else
   echo "-- s3a.err --"; tail -20 "$WORK/s3a.err"; echo "-- s3b.err --"; tail -20 "$WORK/s3b.err"
   bad "S3: concurrent warm sends (rc=$ra,$rb)"
+fi
+
+# ===================================================================== S7 ======
+say "S7: a pairing found through the server is named, not keyed"
+DP="$WORK/P"; mkdir -p "$DP"
+if access_pair "$DB" boxb "$DP" boxp >"$WORK/pair-p.log" 2>&1; then
+  head -c 200000 /dev/urandom >"$WORK/s7.bin"
+  timeout 90 env TUNLION_CONFIG_DIR="$DP" TUNLION_NAME=boxp "$BIN" --server "$SERVER" -v send "$WORK/s7.bin" --to boxb \
+    >"$WORK/s7.out" 2>"$WORK/s7.err" </dev/null
+  rc=$?
+  echo "## rc=$rc"
+  FOUND_NAMED="found 'boxb' on the tunlion server"
+  if [ "$rc" = 0 ] && landed s7.bin "$WORK/s7.bin" \
+     && grep -q "$FOUND_NAMED" "$WORK/s7.err" \
+     && ! grep "on the tunlion server" "$WORK/s7.err" | grep -q "$BKEY"; then
+    ok "S7: a pairing found through the server is named by its name, never its key (rc 0, byte-exact)"
+  else
+    echo "-- s7.err (server lines) --"; grep "on the tunlion server" "$WORK/s7.err"; echo "-- s7.err --"; tail -20 "$WORK/s7.err"
+    bad "S7: pairing found through the server (rc=$rc)"
+  fi
+else
+  echo "-- pair-p.log --"; tail -10 "$WORK/pair-p.log"
+  bad "S7: setup: pairing boxp with boxb failed"
 fi
 
 # $1 the send's --json stdout, $2 the file's size, $3 seconds: return once the
