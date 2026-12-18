@@ -63,6 +63,9 @@ pub enum ShellAdmission<A> {
         /// rather than in the verb plan.
         device: Option<String>,
         device_pub: Option<[u8; 32]>,
+        /// When the grant the open was admitted on ends (the decision's
+        /// own `until`): no second decision is made for it.
+        until: Option<u64>,
         plan: A,
     },
     /// Refused by the shared shell gate. The caller's existing
@@ -244,6 +247,7 @@ pub async fn admit_pty_open(
         sid,
         device,
         device_pub: gate.device_pub,
+        until: gate.verdict.until,
         plan,
     }
 }
@@ -355,6 +359,7 @@ pub async fn admit_exec_open(
         sid,
         device: gate.device,
         device_pub: gate.device_pub,
+        until: gate.verdict.until,
         plan,
     }
 }

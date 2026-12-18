@@ -882,15 +882,16 @@ pub async fn handle_exec_open(
         shell_user,
     )
     .await;
-    let (login, t, sid, device, device_pub, req) = match admission {
+    let (login, t, sid, device, device_pub, until, req) = match admission {
         ShellAdmission::Admitted {
             login,
             transport,
             sid,
             device,
             device_pub,
+            until,
             plan,
-        } => (login, transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, until, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -988,7 +989,7 @@ pub async fn handle_exec_open(
         terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
         dev_name,
         idev,
-        ends: crate::shell_gate::shell_gate(conn, pid).verdict.until,
+        ends: until,
     };
     let host = conn.host.clone();
     let log = conn.log.clone();

@@ -479,6 +479,7 @@ pub async fn open_pty(
             device,
             device_pub,
             plan,
+            ..
         } => (login, transport, sid, device, device_pub, plan),
         crate::shell::admit::ShellAdmission::Ignored => return,
         crate::shell::admit::ShellAdmission::Denied(d) => {
