@@ -782,6 +782,31 @@ pub(crate) fn member_only_in(
     key_named(known, given, name).is_some_and(|k| members.contains(&k))
 }
 
+/// A name the one resolver turns into one of the owner's devices the store
+/// counts in the mesh, with no pairing of that name: a device this one met
+/// and knows by its signed name, reached only over the link the daemon holds
+/// with it. A device that joined with a join key holds no fleet secret to
+/// dial it cold, so when there is no such link that is what it is told, never
+/// that the name is unknown.
+pub(crate) fn is_unpaired_owner_device(name: &str) -> bool {
+    let paired: Vec<String> = crate::devices_store::paired_labels();
+    unpaired_owner_device_in(&paired, &known_devices(), &given_names_here(), &standing_here, name)
+}
+
+/// [`is_unpaired_owner_device`] over its facts. Pure.
+pub(crate) fn unpaired_owner_device_in(
+    paired: &[String],
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+    standing: &dyn Fn(&[u8; 32]) -> filament_peerloop::access_store::Standing,
+    name: &str,
+) -> bool {
+    if paired.iter().any(|n| filament_peerloop::device_name::name_matches(n, name)) {
+        return false;
+    }
+    key_named(known, given, name).is_some_and(|k| standing(&k) == filament_peerloop::access_store::Standing::InMesh)
+}
+
 /// The pairing record of the device called `name` (its name and pair secret),
 /// if there is one: the one place a verb reads a pairing by name. A member the
 /// owner made has none (it is reached over the daemon's link). Pure over the
@@ -1074,6 +1099,24 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
 
 #[cfg(test)]
 mod tests {
+    /// A device that joined with a join key met the owner device dev-a (its
+    /// record names it) and the store counts dev-a in the mesh: with dev-a
+    /// offline, an exec is told dev-a is reached over the daemon's link,
+    /// not that dev-a is unknown (mesh-matrix fuzz, fresh-mesh 2b9f53e9:
+    /// setup a, group_join b, offline a, exec b>a).
+    #[test]
+    fn an_owner_device_met_by_a_key_member_is_a_member_reached_over_the_link() {
+        use filament_peerloop::access_store::Standing;
+        let a = [7u8; 32];
+        let known = vec![Known { name: "dev-a".into(), key: Some(a), addr: None, is_self: false }];
+        let given = std::collections::HashMap::new();
+        let in_mesh = |k: &[u8; 32]| if *k == a { Standing::InMesh } else { Standing::Outside };
+        assert!(unpaired_owner_device_in(&[], &known, &given, &in_mesh, "dev-a"));
+        assert!(!unpaired_owner_device_in(&[], &known, &given, &in_mesh, "dev-z"), "an unknown name stays unknown");
+        assert!(!unpaired_owner_device_in(&[], &known, &given, &|_| Standing::Removed, "dev-a"), "a removed device is not reached");
+        assert!(!unpaired_owner_device_in(&["dev-a".into()], &known, &given, &in_mesh, "dev-a"), "a paired device dials cold");
+    }
+
     use super::*;
 
     #[test]
