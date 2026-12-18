@@ -201,17 +201,18 @@ struct AnswerInputs {
 
 impl AnswerInputs {
     fn of(dir: &Path, ps: &PersistentAccessStore) -> Self {
-        let print = |rel: &str| {
-            let meta = std::fs::metadata(dir.join(rel)).ok()?;
+        let print = |path: std::path::PathBuf| {
+            let meta = std::fs::metadata(path).ok()?;
             #[cfg(unix)]
             let ino = Some(std::os::unix::fs::MetadataExt::ino(&meta));
             #[cfg(not(unix))]
             let ino = None;
             Some((meta.len(), meta.modified().ok(), ino))
         };
-        let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(f)).collect();
-        files.push(print("overlay.ed25519"));
-        files.push(print(crate::recv::store::DEVICES_FILE));
+        let store = DeviceStore::open(dir);
+        let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(dir.join(f))).collect();
+        files.push(print(store.overlay_key().path().to_path_buf()));
+        files.push(print(store.devices_path()));
         AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files }
     }
 }
