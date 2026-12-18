@@ -104,7 +104,8 @@
       "says": "The link verdict for a device: ONE answer. Up means the peer's daemon answered a heartbeat within the window (a transport acks only while its own receive loop makes passes), Suspect/Down from silence. devices (text and JSON), reach, exec/send placement, the summary line and status all read it and nothing else; no consumer probes a peer on its own. lastSeen is display history.",
       "model": [
         "online_member",
-        "separated"
+        "separated",
+        "linked"
       ],
       "code": [
         "cli/src/device_view.rs::presence",
@@ -564,9 +565,10 @@
     "link_sync": {
       "says": "When may a link be told to sync (fingerprint hello)? When it is Up and its peer's device key is known, whichever came last, once per link instance (pid and transport); the periodic gossip is only the backstop. A membership change is CONFIRMED by the same exchange: the daemon sends its fingerprint asking for the member's own back (want_fp); the member's post-apply fingerprint equal to ours means it holds the change; a dead link counts as not told.",
       "model": [
-        "told_of_removal"
+        "told_of_removal",
+        "spread"
       ],
-      "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked) and who is told on return: an owner action reaches every member (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
+      "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked), who is told on return, and which enrolments a device's store holds (spread: pooled over live links, kept while it has none): an owner action reaches every member it has a live link to (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
       "code": [
         "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello",
         "crates/filament-peerloop/src/access_store.rs::make_fingerprint_asking_msg",

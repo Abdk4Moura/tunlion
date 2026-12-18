@@ -20,7 +20,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
 | membership | mapped | 1 | 2 | yes | 52 |
-| link_online | mapped | 2 | 3 | yes | 0 |
+| link_online | mapped | 3 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
 | join_input | mapped | 0 | 3 | yes | 0 |

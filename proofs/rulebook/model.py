@@ -64,6 +64,14 @@ class State:
     grants: frozenset = frozenset()  # (a, b): a may open a shell on b
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
+    # What each device's store has learned, (viewer, device): a member's
+    # enrolment reaches a viewer only by gossip over a live link, so a device
+    # cut off while another joins does not list it until a link carries it.
+    knows: frozenset = frozenset()
+    # Pairs that have had a live link, {a, b}: the names a responder serves
+    # from memory are the names of devices it has had a verified link to
+    # (names_svc `remember`, `merge_known`).
+    met: frozenset = frozenset()
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -237,7 +245,10 @@ def r_reset_device(s, d):
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=True)), grants=g)
+    knows = frozenset(k for k in s.knows if d not in k)
+    met = frozenset(p for p in s.met if d not in p)
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=True)),
+                   grants=g, knows=knows, met=met)
 
 
 def _probe(s, a, b):
@@ -272,7 +283,34 @@ RULES = {
 
 def apply(s: State, name: str, args: dict) -> State:
     params, fn = RULES[name]
-    return fn(s, *[args[p] for p in params])
+    return spread(fn(s, *[args[p] for p in params]))
+
+
+def linked(s: State, a, b) -> bool:
+    """Whether a and b hold a live link: both online members, not cut apart."""
+    return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
+
+
+def spread(s: State) -> State:
+    """What the live links carry after a step. Each member knows itself; the
+    devices one live link apart pool what their stores know (the access
+    store's gossip), until nothing more spreads; and every linked pair has met.
+    A device with no live link (offline, or cut off by a partition) keeps what
+    it knew. Pure."""
+    knows = set(s.knows) | {(l, l) for l in s.labels if is_member(s, l)}
+    met = set(s.met)
+    pairs = [(a, b) for a in s.labels for b in s.labels if linked(s, a, b)]
+    for a, b in pairs:
+        met.add(frozenset((a, b)))
+    grew = True
+    while grew:
+        grew = False
+        for a, b in pairs:
+            for v, x in list(knows):
+                if v == b and (a, x) not in knows:
+                    knows.add((a, x))
+                    grew = True
+    return replace(s, knows=frozenset(knows), met=frozenset(met))
 
 
 def enabled(s: State):
@@ -359,10 +397,13 @@ def expect(s: State) -> dict:
             reach = a in on and b in on and not separated(s, a, b) and GROUP not in (s.d(a).hist, s.d(b).hist)
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
-            # while a partition cuts the link (the responder serves each
-            # remembered device that is still a member, names_svc merge_known),
-            # so dns ignores the partition; L3 does not.
-            dns[k] = a in on and b in on and GROUP not in (s.d(a).hist, s.d(b).hist)
+            # while a partition cuts the link, because the responder serves
+            # each remembered device that is still a member (names_svc
+            # merge_known). Remembered means a verified link once named it: a
+            # device that joined while the other was cut off has never been
+            # linked to it, so neither serves the other's name until they meet.
+            dns[k] = (a in on and b in on and GROUP not in (s.d(a).hist, s.d(b).hist)
+                      and (not separated(s, a, b) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
@@ -380,7 +421,9 @@ def expect(s: State) -> dict:
         for b in ls:
             if a == b:
                 continue
-            listing[f"{a}>{b}"] = b in members
+            # Listed once its enrolment has reached a's store (gossip over a
+            # live link): a device cut off while b joined does not list b yet.
+            listing[f"{a}>{b}"] = b in members and (a, b) in s.knows
             if b in on:
                 notice[f"{a}>{b}"] = False
                 ignored[f"{a}>{b}"] = False

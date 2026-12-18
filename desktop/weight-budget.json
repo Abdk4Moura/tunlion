@@ -9,6 +9,13 @@
     "darwin.installed_mb": "40.9 -> 41.6: +0.7 measured (CLI 22.95 -> 23.80 MB; 40.8 still fit, raised with the dmg for one rule)",
     "darwin.installer_mb": ".dmg 19.5 -> 19.84: +0.34 measured, same cause"
   },
+  "_raised_2026_12_17_563d2e3c": {
+    "_how": "Raised again 2026-12-17 by the same ruling (trim first, then the old budget plus the measured growth). Baseline: run 50025640606 (fresh-mesh 36edf726), the measurement the budgets above were set from; measured: run 50167207171 (fresh-mesh 563d2e3c). Only the bundled tunlion CLI grew (desktop, tray and popover unchanged to 0.01 MB in both runs): Linux 30.47 -> 31.0 MB, Windows 37.31 -> 39.62 MB, macOS 23.80 -> 24.03 MB. Linux release CLI built locally at both commits, stripped 31,957,080 -> 32,535,016 bytes; by crate: zbus and zvariant +0.29 MB and tokio +0.13 MB (resolve1 made async on the daemon's tokio, 83beff92 and 2235609d; the async-io stack it replaced was only -0.10 MB), filament_peerloop +0.12 MB (gossip convergence #1327, the one name resolver, the enrol hook). No dependency was added that the product does not call, so nothing was trimmed.",
+    "linux.installer_mb": ".deb 25.6 -> 25.81 (+0.21 measured, 25.59 -> 25.8) and .rpm 25.6 -> 25.82 (+0.22 measured, 25.59 -> 25.81): the CLI growth above; installed 56.6 still fits 56.9",
+    "windows.installed_mb": "55.8 -> 58.1: +2.3 measured (55.0 -> 57.3; CLI +2.31 MB): the control channel on Windows (00e4678b: the named-pipe transport, and the warm-reuse handlers, the loop's control phase, exec/send warm reuse and the terminal no longer unix-only), the Windows LAN interface listing and network category (8b2b5fbc, GetAdaptersAddresses and the Network List Manager), and the shared peerloop growth",
+    "windows.installer_mb": "-setup.exe 15.91 -> 16.42: +0.51 measured (15.83 -> 16.34), same cause",
+    "darwin.installer_mb": ".dmg 19.84 -> 20.01: +0.17 measured (19.77 -> 19.94), the shared peerloop and tokio growth (CLI +0.23 MB); installed 41.1 still fits 41.6"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -19,8 +26,8 @@
     "open_popover_private_mb": 16,
     "installed_mb": 56.9,
     "installer_mb": {
-      ".deb": 25.6,
-      ".rpm": 25.6,
+      ".deb": 25.81,
+      ".rpm": 25.82,
       ".AppImage": 100
     }
   },
@@ -31,9 +38,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 55.8,
+    "installed_mb": 58.1,
     "installer_mb": {
-      "-setup.exe": 15.91
+      "-setup.exe": 16.42
     }
   },
   "darwin": {
@@ -45,7 +52,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 41.6,
     "installer_mb": {
-      ".dmg": 19.84
+      ".dmg": 20.01
     }
   }
 }
