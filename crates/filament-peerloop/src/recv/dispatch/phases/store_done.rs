@@ -138,6 +138,22 @@ impl RecvLoop<'_> {
             .chain(recv_lane.take_done())
             .chain(read_lane.take_done())
         {
+            // A write the lanes finished changed what the loop's facts hold:
+            // they are rebuilt on the next pass, not within `FACTS_EVERY`.
+            // The reads, and the facts' own rebuild, change nothing.
+            if !matches!(
+                done,
+                StoreDone::FactsRefreshed
+                    | StoreDone::ArmGateRead { .. }
+                    | StoreDone::HeldRead { .. }
+                    | StoreDone::CtlRead { .. }
+                    | StoreDone::WarmRead { .. }
+                    | StoreDone::DevicesScanned { .. }
+                    | StoreDone::LanDialPlanned { .. }
+                    | StoreDone::ReadLost(..)
+            ) {
+                *facts_read = None;
+            }
             match done {
                 #[cfg(feature = "mesh")]
                 StoreDone::L3AnnounceChecked(checked) => {

@@ -876,3 +876,21 @@ fn the_arm_gate_reads_the_owner_key_and_the_armed_set_off_the_loop() {
     assert!(stretch.contains("arm_gate_read.is_none_or(|t| t.elapsed() >= ARM_GATE_EVERY)"), "a read is queued over one in flight, or every pass");
     assert!(text.contains("StoreDone::ArmGateRead { channel, armed } => {"), "the result is not applied on a later pass");
 }
+
+// ---- the loop's store facts are rebuilt after a write the lanes finished ----
+
+/// A write finished on a store lane changes what the loop's facts hold. The
+/// facts are rebuilt on the next pass, not within their cadence: every
+/// finished item sets the rebuild due, except the reads (which change
+/// nothing) and the rebuild itself (which would then never rest).
+#[test]
+fn a_write_the_lanes_finished_makes_the_loop_facts_due() {
+    let text = super::source::production();
+    let at = text.find("// A write the lanes finished changed what the loop's facts hold").expect("the rule");
+    let end = at + text[at..].find("match done {").expect("the dispatch on a finished item");
+    let rule = &text[at..end];
+    assert!(rule.contains("*facts_read = None;"), "a finished write does not make the facts due");
+    for read in ["FactsRefreshed", "ArmGateRead", "HeldRead", "CtlRead", "WarmRead", "DevicesScanned", "LanDialPlanned", "ReadLost"] {
+        assert!(rule.contains(&format!("StoreDone::{read}")), "{read} is not excluded: it would rebuild the facts on every read");
+    }
+}
