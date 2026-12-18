@@ -87,6 +87,8 @@ up_member() {  # $1 name
 up_member m1; M1_PID=${FIX_PIDS[-1]}
 up_member m2; M2_PID=${FIX_PIDS[-1]}
 access_grant "$DA" "$WORK/m1" "$WORK/m2" shell >"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant failed: $(tail -3 "$WORK/grant.log")"
+# And on the owner's device itself, for L7.
+access_grant "$DA" "$WORK/m1" "$DA" shell >>"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant on the owner failed: $(tail -3 "$WORK/grant.log")"
 # A fleet's log is hundreds of objects (dovm's held about 600): the owner
 # signs LOG_GRANTS more, each a grant with its own end, so every daemon holds
 # a log whose re-verification would show (a few ms per hundred objects).
@@ -296,12 +298,8 @@ fi
 # another process returns (the owner freezing m1, on the owner's device), the
 # daemon there refuses m1, with no window. Admissions decide over the loop's
 # facts; the command returns only after the daemon's facts hold its change.
-access_grant "$DA" "$WORK/m1" "$DA" shell >>"$WORK/grant.log" 2>&1 || fixture_die "setup: the grant on the owner failed"
-admitted=0
-for _ in $(seq 1 20); do
-  if "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err"; then admitted=1; break; fi
-done
-[ "$admitted" = 1 ] || fixture_die "setup: m1 was never admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err" \
+  || fixture_die "setup: m1 is not admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
 access_freeze "$DA" "$WORK/m1" >"$WORK/freeze.log" 2>&1 || fixture_die "setup: the freeze failed: $(tail -3 "$WORK/freeze.log")"
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-after.err"; rc=$?
 if [ "$rc" != 0 ] && [ "$rc" != 124 ]; then
