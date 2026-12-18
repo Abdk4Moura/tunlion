@@ -73,6 +73,7 @@ struct State {
     subnets: Vec<Prefix>,
     view: Option<View>,
     cache: HashMap<(String, Key), bool>,
+    /// Keyed by [`flow_owner`]: the peer DEVICE, not the link a packet used.
     ct: Conntrack<String>,
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
     /// Per link: datagrams that arrived, and how many were written to the TUN.
@@ -89,6 +90,24 @@ struct State {
     /// in `ct` too, so under lockdown they are refused here first: lockdown
     /// ends a flow that was established before it.
     admitted: HashMap<(String, Flow), u64>,
+}
+
+/// Whose flow a packet on link `pid` is: the peer device's (its proven key)
+/// when the gate knows it, else the link's own.
+///
+/// Two devices can hold two live links at once (after a daemon restart: the
+/// local-network link and the direct one), and each side routes over the link
+/// whose announce it took, so a request can leave on one link and its reply
+/// come back on the other. Keyed by link, the reply was not the return of a
+/// flow this device opened and was refused at the port (`drops.port`), so
+/// a>b stayed dead while both links were up (mesh-matrix fleet_mixed, step 10
+/// restart a). Both links proved the same device key, so they are the same
+/// peer for the flow; a link with no proven key keeps its own flows.
+fn flow_owner(peers: &HashMap<String, Peer>, pid: &str) -> String {
+    match peers.get(pid).and_then(|p| p.device_key) {
+        Some(k) => format!("device:{}", hex::encode(k)),
+        None => pid.to_string(),
+    }
 }
 
 pub struct Gate {
@@ -296,7 +315,9 @@ impl Gate {
     pub fn outbound(&self, pid: &str, pkt: &[u8]) {
         let Ok(p) = packet::parse(pkt) else { return };
         let now = self.secs();
-        self.lock().ct.outbound(&pid.to_string(), &p, now);
+        let mut st = self.lock();
+        let owner = flow_owner(&st.peers, pid);
+        st.ct.outbound(&owner, &p, now);
     }
 
     /// A datagram arrived on `pid`'s link.
@@ -340,7 +361,7 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
-                Some(_) if locked && refused_in_lockdown(&st.admitted, pid, &p) => {
+                Some(_) if locked && refused_in_lockdown(&st.admitted, &flow_owner(&st.peers, pid), &p) => {
                     // A flow the peer opened before lockdown (our replies keep
                     // it in `ct`, which would pass it below), a later fragment
                     // of one, or a ping the peer starts.
@@ -349,6 +370,7 @@ impl Gate {
                 Some(peer) => {
                     let peer_addrs = peer.addrs.clone();
                     let peer_key = peer.device_key;
+                    let owner = flow_owner(&st.peers, pid);
                     if st.view.is_none() {
                         st.view = Some(View::build(st));
                     }
@@ -364,7 +386,7 @@ impl Gate {
                             .or_insert_with(|| view.decide(peer_key, k))
                     };
                     let v = filter::check(
-                        &pid.to_string(),
+                        &owner,
                         &peer_addrs,
                         &p,
                         &st.ct,
@@ -378,7 +400,7 @@ impl Gate {
                     // it lives. Ours (the return of a flow we opened) is not one.
                     if v.is_ok() {
                         if let Some(f) = p.inbound_flow() {
-                            let key = (pid.to_string(), f);
+                            let key = (owner.clone(), f);
                             if st.admitted.contains_key(&key) || !st.ct.tracked(&key.0, &f, now) {
                                 if !st.admitted.contains_key(&key) {
                                     make_room(&mut st.admitted, &mut st.ct, now, filter::MAX_FLOWS);
@@ -736,6 +758,31 @@ mod tests {
         let r = g.report();
         assert_eq!(r["drops"]["laptop"]["source"], 1);
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
+    }
+
+    /// Two live links to one device (after a restart: the local-network link
+    /// and the direct one) and each side routing over a different one: the
+    /// reply to a flow this device opened comes back on the OTHER link of the
+    /// same device, and passes. A link of another device, or one that proved
+    /// no key, does not inherit the flow (mesh-matrix fleet_mixed step 10).
+    #[test]
+    fn a_reply_on_another_link_of_the_same_device_is_the_return_of_our_flow() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let (_, stranger) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.connect(OGrantee::Device(out), pair);
+        let g = m.gate(None, out);
+        g.peer_up("pid2", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], Some(out));
+        g.peer_up("other", "desk", vec![a(PEER4)], Some(stranger));
+        g.peer_up("unproven", "lan", vec![a(PEER4)], None);
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 9001));
+        let reply = build::tcp(a(PEER4), 9001, a(ME4), 50000);
+        assert!(g.inbound("pid2", &reply), "the reply on the device's other link");
+        assert!(g.inbound("pid1", &reply), "and on the link the request left on");
+        assert!(!g.inbound("other", &reply), "another device's link is not that flow");
+        assert!(!g.inbound("unproven", &reply), "a link with no proven key is not either");
     }
 
     /// No access store: the overlay builds no rules of its own. A peer that

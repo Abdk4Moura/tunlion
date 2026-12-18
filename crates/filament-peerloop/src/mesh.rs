@@ -305,6 +305,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     }
     /// Re-read the host's access inputs now (after `expose` changed them).
     async fn refresh_access(&self) {}
+    /// The link id whose transport carries the host route to `ip` now, if any.
+    async fn route_owner(&self, _ip: IpAddr) -> Option<String> {
+        None
+    }
     /// Install (or withdraw, with an empty list) the prefixes a peer carries.
     async fn set_peer_subnets(&self, pid: &str, t: &Arc<dyn Transport>, cidrs: &[String]);
     /// The overlay address recorded for a link id.

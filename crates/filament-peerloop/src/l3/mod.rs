@@ -1400,6 +1400,9 @@ impl MeshTunnel for L3 {
     async fn peer_overlay_of(&self, pid: &str) -> Option<IpAddr> {
         L3::peer_overlay_of(self, pid).await
     }
+    async fn route_owner(&self, ip: IpAddr) -> Option<String> {
+        self.routes.lock().await.pid_of_host(&ip)
+    }
     async fn addr_of(&self, name: &str) -> Option<Ipv6Addr> {
         L3::addr_of(self, name).await
     }
