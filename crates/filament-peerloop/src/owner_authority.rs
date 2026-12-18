@@ -120,7 +120,7 @@ fn open_rooted(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSi
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
     use ring::signature::KeyPair as _;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let Ok(bytes) = crate::recv::store::read_state_bytes(&path) else {
+    let Ok(bytes) = crate::recv::store::loop_facts::held_or_disk(&path) else {
         return false;
     };
     let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
@@ -135,6 +135,13 @@ fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
 /// The files, under the config dir, that decide whether this device holds the
 /// owner's authority (the signer key and the passkey pair), so a reader that
 /// caches what depends on them watches exactly these.
+/// Whether `path` is one of the owner-authority files. Their writers (a
+/// platform helper sealing a passkey) do not all replace by rename, so they
+/// are never served from the shared reader's cache by file identity.
+pub(crate) fn is_authority_file(path: &Path) -> bool {
+    AUTHORITY_FILES.iter().any(|f| path.ends_with(f))
+}
+
 pub const AUTHORITY_FILES: [&str; 3] = ["access/owner-device.pkcs8", "access/touchid-key.bin", "access/touchid-key.pub"];
 
 /// Whether the sealed passkey file exists and its public half equals `expected`.
@@ -148,7 +155,7 @@ pub fn passkey_files_match(
     if !access.join(sealed_file).is_file() {
         return false;
     }
-    let Ok(raw) = crate::recv::store::read_state_text(&access.join(pub_file)) else {
+    let Ok(raw) = crate::recv::store::loop_facts::held_or_disk_text(&access.join(pub_file)) else {
         return false;
     };
     let Ok(bytes) = hex::decode(raw.trim()) else {
@@ -430,7 +437,7 @@ pub fn load_owner_device_signer_in(
     let me = self_device(dir)
         .ok_or_else(|| OwnerSignerError::Identity("this device has no device key".into()))?;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let bytes = crate::recv::store::read_state_bytes(&path).map_err(|_| {
+    let bytes = crate::recv::store::loop_facts::held_or_disk(&path).map_err(|_| {
         OwnerSignerError::Refused("this device holds no owner-device signing key".into())
     })?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)

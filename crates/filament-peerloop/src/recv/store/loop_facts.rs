@@ -72,8 +72,7 @@ impl LoopFacts {
         let stores: Vec<PathBuf> = self.stores.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let mut next = Facts::default();
         for path in files {
-            let read = super::read_state_disk(&path).map_err(|e| e.kind());
-            next.files.insert(path, read);
+            next.files.insert(path.clone(), read_for_facts(&path));
         }
         for dir in stores {
             let opened = PersistentAccessStore::open_shared(&dir).ok();
@@ -89,7 +88,7 @@ impl LoopFacts {
         if !held.files.contains_key(path) {
             return;
         }
-        let read = super::read_state_disk(path).map_err(|e| e.kind());
+        let read = read_for_facts(path);
         let mut next = Facts { files: held.files.clone(), access: held.access.clone() };
         next.files.insert(path.to_path_buf(), read);
         *held = Arc::new(next);
@@ -147,6 +146,21 @@ pub(crate) fn fs_read(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// A file the facts hold, as the facts hold it on the loop, else read from
+/// the disk (never through the shared reader's cache by file identity): for
+/// the owner-authority files.
+pub(crate) fn held_or_disk(path: &Path) -> io::Result<Vec<u8>> {
+    match serve_bytes(path) {
+        Some(held) => held.map(|bytes| bytes.as_ref().clone()),
+        None => fs_read(path),
+    }
+}
+
+/// [`held_or_disk`] as text.
+pub(crate) fn held_or_disk_text(path: &Path) -> io::Result<String> {
+    held_or_disk(path).and_then(|b| String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+}
+
 /// [`fs_read`] as text.
 pub(crate) fn fs_read_to_string(path: &Path) -> io::Result<String> {
     note_direct(path);
@@ -172,6 +186,17 @@ pub(crate) fn disk_text(path: &Path) -> io::Result<String> {
     note_direct(path);
     let bytes = super::read_state_disk(path)?;
     String::from_utf8(bytes.as_ref().clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// A wanted file as the facts hold it: through the shared reader, except the
+/// owner-authority files, which are read from the disk each time (their
+/// writers do not all rename).
+fn read_for_facts(path: &Path) -> Result<Arc<Vec<u8>>, io::ErrorKind> {
+    if crate::owner_authority::is_authority_file(path) {
+        std::fs::read(path).map(Arc::new).map_err(|e| e.kind())
+    } else {
+        super::read_state_disk(path).map_err(|e| e.kind())
+    }
 }
 
 /// Is the caller on the loop's task, reading its facts?
