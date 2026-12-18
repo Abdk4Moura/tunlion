@@ -1426,7 +1426,7 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
         crate::platform::ReadyEdge::Ready => DetachOutcome::Ready,
         crate::platform::ReadyEdge::Closed => {
             // Child exited (or closed the pipe) before signaling ready.
-            DetachOutcome::Exited(child.try_wait().ok().flatten().and_then(|s| s.code()))
+            DetachOutcome::Exited(exit_code_of(&mut child))
         }
         crate::platform::ReadyEdge::Timeout => match child.try_wait() {
             Ok(Some(status)) => DetachOutcome::Exited(status.code()),
@@ -1546,6 +1546,16 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
     }
 }
 
+/// The exit code of a detached child whose ready pipe closed. The pipe closes
+/// as the child exits, and the exit status can lag it (on a loaded machine
+/// `try_wait` still says "running"), which read as no code: "killed by a
+/// signal", even for the child that lost the single-instance election and
+/// exited with `UP_LOST_ELECTION_EXIT`. Wait for the status: `None` is then a
+/// real signal.
+fn exit_code_of(child: &mut std::process::Child) -> Option<i32> {
+    child.wait().ok().and_then(|status| status.code())
+}
+
 /// How long `up --detach` waits for the daemon to report it is serving.
 const DETACH_READY_WAIT: Duration = Duration::from_secs(10);
 /// How many lines of the daemon's own output a failed `up --detach` quotes.
@@ -1608,6 +1618,33 @@ pub(crate) fn detach_failure_kind(tail: &[String]) -> crate::exit_codes::ExitKin
         crate::exit_codes::ExitKind::Network => crate::exit_codes::ExitKind::Network,
         crate::exit_codes::ExitKind::TlsCertificate => crate::exit_codes::ExitKind::TlsCertificate,
         _ => crate::exit_codes::ExitKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod detach_exit_tests {
+    use super::exit_code_of;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// A child that has closed its ready pipe but has not finished exiting still
+    /// has its code: the one that lost the single-instance election exits 11,
+    /// and `up --detach` reported it as "killed by a signal" when it asked
+    /// before the exit status was there.
+    #[test]
+    fn a_child_still_exiting_has_its_exit_code_not_a_signal() {
+        let mut child = Command::new("sh").args(["-c", "read x; exit 11"]).stdin(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\n").unwrap();
+        drop(stdin);
+        assert_eq!(exit_code_of(&mut child), Some(11));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_killed_by_a_signal_has_no_code() {
+        let mut child = Command::new("sh").args(["-c", "kill -9 $$"]).spawn().unwrap();
+        assert_eq!(exit_code_of(&mut child), None);
     }
 }
 
