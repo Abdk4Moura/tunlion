@@ -1056,8 +1056,8 @@ mod audit_record_tests {
         let key = phrase.signing_key();
         let me = key.public_key().device_key().unwrap();
         let m = TestMesh::new(me, &[PEER]);
-        let ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
-        ps.activate_for(&me).unwrap();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
         let objects = ps.store().iter().count();
         drop(ps);
         let host: Arc<dyn HostServices> = Arc::new(SigningHost { dir: m.dir.clone(), key });
