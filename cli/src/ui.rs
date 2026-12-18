@@ -1288,8 +1288,17 @@ impl Drop for PromptOpen {
     }
 }
 
-/// Say what a ceremony is waiting for. See the block comment above.
-pub(crate) fn progress(line: &str) {
+/// The line clipped to leave the last column free: a line that wraps is cleared
+/// by its last row only.
+pub(crate) fn progress_fit(line: &str, width: usize) -> String {
+    crate::codeentry::fit(line, width.saturating_sub(1))
+}
+
+/// Say what a ceremony is waiting for (plain text; it is dimmed here). See the
+/// block comment above.
+pub(crate) fn progress(text: &str) {
+    let line = paint(Tone::Dim, &progress_fit(text, crate::codeentry::term_width()));
+    let line = line.as_str();
     let Ok(mut last) = PROGRESS_LAST.lock() else { return };
     let live = caps().live && caps().tty && std::io::stdout().is_terminal();
     match progress_decision(live, prompt_is_open(), last.as_deref(), line) {
@@ -2017,6 +2026,17 @@ mod progress_line_tests {
         assert_eq!(progress_decision(false, false, None, "waiting"), ProgressStep::Print);
         assert_eq!(progress_decision(false, false, Some("waiting"), "waiting"), ProgressStep::Skip);
         assert_eq!(progress_decision(false, false, Some("waiting"), "still waiting"), ProgressStep::Print);
+    }
+
+    #[test]
+    fn a_progress_line_never_wraps() {
+        // Captured in tmux, 55 columns: the 72-column line wrapped, the in-place
+        // clear took only the last row, and the first row stayed on screen.
+        let line = "  \u{b7} waiting for owner-host to confirm this is one of its owner's devices";
+        let fitted = progress_fit(line, 55);
+        assert!(fitted.chars().count() < 55, "{fitted}");
+        assert!(fitted.ends_with('\u{2026}'));
+        assert_eq!(progress_fit(line, 200), line, "a wide terminal keeps the whole line");
     }
 
     #[test]

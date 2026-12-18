@@ -2797,10 +2797,7 @@ async fn pair_with_purpose(
                         got_hold = true;
                         enrol_deadline = Some((Instant::now() + ENROL_HOLD_WAIT).min(deadline));
                         let owner = conn.link(&from).map(|l| l.name.clone()).unwrap_or_else(|| "the other device".into());
-                        ui::progress(&ui::paint(
-                            ui::Tone::Dim,
-                            &format!("  \u{b7} waiting for {owner} to confirm this is one of its owner's devices"),
-                        ));
+                        ui::progress(&format!("  \u{b7} waiting for {owner} to confirm this is one of its owner's devices"));
                     }
                     continue;
                 }
