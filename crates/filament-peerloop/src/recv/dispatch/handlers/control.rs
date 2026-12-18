@@ -410,7 +410,7 @@ impl RecvLoop<'_> {
             }
             // The acceptor's answer to a stream a verb opened over this link
             // (`l2::open_member_stream`): delivered to the open's waiter.
-            Some("mount-open-ack") | Some("sync-open-ack") => {
+            Some("mount-open-ack") | Some("sync-open-ack") | Some("pty-open-ack") => {
                 self.on_stream_open_ack(pid, v).await;
                 Step::Proceed
             }

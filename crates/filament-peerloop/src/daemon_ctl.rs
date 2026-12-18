@@ -846,8 +846,8 @@ pub async fn handle_warm_pty(
     let log = conn.log.clone();
     let verify = crate::l2::warm_verify_window();
     // SELF-HEALING warm pty, same shape as handle_warm_open: VERIFY the held link
-    // delivers (the shell prompt / replayed buffer, sent unprompted, is the first
-    // frame) BEFORE recording the session and accepting the terminal. On a zombie
+    // delivers (the acceptor's pty-open-ack, or output if it comes first)
+    // BEFORE recording the session and accepting the terminal. On a zombie
     // link we DROP it and REJECT, so the client falls straight through to a cold
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).

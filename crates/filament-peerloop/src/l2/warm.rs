@@ -262,11 +262,14 @@ async fn open_pty_stream(
     cmd: &str,
     ask: Option<crate::consent::Ask>,
     account: Option<&str>,
-) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), PtyOpenError> {
+) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>, tokio::sync::oneshot::Receiver<crate::l2::mux::OpenOutcome>), PtyOpenError> {
     let sid = mux.alloc_sid();
     let Some(rx) = mux.register(sid).await else {
         return Err(PtyOpenError::Local(format!("pty open: sid {sid:#x} already in use")));
     };
+    // Armed BEFORE the open leaves, so an ack or a close that races back
+    // cannot land in the gap.
+    let acked = mux.arm_open_ack(sid).await;
     let mut ctl = json!({
         "type": "pty-open", "sid": sid, "session": session, "cols": cols, "rows": rows, "term": term
     });
@@ -283,7 +286,7 @@ async fn open_pty_stream(
         mux.drop_stream(sid).await;
         return Err(PtyOpenError::Send);
     }
-    Ok((sid, rx))
+    Ok((sid, rx, acked))
 }
 
 /// Why [`open_pty_stream`] did not open: a local sid refusal (link untouched)
@@ -326,7 +329,7 @@ pub async fn open_pty_stream_verified(
     account: Option<&str>,
     verify: std::time::Duration,
 ) -> WarmPtyVerdict {
-    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask, account).await {
+    let (sid, mut rx, acked) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask, account).await {
         Ok(v) => v,
         // A local sid refusal is bookkeeping on this end: fall back without
         // touching the link (it may carry live shells). A send failure means
@@ -334,15 +337,18 @@ pub async fn open_pty_stream_verified(
         Err(PtyOpenError::Local(why)) => return WarmPtyVerdict::Unavailable(why),
         Err(PtyOpenError::Send) => return WarmPtyVerdict::LinkDead,
     };
-    // Same wait as verify_first_frame (kept inline so the verdict, which
-    // needs the sid, is decided here; mount keeps the shared helper).
-    match tokio::time::timeout(verify, rx.recv()).await {
-        Ok(Some(first)) => WarmPtyVerdict::Opened(sid, first, rx),
-        Ok(None) => {
+    // The open is confirmed by the acceptor's `pty-open-ack` (it acks before
+    // it spawns the shell), or by output if that comes first. Waiting for
+    // output alone read a command that prints nothing until typed to (`cat`,
+    // an editor waiting for a key) as a zombie link, and it cost every shell
+    // its prompt's start-up time before the terminal was handed over.
+    let closed = |mux: &Arc<Mux>| {
+        let mux = mux.clone();
+        async move {
             // Pipe closed with no frames: a recorded close reason means the
-            // peer answered (refusal); a dead link means the verify raced a
-            // flap (the mux entry dies with the link) -- fall back. Silent
-            // close on a live link stays the legacy refusal.
+            // peer answered (refusal); a dead link means the open raced a
+            // flap (the mux entry dies with the link): fall back. A silent
+            // close on a live link is a clean end with no output.
             if let Some(reason) = mux.take_close_err(sid).await {
                 if reason.reason == crate::l2::mux::SID_IN_USE {
                     WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
@@ -355,10 +361,36 @@ pub async fn open_pty_stream_verified(
                 WarmPtyVerdict::Silent
             }
         }
+    };
+    let answer = tokio::time::timeout(verify, async {
+        tokio::select! {
+            outcome = acked => match outcome {
+                // Nothing to replay: an empty first frame writes nothing.
+                Ok(crate::l2::mux::OpenOutcome::Opened(_)) => WarmPtyVerdict::Opened(sid, Some(bytes::Bytes::new()), rx),
+                Ok(crate::l2::mux::OpenOutcome::Refused(reason)) => {
+                    if reason.reason == crate::l2::mux::SID_IN_USE {
+                        WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
+                    } else {
+                        WarmPtyVerdict::Refused(reason)
+                    }
+                }
+                Ok(crate::l2::mux::OpenOutcome::ClosedWithoutAck) | Err(_) => {
+                    if mux.transport().is_alive() { WarmPtyVerdict::Silent } else { WarmPtyVerdict::LinkDead }
+                }
+            },
+            first = rx.recv() => match first {
+                Some(first) => WarmPtyVerdict::Opened(sid, first, rx),
+                None => closed(mux).await,
+            },
+        }
+    })
+    .await;
+    match answer {
+        Ok(verdict) => verdict,
         Err(_) => {
-            // Timeout (zombie): same teardown verify_first_frame performs --
-            // free the half-open sid, tell the peer, and let the caller drop
-            // the link and fall back.
+            // Neither an ack nor a frame in the window (zombie): free the
+            // half-open sid, tell the peer, and let the caller drop the link
+            // and fall back.
             mux.drop_stream(sid).await;
             let _ = mux
                 .transport()
