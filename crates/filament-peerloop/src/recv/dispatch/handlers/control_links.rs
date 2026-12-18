@@ -962,6 +962,12 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
             if res?.is_none() {
                 return Ok(Vec::new());
             }
+            // A record that changes no decision rides the periodic gossip
+            // tick (`object_gossip`); only a change of decisions is offered
+            // at once.
+            if !crate::access_store::changes_decisions(tunlion_objects::Kind::History) {
+                return Ok(Vec::new());
+            }
             let owner_peers: Vec<(String, [u8; 32])> = connected
                 .into_iter()
                 .filter(|(_, k)| {
