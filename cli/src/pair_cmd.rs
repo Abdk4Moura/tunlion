@@ -468,77 +468,29 @@ pub(crate) fn browser_hint(data: &Value) -> bool {
 /// Say the outcome. Returns the error to exit with when what was asked for
 /// did not happen (exit 1), None otherwise.
 fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Error> {
-    let w = crate::refusal::word(peer);
-    match o {
-        EnrolOutcome::Fine => None,
-        EnrolOutcome::OwnerNotEnrolled { offer_seen, failed_proof } => {
-            let why = if *failed_proof {
-                format!("{peer} offered its key, but the offer did not prove it holds that key, so nothing was signed")
-            } else if *offer_seen {
-                format!("{peer} offered its key, but it was not certified")
-            } else {
-                format!("{peer} never offered its device key (it may run an older tunlion, or the connection dropped)")
-            };
-            ui::unfinished(
-                &format!("{peer} is paired, but it did NOT become one of your devices"),
-                Some(why.as_str()),
-                &[format!("update tunlion on {peer}, then run `tunlion add {w}` here and `tunlion join <code>` on {peer}")],
-            );
-            Some(crate::exit_codes::reported_because(
-                crate::exit_codes::ExitKind::Other,
-                format!("{peer} is paired, but it did not become one of your devices"),
-            ))
-        }
+    use filament_pair::pair_words::{browser_paired, shortfall_words, Shortfall};
+    let shortfall = match o {
+        EnrolOutcome::Fine => return None,
         EnrolOutcome::OwnerBrowserNotFleet => {
-            // A browser pairing is a success. Say what it is and what it is
-            // not, in one line, instead of the native "did NOT become" failure.
-            ui::say(&format!(
-                "  {peer} is paired \u{b7} a browser reaches this device through what this pairing granted it, but cannot join your fleet, so it is not one of your devices"
-            ));
-            None
+            // A browser pairing is a success: what it is and what it is not, in one line.
+            ui::say(&format!("  {}", browser_paired(peer)));
+            return None;
         }
-        EnrolOutcome::OwnerUnconfirmed => {
-            ui::unfinished(
-                &format!("{peer} was certified here, but it did not confirm it stored the certificate"),
-                Some("if `tunlion devices` on it does not list this device under your devices, add it again"),
-                &[format!("`tunlion add {w}` here, then `tunlion join <code>` on {peer}")],
-            );
-            None
-        }
-        EnrolOutcome::OwnerRefusedByDevice(why) => {
-            ui::unfinished(
-                &format!("{peer} was certified here, but {why}"),
-                Some("it is not one of your devices yet"),
-                &[format!("fix that on {peer}, then `tunlion add {w}` here and `tunlion join <code>` on {peer}")],
-            );
-            None
-        }
-        EnrolOutcome::DeviceNoAnswer => {
-            ui::unfinished(
-                &format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
-                None,
-                &[format!(
-                    "to make it one: on {peer} run `tunlion add {}`, then the `tunlion join` line it prints, here",
-                    crate::refusal::word(&crate::display_name())
-                )],
-            );
-            None
-        }
-        EnrolOutcome::DeviceGrantRefused(why) => {
-            ui::unfinished(
-                &format!("{peer} sent a certificate this device could not accept, so this is only a pairing"),
-                Some(why.as_str()),
-                &[format!(
-                    "on {peer}: `tunlion add {}`, then the `tunlion join` line it prints, here",
-                    crate::refusal::word(&crate::display_name())
-                )],
-            );
-            Some(crate::exit_codes::reported_because(
-                crate::exit_codes::ExitKind::Other,
-                format!("{peer} sent a certificate this device could not accept"),
-            ))
-        }
-    }
+        EnrolOutcome::OwnerNotEnrolled { offer_seen, failed_proof } => Shortfall::NotEnrolled { offer_seen: *offer_seen, failed_proof: *failed_proof },
+        EnrolOutcome::OwnerUnconfirmed => Shortfall::Unconfirmed,
+        EnrolOutcome::OwnerRefusedByDevice(why) => Shortfall::RefusedByDevice(why.clone()),
+        EnrolOutcome::DeviceNoAnswer => Shortfall::NoAnswer,
+        EnrolOutcome::DeviceGrantRefused(why) => Shortfall::GrantRefused(why.clone()),
+    };
+    // This device's own name is read (from its config) only where the words use it.
+    let own_word = if matches!(shortfall, Shortfall::NoAnswer | Shortfall::GrantRefused(_)) {
+        crate::refusal::word(&crate::display_name())
+    } else {
+        String::new()
+    };
+    let words = shortfall_words(&shortfall, peer, &crate::refusal::word(peer), &own_word);
+    ui::unfinished(&words.headline, words.detail.as_deref(), &words.steps);
+    words.exit.map(|e| crate::exit_codes::reported_because(crate::exit_codes::ExitKind::Other, e))
 }
 
 /// A capability list in the words a person uses. Pure.
@@ -1698,7 +1650,7 @@ async fn pair_with_purpose(
                         let decline = json!({"type": "enrol-decline", "v": 1});
                         sio.emit("signal", json!({ "to": to, "data": decline.clone() })).await.ok();
                         offer_answer = Some(decline);
-                        ui::say(&ui::paint(ui::Tone::Dim, "  \u{b7} kept as a pairing: files only, no owner certificate"));
+                        ui::say(&ui::paint(ui::Tone::Dim, &format!("  \u{b7} {}", filament_pair::pair_words::KEPT_AS_PAIRING)));
                     }
                 }
             }

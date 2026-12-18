@@ -76,13 +76,13 @@ def sh(*cmd, check=True):
 
 class NetnsMesh(LocalMesh):
     mode = "kernel"
+    host = HOST
     partitioned = None
 
-    def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None, service="root"):
-        super().__init__(tunlion, backend_python, backend_dir, port)
+    def __init__(self, tunlion, backend_python=None, backend_dir=None, service="root"):
+        super().__init__(tunlion, backend_python, backend_dir)
         assert service in ("root", "user"), service
         self.service = service
-        self.server = f"http://{HOST}:{self.port}"
         self.ns = {}
 
     # ------------------------------------------------------------ namespaces
@@ -243,7 +243,7 @@ class NetnsMesh(LocalMesh):
         return addr in r.stdout.split()
 
 
-def build(kind, tunlion, py, backend_dir, port, service="root"):
+def build(kind, tunlion, py, backend_dir, service="root"):
     if kind == "netns":
-        return NetnsMesh(tunlion, py, backend_dir, port, service)
-    return LocalMesh(tunlion, py, backend_dir, port)
+        return NetnsMesh(tunlion, py, backend_dir, service)
+    return LocalMesh(tunlion, py, backend_dir)

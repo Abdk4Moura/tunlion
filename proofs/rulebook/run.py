@@ -23,7 +23,6 @@ def main():
     p.add_argument("--backend-dir", required=True)
     p.add_argument("--previous-tunlion", help="the previous build (last release or parent commit) for journeys that start a device on it")
     p.add_argument("--require-previous", action="store_true", help="a journey that needs the previous build and has none fails instead of skipping")
-    p.add_argument("--port", type=int, default=18590)
     p.add_argument("--mesh", choices=["local", "netns"], default="local")
     p.add_argument("--service", choices=["root", "user"], default="root")
     p.add_argument("--lane", help="the name this run's results are reported under (default: the service)")
@@ -48,7 +47,7 @@ def main():
             rc |= a.require_previous
             results.append({"journey": n, "steps": len(actions), "pass": None, "detail": "needs --previous-tunlion"})
             continue
-        mk = lambda: build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.port, a.service)
+        mk = lambda: build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.service)
         r = oracle.run_sequence(mk(), labels, actions, previous)
         if r is not None and previous and n in previous_build.known_red():
             # Not a new failure: the one this previous build is known to give.

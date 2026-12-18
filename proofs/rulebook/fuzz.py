@@ -56,7 +56,6 @@ def main():
     p.add_argument("--tunlion", required=True)
     p.add_argument("--backend-py", required=True)
     p.add_argument("--backend-dir", required=True)
-    p.add_argument("--port", type=int, default=18590)
     p.add_argument("--devices", default="a,b,c")
     p.add_argument("--seqs", type=int, default=20)
     p.add_argument("--len", type=int, default=8)
@@ -66,7 +65,7 @@ def main():
     labels = a.devices.split(",")
     rng = random.Random(a.seed)
     cov = Coverage(labels)
-    mk = lambda: build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.port, a.service)
+    mk = lambda: build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.service)
     failures, steps, t0 = [], 0, time.time()
     for i in range(a.seqs):
         seq = walk(labels, rng, a.len, cov)

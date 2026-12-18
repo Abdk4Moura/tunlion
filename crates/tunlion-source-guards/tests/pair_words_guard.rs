@@ -92,3 +92,29 @@ fn a_pairing_shortfall_is_not_worded_as_a_removal() {
     let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/pair_cmd.rs"));
     assert!(!text.contains("ui::caution("), "pair_cmd.rs still uses the remove verb's block");
 }
+
+/// Every sentence that says how a ceremony ended is in `pair_words`, spelled
+/// once: a surface that needs one asks the table, and a new outcome cannot be
+/// worded in two places that drift.
+#[test]
+fn the_outcome_sentences_are_the_tables_not_the_cli_files() {
+    let mut stray = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {
+        if rel.ends_with("pair_words.rs") || rel.contains("source-guards") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        for lead in [
+            "did NOT become one of your devices",
+            "so this is only a pairing",
+            "was certified here, but",
+            "kept as a pairing",
+            "a browser reaches this device through",
+        ] {
+            if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(lead)) {
+                stray.push(format!("{rel}: {lead}"));
+            }
+        }
+    }
+    assert!(stray.is_empty(), "these spell ceremony-outcome words themselves: {stray:?}");
+}

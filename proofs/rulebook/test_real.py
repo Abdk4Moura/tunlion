@@ -101,31 +101,33 @@ class Classify(unittest.TestCase):
                "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
         self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
 
-class PortFree(unittest.TestCase):
-    def _listener(self):
+class OwnPort(unittest.TestCase):
+    """fuzz (root,2) seq 8: the shrink started a backend on the port the failed
+    sequence's backend was still closing, and died with "port is already
+    served". Each backend gets a port of its own: nothing waits on a socket."""
+
+    def test_each_start_takes_a_port_nobody_serves(self):
         import socket
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        s.listen(1)
-        return s, s.getsockname()[1]
-
-    def test_a_port_the_last_backend_is_still_letting_go_of_is_waited_for(self):
-        # fuzz (root,2) seq 8: the shrink started a backend while the failed
-        # sequence's one was still closing its socket, and died with "port is
-        # already served". A backend that is going away is not a leaked one.
-        import threading
-        s, port = self._listener()
-        threading.Timer(0.5, s.close).start()
-        LocalMesh("x", port=port)._wait_port_free(10)
-
-    def test_a_port_that_stays_served_is_a_leaked_backend(self):
-        s, port = self._listener()
+        held = socket.socket()
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
         try:
-            with self.assertRaises(RuntimeError) as cm:
-                LocalMesh("x", port=port)._wait_port_free(0.5)
-            self.assertIn("leaked backend", str(cm.exception))
+            mesh = LocalMesh("x")
+            mesh._take_port()
+            self.assertNotEqual(mesh.port, held.getsockname()[1])
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", mesh.port))
         finally:
-            s.close()
+            held.close()
+
+    def test_the_server_address_follows_the_port(self):
+        mesh = LocalMesh("x")
+        mesh._take_port()
+        self.assertEqual(mesh.server, f"http://127.0.0.1:{mesh.port}")
+        first = mesh.port
+        mesh._take_port()
+        self.assertEqual(mesh.server, f"http://127.0.0.1:{mesh.port}")
+        self.assertNotEqual(first, 0)
 
 
 class JoinKeyToken(unittest.TestCase):
