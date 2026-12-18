@@ -110,21 +110,38 @@ pane() { tmux -L "$SOCK" capture-pane -p -t t; }
 # that is the answer, not the full bound. (Every arm used to sit out each of
 # its bounds after a command that had already exited, and the arms together
 # outlasted the suite's 300 s per-gate limit.)
+# The screen is read again only when the pane writes something: run_a pipes
+# the pane's output to $RAW, and the read below blocks on it until a byte
+# arrives or the bound ends. Output from before the pipe is already on the
+# screen the first check reads.
 wait_for() {
-  local p
-  for _ in $(seq 1 $((${2:-20} * 4))); do
+  local p c fd tpid left rc=1 end=$((SECONDS + ${2:-20}))
+  exec {fd}< <(exec tail -c +1 -F "$RAW" 2>/dev/null)
+  tpid=$!
+  while :; do
     # No pane (its server is gone): nothing more can appear either.
-    p=$(pane 2>/dev/null) || return 1
-    grep -qE "$1" <<<"$p" && return 0
-    grep -q "RC=" <<<"$p" && return 1
-    sleep 0.25
+    p=$(pane 2>/dev/null) || break
+    grep -qE "$1" <<<"$p" && { rc=0; break; }
+    grep -q "RC=" <<<"$p" && break
+    left=$((end - SECONDS)); [ "$left" -gt 0 ] || break
+    IFS= read -r -N1 -t "$left" -u "$fd" c || break
+    # The rest of that burst, whatever is already there, without waiting.
+    while read -r -t 0 -u "$fd"; do IFS= read -r -N1 -u "$fd" c || break; done
   done
-  return 1
+  kill "$tpid" 2>/dev/null
+  exec {fd}<&-
+  return $rc
 }
 run_a() { # run_a ROWS CMD...: a fresh pane running CMD as boxa (AS_DIR/AS_NAME), then `rc=$?` printed
   fresh_server
   tmux -L "$SOCK" new-session -d -s t -x 110 -y "$1" \
     "env TUNLION_CONFIG_DIR=${AS_DIR:-$DA} TUNLION_NAME=${AS_NAME:-boxa} TUNLION_ASK_WAIT_SECS=${WAITS:-60} $BIN --server $SERVER ${*:2}; echo RC=\$?; sleep 600"
+  pipe_pane
+}
+# pipe_pane: stream pane t's output to $RAW, which wait_for blocks on.
+pipe_pane() {
+  RAW="$WORK/pane-$SOCK.raw"; : >"$RAW"
+  tmux -L "$SOCK" pipe-pane -O -t t "cat >> $RAW"
 }
 key() { tmux -L "$SOCK" send-keys -t t "$@"; }
 
@@ -219,6 +236,7 @@ wait_for "RC=" 30; ID=$(newest_id)
 B requests >"$WORK/T6-list.out" 2>&1
 fresh_server
 tmux -L "$SOCK" new-session -d -s t -x 110 -y 30 "env TUNLION_CONFIG_DIR=$DB $BIN requests approve $ID; echo RC=\$?; sleep 600"
+pipe_pane
 if wait_for "Grant with no end" 15; then
   key y
   wait_for "RC=" 15; pane; cat "$WORK/T6-list.out"
@@ -247,6 +265,7 @@ for rows in 10 30; do
   fresh_server
   # A bare `tunlion` (no arguments) is what shows the home list.
   tmux -L "$SOCK" new-session -d -s t -x 100 -y "$rows" "env TUNLION_CONFIG_DIR=$DC TUNLION_SERVER=$SERVER $BIN; echo RC=\$?; sleep 600"
+  pipe_pane
   if wait_for "choose" 20; then
     pane > "$WORK/T7-$rows-top.pane"
     key End

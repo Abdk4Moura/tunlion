@@ -318,9 +318,11 @@ kill -KILL "$BRAVO_UP_PID" 2>/dev/null
 timeout 10 tail --pid="$BRAVO_UP_PID" -f /dev/null
 # Started again, as its service manager would. A member has no cold path:
 # the session comes back over this daemon's link or not at all.
+log_from=$(( $(wc -l <"$WORK/up.log") + 1 ))
 start_spoke "$DB" bravo
 BRAVO_UP_PID="${FIX_PIDS[-1]}"
-for _ in $(seq 1 240); do [ "$(reattaches)" -gt "$before" ] && break; sleep 0.25; done
+# Block on alpha's log until it records the reattach (one bound, no poll).
+timeout 60 grep -m1 -q "l2: pty REATTACHED" < <(exec tail -n +"$log_from" -F "$WORK/up.log" 2>/dev/null)
 pid_after=$(pgrep -f "^sleep $MARK\$" | head -1)
 reattached=$(( $(reattaches) - before ))
 touch "$WORK/n2.go"

@@ -68,8 +68,8 @@ FIX_PIDS+=($!)
 # devices (own_enrol::adopt_runner). It is not a member, so its store is not
 # activated, and an inactive store with files still decides every admission
 # (access_gate::decide_for) under the same lock. It says so once adopted.
-for _ in $(seq 1 60); do grep -q "devices may use this box for: files, shell" "$WORK/runner.log" 2>/dev/null && break; sleep 0.5; done
-grep -q "devices may use this box for: files, shell" "$WORK/runner.log" \
+# The read blocks on the box's log until the line is written (lib/ceremony.sh).
+_ceremony_wait "$WORK/runner.log" "devices may use this box for: files, shell" 30 \
   || fixture_die "setup: the box never adopted the owner's grants: $(tail -3 "$WORK/runner.log" | tr '\n' ' ')"
 LOCK="$W1/access/access.lock"
 [ -s "$W1/access/objects.log" ] && [ -e "$LOCK" ] || fixture_die "setup: the box holds no access store to decide from"
