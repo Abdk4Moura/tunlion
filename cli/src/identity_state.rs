@@ -217,9 +217,9 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
         caps.push(capability.to_string());
     }
     let caps = caps.join(",");
-    let invite = format!("{device}-invite.txt");
+    let invite = format!("{device}-invite.txt", device = crate::device_names::address_form(&device));
     let on_owner = format!("on {owner}:");
-    let on_device = format!("on {device}:");
+    let on_device = format!("on {device}:", device = crate::device_names::shown(&device));
     let w = on_owner.len().max(on_device.len());
     let pad = " ".repeat(w);
     let (dw, iw) = (crate::refusal::word(device), crate::refusal::word(&invite));
@@ -232,7 +232,8 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
          {pad}  tunlion reset -y\n  \
          {pad}  tunlion join --invite-file {iw} --name {dw}\n  \
          {pad}  tunlion up --detach\n  \
-         (reset clears {device}'s local tunlion state; the forget freed its name, so it rejoins as {device})"
+         (reset clears {device}'s local tunlion state; the forget freed its name, so it rejoins as {device})",
+         device = crate::device_names::shown(&device)
     )
 }
 
@@ -246,7 +247,8 @@ pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, cei
     format!(
         "{verb} refused here, before contacting {peer}: {peer} joined with an invitation ceiling of ({}), which does not include {capability}, so it cannot serve {verb}. Nothing was sent.\n{}",
         ceiling.join(", "),
-        reenrol_steps(peer, &crate::display_name(), capability, ceiling)
+        reenrol_steps(peer, &crate::display_name(), capability, ceiling),
+        peer = crate::device_names::shown(&peer)
     )
 }
 

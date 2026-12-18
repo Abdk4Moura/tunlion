@@ -580,7 +580,7 @@ async fn pty_attach_once(
     {
         Ok(inner) => inner?,
         Err(_) => {
-            bail!("connect timeout: couldn't reach '{peer}' in {connect_secs}s");
+            bail!("connect timeout: couldn't reach '{peer}' in {connect_secs}s", peer = crate::device_names::shown(&peer));
         }
     };
     guard.forget();
@@ -667,21 +667,24 @@ async fn pty_attach_once(
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "could not confirm '{peer}' opened a shell (the connection closed before it answered)"
+                    "could not confirm '{peer}' opened a shell (the connection closed before it answered)",
+                    peer = crate::device_names::shown(&peer)
                 )));
             }
             Ok(Err(_)) => {
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "could not confirm '{peer}' opened a shell (the link closed)"
+                    "could not confirm '{peer}' opened a shell (the link closed)",
+                    peer = crate::device_names::shown(&peer)
                 )));
             }
             Err(_) => {
                 mux.drop_stream(sid).await;
                 pump.abort();
                 return Ok(PtyOutcome::Unconfirmed(format!(
-                    "no answer from '{peer}' - it may be unresponsive or running a build that does not ack shell opens"
+                    "no answer from '{peer}' - it may be unresponsive or running a build that does not ack shell opens",
+                    peer = crate::device_names::shown(&peer)
                 )));
             }
         }
@@ -1296,7 +1299,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // We could not establish that the peer opened a shell. Say the
                 // weaker true sentence rather than a confident wrong one.
                 crate::ui::problem(
-                    &format!("shell could not be confirmed on '{peer}'"),
+                    &format!("shell could not be confirmed on '{peer}'", peer = crate::device_names::shown(&peer)),
                     &reason,
                     &[],
                 );
@@ -1367,7 +1370,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                 } else {
                                     format!(
                                         "or '{peer}' pairs this device again, with shell: {}",
-                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --for person --allow transfer,shell")
+                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --for person --allow transfer,shell"),
+                                        peer = crate::device_names::shown(&peer)
                                     )
                                 },
                             ],
@@ -1376,21 +1380,21 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     }
                     crate::ui::debug(&format!("tunlion shell: connect failed: {e:#}"));
                     crate::ui::problem(
-                        &format!("tunlion shell: can't reach '{peer}'"),
+                        &format!("tunlion shell: can't reach '{peer}'", peer = crate::device_names::shown(&peer)),
                         &connect_failure_reason(peer, &e),
                         &[
                             format!(
                                 "check it's reachable: {}",
                                 crate::ui::paint(
                                     crate::ui::Tone::Brand,
-                                    &format!("tunlion reach {peer}")
+                                    &format!("tunlion reach {peer}", peer = crate::device_names::shown(&peer))
                                 )
                             ),
                             format!(
                                 "diagnose the connect: {}",
                                 crate::ui::paint(
                                     crate::ui::Tone::Brand,
-                                    &format!("tunlion doctor {peer}")
+                                    &format!("tunlion doctor {peer}", peer = crate::device_names::shown(&peer))
                                 )
                             ),
                         ],
@@ -1437,7 +1441,7 @@ fn connect_failure_reason(peer: &str, e: &anyhow::Error) -> String {
     if let Some(c) = e.chain().find_map(|c| c.downcast_ref::<crate::exit_codes::Classified>()) {
         return c.msg.clone();
     }
-    format!("couldn't establish a link to '{peer}': {e:#}")
+    format!("couldn't establish a link to '{peer}': {e:#}", peer = crate::device_names::shown(&peer))
 }
 
 #[cfg(test)]

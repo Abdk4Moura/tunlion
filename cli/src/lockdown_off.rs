@@ -56,7 +56,7 @@ pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
 /// What the approval approves, as the Touch ID prompt and the phrase prompt
 /// name it. Pure.
 pub(crate) fn approves(device: &str) -> String {
-    format!("turn lockdown off on {device}")
+    format!("turn lockdown off on {device}", device = crate::device_names::shown(&device))
 }
 
 /// An approval as sent to the daemon: the signer's key, its signature over
@@ -410,7 +410,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     if !crate::daemon_running() {
         return Err(err(
             ExitKind::Unreachable,
-            format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up"),
+            format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up", device = crate::device_names::shown(&device)),
         ));
     }
     let asked = crate::ctl::try_remote_lockdown(device, None)
@@ -419,16 +419,16 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     let refused = |v: &Value| v["refused"].as_str().or_else(|| v["err"].as_str()).map(str::to_string);
     if asked["ok"].as_bool() != Some(true) {
         let why = refused(&asked).unwrap_or_else(|| "no answer".into());
-        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}")));
+        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}", device = crate::device_names::shown(&device))));
     }
     let nonce: [u8; 32] = hex::decode(asked["nonce"].as_str().unwrap_or_default())
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| err(ExitKind::Denied, format!("{device} gave no challenge to approve")))?;
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} gave no challenge to approve", device = crate::device_names::shown(&device))))?;
     let target: [u8; 32] = hex::decode(asked["device"].as_str().unwrap_or_default())
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key")))?;
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key", device = crate::device_names::shown(&device))))?;
     // Sign only for the device named: its key must be the one the link to it
     // proved and, where this device has a record of it, that record's key. A
     // sibling relaying another device's challenge is refused here too.
@@ -447,7 +447,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
     if let Err(why) = off_confirmed(&done, &target) {
         let why = refused(&done).unwrap_or(why);
-        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
+        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}", device = crate::device_names::shown(&device))));
     }
     if json_out {
         crate::ui::json_out(&done_json(Some(device)));

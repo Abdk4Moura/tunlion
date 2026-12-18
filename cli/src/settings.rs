@@ -925,7 +925,7 @@ fn require_peer_known(device: &str) -> Result<()> {
     if crate::device_names::pairing_key_for(device).is_some() {
         Ok(())
     } else {
-        bail!("no device named '{device}' (see `tunlion devices`)")
+        bail!("no device named '{device}' (see `tunlion devices`)", device = crate::device_names::shown(&device))
     }
 }
 

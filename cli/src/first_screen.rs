@@ -270,7 +270,7 @@ pub(crate) fn recent_from(raw: &str, known: &[String]) -> Option<(String, String
     if device.is_empty() || device.split_whitespace().count() != 1 || !known.iter().any(|k| k == device) {
         return None;
     }
-    Some((format!("Shell on {device}"), format!("shell {device}")))
+    Some((format!("Shell on {device}", device = crate::device_names::shown(&device)), format!("shell {device}", device = crate::device_names::shown(&device))))
 }
 
 #[cfg(test)]

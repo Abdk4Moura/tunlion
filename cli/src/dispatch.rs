@@ -274,7 +274,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // The local and remote ports are the same number.
                     argv.remove(1);
                     argv.insert(1, "forward".into());
-                    argv.insert(2, format!("{peer}:{rport}"));
+                    argv.insert(2, format!("{peer}:{rport}", peer = crate::device_names::address_form(&peer)));
                     if lport != rport {
                         argv.insert(3, "--lport".into());
                         argv.insert(4, lport);
@@ -1871,7 +1871,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if opened_flow {
                 eprintln!();
                 eprintln!("  {}", ui::paint(ui::Tone::Brand, "REMOTE TERMINAL"));
-                eprintln!("  device   {peer}");
+                eprintln!("  device   {peer}", peer = crate::device_names::shown(&peer));
                 eprintln!(
                     "  channel  {}",
                     if ssh {

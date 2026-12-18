@@ -406,8 +406,7 @@ fn kept_on_peer_line(n: u64, peer: &str) -> Option<String> {
         format!(
             "  {n} file{} exist{} only on '{peer}' (not deleted; use --delete to remove)",
             if n == 1 { "" } else { "s" },
-            if n == 1 { "s" } else { "" },
-        )
+            if n == 1 { "s" } else { "" }, peer = crate::device_names::shown(&peer))
     })
 }
 
@@ -496,7 +495,7 @@ async fn sync_inner(
                 return Err(fail(
                     6,
                     "unreachable",
-                    format!("couldn't reach '{peer}' in 45s"),
+                    format!("couldn't reach '{peer}' in 45s", peer = crate::device_names::shown(&peer)),
                 ))
             }
         };
@@ -522,7 +521,7 @@ async fn sync_inner(
             fail(
                 6,
                 "unreachable",
-                format!("no answer from '{peer}' (is `tunlion up` running there?)"),
+                format!("no answer from '{peer}' (is `tunlion up` running there?)", peer = crate::device_names::shown(&peer)),
             )
         })?;
         match ack {
@@ -674,8 +673,8 @@ async fn sync_inner(
 /// where it is relative to (an older peer does not report the path).
 fn sync_destination(peer: &str, remote_dir: &str, dest: Option<&str>) -> String {
     match dest {
-        Some(d) => format!("{peer}:{d}"),
-        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)"),
+        Some(d) => format!("{peer}:{d}", peer = crate::device_names::shown(&peer)),
+        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)", peer = crate::device_names::shown(&peer)),
     }
 }
 

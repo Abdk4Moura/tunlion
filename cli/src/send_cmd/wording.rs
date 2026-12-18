@@ -11,7 +11,8 @@ pub(crate) fn unreachable_from_here_message(peer: &str) -> String {
     format!(
         "can't reach the tunlion server from this machine, and '{peer}' was not found on the local \
          network either: check this machine's network connection (`tunlion doctor` checks it). \
-         Nothing was sent."
+         Nothing was sent.",
+         peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -27,7 +28,8 @@ pub(crate) fn offline_message_with(peer: &str, after: Duration, successor: Optio
         "{peer} is offline: it did not appear on the tunlion server within {}s. \
          Is `tunlion up` running there? {} Nothing was sent.",
         after.as_secs(),
-        crate::reset_hints::offline_hint(peer, successor)
+        crate::reset_hints::offline_hint(peer, successor),
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -82,7 +84,8 @@ pub(crate) fn unrecognized_message(peer: &str, reason: Option<&str>) -> String {
         .filter(|r| !r.is_empty())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
     format!(
-        "'{peer}' refused this send: {reason}. Only the owner of '{peer}' can let this device back in, by pairing or enrolling it again. Nothing was sent."
+        "'{peer}' refused this send: {reason}. Only the owner of '{peer}' can let this device back in, by pairing or enrolling it again. Nothing was sent.",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -171,10 +174,12 @@ pub(super) fn no_answer_message(peer: &str, names: &str, secs: u64, link: Answer
             )
         }
         AnswerLink::DownFor(down) => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it"
+            "no answer from {peer} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it",
+            peer = crate::device_names::shown(&peer)
         ),
         AnswerLink::WasDown => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it"
+            "no answer from {peer} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it",
+            peer = crate::device_names::shown(&peer)
         ),
     };
     (

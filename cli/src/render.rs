@@ -44,13 +44,13 @@ mod wording {
 
     pub(super) fn l2_opening(role: &str, peer_name: &str) -> String {
         match role {
-            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'..."),
-            _ => format!("\rtunlion: waiting for known device '{peer_name}'..."),
+            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'...", peer_name = crate::device_names::shown(&peer_name)),
+            _ => format!("\rtunlion: waiting for known device '{peer_name}'...", peer_name = crate::device_names::shown(&peer_name)),
         }
     }
 
     pub(super) fn l2_still_reaching(peer_name: &str, secs: u64) -> String {
-        format!("tunlion: still reaching '{peer_name}'... ({secs}s)")
+        format!("tunlion: still reaching '{peer_name}'... ({secs}s)", peer_name = crate::device_names::shown(&peer_name))
     }
 
     pub(super) fn helper_installed(what: &str, dest: &std::path::Path) -> String {
@@ -122,11 +122,11 @@ mod wording {
     }
 
     pub(super) fn access_stopped_waiting(id: u64, peer: &str) -> String {
-        format!("  Stopped waiting. Request {id} is still waiting on '{peer}'.")
+        format!("  Stopped waiting. Request {id} is still waiting on '{peer}'.", peer = crate::device_names::shown(&peer))
     }
 
     pub(super) fn backup_starting(source: &str, peer: &str, dest: &str) -> String {
-        format!("backing up {source} -> {peer}:{dest}")
+        format!("backing up {source} -> {peer}:{dest}", peer = crate::device_names::shown(&peer))
     }
 
     pub(super) fn backup_complete() -> &'static str {
@@ -134,7 +134,7 @@ mod wording {
     }
 
     pub(super) fn reauthenticating(peer: &str) -> String {
-        format!("tunlion: re-authenticating with '{peer}'...")
+        format!("tunlion: re-authenticating with '{peer}'...", peer = crate::device_names::shown(&peer))
     }
 
     pub(super) fn l3_ssh_fallback() -> &'static str {
@@ -142,12 +142,13 @@ mod wording {
     }
 
     pub(super) fn l3_overlay_reviving(peer: &str) -> String {
-        format!("tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background")
+        format!("tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background", peer = crate::device_names::shown(&peer))
     }
 
     pub(super) fn ssh_shell_tip(peer: &str) -> String {
         format!(
-            "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)"
+            "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)",
+            peer = crate::device_names::shown(&peer)
         )
     }
 
@@ -157,7 +158,8 @@ mod wording {
         format!(
             "{} lockdown on {device}: on {} off",
             crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-            crate::ui::glyph_arrow()
+            crate::ui::glyph_arrow(),
+            device = crate::device_names::shown(&device)
         )
     }
 
@@ -218,7 +220,8 @@ mod wording {
 
     pub(super) fn consent_queue_evicted(max: usize, id: u64, peer: &str, cap: &str) -> String {
         format!(
-            "consent queue full ({max}), evicting oldest pending: id={id} peer={peer} cap={cap}"
+            "consent queue full ({max}), evicting oldest pending: id={id} peer={peer} cap={cap}",
+            peer = crate::device_names::shown(&peer)
         )
     }
 
@@ -399,7 +402,7 @@ mod wording {
     }
 
     pub(super) fn proxy_link_recovered(peer: &str) -> String {
-        format!("tunlion: link to {peer} recovered")
+        format!("tunlion: link to {peer} recovered", peer = crate::device_names::shown(&peer))
     }
 
     pub(super) fn membership_departed(owner_name: &str) -> String {

@@ -1404,7 +1404,23 @@ mod addr_tests {
 /// that addresses it), else `name` as given. Display only: what is sent or
 /// matched stays the key name.
 pub(crate) fn shown(name: &str) -> String {
+    // Only a key name is ever shown otherwise: a name is not read against the
+    // store at all.
+    if !filament_peerloop::device_ref::DeviceRef::is_key_name(name) {
+        return name.to_string();
+    }
     shown_in(name, &given_names_here())
+}
+
+/// The ADDRESS a device goes by in something a program reads, not a person:
+/// an argument a command line passes on (`forward <address>:<port>`, an ssh
+/// host alias), a file name, a prefix matched against names. The explicit
+/// counterpart of [`shown`]: a sentence names a device with `shown`, a
+/// machine string carries its address with this, and the names guard
+/// (`crates/tunlion-source-guards/tests/route_words_guard.rs`) accepts no
+/// third way. Pure (the address as it is).
+pub(crate) fn address_form(address: &str) -> &str {
+    address
 }
 
 /// [`shown`] over the given names. Pure.

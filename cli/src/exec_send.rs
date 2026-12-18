@@ -212,7 +212,8 @@ pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
     format!(
         "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
-        crate::access_ask::ask_cmd(peer)
+        crate::access_ask::ask_cmd(peer),
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -246,9 +247,9 @@ pub(crate) fn spawn_refusal_code(reason: &str) -> Option<i32> {
 /// Say why the remote command could not start, and return its shell code.
 pub(crate) fn spawn_refused(peer: &str, argv0: &str, reason: &str, code: i32) -> i32 {
     let what = if code == EXEC_NOT_FOUND {
-        format!("'{argv0}' is not on {peer}'s PATH")
+        format!("'{argv0}' is not on {peer}'s PATH", peer = crate::device_names::shown(&peer))
     } else {
-        format!("'{argv0}' cannot be executed on {peer}")
+        format!("'{argv0}' cannot be executed on {peer}", peer = crate::device_names::shown(&peer))
     };
     crate::ui::critical(&format!("tunlion exec: {what} ({reason}); exit {code}"));
     code
@@ -354,7 +355,7 @@ async fn exec_once(
         r = bring_up => match r {
             Ok(inner) => inner?,
             Err(_) => {
-                bail!("connect timeout: couldn't reach '{peer}' in 45s");
+                bail!("connect timeout: couldn't reach '{peer}' in 45s", peer = crate::device_names::shown(&peer));
             }
         },
         (_sig, code) = interrupted.as_mut() => return Ok(code),
@@ -423,7 +424,7 @@ async fn exec_once(
             let ev = match crate::l2::recv_selected_event(&mut rx, t.source_id()).await {
                 Some(ev) => ev,
                 None => {
-                    break Err(format!("'{peer}' closed the exec stream before answering"));
+                    break Err(format!("'{peer}' closed the exec stream before answering", peer = crate::device_names::shown(&peer)));
                 }
             };
             match ev {
@@ -574,7 +575,8 @@ async fn exec_once(
                         // only wait on a link that is working and a frame that is not coming.
                         remote_ended = true;
                         bail!(
-                            "exec stream ended without an exit status; the peer's close frame did not arrive ('{peer}')"
+                            "exec stream ended without an exit status; the peer's close frame did not arrive ('{peer}')",
+                            peer = crate::device_names::shown(&peer)
                         );
                     }
                 },
@@ -660,7 +662,7 @@ async fn exec_once(
                             if code.is_some() {
                                 bail!("{}", crate::refusal::explain_frame("exec", peer, &v, "err"));
                             }
-                            bail!("'{peer}' closed the exec stream: {err}");
+                            bail!("'{peer}' closed the exec stream: {err}", peer = crate::device_names::shown(&peer));
                         }
                     }
                     Some(crate::net::Ev::Chunk(_pid, got, _offset, data)) => {
@@ -750,7 +752,7 @@ async fn exec_once(
         // render that as success (contract). A clean remote 0 falls through to Ok.
         match exit_status {
             Some(code) => Ok::<i32, anyhow::Error>(code),
-            None => bail!("'{peer}' closed the exec stream without an exit status"),
+            None => bail!("'{peer}' closed the exec stream without an exit status", peer = crate::device_names::shown(&peer)),
         }
     };
     let end = tokio::select! {

@@ -171,16 +171,14 @@ pub fn render_approve_success(peer_name: &str, cap: &str, expiry: &str) -> Strin
     };
     format!(
         "{ok} {peer_name} can {label} until {expiry}.",
-        ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-    )
+        ok = ui::paint(Tone::Ok, ui::glyph_ok()), peer_name = crate::device_names::shown(&peer_name))
 }
 
 /// Render the deny success message.
 pub fn render_deny_success(peer_name: &str) -> String {
     format!(
         "{ok} Denied. {peer_name} was told nothing was shared. No trace kept.",
-        ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-    )
+        ok = ui::paint(Tone::Ok, ui::glyph_ok()), peer_name = crate::device_names::shown(&peer_name))
 }
 
 #[cfg(test)]

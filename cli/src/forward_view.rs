@@ -135,10 +135,11 @@ impl RefusalTally {
 pub(crate) fn refusal_meaning(peer: &str, rport: u16, reason: &str) -> String {
     match crate::l2::classify_forward_words(reason) {
         crate::l2::ForwardRefusal::NothingListening => format!(
-            "nothing is listening on {peer} port {rport}. Start the service there, or check the port."
+            "nothing is listening on {peer} port {rport}. Start the service there, or check the port.",
+            peer = crate::device_names::shown(&peer)
         ),
-        crate::l2::ForwardRefusal::Policy => format!("{peer} does not allow this forward: {}", reason.trim()),
-        crate::l2::ForwardRefusal::Transient => format!("{peer} could not open port {rport}: {}", reason.trim()),
+        crate::l2::ForwardRefusal::Policy => format!("{peer} does not allow this forward: {}", reason.trim(), peer = crate::device_names::shown(&peer)),
+        crate::l2::ForwardRefusal::Transient => format!("{peer} could not open port {rport}: {}", reason.trim(), peer = crate::device_names::shown(&peer)),
     }
 }
 
@@ -170,7 +171,7 @@ impl LinkNotes {
         }
         self.last_said = Some(now);
         self.said_lost = true;
-        Some(format!("tunlion: link to {peer} dropped, reconnecting"))
+        Some(format!("tunlion: link to {peer} dropped, reconnecting", peer = crate::device_names::shown(&peer)))
     }
 
     pub(crate) fn recovered(&mut self, peer: &str, now: Instant) -> Option<String> {
@@ -178,7 +179,7 @@ impl LinkNotes {
             // The answer to a loss we announced is always worth its line.
             self.said_lost = false;
             self.last_said = Some(now);
-            return Some(format!("tunlion: link to {peer} is back"));
+            return Some(format!("tunlion: link to {peer} is back", peer = crate::device_names::shown(&peer)));
         }
         if self.folded == 0 || self.quiet(now) {
             return None;
@@ -188,7 +189,8 @@ impl LinkNotes {
         Some(format!(
             "tunlion: link to {peer} is back (it dropped {n} more time{} in the last {})",
             if n == 1 { "" } else { "s" },
-            fmt_span(LINK_NOTE_WINDOW)
+            fmt_span(LINK_NOTE_WINDOW),
+            peer = crate::device_names::shown(&peer)
         ))
     }
 
@@ -391,10 +393,10 @@ pub(crate) fn status_of(link: &LinkState, port: &PortState) -> (crate::ui::Tone,
 /// The Hint row, when the state needs one. Pure.
 pub(crate) fn hint_of(peer: &str, rport: u16, link: &LinkState, port: &PortState) -> Option<String> {
     match (port, link) {
-        (PortState::Unreachable(_), _) => Some(format!("check that {peer} is online: tunlion reach {peer}")),
+        (PortState::Unreachable(_), _) => Some(format!("check that {peer} is online: tunlion reach {peer}", peer = crate::device_names::shown(&peer))),
         (PortState::Refused(r), LinkState::Up) => Some(match crate::l2::classify_forward_words(r) {
             crate::l2::ForwardRefusal::NothingListening => {
-                format!("nothing listens on {peer}:{rport}; start it there")
+                format!("nothing listens on {peer}:{rport}; start it there", peer = crate::device_names::shown(&peer))
             }
             _ => refusal_meaning(peer, rport, r),
         }),
@@ -596,14 +598,15 @@ pub(crate) fn reconnect_probe_wanted(open: u64, answered_conn: bool) -> bool {
 /// The ready sentence, said once: no doubled address, the far port named
 /// plainly. Pure.
 pub(crate) fn ready_sentence(lport: u16, peer: &str, rport: u16, here: &str) -> String {
-    format!("Open localhost:{lport} on {here} to reach {peer}'s port {rport}.")
+    format!("Open localhost:{lport} on {here} to reach {peer}'s port {rport}.", peer = crate::device_names::shown(&peer))
 }
 
 /// What a forward that is listening but has NOT reached the peer says. It
 /// must not claim "ready": nothing has answered yet. Pure.
 pub(crate) fn listening_no_link_line(lport: u16, peer: &str, rport: u16) -> String {
     format!(
-        "tunlion: listening on localhost:{lport} for {peer}'s port {rport}; no link to {peer} yet, one opens on the first connection (check with `tunlion reach {peer}`)"
+        "tunlion: listening on localhost:{lport} for {peer}'s port {rport}; no link to {peer} yet, one opens on the first connection (check with `tunlion reach {peer}`)",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -614,7 +617,8 @@ pub(crate) fn summary_line(peer: &str, rport: u16, total: u64, refused: u64, bin
         "tunlion: forward to {peer}:{rport} stopped: {total} connection{}{refused}, {} in, {} out",
         if total == 1 { "" } else { "s" },
         fmt_bytes(bin),
-        fmt_bytes(bout)
+        fmt_bytes(bout),
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -773,7 +777,7 @@ impl ForwardView {
                 if i.panel.route.as_deref() != Some(r) {
                     if let Some(old) = i.panel.route.replace(r.to_string()) {
                         i.panel.event(&stamp(), &format!("route {old} -> {r}"));
-                        route_note = Some(format!("tunlion: link to {peer} now over {r} (was {old})"));
+                        route_note = Some(format!("tunlion: link to {peer} now over {r} (was {old})", peer = crate::device_names::shown(&peer)));
                     }
                 }
             }
@@ -803,7 +807,7 @@ impl ForwardView {
             };
             if was_up {
                 i.panel.link_up_at = None;
-                i.panel.event(&stamp(), &format!("link to {peer} dropped"));
+                i.panel.event(&stamp(), &format!("link to {peer} dropped", peer = crate::device_names::shown(&peer)));
                 i.links.lost(&peer, Instant::now())
             } else {
                 None
@@ -843,9 +847,9 @@ impl ForwardView {
             }
         });
         match note {
-            RefusalNote::First => self.tell(&format!("tunlion: {peer}:{rport} refused: {meaning}"), true),
+            RefusalNote::First => self.tell(&format!("tunlion: {peer}:{rport} refused: {meaning}", peer = crate::device_names::shown(&peer)), true),
             RefusalNote::Still { count, secs } => self.tell(
-                &format!("tunlion: {peer}:{rport} still refused, {count} connections in {secs} s"),
+                &format!("tunlion: {peer}:{rport} still refused, {count} connections in {secs} s", peer = crate::device_names::shown(&peer)),
                 true,
             ),
             RefusalNote::Quiet => {}
@@ -863,14 +867,14 @@ impl ForwardView {
             if probe {
                 if i.refusals.cleared() {
                     i.panel.event(&stamp(), "answering now");
-                    return Some(format!("tunlion: {peer}:{rport} is answering now"));
+                    return Some(format!("tunlion: {peer}:{rport} is answering now", peer = crate::device_names::shown(&peer)));
                 }
                 return None;
             }
             i.answered_conn = true;
             if i.refusals.answered() {
                 i.panel.event(&stamp(), "connected");
-                return Some(format!("tunlion: connected: {peer}:{rport} is answering"));
+                return Some(format!("tunlion: connected: {peer}:{rport} is answering", peer = crate::device_names::shown(&peer)));
             }
             None
         });
@@ -899,9 +903,9 @@ impl ForwardView {
             if matches!(i.panel.port, PortState::Unreachable(_)) {
                 i.panel.port = PortState::Unknown;
             }
-            i.panel.event(&stamp(), &format!("{peer} reachable again"));
+            i.panel.event(&stamp(), &format!("{peer} reachable again", peer = crate::device_names::shown(&peer)));
         });
-        self.tell(&format!("tunlion: {peer} is reachable again; forwarding connections"), true);
+        self.tell(&format!("tunlion: {peer} is reachable again; forwarding connections", peer = crate::device_names::shown(&peer)), true);
     }
 
     /// A local connection that was refused before it was served (the warm

@@ -362,7 +362,7 @@ mod imp {
         if code.is_some() {
             return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err"));
         }
-        bail!("'{peer}' closed the exec stream: {err}")
+        bail!("'{peer}' closed the exec stream: {err}", peer = crate::device_names::shown(&peer))
     }
 
     #[cfg(test)]

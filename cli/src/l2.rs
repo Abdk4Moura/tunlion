@@ -546,11 +546,13 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
 pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)], cause: &str) -> String {
     if let Some((by, why, _)) = refused.first() {
         return format!(
-            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'"
+            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'",
+            peer = crate::device_names::shown(&peer)
         );
     }
     format!(
-        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -732,7 +734,8 @@ async fn bring_up_to_known_in_span(
                         return Err(key_member_err_now(peer_name).await)
                     }
                     _ => bail!(
-                        "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)"
+                        "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)",
+                        peer_name = crate::device_names::shown(&peer_name)
                     ),
                 },
             }
@@ -747,7 +750,8 @@ async fn bring_up_to_known_in_span(
                 crate::exit_codes::ExitKind::NoIdentity,
                 format!(
                     "refusing the fleet dial to '{peer_name}': this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion setup` if this device has no identity. No command payload was sent.",
-                    crate::overlay::key_path().display()
+                    crate::overlay::key_path().display(),
+                    peer_name = crate::device_names::shown(&peer_name)
                 ),
             )
         })?)
@@ -1034,7 +1038,7 @@ async fn bring_up_to_known_in_span(
         }
         let ev = tokio::select! {
             _ = &mut wait_timer, if exec_wait && !wait_line.shown => {
-                wait_line.show(&format!("tunlion: waiting for known device '{peer_name}'..."));
+                wait_line.show(&format!("tunlion: waiting for known device '{peer_name}'...", peer_name = crate::device_names::shown(&peer_name)));
                 continue;
             }
             ev = rx.recv() => match ev {
@@ -1047,7 +1051,8 @@ async fn bring_up_to_known_in_span(
                     // by the guard when this function returns.
                     wait_line.show(&format!(
                         "tunlion: still reaching '{peer_name}'... ({}s)",
-                        connect_started.elapsed().as_secs()
+                        connect_started.elapsed().as_secs(),
+                        peer_name = crate::device_names::shown(&peer_name)
                     ));
                 } else if role != "doctor" && !silent {
                     // A reconnect is silent at every level: the terminal is
@@ -1088,7 +1093,8 @@ async fn bring_up_to_known_in_span(
                     }
                     bail!(
                         "'{peer_name}' did not answer within {}s: it is offline, or `tunlion up` is not running there",
-                        EXEC_SILENT_PEER.as_secs()
+                        EXEC_SILENT_PEER.as_secs(),
+                        peer_name = crate::device_names::shown(&peer_name)
                     );
                 }
                 continue;
@@ -1876,7 +1882,8 @@ pub(crate) fn forward_ready_word(rport: u16, target: ForwardTarget) -> String {
 #[cfg(feature = "forward-server")]
 pub(crate) fn forward_denied_line(peer: &str, rport: u16, reason: &str) -> String {
     format!(
-        "tunlion: forward to {peer}:{rport} stopped: {peer} no longer allows it ({reason}); not listening any more (exit {FORWARD_DENIED_EXIT})"
+        "tunlion: forward to {peer}:{rport} stopped: {peer} no longer allows it ({reason}); not listening any more (exit {FORWARD_DENIED_EXIT})",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -1885,7 +1892,8 @@ pub(crate) fn forward_denied_line(peer: &str, rport: u16, reason: &str) -> Strin
 #[cfg(feature = "forward-server")]
 pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
     format!(
-        "tunlion: cannot reach {peer} (no answer within {secs}s); closed the connection, and new ones are closed at once until {peer} is back (check with `tunlion reach {peer}`)"
+        "tunlion: cannot reach {peer} (no answer within {secs}s); closed the connection, and new ones are closed at once until {peer} is back (check with `tunlion reach {peer}`)",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -1929,7 +1937,8 @@ pub(crate) fn forward_exposed_note(peer: &str, rport: u16, refused: &filament_pe
         format!(
             "If '{peer}' exposed port {rport} (`tunlion expose {rport}` there), no shell is needed: \
              open {host}:{rport} directly, or through the SOCKS5 proxy `tunlion up` runs here \
-             (`tunlion status` shows its curl line), e.g. curl -x socks5h://... http://{host}:{rport}/"
+             (`tunlion status` shows its curl line), e.g. curl -x socks5h://... http://{host}:{rport}/",
+             peer = crate::device_names::shown(&peer)
         )
     })
 }
@@ -1959,19 +1968,21 @@ fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<
                 if let Some(note) = forward_exposed_note(peer, rport, &refused) {
                     fix.push_str(&format!("\n  {note}"));
                 }
-                bail!("tunlion: {peer}:{rport} refused the connection: {reason}{fix}");
+                bail!("tunlion: {peer}:{rport} refused the connection: {reason}{fix}", peer = crate::device_names::shown(&peer));
             }
             ForwardRefusal::NothingListening => {
                 let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
-                    "tunlion: {peer}:{rport} refused a test connection: {reason}. Nothing is accepting on port {rport} there right now; connections will fail until something listens on it."
+                    "tunlion: {peer}:{rport} refused a test connection: {reason}. Nothing is accepting on port {rport} there right now; connections will fail until something listens on it.",
+                    peer = crate::device_names::shown(&peer)
                 ));
                 Ok(ForwardTarget::NothingListening)
             }
             ForwardRefusal::Transient => {
                 let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
-                    "tunlion: {peer}:{rport} refused a test connection: {reason}. The forward stays up; connections may fail until that clears."
+                    "tunlion: {peer}:{rport} refused a test connection: {reason}. The forward stays up; connections may fail until that clears.",
+                    peer = crate::device_names::shown(&peer)
                 ));
                 Ok(ForwardTarget::Open)
             }
@@ -2054,7 +2065,8 @@ pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
     match crate::ctl::try_dial(peer, port).await {
         Some(sock) => pump_stdio_over(sock).await,
         None => bail!(
-            "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)"
+            "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)",
+            peer = crate::device_names::shown(&peer)
         ),
     }
 }
@@ -2106,20 +2118,21 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion netcat: can't reach '{peer}'"),
+                &format!("tunlion netcat: can't reach '{peer}'", peer = crate::device_names::shown(&peer)),
                 &format!(
-                    "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here."
+                    "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
+                    peer = crate::device_names::shown(&peer)
                 ),
                 &[
                     format!(
                         "check it's reachable: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}"))
+                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = crate::device_names::shown(&peer)))
                     ),
                     format!(
                         "diagnose the connect: {}",
                         crate::ui::paint(
                             crate::ui::Tone::Brand,
-                            &format!("tunlion doctor {peer}")
+                            &format!("tunlion doctor {peer}", peer = crate::device_names::shown(&peer))
                         )
                     ),
                 ],
@@ -2189,7 +2202,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
                 crate::refusal::explain_refused("forward", peer, &refused),
             ));
         }
-        bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason);
+        bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason, peer = crate::device_names::shown(&peer));
     }
     let _ = reader.await;
     mux.drop_stream(sid).await;
@@ -2210,7 +2223,8 @@ fn port_in_use_msg(lport: u16, peer: &str, rport: u16) -> String {
     // `forward <device>:<port> --lport <n>` (cli_def.rs Forward), and
     // a_suggested_forward_command_parses pins that.
     format!(
-        "tunlion: local port {lport} is already in use, pick another (e.g. tunlion forward {peer}:{rport} --lport {suggested})"
+        "tunlion: local port {lport} is already in use, pick another (e.g. tunlion forward {peer}:{rport} --lport {suggested})",
+        peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -2549,7 +2563,8 @@ pub async fn forward_cmd(
         bail!(
             "tunlion: '{peer}' is this device - a forward reaches a DIFFERENT machine. \
              Whatever runs on this host's :{rport} is already here as 127.0.0.1:{rport}; \
-             point the forward at another peer (see `tunlion devices`)."
+             point the forward at another peer (see `tunlion devices`).",
+             peer = crate::device_names::shown(&peer)
         );
     }
     // Resolve the peer against the paired devices UP FRONT, so an unknown/typo'd
@@ -2558,7 +2573,8 @@ pub async fn forward_cmd(
     if !crate::device_names::is_reachable_name(peer) {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
-             then `tunlion devices` shows who you can reach."
+             then `tunlion devices` shows who you can reach.",
+             peer = crate::device_names::shown(&peer)
         );
     }
     // Bind first so a port conflict fails fast, before any network work.
@@ -2571,12 +2587,14 @@ pub async fn forward_cmd(
             bail!(
                 "tunlion: cannot bind 127.0.0.1:{lport}: permission denied. Local ports below \
                  1024 need root; pick a higher local port (e.g. `tunlion forward {peer}:{rport} --lport 8{lport:0>3}`) \
-                 or run with sudo."
+                 or run with sudo.",
+                 peer = crate::device_names::shown(&peer)
             );
         }
         Err(e) => {
             return Err(anyhow::Error::new(e).context(format!(
-                "tunlion: failed to bind 127.0.0.1:{lport} for forward to {peer}:127.0.0.1:{rport}"
+                "tunlion: failed to bind 127.0.0.1:{lport} for forward to {peer}:127.0.0.1:{rport}",
+                peer = crate::device_names::shown(&peer)
             )));
         }
     };
@@ -2714,7 +2732,8 @@ pub async fn forward_cmd(
             Ok(false) => {
                 let peer = crate::device_names::shown(&peer);
                 bail!(
-                    "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)"
+                    "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)",
+                    peer = crate::device_names::shown(&peer)
                 )
             }
             Err(_) => {

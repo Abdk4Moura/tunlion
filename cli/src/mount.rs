@@ -170,7 +170,7 @@ pub async fn mount_cmd(
         let port: u16 = std::env::var("TUNLION_SSH_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
         if let Some(_reply) = crate::ctl::try_mount(peer, &remote_path, &local_path, read_only, auto_restore, port).await {
             if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-            crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)"));
+            crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)", peer = crate::device_names::shown(&peer)));
             crate::ui::say(&format!("  check with: tunlion mount --check {local_path}"));
             crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
             return Ok(());
@@ -207,7 +207,8 @@ pub async fn mount_cmd(
                 "  note: `tunlion mount` currently rides sshfs and needs an sshd on '{peer}'. \
                  A no-sshd mesh-native mount is in progress; for now run an sshd there, set \
                  TUNLION_SSH_PORT, or use `tunlion shell {}` for a shell.",
-                crate::refusal::word(&peer)
+                crate::refusal::word(&peer),
+                peer = crate::device_names::shown(&peer)
             ));
             return Err(e);
         }
@@ -241,7 +242,7 @@ pub async fn mount_cmd(
         if relay {
             proxy.push_str(" --relay");
         }
-        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport));
+        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport, peer_name = crate::device_names::address_form(&peer_name)));
         cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
         let dest_token = format!("{}@{}", info.login, info.host);
         cmd.arg(format!("{dest_token}:{remote_path}"));
@@ -265,14 +266,14 @@ pub async fn mount_cmd(
         match status {
             Ok(s) if s.code == 0 => {
                 if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-                crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path}"));
+                crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path}", peer = crate::device_names::shown(&peer)));
                 crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
                 Ok(())
             }
             Ok(s) => {
                 let code = s.code;
                 if code == 255 && info.took_fast_path && !s.auth_refused {
-                    crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
+                    crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'...", peer = crate::device_names::shown(&peer)));
                     let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                     let mut cmd = build_sshfs(&retry, true);
                     cmd.arg(&local_path);
@@ -319,7 +320,7 @@ pub async fn mount_cmd(
         })?;
 
         if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-        crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (id: {mount_id})"));
+        crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (id: {mount_id})", peer = crate::device_names::shown(&peer)));
         crate::ui::say(&format!("  check with: tunlion mount --check {mount_id}"));
         crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
 
@@ -361,7 +362,8 @@ fn monitor_mount(local: String, peer: String, remote: String, _server: String, _
                         "mount {local} is {status}, run `tunlion mount --check {local}` for details"
                     ));
                     crate::ui::say(&format!(
-                        "  to recover: tunlion mount --off {local} && tunlion mount {peer} {remote} {local}"
+                        "  to recover: tunlion mount --off {local} && tunlion mount {peer} {remote} {local}",
+                        peer = crate::device_names::shown(&peer)
                     ));
                     let _ = mount_store::remove_mount(&CliHost, &local);
                     return;

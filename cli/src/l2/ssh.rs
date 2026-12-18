@@ -58,20 +58,21 @@ async fn shell_bootstrap(
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion shell --ssh: can't reach '{peer}'"),
+                &format!("tunlion shell --ssh: can't reach '{peer}'", peer = crate::device_names::shown(&peer)),
                 &format!(
-                    "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here."
+                    "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
+                    peer = crate::device_names::shown(&peer)
                 ),
                 &[
                     format!(
                         "check it's reachable: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}"))
+                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = crate::device_names::shown(&peer)))
                     ),
                     format!(
                         "diagnose the connect: {}",
                         crate::ui::paint(
                             crate::ui::Tone::Brand,
-                            &format!("tunlion doctor {peer}")
+                            &format!("tunlion doctor {peer}", peer = crate::device_names::shown(&peer))
                         )
                     ),
                 ],
@@ -109,7 +110,8 @@ async fn shell_bootstrap(
         if remaining.is_zero() {
             break Err(anyhow!(
                 "shell bootstrap timed out with no answer from '{peer}'. If it is running \
-                 `tunlion up`, this device may hold no shell grant there."
+                 `tunlion up`, this device may hold no shell grant there.",
+                 peer = crate::device_names::shown(&peer)
             ));
         }
         match tokio::time::timeout(remaining, recv_selected_event(&mut rx, t.source_id())).await {
@@ -198,7 +200,7 @@ fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
     } else if why == crate::capability::SHELL_OFF_REASON {
         String::new()
     } else {
-        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer))
+        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer), peer = crate::device_names::shown(&peer))
     };
     anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", peer))
 }
@@ -259,7 +261,7 @@ async fn bootstrap_key(
 /// `account@peer` when an account was asked for. Pure.
 pub(crate) fn login_cache_key(peer: &str, account: Option<&str>) -> String {
     match account {
-        Some(a) => format!("{a}@{peer}"),
+        Some(a) => format!("{a}@{peer}", peer = crate::device_names::address_form(&peer)),
         None => peer.to_string(),
     }
 }
@@ -333,7 +335,8 @@ pub(crate) fn own_key_refusal(peer: &str) -> String {
     format!(
         "tunlion: '{peer}' refused the ssh login. No ssh keys are installed and sshd is never \
          changed on devices, so ssh needs your own key authorized there; for a shell that needs \
-         no ssh setup use `tunlion shell {peer}` or the browser shell."
+         no ssh setup use `tunlion shell {peer}` or the browser shell.",
+         peer = crate::device_names::shown(&peer)
     )
 }
 
@@ -455,7 +458,7 @@ fn spawn_ssh(
     if relay {
         proxy.push_str(" --relay");
     }
-    proxy.push_str(&format!(" forward {peer}:{rport} --stdio"));
+    proxy.push_str(&format!(" forward {peer}:{rport} --stdio", peer = crate::device_names::address_form(&peer)));
 
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{host}");
@@ -558,7 +561,7 @@ const SSH_HOST_ALIAS_PREFIX: &str = "tunlion-";
 
 /// The host alias for `peer`.
 fn ssh_host_alias(peer: &str) -> String {
-    format!("{SSH_HOST_ALIAS_PREFIX}{peer}")
+    format!("{SSH_HOST_ALIAS_PREFIX}{peer}", peer = crate::device_names::address_form(&peer))
 }
 
 /// The peer name inside a host alias.
@@ -679,7 +682,7 @@ pub(crate) fn ssh_transport_args(
     if relay {
         proxy.push_str(" --relay");
     }
-    proxy.push_str(&format!(" forward {peer}:{} --stdio", info.rport));
+    proxy.push_str(&format!(" forward {peer}:{} --stdio", info.rport, peer = crate::device_names::address_form(&peer)));
     args.push("-o".into());
     args.push(format!("ProxyCommand={proxy}"));
     args
@@ -799,21 +802,20 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::
         return Ok(());
     }
     crate::ui::problem(
-        &format!("tunlion shell --ssh: no sshd on '{peer}'"),
+        &format!("tunlion shell --ssh: no sshd on '{peer}'", peer = crate::device_names::shown(&peer)),
         &format!(
             "'{peer}' is reachable, but nothing is listening on localhost:{rport} for ssh. \
              (sshd may be bound to a non-localhost address like the mesh ULA; \
-             `tunlion shell --ssh` connects to localhost:{rport} on the peer.)",
-        ),
+             `tunlion shell --ssh` connects to localhost:{rport} on the peer.)", peer = crate::device_names::shown(&peer)),
         &[
-            format!("start an sshd on '{peer}' listening on localhost (or all interfaces)"),
+            format!("start an sshd on '{peer}' listening on localhost (or all interfaces)", peer = crate::device_names::shown(&peer)),
             format!(
                 "set {} to a different port",
                 crate::ui::paint(crate::ui::Tone::Brand, "TUNLION_SSH_PORT")
             ),
             format!(
                 "use {} for a shell that needs no sshd",
-                crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion shell {peer}"))
+                crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion shell {peer}", peer = crate::device_names::shown(&peer)))
             ),
         ],
     );

@@ -207,7 +207,7 @@ pub(crate) fn resolve_mount_plan(
     let remote = match remote {
         Some(remote) => remote,
         None if caps.interactive => {
-            let entered = prompt_line(&format!("  Shared path on {peer} [.]: "))?;
+            let entered = prompt_line(&format!("  Shared path on {peer} [.]: ", peer = crate::device_names::shown(&peer)))?;
             if entered.is_empty() {
                 ".".to_string()
             } else {
@@ -311,16 +311,18 @@ pub(crate) async fn mount_fuse_cmd(
                         crate::refusal::explain("mount", peer, &e.msg, Some(code), None),
                     ));
                 }
-                bail!("mount refused by {peer}: {} (remote path {remote})", e.msg)
+                bail!("mount refused by {peer}: {} (remote path {remote})", e.msg, peer = crate::device_names::shown(&peer))
             }
         },
         Ok(Err(e)) => bail!(
             "mount to {peer} failed before it started: {e} \
-             (peer may be untrusted or the link dropped; nothing was mounted)"
+             (peer may be untrusted or the link dropped; nothing was mounted)",
+             peer = crate::device_names::shown(&peer)
         ),
         Err(_) => bail!(
             "mount to {peer} timed out waiting for the remote filesystem \
-             (no response in 10s; nothing was mounted)"
+             (no response in 10s; nothing was mounted)",
+             peer = crate::device_names::shown(&peer)
         ),
     }
 
@@ -340,7 +342,8 @@ pub(crate) async fn mount_fuse_cmd(
             "read only"
         } else {
             "read and write"
-        }
+        },
+        peer = crate::device_names::shown(&peer)
     ));
     ui::say(&format!(
         "  {} mounted. unmount with `tunlion mount --off {local}` or ctrl-c",

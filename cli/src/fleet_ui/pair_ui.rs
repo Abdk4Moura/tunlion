@@ -19,7 +19,7 @@ pub fn render_same_person_banner(device_name: &str) -> String {
     let ok = ui::paint(Tone::Ok, ui::glyph_ok());
     format!(
         "\n  {head}\n\n  {you}\n    {ok} Send each other files\n    {ok} Read your shared folder\n    {ok} Reach ports you choose to expose\n\n  {later}",
-        head = ui::paint(Tone::Bold, &format!("{device_name} is one of your devices")),
+        head = ui::paint(Tone::Bold, &format!("{device_name} is one of your devices", device_name = crate::device_names::shown(&device_name))),
         you = "Your devices can",
         later = ui::paint(
             Tone::Dim,
@@ -100,17 +100,16 @@ pub fn render_inter_user_form(peer_name: &str) -> String {
         dir_out = ui::paint(Tone::Dim, "(o)"),
         dir_both = format!("{} both ways", ui::paint(Tone::Dim, "( )")),
         rule = super::rule(),
-        can = format!("  {} {}: send files", ui::paint(Tone::Ok, ui::glyph_ok()), peer_name),
+        can = format!("  {} {}: send files", ui::paint(Tone::Ok, ui::glyph_ok()), crate::device_names::shown(&peer_name)),
         cannot = format!(
             "  {} you -> {}: nothing / {} cannot shell, mount, or reach other ports",
             ui::paint(Tone::Err, ui::glyph_err()),
-            peer_name,
-            peer_name
+            crate::device_names::shown(&peer_name),
+            crate::device_names::shown(&peer_name)
         ),
         meta = meta(&format!("{} external / one-way / expires 14:41 (in 1h) / no auto-renew", ui::glyph_extern())),
         grant = ui::paint(Tone::Bold, "[ Grant ]"),
-        cancel = ui::paint(Tone::Dim, "[ Cancel ]"),
-    )
+        cancel = ui::paint(Tone::Dim, "[ Cancel ]"), peer_name = crate::device_names::shown(&peer_name))
 }
 
 /// Render the inter-user success message.
@@ -124,8 +123,7 @@ pub fn render_inter_user_success(peer_name: &str, cap: &str, expiry: &str) -> St
         "{ok} {peer_name} can {cap_label} until {expiry}. It ends on its own; no cleanup needed.\n{echo}",
         ok = ui::paint(Tone::Ok, ui::glyph_ok()),
         cap_label = if cap == "shell" { "act as you through a shell (OWNER-EQUIVALENT)" } else { cap },
-        echo = echo,
-    )
+        echo = echo, peer_name = crate::device_names::shown(&peer_name))
 }
 
 /// Non-TTY refusal: add is interactive.
