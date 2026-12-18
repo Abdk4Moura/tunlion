@@ -881,12 +881,46 @@ pub fn departure_is_news<'a>(name: &str, remaining: impl IntoIterator<Item = &'a
     name.is_empty() || !remaining.into_iter().any(|n| n == name)
 }
 
-fn presence_glyph(p: Presence, log: &dyn LogSink) -> (&'static str, Tone, &'static str) {
-    match p {
-        Presence::Ready => (log.glyph_ok(), Tone::Ok, ""),
-        Presence::Away => ("●", Tone::Warn, "away"),
-        Presence::Reconnecting => ("◌", Tone::Warn, "reconnecting..."),
-        Presence::Connecting => ("◌", Tone::Dim, "connecting..."),
+/// The mark, tone and note a peer shows on the roster line. The link's verdict
+/// decides whether the peer answers: a link whose WebRTC presence reads
+/// `Ready` but whose heartbeat is not answered (Suspect) or gone (Down) is not
+/// shown as fine, so the daemon log cannot contradict `devices`. Presence only
+/// tells an answering link apart from one the peer stepped away from.
+fn presence_glyph(
+    p: Presence,
+    verdict: crate::link_manager::liveness::Liveness,
+    log: &dyn LogSink,
+) -> (&'static str, Tone, &'static str) {
+    use crate::link_manager::liveness::Liveness;
+    match verdict {
+        Liveness::Up { .. } => match p {
+            Presence::Away => ("●", Tone::Warn, "away"),
+            _ => (log.glyph_ok(), Tone::Ok, ""),
+        },
+        Liveness::Suspect => ("●", Tone::Warn, "not answering"),
+        Liveness::Down => ("◌", Tone::Warn, "reconnecting..."),
+        Liveness::Dialing | Liveness::Proving => ("◌", Tone::Dim, "connecting..."),
+    }
+}
+
+#[cfg(test)]
+mod roster_glyph_tests {
+    use super::*;
+    use crate::link_manager::liveness::Liveness;
+
+    /// The mark follows the verdict: a link WebRTC calls ready that the
+    /// heartbeat no longer answers is not shown as fine.
+    #[test]
+    fn a_ready_link_whose_heartbeat_is_not_answered_is_not_shown_as_fine() {
+        let log = crate::host::NoLog;
+        let ok = presence_glyph(Presence::Ready, Liveness::Up { rtt_ms: 5 }, &log);
+        assert_eq!(ok.2, "", "an answering link");
+        for v in [Liveness::Suspect, Liveness::Down, Liveness::Proving, Liveness::Dialing] {
+            let g = presence_glyph(Presence::Ready, v, &log);
+            assert_ne!(g.0, ok.0, "{v:?} shown as an answering link");
+            assert!(!g.2.is_empty(), "{v:?} says nothing");
+        }
+        assert_eq!(presence_glyph(Presence::Away, Liveness::Up { rtt_ms: 5 }, &log).2, "away");
     }
 }
 
@@ -3637,7 +3671,7 @@ impl Conn {
             } else if unnamed && !show_raw {
                 continue;
             } else {
-                let (m, t, n) = presence_glyph(l.presence, &*self.log);
+                let (m, t, n) = presence_glyph(l.presence, self.link_liveness(id), &*self.log);
                 parts.push(peer_entry(&*self.log, l.label(), m, t, n));
             }
         }
