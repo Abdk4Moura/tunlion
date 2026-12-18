@@ -76,6 +76,12 @@ impl WarmView {
         crate::route_kind::RouteKind::parse(self.link(key)?.route.as_deref()?).map(crate::route_kind::RouteKind::word)
     }
 
+    /// The words for the same link's route ("local network", "direct",
+    /// "relayed"): what every surface shows, said here once.
+    pub fn route_shown(&self, key: &[u8; 32]) -> Option<&'static str> {
+        crate::route_kind::RouteKind::parse(self.link(key)?.route.as_deref()?).map(crate::route_kind::RouteKind::shown)
+    }
+
     /// The held links as devices the one resolver may match a typed name
     /// against (`device_name::key_named`): each link that proved a key, under
     /// its listed name and under the name it said. A link that proved no key
@@ -136,7 +142,9 @@ mod tests {
         assert!(w.online(&key(1)));
         assert!(!w.online(&key(2)), "a same-named device with no link is offline");
         assert_eq!(w.route_kind(&key(1)), Some("relay"));
+        assert_eq!(w.route_shown(&key(1)), Some("relayed"), "the words go out with the kind; no surface makes its own");
         assert_eq!(w.route_kind(&key(2)), None);
+        assert_eq!(w.route_shown(&key(2)), None);
     }
 
     /// A key arriving in capitals, or a name differing in case, is not a
@@ -147,6 +155,7 @@ mod tests {
         let w = WarmView::parse(&upper);
         assert!(w.online(&key(0xab)));
         assert_eq!(w.route_kind(&key(0xab)), Some("lan"));
+        assert_eq!(w.route_shown(&key(0xab)), Some("local network"));
     }
 
     /// A link that proved no key is shown by name and matches no device.

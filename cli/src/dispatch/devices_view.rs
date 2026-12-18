@@ -132,6 +132,8 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
                 "route": crate::warm_route_kind(warm, *key),
+                // The same route in the words every surface shows.
+                "routeShown": crate::warm_route_shown(warm, *key),
                 // What this own device last said of its lockdown (true,
                 // false, or null when it said nothing): information only.
                 "lockdown": crate::sibling_lockdown(warm, n),
@@ -169,6 +171,7 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
         row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
         row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
         row["route"] = json!(crate::warm_route_kind(warm, Some(device.key)));
+        row["routeShown"] = json!(crate::warm_route_shown(warm, Some(device.key)));
         row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
     }
     // The owner's signed name is the device's name, even where its pairing
