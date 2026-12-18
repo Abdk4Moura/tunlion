@@ -135,6 +135,7 @@ impl RecvLoop<'_> {
                 &pid,
                 fleet_pending.contains(&pid),
                 fleet_verified.contains(&pid),
+                &host.pairings(),
             )
         {
             log.debug(&format!(

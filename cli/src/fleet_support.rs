@@ -299,63 +299,6 @@ pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
 /// that could name itself could name itself after a device that holds grants.
 /// Returns None when we hold no record for that key, which is the normal case
 /// for a sibling met for the first time.
-/// May we install an overlay route for this peer over the link we hold?
-///
-/// A direct-QUIC link always can (real QUIC datagrams). A RELAY link can only if
-/// the peer said it understands relay datagrams, because the packets ride a
-/// reserved sid an older peer would silently discard. Installing a route into a
-/// peer that drops it is worse than having no route: it looks reachable and is
-/// not.
-pub(crate) fn fleet_route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
-    conn.link(pid).map(|l| l.direct).unwrap_or(false) || peer_relay_datagrams
-}
-
-/// Is this link one that must prove itself with a `fleet-hello`?
-///
-/// Answered from the LINK's own shape, deliberately not from `fleet_pending`.
-/// That set is populated only by the fleet-channel presence branch, but warm-hold
-/// re-establishes links BY NAME, so a re-established link was never marked, never
-/// sent a hello, and silently reverted to unverified while looking alive and
-/// correctly named. That is what made a verified sibling ineligible for the warm
-/// path after its first reconnect.
-///
-/// Fleet-shaped means: not already identity-proven by a pair secret, and either
-/// carrying no secret at all or carrying the FLEET secret (which is what
-/// `start_direct_fleet` puts there, and which proves membership, not identity).
-pub(crate) fn fleet_shaped_link(conn: &Conn, pid: &str) -> bool {
-    conn.link(pid)
-        .map(|l| {
-            !l.trusted
-                && match &l.expected_secret {
-                    None => true,
-                    Some((_, secret)) => fleet::rv().as_deref() == Some(secret.as_str()),
-                }
-        })
-        .unwrap_or(false)
-}
-
-/// Must L3 wait for `fleet-hello` on this link?
-///
-/// Only when the link has NOTHING else proving who the peer is. Two devices in
-/// one fleet are usually ALSO paired, so they meet on both channels and the pid
-/// lands in `fleet_pending` even though the pair-secret MAC already proved
-/// identity. Withholding a route from such a link is wrong, and it is what made
-/// L3 silently unavailable between a joined device and its owner.
-pub(crate) fn fleet_identity_pending(
-    conn: &Conn,
-    pid: &str,
-    pending: bool,
-    verified: bool,
-) -> bool {
-    if !pending || verified {
-        return false;
-    }
-    // A pair secret on the link is independent proof; fleet-hello adds nothing.
-    conn.link(pid)
-        .map(|l| l.expected_secret.is_none())
-        .unwrap_or(true)
-}
-
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
         filament_peerloop::recv::store::record_label(d)

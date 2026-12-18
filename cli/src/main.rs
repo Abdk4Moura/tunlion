@@ -204,7 +204,7 @@ mod fleet_support;
 mod revocation_live;
 /// Used invitations, kept on disk apart from any device record.
 mod invite_burn;
-pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_lapsed};
+pub(crate) use fleet_support::{apply_reconfigure, fleet_indexed_name, fleet_share_root, sweep_lapsed};
 /// Identity creation, joining and the state behind them.
 mod identity_flow;
 pub(crate) use identity_flow::{join_cmd, local_device_cert, open_enrollment};
