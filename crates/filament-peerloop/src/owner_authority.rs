@@ -188,10 +188,78 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
     }
 }
 
+/// What an answer of this module was computed from: the store's objects and
+/// local state, and the files beside it that decide whether a credential is
+/// held here (the device key, the signer and passkey files, the device
+/// records that name a holder elsewhere).
+#[derive(Clone, PartialEq)]
+struct AnswerInputs {
+    log: (Option<u64>, u64, u64),
+    local: crate::access_store::LocalState,
+    files: Vec<Option<(u64, Option<std::time::SystemTime>, Option<u64>)>>,
+}
+
+impl AnswerInputs {
+    fn of(dir: &Path, ps: &PersistentAccessStore) -> Self {
+        let print = |rel: &str| {
+            let meta = std::fs::metadata(dir.join(rel)).ok()?;
+            #[cfg(unix)]
+            let ino = Some(std::os::unix::fs::MetadataExt::ino(&meta));
+            #[cfg(not(unix))]
+            let ino = None;
+            Some((meta.len(), meta.modified().ok(), ino))
+        };
+        let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(f)).collect();
+        files.push(print("overlay.ed25519"));
+        files.push(print(crate::recv::store::DEVICES_FILE));
+        AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files }
+    }
+}
+
+/// How long an answer stands without its inputs changing: a credential's
+/// liveness is judged at a time, so the answer is judged again at least
+/// this often.
+const ANSWER_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+type Answers<T> = std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (AnswerInputs, std::time::Instant, T)>>>;
+
+/// The answer `compute` gives for this store and these files, computed once
+/// per change of them (or per [`ANSWER_FRESH`]). The daemon asks the owner's
+/// authority and key many times a second (the device records, the pending
+/// channels, the overlay's role); each answer built the access engine over
+/// the whole store again.
+fn remembered<T: Clone>(answers: &'static Answers<T>, dir: &Path, ps: &PersistentAccessStore, compute: impl FnOnce() -> T) -> T {
+    let inputs = AnswerInputs::of(dir, ps);
+    {
+        let guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, at, answer)) = guard.as_ref().and_then(|m| m.get(dir)) {
+            if *seen == inputs && at.elapsed() < ANSWER_FRESH {
+                return answer.clone();
+            }
+        }
+    }
+    let answer = compute();
+    let mut guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= 128 && !map.contains_key(dir) {
+        map.clear();
+    }
+    map.insert(dir.to_path_buf(), (inputs, std::time::Instant::now(), answer.clone()));
+    answer
+}
+
 /// [`owner_authority`] over the access store the caller already opened
 /// (`None`: this device holds no store files). A caller that asks several
 /// questions of one store opens it once.
 pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
+    static ANSWERS: Answers<OwnerAuthority> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_authority_computed(dir, opened)),
+        None => owner_authority_computed(dir, opened),
+    }
+}
+
+fn owner_authority_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
     let store = DeviceStore::open(dir);
     let ps = match opened.filter(|ps| is_rooted(ps)) {
         Some(ps) => ps,
@@ -274,6 +342,14 @@ pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
 
 /// [`owner_pub`] over the access store the caller already opened.
 pub fn owner_pub_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
+    static ANSWERS: Answers<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_pub_computed(dir, opened)),
+        None => owner_pub_computed(dir, opened),
+    }
+}
+
+fn owner_pub_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
     use ring::signature::KeyPair as _;
     match owner_authority_in(dir, opened) {
         OwnerAuthority::OwnerDevice => {
