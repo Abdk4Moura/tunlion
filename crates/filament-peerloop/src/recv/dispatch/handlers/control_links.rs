@@ -988,7 +988,7 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
                 Vec::new()
             }
         };
-        StoreDone::GossipOutbound { messages }
+        StoreDone::Recorded { kind: tunlion_objects::Kind::History, messages }
     });
 }
 

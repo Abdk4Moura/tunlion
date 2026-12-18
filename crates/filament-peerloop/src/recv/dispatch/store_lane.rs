@@ -125,6 +125,12 @@ pub(super) enum StoreDone {
     GossipOutbound {
         messages: Vec<(String, Value)>,
     },
+    /// A record appended of what was served (`kind`: History), and the
+    /// gossip that offers it to the owner's devices.
+    Recorded {
+        kind: tunlion_objects::Kind,
+        messages: Vec<(String, Value)>,
+    },
     /// The periodic access tick: gossip to send, the auth-key and mesh
     /// channels to listen on, and key-joined peers whose membership ended.
     AccessTick {
@@ -248,6 +254,9 @@ impl StoreDone {
     /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
     /// change nothing.
     pub(super) fn marks_facts_due(&self) -> bool {
+        if let StoreDone::Recorded { kind, .. } = self {
+            return crate::access_store::changes_decisions(*kind);
+        }
         !matches!(
             self,
             StoreDone::FactsRefreshed

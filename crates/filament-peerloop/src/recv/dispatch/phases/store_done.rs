@@ -1167,7 +1167,7 @@ impl RecvLoop<'_> {
                     #[cfg(not(feature = "mesh"))]
                     let _ = inserted;
                 }
-                StoreDone::GossipOutbound { messages } => {
+                StoreDone::GossipOutbound { messages } | StoreDone::Recorded { messages, .. } => {
                     spawn_send_controls(conn, messages);
                 }
                 StoreDone::AccessTick {
