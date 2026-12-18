@@ -1031,7 +1031,14 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    let snap = if admission && !cache.lock_free(&dir) {
+    // A write this process holds the store for that changes no decision (a
+    // history record, a liveness stamp) is not a writer whose outcome is
+    // missing: no other writer can hold the lock meanwhile, and everything
+    // written before it was published when it reloaded. The admission
+    // decides on the published decisions instead of waiting behind it.
+    let snap = if cache.soft_write_in_flight() && access_store::access_lock_held_here() {
+        cache.decision_snapshot(&dir).or_else(|| cache.published_decision())
+    } else if admission && !cache.lock_free(&dir) {
         None
     } else {
         cache.decision_snapshot(&dir)
