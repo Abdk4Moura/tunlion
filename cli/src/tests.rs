@@ -2536,18 +2536,18 @@ fn printed_hints_parse_as_typed() {
         PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
     ];
     let mut rendered = vec![
-        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::shell_remedy_command(&crate::device_names::DeviceAddr::new("ci-runner")),
         crate::refusal::owner_grant_shell_here("laptop"),
         crate::grant_cmd::never_off_elsewhere("home-box", &[0xab; 32], "shell"),
-        crate::refusal::owner_grant_connect_on("ci-runner"),
-        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::owner_grant_connect_on(&crate::device_names::DeviceAddr::new("ci-runner")),
+        crate::refusal::shell_remedy_command(&crate::device_names::DeviceAddr::new("ci-runner")),
         crate::refusal::grant_shell_cmd(
             &crate::refusal::word(&crate::display_name()),
-            &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
+            &crate::refusal::grant_target_for(&crate::device_names::DeviceAddr::new("a1b2c3d4e5f6a7b8c9d0"), Some(&["ci".to_string()])),
         ),
-        crate::access_ask::ask_cmd("mac"),
+        crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new("mac")),
         crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), 1_800_000_600, 1_800_000_000),
-        crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
+        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", 1_800_000_000, 1_800_000_060),
         crate::fleet_ui::devices::review_hint(true).to_string(),
         crate::fleet_ui::devices::review_hint(false).to_string(),
         crate::fleet_ui::requests::render_approve_guard(3, "shell"),
@@ -2567,14 +2567,14 @@ fn printed_hints_parse_as_typed() {
     ] {
         for member in [false, true] {
             for f in &shapes {
-                let (text, cmd) = remedy_for(code, "ci-runner", "laptop", None, member, f);
+                let (text, cmd) = remedy_for(code, &crate::device_names::DeviceAddr::new("ci-runner"), "laptop", None, member, f);
                 rendered.push(text);
                 rendered.extend(cmd);
             }
         }
     }
     for f in &shapes {
-        rendered.push(crate::refusal::owner_grant_shell_text("ci-runner", f));
+        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), f));
     }
     // `grant`'s own refusals for a device outside the mesh, both of them.
     {
@@ -5023,7 +5023,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
     // The ceiling re-enrolment starts on the owner with a forget of a live
     // certified device; it must succeed too.
     let (dir, now, _, _) = fixture("ceiling");
-    let first = crate::refusal::ceiling_steps("alpha", "p9-b")[0].clone();
+    let first = crate::refusal::ceiling_steps(&crate::device_names::DeviceAddr::new("alpha"), "p9-b")[0].clone();
     let cmd = &first[first.find("tunlion").unwrap()..];
     run(cmd, now).unwrap_or_else(|e| panic!("`{cmd}` failed: {e}"));
     assert!(crate::device_names::cert_named("p9-b").is_none());
@@ -5061,7 +5061,7 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
     }
     let refusal = crate::refusal::explain(
         "exec",
-        "alpha",
+        &crate::device_names::DeviceAddr::new("alpha"),
         crate::capability::CEILING_REASON,
         Some(crate::refusal::Code::Ceiling),
         Some("p9-b"),

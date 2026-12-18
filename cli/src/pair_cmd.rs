@@ -467,13 +467,13 @@ pub(crate) fn browser_hint(data: &Value) -> bool {
 
 /// Say the outcome. Returns the error to exit with when what was asked for
 /// did not happen (exit 1), None otherwise.
-fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Error> {
+fn report_enrolment_outcome(o: &EnrolOutcome, peer: &crate::device_names::DeviceAddr) -> Option<anyhow::Error> {
     use filament_pair::pair_words::{browser_paired, shortfall_words, Shortfall};
     let shortfall = match o {
         EnrolOutcome::Fine => return None,
         EnrolOutcome::OwnerBrowserNotFleet => {
             // A browser pairing is a success: what it is and what it is not, in one line.
-            ui::say(&format!("  {}", browser_paired(peer)));
+            ui::say(&format!("  {}", browser_paired(peer.address_form())));
             return None;
         }
         EnrolOutcome::OwnerNotEnrolled { offer_seen, failed_proof } => Shortfall::NotEnrolled { offer_seen: *offer_seen, failed_proof: *failed_proof },
@@ -488,7 +488,7 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
     } else {
         String::new()
     };
-    let words = shortfall_words(&shortfall, peer, &crate::refusal::word(peer), &own_word);
+    let words = shortfall_words(&shortfall, peer.address_form(), &crate::refusal::word(peer.address_form()), &own_word);
     ui::unfinished(&words.headline, words.detail.as_deref(), &words.steps);
     words.exit.map(|e| crate::exit_codes::reported_because(crate::exit_codes::ExitKind::Other, e))
 }
@@ -576,23 +576,23 @@ pub(crate) fn expose_verdict_for_refusal(why: &str) -> filament_peerloop::expose
 
 /// What a pairing that could not deliver or receive a certificate says. It
 /// failed, on this side: nothing was stored here.
-pub(crate) fn expose_unmet_msg(unmet: &filament_peerloop::expose::Unmet, peer: &str) -> String {
+pub(crate) fn expose_unmet_msg(unmet: &filament_peerloop::expose::Unmet, peer: &crate::device_names::DeviceAddr) -> String {
     use filament_peerloop::expose::Unmet;
     match unmet {
         Unmet::CertMissing => format!(
             "pairing did not finish: {peer} said it would send its device certificate, and it never arrived. \
              Nothing was stored; run the pairing again with a FRESH code",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         ),
         Unmet::CertRefused(why) => format!(
             "pairing REFUSED: {peer}'s device certificate did not verify ({why}). \
              Nothing was stored; ask for a FRESH code",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         ),
         Unmet::NotAcknowledged => format!(
             "pairing did not finish: {peer} never confirmed it received this device's certificate. \
              Nothing was stored here; run the pairing again with a FRESH code",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         ),
     }
 }
@@ -731,8 +731,8 @@ fn existing_owner_authority_here() -> bool {
 
 /// The final line of a pairing that made the peer one of your devices: on the
 /// owner side (we certified it) or on the device that was certified. Pure.
-pub(crate) fn enrolled_final_line(peer: &str, this_device_joined: bool) -> String {
-    let p = ui::paint(ui::Tone::Bold, peer);
+pub(crate) fn enrolled_final_line(peer: &crate::device_names::DeviceAddr, this_device_joined: bool) -> String {
+    let p = ui::paint(ui::Tone::Bold, peer.address_form());
     if this_device_joined {
         format!("Done. This device and {p} are your devices")
     } else {
@@ -778,7 +778,7 @@ pub(crate) fn grant_at(holds_authority: bool, store_root: Option<[u8; 32]>, gran
 /// none: the owner's `done: X is one of your devices` line (the device stored
 /// the certificate) already said it, and saying it twice is two sentences for
 /// one outcome. Pure.
-pub(crate) fn ending_done_line(peer: &str, this_device_joined: bool, owner_already_said_done: bool) -> Option<String> {
+pub(crate) fn ending_done_line(peer: &crate::device_names::DeviceAddr, this_device_joined: bool, owner_already_said_done: bool) -> Option<String> {
     (!owner_already_said_done || this_device_joined).then(|| enrolled_final_line(peer, this_device_joined))
 }
 
@@ -1067,7 +1067,7 @@ async fn claim_via_core(code: &str, server: &str, relay: bool, petname: Option<S
             let n = &result.name;
             if !result.owner_name.is_empty() {
                 ui::say(&step_line(&certified_by_line(&result.owner_name)));
-                ui::say(&step_line(&enrolled_final_line(n, true)));
+                ui::say(&step_line(&enrolled_final_line(&crate::device_names::DeviceAddr::new(n.as_str()), true)));
                 ui::say(&ui::paint(
                     ui::Tone::Dim,
                     &format!("  next: tunlion send <file> --to {} \u{b7} tunlion devices", crate::refusal::word(n)),
@@ -1831,7 +1831,7 @@ async fn pair_with_purpose(
                         // one that came did not verify: never a pairing with an
                         // uncertified device. Nothing has been stored yet.
                         if let Some(unmet) = expose_x.unmet(cer.peer_acks_expose(), cer.peer_will_expose()) {
-                            bail!("{}", expose_unmet_msg(&unmet, &n));
+                            bail!("{}", expose_unmet_msg(&unmet, &crate::device_names::DeviceAddr::new(n.as_str())));
                         }
                         let same_person = peer_identity_cert
                             .as_ref()
@@ -1849,7 +1849,7 @@ async fn pair_with_purpose(
                         // MITM check. A real SAS belongs in the crypto gate.
                         // Fail-closed: check BEFORE any write if peer previously had identity and now does NOT expose
                         if same_person {
-                            ui::say(&fleet_ui::pair_ui::render_same_person_banner(&n));
+                            ui::say(&fleet_ui::pair_ui::render_same_person_banner(&crate::device_names::DeviceAddr::new(n.as_str())));
                         }
                         // A device this side made one of the owner's in this
                         // ceremony is a member by the signed `Enrol`, which is
@@ -2033,7 +2033,7 @@ async fn pair_with_purpose(
                             peer_identity_cert.as_ref().is_some_and(|c| !c.is_self_cert()),
                         ) {
                             let (headline, detail, steps) =
-                                external_pairing_notice(&n, &display_name(), internal);
+                                external_pairing_notice(&crate::device_names::DeviceAddr::new(n.as_str()), &display_name(), internal);
                             ui::unfinished(&headline, Some(detail.as_str()), &steps);
                         }
                         // Eval item 2: a device forgotten earlier and added again
@@ -2136,10 +2136,10 @@ async fn pair_with_purpose(
                             }
                         }
                         if same_person {
-                            ui::say(&fleet_ui::pair_ui::render_same_person_success(&n));
+                            ui::say(&fleet_ui::pair_ui::render_same_person_success(&crate::device_names::DeviceAddr::new(n.as_str())));
                         } else if says_one_of_your_devices(&outcome, issued_cert.is_some() || issued_mesh_enrol.is_some() || joined_mesh) {
                             // The one line that says what you got.
-                            if let Some(done) = ending_done_line(&n, joined_mesh, owner_said_done) {
+                            if let Some(done) = ending_done_line(&crate::device_names::DeviceAddr::new(n.as_str()), joined_mesh, owner_said_done) {
                                 ui::say(&step_line(&done));
                             }
                             ui::say(&ui::paint(
@@ -2177,7 +2177,7 @@ async fn pair_with_purpose(
                                 ));
                             }
                         }
-                        let failed = report_enrolment_outcome(&outcome, &n);
+                        let failed = report_enrolment_outcome(&outcome, &crate::device_names::DeviceAddr::new(n.as_str()));
                         // The program that showed the code learns what the
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
@@ -2254,7 +2254,7 @@ async fn pair_with_purpose(
                 if agreed_secret.is_some() {
                     if let Some(unmet) = expose_x.unmet(cer.peer_acks_expose(), cer.peer_will_expose()) {
                         let who = petname.clone().unwrap_or_else(|| "the other device".into());
-                        bail!("{}", expose_unmet_msg(&unmet, &who));
+                        bail!("{}", expose_unmet_msg(&unmet, &crate::device_names::DeviceAddr::new(who.as_str())));
                     }
                 }
                 bail!(
@@ -3345,33 +3345,33 @@ pub(crate) fn rename_hint(name: &str) -> String {
 /// join this identity; otherwise they make THIS device join the peer's.
 /// Every step is a command the CLI accepts (pinned by the test below).
 pub(crate) fn external_pairing_notice(
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     me: &str,
     asked_to_own: bool,
 ) -> (String, String, Vec<String>) {
-    let peer_w = crate::refusal::word(peer);
+    let peer_w = crate::refusal::word(peer.address_form());
     let me_w = crate::refusal::word(me);
-    let headline = format!("'{peer}' was filed as EXTERNAL, not as one of your devices", peer = crate::device_names::shown(&peer));
+    let headline = format!("'{peer}' was filed as EXTERNAL, not as one of your devices", peer = peer.shown());
     let detail = if asked_to_own {
         format!(
             "'{peer}' already has its own identity, different from this device's, so pairing could not make it yours. External devices are someone else's: time-boxed and deny-by-default.",
-            peer = crate::device_names::shown(&peer)
+            peer = peer.shown()
         )
     } else {
         format!(
             "'{peer}' and this device have different identities, so each is EXTERNAL to the other: time-boxed and deny-by-default.",
-            peer = crate::device_names::shown(&peer)
+            peer = peer.shown()
         )
     };
     let steps = if asked_to_own {
         vec![
-            format!("if '{peer}' is yours, on '{peer}' run: tunlion down --yes && tunlion reset", peer = crate::device_names::shown(&peer)),
-            format!("then here: tunlion devices forget {peer_w} -y && tunlion add {peer_w} (and do what it prints on '{peer}')", peer = crate::device_names::shown(&peer)),
+            format!("if '{peer}' is yours, on '{peer}' run: tunlion down --yes && tunlion reset", peer = peer.shown()),
+            format!("then here: tunlion devices forget {peer_w} -y && tunlion add {peer_w} (and do what it prints on '{peer}')", peer = peer.shown()),
         ]
     } else {
         vec![
-            format!("if this device should be one of '{peer}'s, run here: tunlion down --yes && tunlion reset", peer = crate::device_names::shown(&peer)),
-            format!("then on '{peer}': tunlion add {me_w} (and do what it prints here)", peer = crate::device_names::shown(&peer)),
+            format!("if this device should be one of '{peer}'s, run here: tunlion down --yes && tunlion reset", peer = peer.shown()),
+            format!("then on '{peer}': tunlion add {me_w} (and do what it prints here)", peer = peer.shown()),
         ]
     };
     (headline, detail, steps)
@@ -3473,7 +3473,7 @@ mod external_notice_tests {
     fn the_steps_name_commands_that_parse() {
         use clap::Parser;
         for own in [true, false] {
-            let (headline, _, steps) = external_pairing_notice("p1-b", "p1-a", own);
+            let (headline, _, steps) = external_pairing_notice(&crate::device_names::DeviceAddr::new("p1-b"), "p1-a", own);
             assert!(headline.contains("EXTERNAL"), "{headline}");
             for step in steps {
                 let Some(start) = step.find("tunlion ") else { continue };
@@ -3701,9 +3701,9 @@ mod enrol_flow_tests {
     /// then "Done. X is one of your devices". One outcome, one sentence.
     #[test]
     fn the_owner_says_it_is_one_of_your_devices_once() {
-        assert_eq!(ending_done_line("pop", false, true), None, "the done: line already said it");
-        assert!(ending_done_line("pop", false, false).is_some(), "no done: line came first");
-        assert!(ending_done_line("pop", true, true).is_some(), "the joiner has no done: line of its own");
+        assert_eq!(ending_done_line(&crate::device_names::DeviceAddr::new("pop"), false, true), None, "the done: line already said it");
+        assert!(ending_done_line(&crate::device_names::DeviceAddr::new("pop"), false, false).is_some(), "no done: line came first");
+        assert!(ending_done_line(&crate::device_names::DeviceAddr::new("pop"), true, true).is_some(), "the joiner has no done: line of its own");
     }
 
     /// Owner report: "Another device I own" + a code ended as a plain pairing
@@ -3758,7 +3758,7 @@ mod enrol_flow_tests {
         });
         assert_eq!(browser, EnrolOutcome::OwnerBrowserNotFleet);
         assert!(
-            report_enrolment_outcome(&browser, "iPad").is_none(),
+            report_enrolment_outcome(&browser, &crate::device_names::DeviceAddr::new("iPad")).is_none(),
             "a browser pairing is a success (exit 0)"
         );
         // Native peer with no offer: still a failure (exit 1).
@@ -3768,7 +3768,7 @@ mod enrol_flow_tests {
             EnrolOutcome::OwnerNotEnrolled { offer_seen: false, failed_proof: false }
         );
         assert!(
-            report_enrolment_outcome(&native, "laptop").is_some(),
+            report_enrolment_outcome(&native, &crate::device_names::DeviceAddr::new("laptop")).is_some(),
             "a native device that never offered its key must still fail"
         );
         // A browser marker must not excuse a key offer that failed its proof.
@@ -3783,7 +3783,7 @@ mod enrol_flow_tests {
             bad_offer,
             EnrolOutcome::OwnerNotEnrolled { offer_seen: true, failed_proof: true }
         );
-        assert!(report_enrolment_outcome(&bad_offer, "iPad").is_some());
+        assert!(report_enrolment_outcome(&bad_offer, &crate::device_names::DeviceAddr::new("iPad")).is_some());
     }
 
     /// `direct:false` is a transport capability, not device-kind evidence.
@@ -3990,9 +3990,9 @@ mod identity_expose_tests {
         assert_eq!(a, Some(Unmet::NotAcknowledged), "the sender must not report success");
         assert_eq!(b, Some(Unmet::CertMissing), "the receiver must not report success");
         assert!(!landed);
-        let said = expose_unmet_msg(&Unmet::CertMissing, "laptop");
+        let said = expose_unmet_msg(&Unmet::CertMissing, &crate::device_names::DeviceAddr::new("laptop"));
         assert!(said.contains("laptop said it would send its device certificate") && said.contains("Nothing was stored"), "{said}");
-        let said = expose_unmet_msg(&Unmet::NotAcknowledged, "laptop");
+        let said = expose_unmet_msg(&Unmet::NotAcknowledged, &crate::device_names::DeviceAddr::new("laptop"));
         assert!(said.contains("never confirmed it received"), "{said}");
     }
 

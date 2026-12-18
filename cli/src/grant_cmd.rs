@@ -808,7 +808,7 @@ mod tests {
             .expect("the runner is a key member");
         let runner_name = filament_peerloop::device_ref::DeviceRef::for_key(&runner, None).key_name;
         let facts = crate::refusal::PeerFacts { in_mesh: true, key_groups: Some(m.groups.clone()) };
-        let text = crate::refusal::owner_grant_shell_text(&runner_name, &facts);
+        let text = crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(runner_name.as_str()), &facts);
         let printed = &text[text.find("tunlion grant ").expect("a grant command")..];
         let printed = printed.split("  (").next().unwrap();
         // The printed subject is this device's own name. Resolved as printed,

@@ -361,7 +361,7 @@ mod imp {
         }
         let (code, _) = crate::refusal::from_frame(v, "err");
         if code.is_some() {
-            return Err(crate::access_ask::refused_from_frame("exec", peer.address_form(), v, "err"));
+            return Err(crate::access_ask::refused_from_frame("exec", &crate::device_names::DeviceAddr::new(peer.address_form()), v, "err"));
         }
         bail!("'{peer}' closed the exec stream: {err}", peer = peer.shown())
     }

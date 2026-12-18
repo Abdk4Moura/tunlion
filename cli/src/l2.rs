@@ -1857,7 +1857,7 @@ fn forward_refusal_fix(peer: &crate::device_names::DeviceAddr, refused: &filamen
     // forward to a port nothing published rode the shell grant), never a
     // connect grant it never had.
     if let Some((action, _)) = filament_peerloop::refusal::grant_ended_from_reason(reason) {
-        let (text, ask) = crate::refusal::ended_remedy("forward", peer.address_form(), &action);
+        let (text, ask) = crate::refusal::ended_remedy("forward", &peer, &action);
         return Some((text, Some(ask)));
     }
     // A forward asks to connect, never for a shell: a missing grant is the
@@ -1867,7 +1867,7 @@ fn forward_refusal_fix(peer: &crate::device_names::DeviceAddr, refused: &filamen
         c => c,
     };
     let me = refused.as_name.clone().or_else(|| crate::refusal::name_from_reason(reason)).unwrap_or_else(crate::display_name);
-    Some(crate::refusal::remedy_from_reason(code, peer.address_form(), &me, reason))
+    Some(crate::refusal::remedy_from_reason(code, &peer, &me, reason))
 }
 
 /// G: `forward` rides the shell grant, so a device without one was refused
@@ -1905,7 +1905,7 @@ fn forward_probe_verdict(peer: &crate::device_names::DeviceAddr, rport: u16, pro
         ForwardProbe::Refused(refused) => match classify_forward_refusal(&refused) {
             ForwardRefusal::Policy => {
                 let reason = refused.reason.as_str();
-                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer.address_form(), &refused) {
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(&peer, &refused) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
                         format!("tunlion: {first}\n  {files}"),
@@ -2047,7 +2047,7 @@ pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rp
                 if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
-                        crate::refusal::explain_refused("forward", peer.address_form(), &refused),
+                        crate::refusal::explain_refused("forward", &peer, &refused),
                     ));
                 }
             }
@@ -2151,7 +2151,7 @@ pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rp
         if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Denied,
-                crate::refusal::explain_refused("forward", peer.address_form(), &refused),
+                crate::refusal::explain_refused("forward", &peer, &refused),
             ));
         }
         bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason, peer = peer.shown());
@@ -2336,7 +2336,7 @@ impl ForwardActivity {
     /// forward stops the same way whichever learned it first.
     fn denied_by_policy(&self, refused: &filament_peerloop::refusal::Refused) {
         let reason = refused.reason.as_str();
-        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer.shown(), refused) {
+        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, refused) {
             crate::ui::critical(&format!("tunlion: {first}"));
             crate::ui::critical(&format!("  {files}"));
             let _ = self.denied.send(reason.trim().to_string());

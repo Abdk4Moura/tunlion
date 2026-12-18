@@ -71,7 +71,7 @@ pub(crate) fn final_refusal_remedy(peer: &crate::device_names::DeviceAddr, code:
         return None;
     }
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
-    Some(match crate::refusal::remedy_from_reason(code, peer.address_form(), &me, reason) {
+    Some(match crate::refusal::remedy_from_reason(code, &peer, &me, reason) {
         (text, Some(cmd)) => format!("  {text}\n    {cmd}"),
         (text, None) => format!("  {text}"),
     })
@@ -312,7 +312,7 @@ mod membership_ended_tests {
         let sent = super::final_refusal_remedy(&crate::device_names::DeviceAddr::new("e6d8ea7639d488fdb004"), Some(r.code), &r.reason).expect("a final refusal");
         assert!(sent.contains("has ended"), "{sent}");
         let me = crate::refusal::name_from_reason(&r.reason).unwrap_or_else(crate::display_name);
-        let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, "e6d8ea7639d488fdb004", &me, None, false);
+        let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, &crate::device_names::DeviceAddr::new("e6d8ea7639d488fdb004"), &me, None, false);
         let exec = match cmd {
             Some(c) => format!("  {text}\n    {c}"),
             None => format!("  {text}"),
