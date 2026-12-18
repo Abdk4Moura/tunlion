@@ -207,7 +207,9 @@ impl RecvLoop<'_> {
                 );
                 // Drop the old client (no-op if already gone). Its close, when
                 // it lands, carries the old id and is ignored above.
+                loop_budget.enter("signaling-disconnect");
                 let _ = sio.disconnect().await;
+                loop_budget.enter("signaling-heal");
                 let (ctx, srv, tx2) = (transport_context.clone(), server.to_string(), tx.clone());
                 *reconnect_task = Some(tokio::spawn(async move { net::reconnect_signaling(&ctx, &srv, tx2).await }));
             }
@@ -239,6 +241,7 @@ impl RecvLoop<'_> {
                                 ));
                             }
                         }
+                        loop_budget.enter("signaling-resubscribe");
                         sess.invalidate();
                         // The re-subscribe below (and the `sync` emitted by
                         // `sess.tick`) puts every known-device channel back on
@@ -266,6 +269,7 @@ impl RecvLoop<'_> {
                         *signaling_down_since = None;
                         *signaling_up_since = Some(Instant::now());
                         *probed_silence = None;
+                        loop_budget.enter("signaling-heal");
                         health.note_redialed();
                         host.report_signaling(&health);
                         // Visible: pairs with the "reconnecting..." line so the
@@ -298,6 +302,7 @@ impl RecvLoop<'_> {
         // supports 1 room/socket. This MUST run at loop top-level, not nested in
         // the signaling-reconnect Ok arm: a stable daemon (signaling never down)
         // would otherwise never subscribe and no ephemeral device could enroll.
+        loop_budget.enter("signaling-arm-gate");
         if let Some(pub_bytes) = host.owner_pub() {
             let ek = ports.identity.enroll_channel(&pub_bytes);
             let armed = ports.identity.is_armed();
