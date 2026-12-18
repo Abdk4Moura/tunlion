@@ -195,6 +195,10 @@ pub fn shortfall_words(s: &Shortfall, peer: &str, peer_word: &str, own_word: &st
     }
 }
 
+/// `up` with a join key made in another mesh than the one this device holds:
+/// refused before anything is signed, and what to do.
+pub const JOIN_KEY_OTHER_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; to join that mesh instead, run `tunlion reset` here first (this removes this device's own mesh), then join again";
+
 /// The owner answered no: the pairing stays, without a certificate.
 pub const KEPT_AS_PAIRING: &str = "kept as a pairing: files only, no owner certificate";
 

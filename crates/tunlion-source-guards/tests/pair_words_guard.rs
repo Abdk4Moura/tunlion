@@ -110,6 +110,7 @@ fn the_outcome_sentences_are_the_tables_not_the_cli_files() {
             "was certified here, but",
             "kept as a pairing",
             "a browser reaches this device through",
+            "to join that mesh instead",
         ] {
             if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(lead)) {
                 stray.push(format!("{rel}: {lead}"));
