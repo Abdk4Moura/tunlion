@@ -190,7 +190,8 @@ out=[]
 for dev in sys.argv[2:]:
     for f in ('access/objects.log', 'devices.json'):
         r=c.get(f'{dev}:{f}:read',0); w=c.get(f'{dev}:{f}:change',0)
-        if r > w: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
+        # +1: a change made just before the window opened is read inside it.
+        if r > w + 1: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
 print('; '.join(out))" "$WORK/opens.json" owner m1 m2)
 if [ -z "$reads" ]; then
   ok "L2 reads: no daemon read its access log or devices.json more often than they changed in ${WINDOW_SECS}s at rest"
