@@ -307,6 +307,9 @@ pub(super) struct Ticks {
     pub(super) sweep_job: Option<tokio::task::JoinHandle<usize>>,
     pub(super) lan_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) lan_round_planning: Option<Instant>,
+    /// When the arm gate's last read was queued (or came back): the next one
+    /// waits out `ARM_GATE_EVERY`. `None` before the first.
+    pub(super) arm_gate_read: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,

@@ -94,6 +94,7 @@ impl RecvLoop<'_> {
             ticks: Ticks {
                 ref mut lan_round_planning,
                 ref mut lan_beacon_planning,
+                ref mut arm_gate_read,
                 ..
             },
             ..
@@ -626,6 +627,24 @@ impl RecvLoop<'_> {
                     if beacon.is_none() && offline && missing > 0 {
                         if let Some(l) = conn.lan.as_ref() {
                             l.query_soon();
+                        }
+                    }
+                }
+                StoreDone::ArmGateRead { channel, armed } => {
+                    // The cadence runs from when the read came back.
+                    *arm_gate_read = Some(Instant::now());
+                    // Channel-based (not room) because the server supports one
+                    // room per socket. At the FRONT: appended after 64+ device
+                    // channels it would be cut by the server's channel cap on
+                    // every re-sync.
+                    if let Some(ek) = channel {
+                        let subscribed = sess.channels.contains(&ek);
+                        if armed && !subscribed {
+                            sess.prioritize_channel(ek.clone());
+                            let _ = sio.emit("subscribe", json!({ "channels": [ek] })).await;
+                        } else if !armed && subscribed {
+                            sess.channels.retain(|c| c != &ek);
+                            let _ = sio.emit("channel-goodbye", json!({ "channels": [ek] })).await;
                         }
                     }
                 }

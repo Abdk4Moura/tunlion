@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How often the arm gate reads the owner key and the armed set.
+const ARM_GATE_EVERY: Duration = Duration::from_secs(1);
+
 impl RecvLoop<'_> {
     /// The signaling self-heal: silence probes, reconnects, the watchdog
     /// (budget phase `signaling-heal`).
@@ -46,8 +49,13 @@ impl RecvLoop<'_> {
                 ref mut reconnect_task,
                 ..
             },
+            reads: StoreReads {
+                ref store_lane,
+                ..
+            },
             ticks: Ticks {
                 ref mut digest_epoch_fresh,
+                ref mut arm_gate_read,
                 ..
             },
             ..
@@ -303,21 +311,18 @@ impl RecvLoop<'_> {
         // the signaling-reconnect Ok arm: a stable daemon (signaling never down)
         // would otherwise never subscribe and no ephemeral device could enroll.
         loop_budget.enter("signaling-arm-gate");
-        if let Some(pub_bytes) = host.owner_pub() {
-            let ek = ports.identity.enroll_channel(&pub_bytes);
-            let armed = ports.identity.is_armed();
-            let subscribed = sess.channels.contains(&ek);
-            if armed && !subscribed {
-                // At the FRONT: appended after 64+ device channels it would be
-                // cut by the server's channel cap on every re-sync.
-                sess.prioritize_channel(ek.clone());
-                let _ = sio.emit("subscribe", json!({ "channels": [ek] })).await;
-            } else if !armed && subscribed {
-                sess.channels.retain(|c| c != &ek);
-                let _ = sio
-                    .emit("channel-goodbye", json!({ "channels": [ek] }))
-                    .await;
-            }
+        // The owner key is read from the access store and the armed set from
+        // its file: reads that held the loop for as long as a loaded disk took
+        // (signaling-arm-gate/BuildWake, 2 to 2.7 s). They are queued on the
+        // store lane; the subscribe or goodbye is decided on the pass that
+        // applies them (StoreDone::ArmGateRead).
+        if arm_gate_read.is_none_or(|t| t.elapsed() >= ARM_GATE_EVERY) {
+            *arm_gate_read = Some(Instant::now());
+            let (host, identity) = (host.clone(), ports.identity.clone());
+            store_lane.write("arm-gate read", move || {
+                let channel = host.owner_pub().map(|p| identity.enroll_channel(&p));
+                StoreDone::ArmGateRead { channel, armed: identity.is_armed() }
+            });
         }
     }
 }

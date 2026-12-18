@@ -852,3 +852,27 @@ fn inbound_stall_parks_without_unilateral_ladder() {
         "ladder reachable on the receiver path: {body}"
     );
 }
+
+// ---- the arm gate reads the owner key and the armed set off the loop ----
+
+/// The arm gate ran on every loop pass and read the owner key (the access
+/// store, opened from disk) and the armed set (a file) inline: a loaded CI
+/// disk held the loop 2 to 2.7 s (signaling-arm-gate/BuildWake, the
+/// direct-flap gate's boxa and boxb panicking on the loop budget). Now the
+/// reads are queued on the store lane, one at a time and no more often than
+/// the cadence, and the subscribe or goodbye is decided on the pass that
+/// applies them.
+#[test]
+fn the_arm_gate_reads_the_owner_key_and_the_armed_set_off_the_loop() {
+    let text = super::source::production();
+    let at = text.find("loop_budget.enter(\"signaling-arm-gate\");").expect("the arm-gate stretch");
+    let end = at + text[at..].find("\n    }\n").expect("the stretch ends");
+    let stretch = &text[at..end];
+    for banned in ["host.owner_pub()", ".is_armed()", ".enroll_channel("] {
+        let inline = stretch.find(banned).filter(|i| !stretch[..*i].contains("store_lane.write(\"arm-gate read\""));
+        assert!(inline.is_none(), "the arm gate reads inline on the loop: {banned}");
+    }
+    assert!(stretch.contains("store_lane.write(\"arm-gate read\""), "the arm gate's reads are not queued on the store lane");
+    assert!(stretch.contains("arm_gate_read.is_none_or(|t| t.elapsed() >= ARM_GATE_EVERY)"), "a read is queued over one in flight, or every pass");
+    assert!(text.contains("StoreDone::ArmGateRead { channel, armed } => {"), "the result is not applied on a later pass");
+}
