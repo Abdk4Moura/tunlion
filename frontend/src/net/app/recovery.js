@@ -165,3 +165,13 @@ export function decideRoomSwitchLinks({ linkIds, knownIds }) {
   const known = new Set(knownIds)
   return { close: linkIds.filter((id) => !known.has(id)), keep: linkIds.filter((id) => known.has(id)) }
 }
+
+// The relay saying "this peer left" describes its signalling socket, not the
+// data path (the same rule as the digest reconcile above). A link that is still
+// a live data channel is kept: the link's own liveness ends it when the peer is
+// really gone. Closing it on the signalling event cut a finished transfer off
+// from its delivery-ack (C9: the CLI's signalling left while data flowed).
+// Returns 'keep' or 'close'.
+export function decideOnPeerLeft(link) {
+  return linkIsLive(link) ? 'keep' : 'close'
+}

@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -911,8 +911,16 @@ export function useTunlion() {
           pakeLeftRef.current = gone
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
         }
+        const leaver = linksRef.current.get(id)
+        if (decideOnPeerLeft(leaver) === 'keep') {
+          // Signalling and the data channel are independent: the link carries on
+          // and ends by its own liveness if the peer is really gone.
+          log.debug('rtc: signalling says the peer left but its data link is live, keeping it', id.slice(-6))
+          tel('peer-left-kept', { peer: id.slice(-6) })
+          return
+        }
         provenRef.current.delete(id)
-        linksRef.current.get(id)?.close('peer-left')
+        leaver?.close('peer-left')
         linksRef.current.delete(id)
         removePeer(id)
         setPendingKeeps((prev) => prev.filter((k) => k.peerId !== id)) // moot now (C27)
