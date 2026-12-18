@@ -2704,13 +2704,20 @@ pub(crate) async fn send_cmd(
                             }
                         });
                     } else if is_direct {
+                        // The words reach and doctor use (RouteKind::reach_words),
+                        // so a relayed QUIC link reads "relay (tunlion)".
+                        let label = crate::conn::shown_direct_route(&direct_route, &t);
                         ui::debug(&format!(
                             "    {}",
                             ui::paint(
                                 ui::Tone::Dim,
-                                &format!("route: {}", crate::conn::shown_direct_route(&direct_route, &t))
+                                &format!("route: {}", filament_peerloop::route_kind::RouteKind::reach_words(&label))
                             )
                         ));
+                        // Relay honesty (§3.3) holds on a relayed QUIC link too.
+                        if filament_peerloop::route_kind::RouteKind::is_relay(&label) {
+                            ui::critical(&format!("    {}", relay_banner()));
+                        }
                     }
                     // L1-a: on the `--code` path, run the ephemeral SPAKE2
                     // ceremony BEFORE offering any byte. While auth is pending,

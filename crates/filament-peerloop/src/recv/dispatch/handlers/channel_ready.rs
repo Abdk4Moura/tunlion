@@ -515,16 +515,20 @@ impl RecvLoop<'_> {
                     }
                 });
             } else if is_direct {
+                // The words reach and doctor use (RouteKind::reach_words), so a
+                // relayed QUIC link reads "relay (tunlion)".
+                let label = crate::conn::shown_direct_route(&direct_route, &t);
                 log.debug(&format!(
                     "    {}",
                     log.paint(
                         Tone::Dim,
-                        &format!(
-                            "route: {}",
-                            crate::conn::shown_direct_route(&direct_route, &t)
-                        )
+                        &format!("route: {}", crate::route_kind::RouteKind::reach_words(&label))
                     )
                 ));
+                // Relay honesty (§3.3) holds on a relayed QUIC link too.
+                if crate::route_kind::RouteKind::is_relay(&label) {
+                    log.critical(&format!("    {}", host.relay_banner()));
+                }
             }
         }
         // Warm-reuse readiness: proactively prove our identity to a KNOWN

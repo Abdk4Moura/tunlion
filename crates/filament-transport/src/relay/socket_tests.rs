@@ -25,7 +25,7 @@ fn endpoint_on(sock: Arc<RelaySocket>) -> quinn::Endpoint {
     let mut ep = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(crate::direct::server_config().expect("server config")),
-        sock,
+        sock.view(None),
         Arc::new(quinn::TokioRuntime),
     )
     .expect("endpoint over the relay socket");

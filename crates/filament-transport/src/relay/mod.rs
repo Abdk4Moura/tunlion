@@ -15,6 +15,7 @@
 //!   (the live check, an ignored test fed from a credentials file).
 
 pub mod path;
+pub mod pool;
 pub mod probe;
 pub mod servers;
 pub mod socket;

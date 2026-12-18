@@ -10,18 +10,18 @@
 //!   A destination with no channel yet has its packets held (at most
 //!   [`HELD_MAX`]) while the control task binds one, then sent in order. Never a
 //!   Send indication: its 36 bytes would break the MTU budget (4.2).
-//! - `poll_recv` is the socket's only reader. ChannelData becomes a datagram
+//! - A reader task is the socket's only reader. ChannelData becomes a datagram
 //!   from the channel's peer; a Data indication (a peer we permitted but have no
 //!   channel for, typically the first packets of a peer dialing our relayed
 //!   address) becomes a datagram from its sender and starts a binding for it;
 //!   a STUN response goes to the control transaction waiting for it.
+//! - Datagrams go to [`RelayView`]s: one allocation serves many links, each a
+//!   view that receives what its peer sends (or, for an acceptor that does not
+//!   know its peer yet, what no other view claims), each under its own quinn
+//!   endpoint. The daemon holds one allocation this way (design 4.1).
 //! - The control task owns the [`Session`]: it binds channels, installs
 //!   permissions, refreshes the allocation at half its lifetime, rebinds
 //!   channels and permissions before they lapse, and releases the allocation.
-//!
-//! Control answers arrive through `poll_recv`, so the socket must be under a
-//! quinn `Endpoint` (whose driver always polls it) before [`RelaySocket::permit`],
-//! [`RelaySocket::bind`] or [`RelaySocket::release`] is awaited.
 //!
 //! Loss of the allocation latches [`RelaySocket::lost`]: a refresh or rebind the
 //! server refused or never answered, or the server's port refusing our packets.
@@ -44,7 +44,6 @@ use std::time::Duration;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use webrtc::stun::message::{
@@ -107,7 +106,11 @@ impl Channels {
 
 /// See the module docs.
 pub struct RelaySocket {
-    io: UdpSocket,
+    io: Arc<UdpSocket>,
+    /// Where the reader task delivers each peer's packets (see [`RelayView`]).
+    views: Mutex<Views>,
+    /// Ends the reader task when the socket is dropped.
+    _reader_stop: oneshot::Sender<()>,
     server: SocketAddr,
     allocation: Allocation,
     channels: Mutex<Channels>,
@@ -144,9 +147,13 @@ impl RelaySocket {
             other => other?,
         };
         let (io, session, _early) = client.into_parts();
+        let io = Arc::new(io);
         let (tx, rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
         let sock = Arc::new(RelaySocket {
-            io,
+            io: io.clone(),
+            views: Mutex::new(Views::default()),
+            _reader_stop: stop_tx,
             server,
             allocation,
             channels: Mutex::new(Channels::default()),
@@ -163,6 +170,7 @@ impl RelaySocket {
             rx,
             allocation.lifetime,
         ));
+        tokio::spawn(reader(io, Arc::downgrade(&sock), stop_rx));
         Ok(sock)
     }
 
@@ -278,19 +286,36 @@ impl RelaySocket {
     }
 }
 
-impl AsyncUdpSocket for RelaySocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Poller(self))
+impl RelaySocket {
+    /// A quinn socket over this allocation that receives only what `peer`
+    /// sends (one link's view); `None` receives what no peer view claims
+    /// (an acceptor that does not know its peer's address yet). One
+    /// allocation serves many links this way, each with its own endpoint.
+    pub fn view(self: &Arc<Self>, peer: Option<SocketAddr>) -> Arc<RelayView> {
+        let (tx, rx) = mpsc::channel(VIEW_QUEUE);
+        let mut v = self.views.lock().expect("views");
+        match peer {
+            Some(p) => {
+                v.by_peer.insert(p, tx);
+            }
+            None => v.any = Some(tx),
+        }
+        Arc::new(RelayView {
+            sock: self.clone(),
+            peer,
+            rx: Mutex::new(rx),
+        })
     }
 
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+    /// Send one datagram to `dest` as ChannelData, holding it while the
+    /// channel is being bound (see the module docs).
+    fn send_datagram(&self, dest: SocketAddr, contents: &[u8]) -> io::Result<()> {
         if self.lost() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "TURN allocation lost",
             ));
         }
-        let dest = transmit.destination;
         let channel = {
             let mut ch = self.channels.lock().expect("channels");
             match ch.by_peer.get(&dest) {
@@ -299,7 +324,7 @@ impl AsyncUdpSocket for RelaySocket {
                     let first = !ch.held.contains_key(&dest);
                     let held = ch.held.entry(dest).or_default();
                     if held.len() < HELD_MAX {
-                        held.push(transmit.contents.to_vec());
+                        held.push(contents.to_vec());
                     }
                     drop(ch);
                     if first {
@@ -309,9 +334,127 @@ impl AsyncUdpSocket for RelaySocket {
                 }
             }
         };
-        let mut out = Vec::with_capacity(CHANNEL_DATA_HEADER + transmit.contents.len());
-        encode_channel_data(channel, transmit.contents, &mut out);
+        let mut out = Vec::with_capacity(CHANNEL_DATA_HEADER + contents.len());
+        encode_channel_data(channel, contents, &mut out);
         self.io.try_send(&out).map(|_| ())
+    }
+
+    /// Hand a peer's datagram to the view that receives it; dropped when the
+    /// view's queue is full or nothing receives it, as UDP would.
+    fn deliver(&self, from: SocketAddr, data: Vec<u8>) {
+        let v = self.views.lock().expect("views");
+        let tx = v.by_peer.get(&from).or(v.any.as_ref());
+        if let Some(tx) = tx {
+            let _ = tx.try_send((from, data));
+        }
+    }
+}
+
+/// Packets queued for one view before it reads them.
+const VIEW_QUEUE: usize = 1024;
+
+#[derive(Default)]
+struct Views {
+    by_peer: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+    any: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+}
+
+/// The socket's only reader: ChannelData and Data indications go to the view
+/// of their peer (an indication also starts a binding back), STUN answers to
+/// the control transaction waiting for them. Ends when the socket is dropped.
+async fn reader(io: Arc<UdpSocket>, sock: Weak<RelaySocket>, mut stop: oneshot::Receiver<()>) {
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let n = tokio::select! {
+            _ = &mut stop => return,
+            r = io.recv(&mut buf) => match r {
+                Ok(n) => n,
+                Err(e) => {
+                    let Some(s) = sock.upgrade() else { return };
+                    if e.kind() == io::ErrorKind::ConnectionRefused {
+                        // The server's port refused us: nothing there any more.
+                        s.mark_lost(format!("TURN server {} refused: {e}", s.server));
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(s) = sock.upgrade() else { return };
+        if let Some((number, data)) = decode_channel_data(&buf[..n]) {
+            let peer = s
+                .channels
+                .lock()
+                .expect("channels")
+                .by_number
+                .get(&number)
+                .copied();
+            if let Some(peer) = peer {
+                s.deliver(peer, data.to_vec());
+            }
+            continue;
+        }
+        if let Some((from, data)) = parse_data_indication(&buf[..n]) {
+            s.want_channel(from);
+            s.deliver(from, data);
+            continue;
+        }
+        if let Some(res) = parse_response(&buf[..n]) {
+            if let Some(w) = s
+                .waiters
+                .lock()
+                .expect("waiters")
+                .remove(&res.transaction_id.0)
+            {
+                let _ = w.send(res);
+            }
+        }
+    }
+}
+
+/// One link's quinn socket over a shared allocation ([`RelaySocket::view`]).
+pub struct RelayView {
+    sock: Arc<RelaySocket>,
+    peer: Option<SocketAddr>,
+    rx: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+}
+
+impl fmt::Debug for RelayView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RelayView({:?} for {:?})",
+            self.sock.relayed(),
+            self.peer
+        )
+    }
+}
+
+impl RelayView {
+    pub fn socket(&self) -> &Arc<RelaySocket> {
+        &self.sock
+    }
+}
+
+impl Drop for RelayView {
+    fn drop(&mut self) {
+        let mut v = self.sock.views.lock().expect("views");
+        match self.peer {
+            Some(p) => {
+                v.by_peer.remove(&p);
+            }
+            None => v.any = None,
+        }
+    }
+}
+
+impl AsyncUdpSocket for RelayView {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Poller(self.sock.clone()))
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.sock
+            .send_datagram(transmit.destination, transmit.contents)
     }
 
     fn poll_recv(
@@ -320,44 +463,11 @@ impl AsyncUdpSocket for RelaySocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let buf: &mut [u8] = &mut bufs[0];
-        loop {
-            let n = {
-                let mut rb = ReadBuf::new(&mut *buf);
-                match ready!(self.io.poll_recv(cx, &mut rb)) {
-                    Ok(()) => rb.filled().len(),
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                        // The server's port refused us: nothing there any more.
-                        self.mark_lost(format!("TURN server {} refused: {e}", self.server));
-                        continue;
-                    }
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-            };
-            if let Some((number, data)) = decode_channel_data(&buf[..n]) {
-                let len = data.len();
-                let peer = self
-                    .channels
-                    .lock()
-                    .expect("channels")
-                    .by_number
-                    .get(&number)
-                    .copied();
-                let Some(peer) = peer else { continue };
-                buf.copy_within(CHANNEL_DATA_HEADER..CHANNEL_DATA_HEADER + len, 0);
-                meta[0] = RecvMeta {
-                    addr: peer,
-                    len,
-                    stride: len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                return Poll::Ready(Ok(1));
-            }
-            if let Some((from, data)) = parse_data_indication(&buf[..n]) {
-                let len = data.len();
-                buf[..len].copy_from_slice(&data);
-                self.want_channel(from);
+        let mut rx = self.rx.lock().expect("view queue");
+        match ready!(rx.poll_recv(cx)) {
+            Some((from, data)) => {
+                let len = data.len().min(bufs[0].len());
+                bufs[0][..len].copy_from_slice(&data[..len]);
                 meta[0] = RecvMeta {
                     addr: from,
                     len,
@@ -365,27 +475,19 @@ impl AsyncUdpSocket for RelaySocket {
                     ecn: None,
                     dst_ip: None,
                 };
-                return Poll::Ready(Ok(1));
+                Poll::Ready(Ok(1))
             }
-            if let Some(res) = parse_response(&buf[..n]) {
-                if let Some(w) = self
-                    .waiters
-                    .lock()
-                    .expect("waiters")
-                    .remove(&res.transaction_id.0)
-                {
-                    let _ = w.send(res);
-                }
-            }
+            // The socket is gone: nothing will ever arrive.
+            None => Poll::Pending,
         }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.allocation.relayed)
+        Ok(self.sock.allocation.relayed)
     }
 
     fn may_fragment(&self) -> bool {
-        !self.allocation.dont_fragment
+        !self.sock.allocation.dont_fragment
     }
 }
 
@@ -398,7 +500,7 @@ impl UdpPoller for Poller {
     }
 }
 
-/// One request through the socket: the answer arrives via `poll_recv`.
+/// One request through the socket: the answer arrives via the reader task.
 async fn transact(
     sock: &RelaySocket,
     session: &mut Session,

@@ -21,29 +21,12 @@ use crate::turn_bridge::{self, TCP_AFTER, TLS_AFTER_TCP};
 /// A whole allocation attempt is bounded by this.
 pub const ALLOCATE_BUDGET: Duration = Duration::from_secs(8);
 
-/// An allocation ready to carry a relayed QUIC link. Dropped without carrying
-/// one, it releases the allocation.
+/// An allocation ready to carry relayed QUIC links: many at once, each over
+/// its own view (`RelaySocket::view`). The daemon holds one (`RelayPool`).
+#[derive(Clone)]
 pub struct RelayPath {
     pub socket: Arc<RelaySocket>,
     pub server: RelayServer,
-    /// A link rides it: the allocation lives as long as the link's endpoint.
-    carrying: bool,
-}
-
-impl Drop for RelayPath {
-    fn drop(&mut self) {
-        if self.carrying {
-            return;
-        }
-        let socket = self.socket.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            // Fire and forget: the Refresh goes out whether or not an endpoint
-            // is reading its answer, and the server frees the allocation.
-            rt.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(3), socket.release()).await;
-            });
-        }
-    }
 }
 
 impl std::fmt::Debug for RelayPath {
@@ -66,15 +49,16 @@ impl RelayPath {
         self.server.route_label()
     }
 
-    /// A quinn endpoint over this allocation, configured as the direct race's
-    /// endpoints are (`direct::bind_endpoint`).
-    pub fn endpoint(&self) -> anyhow::Result<quinn::Endpoint> {
+    /// A quinn endpoint over a view of this allocation (`peer` as in
+    /// `RelaySocket::view`), configured as the direct race's endpoints are
+    /// (`direct::bind_endpoint`).
+    pub fn endpoint(&self, peer: Option<SocketAddr>) -> anyhow::Result<quinn::Endpoint> {
         let runtime =
             quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
         let mut ep = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(crate::direct::server_config()?),
-            self.socket.clone(),
+            self.socket.view(peer),
             runtime,
         )?;
         ep.set_default_client_config(crate::direct::client_config()?);
@@ -85,11 +69,11 @@ impl RelayPath {
     /// address (a relay-to-relay pair). The channel to the peer is bound first,
     /// which also installs its permission, so neither end's first packets wait.
     /// The race and its authentication are the direct ones, verbatim; the link
-    /// carries this path's route label. On a win the allocation lives on with
-    /// the link's endpoint; on a loss it is released.
+    /// carries this path's route label and its endpoint holds a view of the
+    /// allocation for as long as it lives. Other links share the allocation.
     #[allow(clippy::too_many_arguments)]
     pub async fn race(
-        mut self,
+        &self,
         context: &crate::TransportContext,
         peer_relayed: SocketAddr,
         secret: &str,
@@ -101,8 +85,9 @@ impl RelayPath {
         tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
         exchange: bool,
         server_public_dialed: Arc<std::sync::atomic::AtomicBool>,
+        answered: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<crate::direct::UnreadTransport> {
-        let ep = match self.endpoint() {
+        let ep = match self.endpoint(Some(peer_relayed)) {
             Ok(ep) => ep,
             Err(e) => {
                 crate::hooks::debug(&format!("tunlion: relay endpoint: {e}"));
@@ -120,7 +105,7 @@ impl RelayPath {
         }
         #[cfg(feature = "sim")]
         let ep = crate::direct::BoundEndpoint::Real(ep);
-        let won = crate::direct::race_connect_labeled(
+        crate::direct::race_connect_answered(
             context,
             ep,
             vec![peer_relayed.to_string()],
@@ -135,10 +120,9 @@ impl RelayPath {
             exchange,
             None,
             server_public_dialed,
+            answered,
         )
-        .await;
-        self.carrying = won.is_some();
-        won
+        .await
     }
 }
 
@@ -159,11 +143,7 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
                 .await
                 .ok_or_else(|| TurnError::Io(format!("{server:?}: no address")))?;
             let socket = RelaySocket::allocate(addr, server.creds.clone()).await?;
-            Ok(RelayPath {
-                socket,
-                server,
-                carrying: false,
-            })
+            Ok(RelayPath { socket, server })
         }
         Leg::Tcp | Leg::Tls => {
             let ice = vec![RTCIceServer {
@@ -184,11 +164,7 @@ async fn allocate_on(server: RelayServer) -> Result<RelayPath, TurnError> {
                 .ok_or_else(|| TurnError::Io(format!("{server:?}: no loopback bridge")))?;
             let socket = RelaySocket::allocate(loopback, server.creds.clone()).await?;
             socket.hold(bridges);
-            Ok(RelayPath {
-                socket,
-                server,
-                carrying: false,
-            })
+            Ok(RelayPath { socket, server })
         }
     }
 }
@@ -228,7 +204,9 @@ pub async fn allocate_first(servers: Vec<RelayServer>) -> Option<RelayPath> {
     // A slower leg that allocates after the winner is released, off this task.
     tokio::spawn(async move {
         while let Some((_, r)) = attempts.next().await {
-            drop(r);
+            if let Ok(late) = r {
+                let _ = tokio::time::timeout(Duration::from_secs(3), late.socket.release()).await;
+            }
         }
     });
     won

@@ -61,6 +61,7 @@ async fn two_ends_race_the_direct_handshake_relay_to_relay() {
         txa.clone(),
         true,
         Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
     );
     let fb = b.race(
         &ctx,
@@ -73,6 +74,7 @@ async fn two_ends_race_the_direct_handshake_relay_to_relay() {
         "id-b".into(),
         txb.clone(),
         true,
+        Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
     let (wa, wb) = tokio::time::timeout(BOUND, async { tokio::join!(fa, fb) })
@@ -124,20 +126,61 @@ async fn two_ends_race_the_direct_handshake_relay_to_relay() {
     srv.close().await.expect("close");
 }
 
-/// A path that never carried a link gives its allocation back when dropped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unused_relay_path_releases_its_allocation() {
+/// One allocation carries several links at once, each over its own view: a
+/// races b and c concurrently over its single allocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_allocation_carries_two_links_at_once() {
     let (srv, addr) = server().await;
     let servers = relay_to_relay_servers(&relay_servers(&config(addr)));
-    let a = tokio::time::timeout(BOUND, allocate_first(servers))
-        .await
-        .expect("bounded")
-        .expect("a");
-    let socket = a.socket.clone();
-    drop(a);
-    tokio::time::timeout(Duration::from_secs(5), socket.until_lost())
-        .await
-        .expect("the drop released the allocation");
-    assert!(socket.lost(), "the drop released the allocation");
+    let alloc = || async {
+        tokio::time::timeout(BOUND, allocate_first(servers.clone()))
+            .await
+            .expect("bounded")
+            .expect("allocation")
+    };
+    let (a, b, c) = (alloc().await, alloc().await, alloc().await);
+    let ctx = crate::TransportContext::default();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let secret = "pair-secret-shared-allocation";
+    let race = |me: &super::path::RelayPath, peer: std::net::SocketAddr, my: &str, other: &str| {
+        let (me, ctx, tx) = (me.clone(), ctx.clone(), tx.clone());
+        let (my, other) = (my.to_string(), other.to_string());
+        async move {
+            me.race(
+                &ctx,
+                peer,
+                secret,
+                format!("pid-{other}"),
+                AttemptId::next(),
+                format!("uid-{my}"),
+                format!("uid-{other}"),
+                format!("id-{my}"),
+                tx,
+                true,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        }
+    };
+    let (ab, ba, ac, ca) = tokio::time::timeout(BOUND, async {
+        tokio::join!(
+            race(&a, b.relayed(), "a", "b"),
+            race(&b, a.relayed(), "b", "a"),
+            race(&a, c.relayed(), "a", "c"),
+            race(&c, a.relayed(), "c", "a"),
+        )
+    })
+    .await
+    .expect("races bounded");
+    for (what, won) in [
+        ("a to b", &ab),
+        ("b to a", &ba),
+        ("a to c", &ac),
+        ("c to a", &ca),
+    ] {
+        assert!(won.is_some(), "{what} won over the shared allocation");
+    }
+    assert!(!a.socket.lost());
     srv.close().await.expect("close");
 }
