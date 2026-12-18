@@ -8941,6 +8941,57 @@ mod tests {
         assert!(after.subject_cut && !after.counts(), "{after:?}");
     }
 
+    /// Owner-run: a removed (or reset) device's owner credential stayed listed
+    /// live. Removing the device retires every credential held on it, in the
+    /// same batch, signed by the phrase doing the removal.
+    #[test]
+    fn removing_a_device_retires_the_owner_credentials_held_on_it() {
+        let dir = TempDir::new("remove-retires-credentials");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv_dev) = gen_ed25519();
+        let (_, mac_owner_pub) = gen_ed25519();
+        let (_, mac_dev) = gen_ed25519();
+        let (_, other_owner_pub) = gen_ed25519();
+        let (_, other_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } },
+        ))
+        .unwrap();
+        for d in [srv_dev, mac_dev, other_dev] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
+        }
+        let cred = |pk: [u8; 32], on: [u8; 32]| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pk),
+            label: "x".into(),
+            held_on: Some(on),
+        };
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(mac_owner_pub, mac_dev) })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(other_owner_pub, other_dev) })).unwrap();
+
+        let retired = crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev);
+        assert_eq!(retired, vec![PublicKey::ed25519(mac_owner_pub)], "only the credential held on that device");
+
+        let objects = crate::owner_plan::removal_objects(mac_dev, &retired, &[], &[]);
+        assert!(matches!(objects[0], Object::Remove { .. }));
+        assert!(matches!(&objects[1], Object::CredRm { key, keep } if *key == PublicKey::ed25519(mac_owner_pub) && keep.is_empty()));
+        assert!(crate::owner_plan::needs_rank2(&objects), "a credential removal is rank 2");
+        for o in &objects {
+            ps.insert_signed(&sign_phrase(&phrase, o.clone())).unwrap();
+        }
+        let b = ps.bridge(Some(&srv_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+        let e = Engine::new(&b.objects, &b.local, &b.world, 100);
+        let (live, _) = e.credential(&cred_id(&PublicKey::ed25519(mac_owner_pub)));
+        assert!(!live, "the removed device's credential is retired");
+        let (other_live, _) = e.credential(&cred_id(&PublicKey::ed25519(other_owner_pub)));
+        assert!(other_live, "another device's credential is untouched");
+        assert!(crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev).is_empty(), "nothing left to retire");
+    }
+
     #[test]
     fn unfreeze_enforces_rank_and_distinct_device_rules() {
         let dir = TempDir::new("unfreeze-rules");

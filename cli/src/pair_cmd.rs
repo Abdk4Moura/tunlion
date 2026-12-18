@@ -737,6 +737,40 @@ pub(crate) fn enrolled_final_line(peer: &str, this_device_joined: bool) -> Strin
     }
 }
 
+/// Whether the peer is of this device's own mesh: any one of the three ways a
+/// side can know it. Both sides of a ceremony ask this, so both name the same
+/// relationship (captured in tmux: one printed "your devices", the other
+/// "remembered on both devices", for the same pairing). Pure.
+pub(crate) fn one_relationship(grant_from_own_mesh: bool, peer_enrolled_in_my_store: bool, certificates_match: bool) -> bool {
+    grant_from_own_mesh || peer_enrolled_in_my_store || certificates_match
+}
+
+/// Whether this device offers its key to the one it is pairing with. It asks
+/// whether it holds the owner key when it would send the offer, not only at the
+/// start: a device that holds it by then is the owner's own and never offers.
+pub(crate) fn may_offer_key(certless_at_start: bool, holds_authority_now: bool) -> bool {
+    certless_at_start && !holds_authority_now
+}
+
+/// Where a certificate grant goes on arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantAt {
+    /// Verified and stored, as for any device joining.
+    Store,
+    /// This device holds owner authority in the very mesh the grant is from:
+    /// there is nothing to store, only to acknowledge.
+    OwnMesh,
+}
+
+/// Pure. `store_root` is the mesh root this device holds the access store of.
+pub(crate) fn grant_at(holds_authority: bool, store_root: Option<[u8; 32]>, grant: &Value) -> GrantAt {
+    let from = grant["root"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+    match (holds_authority, store_root, from) {
+        (true, Some(mine), Some(theirs)) if mine == theirs => GrantAt::OwnMesh,
+        _ => GrantAt::Store,
+    }
+}
+
 /// The sentence that ends a ceremony that made the peer one of your devices, or
 /// none: the owner's `done: X is one of your devices` line (the device stored
 /// the certificate) already said it, and saying it twice is two sentences for
@@ -1462,6 +1496,8 @@ async fn pair_with_purpose(
     // The device the owner just said yes to, until it stores its certificate.
     let mut enrolling_name: Option<String> = None;
     let mut owner_said_done = false;
+    // The peer is an owner device of the very mesh this one holds (its grant was from it).
+    let mut same_mesh_peer = false;
     // OFFER SIDE: the owner said a person is deciding.
     let mut got_hold = false;
     // Peers whose transport hint explicitly named `client: browser`, kept per
@@ -1599,6 +1635,7 @@ async fn pair_with_purpose(
             && !enrol_settled
             && offer_resend_at.is_none_or(|t| Instant::now() >= t)
             && enrol_deadline.is_none_or(|dl| Instant::now() < dl)
+            && may_offer_key(certless_at_start, existing_owner_authority_here())
         {
             if let (Some(pid2), Some(k)) = (pake_peer.clone(), cer.k()) {
                 let fps = match conn.link(&pid2) {
@@ -2041,9 +2078,14 @@ async fn pair_with_purpose(
                         // "joined your fleet". Both sides now report one
                         // relationship.
                         let same_identity_member = !same_person
-                            && peer_identity_cert.as_ref().is_some_and(|c| {
-                                local_device_cert().is_some_and(|mine| mine.user_pub == c.user_pub)
-                            });
+                            && one_relationship(
+                                same_mesh_peer,
+                                // The store says it too: the peer's key is a device this mesh's owner made.
+                                peer_identity_cert.as_ref().is_some_and(|c| crate::device_names::owner_device_here(&c.device_pub)),
+                                peer_identity_cert.as_ref().is_some_and(|c| {
+                                    local_device_cert().is_some_and(|mine| mine.user_pub == c.user_pub)
+                                }),
+                            );
                         if same_person && FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
                             ui::unfinished(
                                 &format!("'{n}' is one of your own devices, so it was kept as one, not filed as a person"),
@@ -2821,7 +2863,17 @@ async fn pair_with_purpose(
                         // Stored, or refused with the reason: the owner is told
                         // either way (`enrol-ack` / `enrol-nack`), never left to
                         // time out on a certificate this device dropped.
-                        let stored = filament_peerloop::own_enrol::open_enrol_grant(k, &data)
+                        let opened = filament_peerloop::own_enrol::open_enrol_grant(k, &data);
+                        // The owner's own device, handed a grant from its own mesh:
+                        // nothing to store, so nothing is refused and nothing said.
+                        if let Ok(grant) = &opened {
+                            if grant_at(existing_owner_authority_here(), crate::auth_keys::store_owner_key(), grant) == GrantAt::OwnMesh {
+                                sio.emit("signal", json!({ "to": from, "data": {"type": "enrol-ack", "v": 1} })).await.ok();
+                                same_mesh_peer = true;
+                                continue;
+                            }
+                        }
+                        let stored = opened
                             .and_then(|grant| persist_mesh_grant(&grant).map(|()| grant).map_err(|e| format!("it could not store the certificate: {e:#}")));
                         match stored {
                             Ok(grant) => {
@@ -3604,6 +3656,40 @@ mod enrol_flow_tests {
         ] {
             assert!(!says_one_of_your_devices(&o, true), "{o:?} must not also say Done");
         }
+    }
+
+    #[test]
+    fn a_peer_the_store_knows_as_an_owner_device_is_the_same_relationship_without_a_matching_certificate() {
+        // The adder knew by the certificate, the joiner only by its store.
+        assert!(one_relationship(false, true, false));
+        assert!(one_relationship(false, false, true));
+        assert!(one_relationship(true, false, false));
+        assert!(!one_relationship(false, false, false), "a stranger is a stranger");
+    }
+
+    /// Owner-run defect 1: the Mac, holding an owner key, offered its key as if
+    /// it held none (it asked once, at the start) and was then refused a
+    /// certificate with "holds an owner key". It asks again when it would offer.
+    #[test]
+    fn a_device_that_holds_the_owner_key_by_the_time_it_would_offer_does_not_offer() {
+        assert!(may_offer_key(true, false), "certless at the start and still certless");
+        assert!(!may_offer_key(true, true), "it holds the owner key now");
+        assert!(!may_offer_key(false, false), "it held it at the start");
+        assert!(!may_offer_key(false, true));
+    }
+
+    /// A device holding owner authority in mesh M that is handed a grant from
+    /// the same mesh M has nothing to store: it answers and says nothing. Any
+    /// other mesh, or a device with no authority, goes through the store as before.
+    #[test]
+    fn a_grant_from_the_mesh_this_owner_already_holds_is_not_stored() {
+        let root = [7u8; 32];
+        let grant = serde_json::json!({ "root": hex::encode(root) });
+        assert_eq!(grant_at(true, Some(root), &grant), GrantAt::OwnMesh);
+        assert_eq!(grant_at(true, Some([8u8; 32]), &grant), GrantAt::Store, "another mesh");
+        assert_eq!(grant_at(false, Some(root), &grant), GrantAt::Store, "no authority here");
+        assert_eq!(grant_at(true, None, &grant), GrantAt::Store, "no store to compare");
+        assert_eq!(grant_at(true, Some(root), &serde_json::json!({})), GrantAt::Store, "the grant names no mesh");
     }
 
     /// Captured in tmux: the owner printed "done: X is one of your devices" and

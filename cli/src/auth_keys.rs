@@ -545,7 +545,7 @@ pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
 /// `up` was given a key it could not use where it would have mattered: said,
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
-pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; to join that mesh instead, run `tunlion reset` here first (this removes this device's own mesh), then join again";
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = filament_pair::pair_words::JOIN_KEY_OTHER_MESH;
 pub(crate) const KEY_NOT_USED_NOT_A_MEMBER: &str = "this device holds this key's mesh but is not a member of it, so the key was not used and nothing was joined; to join again, run `tunlion reset` here first";
 pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --join-key / --join-key-file or unset TUNLION_JOIN_KEY";
 
