@@ -1073,6 +1073,37 @@ mod audit_record_tests {
         assert_eq!(done.len(), 1, "one result");
         assert!(!done[0].marks_facts_due(), "an audit record made the loop's facts due");
     }
+
+    /// The record changes no decision (`access_store::changes_decisions`):
+    /// it rides the periodic gossip tick and starts no round of its own. A
+    /// round per served exec (fingerprints, buckets, hashes, objects on both
+    /// ends) held the daemons' loops on a two-CPU runner.
+    #[tokio::test]
+    async fn an_audit_record_starts_no_gossip_round() {
+        use crate::access_gate::test_store::TestMesh;
+        const PEER: [u8; 32] = [0x52; 32];
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        let objects = ps.store().iter().count();
+        drop(ps);
+        let host: Arc<dyn HostServices> = Arc::new(SigningHost { dir: m.dir.clone(), key });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane = StoreLane::start(tx);
+        let cache = crate::access_store::SharedAccessStore::new();
+        let log: Arc<dyn LogSink> = Arc::new(crate::host::NoLog);
+        record_access_history_with(&host, &lane, &cache, &log, vec![("owner-peer".to_string(), PEER)], PEER, "shell", "allowed");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("the job finished");
+        let done = lane.take_done();
+        let after = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().store().iter().count();
+        assert_eq!(after, objects + 1, "a History record was appended");
+        assert_eq!(done.len(), 1, "one result");
+        let StoreDone::Recorded { messages, .. } = &done[0] else { panic!("not a record") };
+        assert!(messages.is_empty(), "an audit record started a gossip round with {} message(s)", messages.len());
+    }
 }
 
 #[cfg(test)]
