@@ -385,12 +385,14 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        let held: Vec<(String, Option<[u8; 32]>, bool)> = conn
+                        let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
                             .links
                             .iter()
-                            .map(|(sid, l)| (sid.clone(), l.swept_key(), l.peer_daemon))
+                            .map(|(sid, l)| {
+                                (sid.clone(), l.swept_key(), l.peer_daemon, l.direct_route == filament_transport::lan::ROUTE_LAN)
+                            })
                             .collect();
-                        for old in crate::recv::identity::superseded_daemon_links(&held, &pid, &cert.device_pub) {
+                        for old in crate::recv::identity::superseded_daemon_links_lan(&held, &pid, &cert.device_pub) {
                             log.debug(&format!(
                                 "  {pid} proved the device {old} was: retiring the earlier daemon link"
                             ));
