@@ -164,14 +164,51 @@ pub fn end_standing_on_adoption(
     standing.forget(pid);
 }
 
-/// Must L3 wait for `fleet-hello` on this link?
-pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -> bool {
+/// Must a request on this link wait for its `fleet-hello`? Only while a hello
+/// is coming (`pending`: the fleet channel classified it; not yet `verified`)
+/// and the link has nothing else proving who the peer is. That is the same
+/// "fleet-shaped" answer as [`shaped_link`]: not trusted and not on a pairing's
+/// secret. The fleet rendezvous secret proves membership of a meeting place,
+/// not identity, so a link carrying it still waits. A link that is not known
+/// waits too (nothing proves it).
+pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool, pairings: &[crate::recv::store::Pairing]) -> bool {
+    let link = conn.link(pid).map(|l| (l.trusted, l.expected_secret.as_ref().map(|(_, s)| s.as_str())));
+    identity_is_pending(link, pending, verified, pairings)
+}
+
+/// The rule behind [`identity_pending`] over the link's `(trusted, bound
+/// secret)`, `None` when no such link is held. Pure.
+pub fn identity_is_pending(
+    link: Option<(bool, Option<&str>)>,
+    pending: bool,
+    verified: bool,
+    pairings: &[crate::recv::store::Pairing],
+) -> bool {
     if !pending || verified {
         return false;
     }
-    conn.link(pid)
-        .map(|l| l.expected_secret.is_none())
-        .unwrap_or(true)
+    link.is_none_or(|(trusted, secret)| link_is_shaped(trusted, secret, pairings))
+}
+
+#[cfg(test)]
+mod identity_pending_tests {
+    use super::identity_is_pending;
+    use crate::recv::store::Pairing;
+
+    /// A link waits for its hello unless a pairing's secret or the pair proof
+    /// already says who it is. The fleet rendezvous secret is no proof: a file
+    /// offer on such a link, hello still coming, is held.
+    #[test]
+    fn a_link_on_the_rendezvous_secret_still_waits_for_its_hello() {
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        assert!(identity_is_pending(Some((false, Some("rv-secret"))), true, false, &pairings), "the rendezvous secret");
+        assert!(identity_is_pending(Some((false, None)), true, false, &pairings), "no secret");
+        assert!(identity_is_pending(None, true, false, &pairings), "no such link");
+        assert!(!identity_is_pending(Some((false, Some("pair-secret"))), true, false, &pairings), "a pairing's secret proves it");
+        assert!(!identity_is_pending(Some((true, None)), true, false, &pairings), "the pair proof");
+        assert!(!identity_is_pending(Some((false, None)), false, false, &pairings), "no hello coming");
+        assert!(!identity_is_pending(Some((false, None)), true, true, &pairings), "already verified");
+    }
 }
 
 /// The dispatch asks the store, and only through the one pair of functions:

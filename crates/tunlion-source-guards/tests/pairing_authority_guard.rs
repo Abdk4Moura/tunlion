@@ -7,9 +7,20 @@
 const ADMISSION: &[&str] = &[
     "crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs",
     "crates/filament-peerloop/src/recv/dispatch/handlers/channel_ready.rs",
+    // "Is this link proven or fleet-shaped" is `fleet::link_is_shaped` and
+    // nothing else: the file-offer wait (`identity_pending`) asks it too.
+    "crates/filament-peerloop/src/recv/fleet.rs",
+    "crates/filament-peerloop/src/recv/dispatch/handlers/control_files.rs",
 ];
 
-const OLD_RULES: &[&str] = &["fleet::pair_link(", "fn pair_link("];
+const OLD_RULES: &[&str] = &[
+    "fleet::pair_link(",
+    "fn pair_link(",
+    // The CLI copies, deleted: a second answer to "is this link fleet-shaped".
+    "fn fleet_shaped_link(",
+    "fn fleet_identity_pending(",
+    "fn fleet_route_ok(",
+];
 
 fn production_lines(text: &str) -> Vec<String> {
     tunlion_source_scan::production_keeping_lines(text)
