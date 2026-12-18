@@ -1369,10 +1369,19 @@ impl Conn {
 /// Is a live link to a device's daemon still proving which device it is? A
 /// link re-made after a network change is live seconds before its identity
 /// proof lands, and until then it names no key, so a request by key misses
-/// it. Only a link established within `PROOF_IN_FLIGHT` counts. Pure over
-/// the links.
+/// it. Only a link established within `PROOF_IN_FLIGHT` counts; so does a
+/// link whose verdict is Suspect (it may come back). Pure over the links.
 pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
-    conn.links.values().any(|l| {
+    conn.links.iter().any(|(pid, l)| {
+        // A link that missed a heartbeat (Suspect) may come back by itself:
+        // no request is placed on it, and none is refused either.
+        let suspect = l.peer_daemon
+            && crate::access_gate::peer_device_key(l).is_some()
+            && l.transport.as_ref().is_some_and(|t| t.is_alive())
+            && matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Suspect);
+        if suspect {
+            return true;
+        }
         let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
         let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
         let key_known = crate::access_gate::peer_device_key(l).is_some();
