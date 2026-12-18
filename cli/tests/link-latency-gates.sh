@@ -200,10 +200,13 @@ fi
 
 # ----------------------------------------------------------------------- L4 --
 cat >"$WORK/echo.py" <<'PY'
-import os, pty, select, sys, time, json
+import os, pty, select, sys, time, json, fcntl, termios, struct
 argv = sys.argv[2:]; n = int(sys.argv[1])
 pid, fd = pty.fork()
 if pid == 0:
+    # A terminal of a real size: a 0x0 window reached the remote shell as
+    # one column, where line editing echoes nothing usable.
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     os.execvp(argv[0], argv)
 seen = b""
 def read_until(want, secs):
