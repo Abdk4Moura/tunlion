@@ -1020,6 +1020,34 @@ pub(crate) fn resolve_peer_device_key(
 }
 
 #[cfg(test)]
+mod audit_record_tests {
+    use super::*;
+
+    /// The History record appended for every command the daemon serves is
+    /// audit only (`access_store::changes_decisions`): it does not make the
+    /// loop rebuild its facts. It did, after every warm exec: a full reread
+    /// of the store and the wanted files on the daemon that served it.
+    #[tokio::test]
+    async fn an_audit_record_does_not_make_the_facts_due() {
+        use crate::access_gate::test_store::TestMesh;
+        const ME: [u8; 32] = [0x51; 32];
+        const PEER: [u8; 32] = [0x52; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        let host: Arc<dyn HostServices> =
+            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane = StoreLane::start(tx);
+        let cache = crate::access_store::SharedAccessStore::new();
+        let log: Arc<dyn LogSink> = Arc::new(crate::host::NoLog);
+        record_access_history_with(&host, &lane, &cache, &log, Vec::new(), PEER, "shell", "allowed");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("the job finished");
+        let done = lane.take_done();
+        assert_eq!(done.len(), 1, "one result");
+        assert!(!done[0].marks_facts_due(), "an audit record made the loop's facts due");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::resolve_peer_device_key;
 

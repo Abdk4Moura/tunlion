@@ -243,6 +243,25 @@ impl ReadLost {
     }
 }
 
+impl StoreDone {
+    /// Did the job that finished change what the loop's facts hold, so they
+    /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
+    /// change nothing.
+    pub(super) fn marks_facts_due(&self) -> bool {
+        !matches!(
+            self,
+            StoreDone::FactsRefreshed
+                | StoreDone::ArmGateRead { .. }
+                | StoreDone::HeldRead { .. }
+                | StoreDone::CtlRead { .. }
+                | StoreDone::WarmRead { .. }
+                | StoreDone::DevicesScanned { .. }
+                | StoreDone::LanDialPlanned { .. }
+                | StoreDone::ReadLost(..)
+        )
+    }
+}
+
 pub(super) struct StoreLane {
     pub(super) jobs: mpsc::UnboundedSender<(&'static str, LaneJob)>,
     pub(super) done: Arc<std::sync::Mutex<Vec<StoreDone>>>,
