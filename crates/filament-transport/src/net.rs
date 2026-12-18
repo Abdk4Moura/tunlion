@@ -1379,6 +1379,20 @@ impl Transport for DataChannelTransport {
         self.declare_dead();
     }
 
+    /// End the link for real: dead here at once, and the peer connection
+    /// closed so the other end sees the link go. The trait default does
+    /// nothing, which left a data-channel link open and Up at the peer after a
+    /// caller meant to close it. The close runs in a task: it awaits, and
+    /// this is called from the daemon's loop.
+    fn force_close(&self) {
+        self.declare_dead();
+        if let Some(pc) = self.pc.upgrade() {
+            tokio::spawn(async move {
+                let _ = pc.close().await;
+            });
+        }
+    }
+
     fn sid_answerer(&self) -> bool {
         self.answerer
     }
