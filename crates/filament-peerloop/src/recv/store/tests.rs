@@ -2202,6 +2202,7 @@ fn device_records_are_read_once_per_change() {
 /// rewrite (and fsync) devices.json every few seconds. A stamp moves on disk
 /// at most once per `LIVENESS_PERSIST_SECS`; an address change is written at
 /// once.
+#[cfg(unix)]
 #[test]
 fn a_liveness_touch_rewrites_the_records_at_most_once_per_period() {
     use std::os::unix::fs::MetadataExt as _;
