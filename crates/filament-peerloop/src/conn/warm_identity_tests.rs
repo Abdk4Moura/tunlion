@@ -11536,3 +11536,65 @@ async fn the_daemons_loop_pass_stamps_every_links_transport() {
     // keeps no liveness of its own.
     assert!(pass.contains("note_link_verdicts(self.conn.link_verdicts())"), "the loop no longer tells the overlay which links are Up");
 }
+
+/// Which link carries a device's overlay route is ONE decision
+/// (`link_manager::route_link`), planned again on a verdict change: two Up
+/// links to one device whose bindings are both recorded (one link's announce
+/// was refused as a stale sequence; its binding still verified on its own
+/// channel) carry the route on route_link's answer, whichever announce won;
+/// that link goes Down and the route follows to the other one (mesh-matrix
+/// fleet_mixed, step 10 restart a).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn the_overlay_route_rides_route_links_answer_and_follows_it_down() {
+    use crate::recv::l3_route::{plan, RouteState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let mut lan = direct_link("lan-1", "studio", "someone@studio", FakeQuic::flowing());
+    lan.established_at = Some(Instant::now() - Duration::from_secs(5));
+    let quic_t = FakeQuic::flowing();
+    let mut quic = direct_link("q-1", "studio", "someone@studio", quic_t.clone());
+    quic.established_at = Some(Instant::now() - Duration::from_secs(60));
+    for l in [&mut lan, &mut quic] {
+        l.announced_device_pub = Some(key);
+    }
+    conn.links.insert("lan-1".into(), lan);
+    conn.links.insert("q-1".into(), quic);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    // lan-1's announce was the one accepted, and the route rode it; q-1's was
+    // refused for its sequence, and only its binding was recorded.
+    let bound: std::collections::HashMap<String, [u8; 32]> =
+        [("lan-1".to_string(), key), ("q-1".to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    let installed = |st: &mut RouteState, conn: &Conn| {
+        let moves = plan(conn, &bound, st);
+        let pids: Vec<String> = moves.iter().map(|m| m.pid.clone()).collect();
+        for m in &moves {
+            st.installed(m);
+        }
+        pids
+    };
+
+    assert_eq!(l3_route_link(&conn, &key, &|p| bound.get(p).copied()).as_deref(), Some("q-1"));
+    assert_eq!(installed(&mut st, &conn), vec!["q-1".to_string()], "the route sits on route_link's answer");
+    assert_eq!(st.routed(&key), Some("q-1"));
+    assert!(installed(&mut st, &conn).is_empty(), "nothing changed: nothing moves");
+
+    // That link goes Down: the verdict change routes the device again.
+    quic_t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(l3_route_link(&conn, &key, &|p| bound.get(p).copied()).as_deref(), Some("lan-1"));
+    let moved = plan(&conn, &bound, &mut st);
+    assert_eq!(moved.iter().map(|m| (m.pid.as_str(), m.from.as_deref())).collect::<Vec<_>>(), vec![("lan-1", Some("q-1"))]);
+    for m in &moved {
+        st.installed(m);
+    }
+    assert_eq!(st.routed(&key), Some("lan-1"), "the route followed to the live link");
+
+    // The link leaves altogether: still on the live one, nothing to move.
+    conn.drop_link("q-1", DropReason::VerdictDown);
+    assert!(installed(&mut st, &conn).is_empty());
+    assert_eq!(st.routed(&key), Some("lan-1"));
+}

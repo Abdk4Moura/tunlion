@@ -270,6 +270,9 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// Which link each device's host route rides (`recv::l3_route`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_route: crate::recv::l3_route::RouteState,
     /// The announce sequence last judged again for a peer that was no member
     /// when it announced (`l3_rejudge`).
     #[cfg(feature = "mesh")]
@@ -399,6 +402,9 @@ impl RecvLoop<'_> {
                 ));
             }
         }
+        // A verdict changed: the device whose route rode that link is
+        // routed again by the one decision (recv/l3_route.rs).
+        self.l3_routes().await;
         let retired_any = !intents.is_empty();
         for intent in intents {
             // Pending-switch pids are owned by the prober tick's finish
@@ -432,6 +438,7 @@ impl RecvLoop<'_> {
         };
         let (ev, ready_view) = self.admit_event(ev, from_ready, ready_view);
         self.store_lane().await?;
+        self.l3_routes().await;
         self.ctl_ready().await;
         self.parked_opens().await;
         self.session_tick().await?;
@@ -443,7 +450,25 @@ impl RecvLoop<'_> {
         step!(self.exit_checks().await?);
         let Some((ev, event_source)) = ev else { return Ok(Step::NextPass) };
         self.fleet_gates().await?;
-        self.handle(ev, event_source, ready_view).await
+        let step = self.handle(ev, event_source, ready_view).await;
+        self.l3_routes().await;
+        step
+    }
+
+    /// Route each bound device over `link_manager::route_link`'s answer, when a
+    /// verdict, a link or a binding changed (`recv::l3_route::derive`).
+    async fn l3_routes(&mut self) {
+        #[cfg(feature = "mesh")]
+        if let Some(m) = self.mesh.l3.as_ref() {
+            crate::recv::l3_route::derive(
+                &self.conn,
+                m.as_ref(),
+                &self.mesh.l3_verified,
+                &mut self.mesh.l3_route,
+                self.log.as_ref(),
+            )
+            .await;
+        }
     }
 
     /// The periodic upkeep, in its order (phases/upkeep.rs).

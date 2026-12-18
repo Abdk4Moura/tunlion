@@ -1136,9 +1136,11 @@ impl RecvLoop<'_> {
                 #[cfg(feature = "mesh")]
                 ref l3_seen,
                 #[cfg(feature = "mesh")]
-                ref mut l3_verified,
+                ref l3_verified,
                 #[cfg(feature = "mesh")]
                 ref mut l3_bound,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 #[cfg(feature = "mesh")]
                 ref mut l3_status,
                 #[cfg(feature = "mesh")]
@@ -1179,9 +1181,10 @@ impl RecvLoop<'_> {
                     }
                 }
                 // Rebind verified peers to their current Up generation:
-                // the route table and datagram pump follow the link state,
-                // so a replacement transport takes over without waiting
-                // for a fresh announce and without a daemon restart. A
+                // the datagram pump follows the link state (and the route
+                // follows `route_link`, recv/l3_route.rs), so a replacement
+                // transport takes over without waiting for a fresh announce
+                // and without a daemon restart. A
                 // peer whose link left Up asks for its redial here too
                 // (the route-miss reaction), coalesced by the dial paths.
                 let verified: Vec<(String, [u8; 32])> =
@@ -1217,7 +1220,7 @@ impl RecvLoop<'_> {
                                 let name =
                                     crate::mesh::l3_peer_name(verified_name.as_deref(), &pubkey);
                                 let v4 = ann.addr_v4();
-                                m.add_peer(
+                                m.attach_peer(
                                     &pid,
                                     &name,
                                     ip.into(),
@@ -1227,6 +1230,9 @@ impl RecvLoop<'_> {
                                 )
                                 .await;
                                 l3_bound.insert(pid.clone(), transport_id);
+                                // A new generation of a bound link: its pump is
+                                // attached; the route is route_link's answer.
+                                l3_route.binding_changed();
                                 log.say_folded(&format!(
                                     "  {} L3 peer {name} rebound to the live link",
                                     log.paint(Tone::Ok, log.glyph_ok())
@@ -1238,67 +1244,6 @@ impl RecvLoop<'_> {
                             conn.redial_pid(&pid).await;
                         }
                         _ => {}
-                    }
-                }
-                // The route to a device rides ONE of its links. A device can
-                // hold two at once (after a daemon restart: the local-network
-                // link and the direct one), and which of them got the route
-                // is whichever announce was taken: the other link's copy can
-                // be refused as a stale sequence or superseded, so it never
-                // entered `l3_verified` and the rebind above never sees it.
-                // When the link the route rides is no longer Up, the route
-                // moved nowhere and the overlay to that device stayed dead
-                // while a live link to it carried control traffic
-                // (mesh-matrix fleet_mixed, step 10 restart a, user lane).
-                // So: when the route's link is not Up and another link of the
-                // same device is, and that link's own announce verifies on
-                // its own channel binding for the same key, the route moves
-                // to it. The key was admitted on its first link; a host route
-                // is the key's own address, so nothing is rolled back.
-                let mut keys: Vec<[u8; 32]> = l3_verified.values().copied().collect();
-                keys.sort_unstable();
-                keys.dedup();
-                for key in keys {
-                    use crate::link_manager::liveness::Liveness;
-                    let owner = m.route_owner(filament_overlay::addr_from_pubkey(&key).into()).await;
-                    if owner
-                        .as_deref()
-                        .is_some_and(|o| matches!(conn.link_liveness(o), Liveness::Up { .. }))
-                    {
-                        continue;
-                    }
-                    let candidates: Vec<String> = l3_seen
-                        .iter()
-                        .filter(|(p, a)| {
-                            a.pubkey == key
-                                && owner.as_deref() != Some(p.as_str())
-                                && matches!(conn.link_liveness(p), Liveness::Up { .. })
-                        })
-                        .map(|(p, _)| p.clone())
-                        .collect();
-                    for pid in candidates {
-                        let Some((transport_id, Some(t), verified_name)) = conn
-                            .link(&pid)
-                            .map(|l| (l.transport_id, l.transport.clone(), l.verified_name.clone()))
-                        else {
-                            continue;
-                        };
-                        let Some(ann) = l3_seen.get(&pid).cloned() else { continue };
-                        let fps = link_fingerprints(conn, &pid).await;
-                        let Some(cb) = in_binding(&t, &pid, bind_ours, fps.as_ref()) else {
-                            continue;
-                        };
-                        let Ok(ip) = ann.verify(&cb) else { continue };
-                        let name = crate::mesh::l3_peer_name(verified_name.as_deref(), &key);
-                        m.add_peer(&pid, &name, ip.into(), Some(ann.addr_v4()), Some(key), t)
-                            .await;
-                        l3_bound.insert(pid.clone(), transport_id);
-                        l3_verified.insert(pid.clone(), key);
-                        log.say_folded(&format!(
-                            "  {} L3 peer {name} moved to a live link",
-                            log.paint(Tone::Ok, log.glyph_ok())
-                        ));
-                        break;
                     }
                 }
             }
