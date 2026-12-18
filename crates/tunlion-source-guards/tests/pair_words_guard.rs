@@ -70,3 +70,16 @@ fn the_feedback_is_keyed_by_the_failure_not_matched_on_the_sentence() {
         }
     }
 }
+
+/// A ceremony's waiting line is progress: it goes through `ui::progress` (never
+/// under an open prompt, one line in place on a terminal), and the ceremony
+/// takes it down when it is decided. `say` would leave it in the scrollback,
+/// under a question, once per message.
+#[test]
+fn the_waiting_line_is_progress_not_a_say() {
+    let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/pair_cmd.rs"));
+    let at = text.find("to confirm this is one of its owner's devices").expect("the waiting line");
+    let call = &text[at.saturating_sub(200)..at];
+    assert!(call.contains("ui::progress(") && !call.contains("ui::say("), "the waiting line is said with ui::say: {call}");
+    assert!(text.contains("ui::progress_end()"), "the ceremony never takes its progress line down");
+}
