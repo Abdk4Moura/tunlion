@@ -1379,17 +1379,12 @@ pub(crate) async fn send_cmd(
         );
         let (transport_down, silent) = match conn.active.as_deref() {
             Some(p) => {
-                let up = matches!(
-                    conn.link_liveness(p),
-                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                );
+                let verdict = conn.link_liveness(p);
                 match conn.transport_of(p) {
                     Some(t) => {
                         let heard = t.heard_ms();
                         (
-                            !up
-                                || heard == Some(u64::MAX)
-                                || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
+                            crate::send_liveness::link_reads_down(verdict, true, heard, conn.rejoin.rejoin_window),
                             match (t.keepalive_silence_ms(), heard) {
                                 (Some(ms), _) => Some(Duration::from_millis(ms)),
                                 // Tracks nothing itself: what this loop heard on it.
@@ -1401,7 +1396,7 @@ pub(crate) async fn send_cmd(
                             },
                         )
                     }
-                    None => (!up, None),
+                    None => (crate::send_liveness::link_reads_down(verdict, false, None, conn.rejoin.rejoin_window), None),
                 }
             }
             None => (established, None),
@@ -1422,7 +1417,11 @@ pub(crate) async fn send_cmd(
         );
         if link_down {
             link_seen_down = Some(Instant::now());
-            let unfinished = outgoing.lock().await.iter().any(|o| !o.done && !o.declined);
+            let (unfinished, bytes_all_sent) = {
+                let out = outgoing.lock().await;
+                let open: Vec<_> = out.iter().filter(|o| !o.done && !o.declined).collect();
+                (!open.is_empty(), open.iter().all(|o| o.sent))
+            };
             if unfinished {
                 if down_clock.expired(Instant::now(), down_window) {
                     ui::clear_sticky();
@@ -1431,7 +1430,10 @@ pub(crate) async fn send_cmd(
                     if down_clock.only_stalled() {
                         bail!(crate::send_liveness::receiver_stalled_message(down_window.as_secs(), by_code));
                     }
-                    bail!(crate::send_liveness::receiver_gone_message(down_window.as_secs(), by_code));
+                    return Err(exit_codes::err(
+                        ExitKind::Unreachable,
+                        crate::send_liveness::receiver_gone_outcome(down_window.as_secs(), by_code, bytes_all_sent),
+                    ));
                 }
             } else {
                 down_clock.clear();
@@ -1564,9 +1566,18 @@ pub(crate) async fn send_cmd(
             if since.elapsed() > conn.rejoin.rejoin_window {
                 ui::clear_sticky();
                 let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
-                bail!(crate::send_liveness::receiver_gone_message(
-                    conn.rejoin.rejoin_window.as_secs(),
-                    use_code && known_target.is_none(),
+                let bytes_all_sent = {
+                    let out = outgoing.lock().await;
+                    let mut open = out.iter().filter(|o| !o.done && !o.declined).peekable();
+                    open.peek().is_some() && open.all(|o| o.sent)
+                };
+                return Err(exit_codes::err(
+                    ExitKind::Unreachable,
+                    crate::send_liveness::receiver_gone_outcome(
+                        conn.rejoin.rejoin_window.as_secs(),
+                        use_code && known_target.is_none(),
+                        bytes_all_sent,
+                    ),
                 ));
             }
         }
@@ -1873,6 +1884,16 @@ pub(crate) async fn send_cmd(
         let Some(ev) = ev else { continue };
 
         let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        // The one place the send loop receives a control frame from a link:
+        // say what arrived, so a send that logs "no answer" can be told apart
+        // from one whose answers never reached the loop.
+        if let Ev::Control(pid, v) = &ev {
+            ui::debug(&format!(
+                "send: control frame from {pid}: type={} active={}",
+                v["type"].as_str().unwrap_or("?"),
+                conn.active.as_deref() == Some(pid.as_str())
+            ));
+        }
         // A frame from the receiver on the active link: it is talking.
         if let Ev::Control(pid, _) | Ev::Chunk(pid, ..) = &ev {
             if conn.active.as_deref() == Some(pid.as_str()) {
