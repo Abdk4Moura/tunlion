@@ -1388,7 +1388,11 @@ fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
     );
     assert!(out.stdout.contains("tunlion"), "the remote command's stdout did not come back: {:?}", out.stdout);
     // A member is placed by its key name; the line names the link's device.
-    let placed = daemon_log.lines().any(|l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("name=\"test-b\""));
+    // The link's name is "fleet: unverified" until its fleet hello is indexed,
+    // which can come after the exec was placed; its verified name does not.
+    let placed = daemon_log.lines().any(|l| {
+        l.contains("warm-exec: '") && l.contains(" placed on ") && (l.contains("name=\"test-b\"") || l.contains("verified=Some(\"test-b\")"))
+    });
     assert!(
         placed,
         "the exec did not cross A's control channel onto its held link (a cold path also works, so the output alone proves nothing):\nA daemon log:\n{daemon_log}"
