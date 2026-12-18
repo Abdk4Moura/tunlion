@@ -100,8 +100,10 @@ start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
 start_daemon "$WORK/A" boxa "$WORK/Adrop" "$WORK/upA.log"
 
 # Wait (bounded) until A's link to boxb is Up (the daemon's own verdict line),
-# then leave both alone.
-wait_line "$WORK/upA.log" 'link verdict .* -> Up .*name="boxb"' 60 && linked=1 || linked=0
+# then leave both alone. A has no other link, and the Up line names the peer
+# only if its fleet hello was indexed before the first heartbeat answer: a
+# line naming "fleet: unverified" is the same link, Up.
+wait_line "$WORK/upA.log" 'link verdict .* -> Up ' 60 && linked=1 || linked=0
 [ "$linked" = 1 ] || { echo "setup: A's link to boxb never came Up"; tail -20 "$WORK/upA.log"; exit 2; }
 interval "$SETTLE_SECS"
 
@@ -166,7 +168,7 @@ churn_once() {
   local mark; mark=$(wc -l <"$WORK/upA.log")
   start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
   # The next Up verdict for boxb after the restart: read only what A logged since.
-  grep -qE 'link verdict .* -> Up .*name="boxb"' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
+  grep -qE 'link verdict .* -> Up ' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
 s_first=$(socks "$a_pid")
