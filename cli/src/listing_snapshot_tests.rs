@@ -163,17 +163,7 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     let _cfg = crate::tests::scratch_config_dir("daemon-view");
     let dir = crate::settings::config_dir();
     fixture(&dir);
-    let wire = crate::daemon_view::View::compute().expect("the daemon has answers").to_json();
-    let known = crate::device_names::known_devices();
-    let refusal = crate::device_names::named_standing_refusal("dev-03");
-    let own = crate::device_names::own_standing_here();
-    let ceiling = crate::identity_state::principal_ceiling_for("dev-03");
-    let given = crate::device_names::given_names_here();
-    std::fs::remove_dir_all(dir.join("access")).unwrap();
-    std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
-    crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
-    let before = opens_in_process();
-    let cmd = crate::cli_def::Cmd::Exec {
+    let exec = || crate::cli_def::Cmd::Exec {
         peer: Some("dev-03".into()),
         shell: false,
         tty: false,
@@ -183,9 +173,23 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
         for_: None,
         argv: vec!["true".into()],
     };
-    let cmd = crate::device_names::canonicalize_cmd_with(cmd, None).unwrap();
-    assert!(matches!(&cmd, crate::cli_def::Cmd::Exec { peer: Some(p), .. } if p == "dev-03"));
-    crate::identity_state::require_known_device("dev-03").unwrap();
+    let peer_of = |cmd: crate::cli_def::Cmd| match cmd {
+        crate::cli_def::Cmd::Exec { peer, .. } => peer,
+        _ => None,
+    };
+    let wire = crate::daemon_view::View::compute().expect("the daemon has answers").to_json();
+    let resolved = peer_of(crate::device_names::canonicalize_cmd_with(exec(), None).unwrap());
+    let known = crate::device_names::known_devices();
+    let refusal = crate::device_names::named_standing_refusal("dev-03");
+    let own = crate::device_names::own_standing_here();
+    let ceiling = crate::identity_state::principal_ceiling_for("dev-03");
+    let given = crate::device_names::given_names_here();
+    std::fs::remove_dir_all(dir.join("access")).unwrap();
+    std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
+    crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
+    let before = opens_in_process();
+    assert_eq!(peer_of(crate::device_names::canonicalize_cmd_with(exec(), None).unwrap()), resolved);
+    crate::identity_state::require_known_device(resolved.as_deref().unwrap()).unwrap();
     assert_eq!(crate::device_names::known_devices(), known);
     assert_eq!(crate::device_names::named_standing_refusal("dev-03"), refusal);
     assert_eq!(crate::device_names::own_standing_here(), own);
