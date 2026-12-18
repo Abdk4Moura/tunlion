@@ -457,6 +457,15 @@ impl Mux {
         self.open_ack_tx.lock().await.remove(&sid)
     }
 
+    /// The acceptor acked a stream this end opened (`pty-open-ack`,
+    /// `mount-open-ack`, `sync-open-ack`): hand the ack to the open's waiter,
+    /// if one is armed. The one place an ack is delivered.
+    pub async fn on_stream_open_ack(&self, sid: u32, ack: Value) {
+        if let Some(tx) = self.take_open_ack(sid).await {
+            let _ = tx.send(OpenOutcome::Opened(ack));
+        }
+    }
+
     /// True if accepting one more stream would exceed `MAX_STREAMS_PER_LINK`.
     pub async fn at_stream_cap(&self) -> bool {
         self.live_streams().await >= MAX_STREAMS_PER_LINK
@@ -1871,6 +1880,30 @@ mod tests {
             assert!(warm_pty_keeps_link(&WarmPtyVerdict::Silent));
             assert!(!warm_pty_keeps_link(&WarmPtyVerdict::LinkDead));
         }
+    }
+
+    /// A warm pty is open when the acceptor acks it, not when the shell first
+    /// prints: a command that prints nothing until it is typed to (`cat`, an
+    /// editor waiting for a key) was read as a zombie link once the verify
+    /// window passed, the link dropped and the shell refused.
+    #[tokio::test]
+    async fn a_warm_pty_is_open_on_the_acceptors_ack_without_output() {
+        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        let m = mux.clone();
+        tokio::spawn(async move {
+            while !m.has_stream(L2_SID_BASE).await {
+                tokio::task::yield_now().await;
+            }
+            m.on_stream_open_ack(L2_SID_BASE, json!({ "type": "pty-open-ack", "sid": L2_SID_BASE })).await;
+        });
+        let verdict = crate::l2::open_pty_stream_verified(
+            &mux, "s", 80, 24, "xterm", "cat", None, None, Duration::from_millis(500),
+        )
+        .await;
+        assert!(
+            matches!(verdict, crate::l2::WarmPtyVerdict::Opened(sid, _, _) if sid == L2_SID_BASE),
+            "an acked pty that has printed nothing is open"
+        );
     }
 
     /// An open whose send fails releases the sid it registered: nothing is
