@@ -73,17 +73,22 @@ pub async fn handle_warm_exec(
         tty,
         ask,
         account,
+        hold_until,
     } = req.kind.clone()
     else {
         return;
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         crate::daemon_ctl::log_warm_miss(conn, &peer);
-        // A link that may be this peer is still proving its key: say so, and
-        // the client asks again shortly instead of giving up (nothing was
-        // sent, so asking again is safe).
-        if crate::conn::proof_in_flight(conn, filament_transport::clock::Instant::now()) {
-            req.reject(crate::conn::WARM_MISS_PROVING).await;
+        // A link that may be this peer is still in flight (proving its key,
+        // or its caps not here yet): the daemon holds the request and serves
+        // it when the link is ready, or says no path when it ends or the hold
+        // runs out. Nothing was sent to the peer, so holding is safe.
+        let now = filament_transport::clock::Instant::now();
+        let held_out = hold_until.is_some_and(|until| now >= until);
+        if !held_out && crate::conn::proof_in_flight(conn, now) {
+            conn.log.debug(&format!("warm-exec: '{peer}' held, its link is still in flight"));
+            conn.hold_exec(req);
         } else {
             req.reject("no warm path: no live link to that peer").await;
         }
