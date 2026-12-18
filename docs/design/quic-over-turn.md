@@ -181,11 +181,25 @@ indications as well as ChannelData, because the peer's server may deliver a
 packet that arrives before its own binding as a Data indication.
 
 **Which pairs.** Each side holds one allocation and advertises its relayed
-address; the dialed pair is our relayed address to the peer's relayed address.
-That works whatever either side's NAT or firewall does, as long as each side can
-reach its TURN server. A half-relay pair (the peer's plain socket to our relayed
-address) saves the peer an allocation but needs the peer's UDP egress and a
-permission for its server-reflexive IP; it is not worth a second shape. Rejected.
+address. Two pair shapes are dialed, and step 0 (section 10) decides why both
+are needed:
+
+- **Half relay:** the peer's plain direct endpoint to our relayed address (and
+  ours to the peer's). Needs the dialing side's UDP egress, which every side
+  that is not UDP-blocked has. The allocation installs a permission for the
+  peer's server-reflexive IP from the `transport-offer`, and binds a channel to
+  the exact address the first packet arrives from (a symmetric NAT's port need
+  not be the one STUN saw), so the first packets may arrive as Data indications.
+- **Relay to relay:** our relayed address to the peer's. Works whatever either
+  side's NAT or firewall does, but only on a server that forwards a sustained
+  flow between two of its own allocations. Our coturn does (19.7 MB/s, no
+  loss); Cloudflare does not: it forwards relay to relay for about one second
+  (2 to 24 MB, at every rate from 1 to 20 MB/s) and then drops everything until
+  the flow pauses, while relay to a plain peer holds 19.9 MB/s. So relay to relay
+  is dialed only when both relayed addresses are on a server marked
+  relay-to-relay capable, a per-server fact in the one server-order function.
+
+Both shapes are candidates in the same race (4.4), ranked the same (`relay`).
 
 **One allocation per daemon, not per link.** An allocation can serve many peers
 through many channels (channel numbers 0x4000 to 0x4FFF). The daemon holds one
@@ -422,11 +436,13 @@ The daemon allocates on the first server that answers and keeps no second
 allocation (8.4).
 
 **Lifetime and refresh.** A credential matters at every authenticated request:
-Allocate, Refresh, CreatePermission, ChannelBind. The allocation must keep using
-the username it was created with (RFC 8656, 441 Wrong Credentials otherwise), and coturn validates the REST
-username's expiry on each request, so an allocation cannot outlive its credential
-by more than one refresh interval. Step 0 confirms this on both coturn and Cloudflare. So a
-relay allocation is rotated before its credential expires: at 80 % of the
+Allocate, Refresh, CreatePermission, ChannelBind, and the allocation must keep
+using the username it was created with (RFC 8656). Step 0 (section 10) measured
+what happens once that username has expired: our coturn keeps granting Refresh
+and ChannelBind (the expiry is checked at Allocate only), while Cloudflare
+refuses both with `400`, so a Cloudflare allocation cannot outlive its credential
+by more than one refresh interval. One rule covers both: a relay allocation is
+rotated before its credential expires: at 80 % of the
 credential's life the daemon fetches a fresh config, allocates anew, advertises
 the new relayed address, builds the new links beside the old ones, and releases
 the old allocation once nothing rides it. This is the same make-before-break path
@@ -438,7 +454,7 @@ every 48 minutes on every relayed daemon.
 | Failure | Response |
 | --- | --- |
 | `401` with a stale nonce | Retry with the new nonce (normal STUN auth) |
-| `401` after retry, or `441` wrong credentials | Fetch config off the loop (`refresh_ice_config_off_loop`, `peerloop/conn/builds.rs:598`), retry once with the fresh credential, then the next server |
+| `400` (Cloudflare) or `401` after retry, or `441` wrong credentials | Cloudflare answers `400` once the credential has expired under a live allocation (section 10). Fetch config off the loop (`refresh_ice_config_off_loop`, `peerloop/conn/builds.rs:598`), retry once with the fresh credential, then the next server |
 | `437` allocation mismatch | The server lost our allocation: make a new one (4.7) |
 | `486` quota reached | The next server; log the quota (coturn `user-quota=12`) |
 | `508` insufficient capacity | The next server |
@@ -613,7 +629,7 @@ decision column, the rest by accepting the recommendation.
 | 8.5 | `/api/config` is public, and Cloudflare, the second relay, bills by volume. | **Keep it public** (browsers need it, coturn has abuse caps) and **set a Cloudflare spend alert and cap**. Gating credentials behind the signaling session is possible later; it is not needed to ship this. |
 | 8.6 | coturn `user-quota=12` per username, with one cached credential shared by a daemon. | With one allocation per daemon (4.1) this is not hit. Keep 12. |
 | 8.7 | TURN over TCP/TLS on by default as the last resort? | **Yes**, labeled `relay ... over tcp/tls` so the person knows why it is slow. |
-| 8.8 | Cloudflare TURN behaviour unverified: ChannelBind, relay to a relayed address on the same service, `DONT-FRAGMENT`, credential expiry at Refresh. | Step 0 checks each, on coturn too, before any product code. If ChannelBind is missing on Cloudflare, Send indications are not an acceptable fallback (4.2): Cloudflare is dropped for CLI relay and coturn alone serves it. |
+| 8.8 | Cloudflare TURN behaviour unverified: ChannelBind, relay to a relayed address on the same service, `DONT-FRAGMENT`, credential expiry at Refresh. | **Answered by step 0 (section 10).** ChannelBind works on both. Relay to relay does not sustain on Cloudflare, so Cloudflare serves the half-relay shape only (4.1). Cloudflare refuses `DONT-FRAGMENT` (420), coturn grants it. Cloudflare refuses an expired username with `400`, coturn does not. |
 | 8.9 | quinn's `AsyncUdpSocket` is a public but less-travelled API; quinn upgrades may change it. | Accept. The adapter is small and covered by the loopback tests. |
 | 8.10 | Hole-punching is still opt-in (`TUNLION_HOLEPUNCH=1`, `peerloop/holepunch.rs:31-34`). With a fast relay candidate, a pair that could punch rides the relay instead. **Decided: hole-punching on by default when this lands** (step 2), in the same race and ranked by `path_rank`. |
 | 8.11 | The TURN operator learns both IPs, timing, volume and that it is tunlion (ALPN in the Initial). | Accept and say so in `doctor`. No padding or ALPN hiding: theatre against an observer that already has the IPs. |
@@ -626,7 +642,7 @@ step builds and tests on build-1 or CI.
 
 | Step | Contents | Size | Gate |
 | --- | --- | --- | --- |
-| 0. Verify | A throwaway harness on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on coturn and Cloudflare, plus the same checks against the in-process `turn::server` as the test fixture; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
+| 0. Verify (done, section 10) | `transport/relay/probe.rs` and its gate, run on build-1: allocate, ChannelBind, relay to relay, `DONT-FRAGMENT`, Refresh after credential expiry, on coturn and Cloudflare, plus the same checks against the in-process `turn::server` as the test fixture; raw UDP rate through each. Written up as a table in this doc. | S | Every row of 8.8 answered with a measurement |
 | 1. Relay socket | `transport/relay_socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, server and leg order, TCP/TLS through `turn_bridge` with a non-ICE trigger. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
 | 2. Candidate and race | daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
 | 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
@@ -637,3 +653,42 @@ step builds and tests on build-1 or CI.
 
 Steps 1 and 7 can run in parallel with step 0's write-up. Step 6 follows step 5
 directly (8.1 is decided).
+
+## 10. Step 0 results
+
+Measured 2026-12-18 from build-1 (46.62.187.220) with `relay::probe`
+(`transport/relay/probe.rs`; gate `relay::tests::probe_answers_every_row_against_the_in_process_server`,
+live run `relay::tests::live_probe`). Each paced row sends 1200-byte ChannelData
+for 6 s at a 20 MB/s target while the receiver sends a 48-byte answer every 20 ms,
+as QUIC acks would. Credentials came from `/api/config`; the short ones were
+minted for the expiry rows (coturn: the REST rule, 50 s; Cloudflare: its API,
+`ttl` 60 s).
+
+| Question | coturn (162.35.114.254:3478) | Cloudflare (turn.cloudflare.com:3478) | `turn::server` in process (the gate) |
+| --- | --- | --- | --- |
+| DONT-FRAGMENT | granted | refused 420; allocated without it | refused 420; allocated without it |
+| ChannelBind | both ends bound | both ends bound | both ends bound |
+| Relay to relay, 20 pings each way | 20 of 20 both ways, all as ChannelData | 20 of 20 both ways, all as ChannelData | 20 of 20 both ways, all as ChannelData |
+| Paced, relay to relay | 19.65 MB/s, 0.01 % loss (24.5 MB/s, 0.24 % at a 25 MB/s target) | forwarded for 1.2 s (23.9 MB), then nothing: 80 % loss | 4.0 MB/s at a 4 MB/s target, no loss |
+| Relay to relay after a 2 s pause | 20 of 20 | 20 of 20 (forwarding resumes after a pause) | 20 of 20 |
+| Paced, relay to a plain UDP peer | 19.66 MB/s, no loss | 19.90 MB/s, 0.40 % loss | 4.0 MB/s, no loss |
+| Refresh after the credential expired | granted 600 s | refused 400 | refused 400 |
+| ChannelBind after the credential expired | bound | refused 400 | refused 400 |
+| Release (Refresh lifetime 0) | released | released | released |
+
+Cloudflare relay to relay at other target rates (each a fresh pair of
+allocations): 0.25 MB/s held for 8 s (2.0 MB, no loss); 0.5 MB/s stopped at
+11.6 s (5.4 MB); 1 MB/s at 2.4 s (2.4 MB); 4 MB/s at 0.9 to 1.4 s (3.7 to 5.6
+MB); 15 MB/s at 0.7 s (10.6 MB); 20 MB/s at 1.1 to 1.2 s (22.4 to 23.9 MB). No
+socket errors at either end in any run. It is a cut, not a rate limit, and it
+is specific to traffic between two Cloudflare relayed addresses: the same
+allocations to a plain peer carry the full rate.
+
+What changed in the design because of it:
+
+- 4.1: the half-relay shape is a candidate, and relay to relay is dialed only on
+  a server marked capable (coturn yes, Cloudflare no).
+- 4.1 and 4.2: `DONT-FRAGMENT` is granted on coturn and refused on Cloudflare;
+  the 420 fallback is exercised by the gate.
+- 4.6: the expiry behaviour differs by server, and Cloudflare's refusal code is
+  `400`, which the failure table now names. Rotation (8.3) stays the one rule.
