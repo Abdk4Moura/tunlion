@@ -28,7 +28,7 @@ pub(crate) fn offline_message_with(peer: &crate::device_names::DeviceAddr, after
         "{peer} is offline: it did not appear on the tunlion server within {}s. \
          Is `tunlion up` running there? {} Nothing was sent.",
         after.as_secs(),
-        crate::reset_hints::offline_hint(peer.address_form(), successor),
+        crate::reset_hints::offline_hint(&peer, successor),
         peer = peer.shown()
     )
 }
@@ -163,7 +163,7 @@ pub(super) fn answer_link_state(
 /// likely true there (the offer may never have arrived), so the receiver's
 /// storage is blamed only when the link stayed up: finding 83e2d5588e had a
 /// send over a lossy link say "a full disk" after 52 s of "the link is down".
-pub(super) fn no_answer_message(peer: &str, names: &str, secs: u64, link: AnswerLink) -> (String, String) {
+pub(super) fn no_answer_message(peer_label: &str, names: &str, secs: u64, link: AnswerLink) -> (String, String) {
     let reason = match link {
         AnswerLink::Up => {
             return (
@@ -174,12 +174,12 @@ pub(super) fn no_answer_message(peer: &str, names: &str, secs: u64, link: Answer
             )
         }
         AnswerLink::DownFor(down) => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it",
-            peer = crate::device_names::shown(&peer)
+            "no answer from {peer_label} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it",
+            peer_label = crate::device_names::shown(&peer_label)
         ),
         AnswerLink::WasDown => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it",
-            peer = crate::device_names::shown(&peer)
+            "no answer from {peer_label} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it",
+            peer_label = crate::device_names::shown(&peer_label)
         ),
     };
     (

@@ -51,7 +51,7 @@ async fn shell_bootstrap(
         .unwrap_or(45);
     let (t, mut rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer.address_form(), relay, "bootstrap"),
+        bring_up_to_known(server, &peer, relay, "bootstrap"),
     )
     .await
     {
@@ -195,7 +195,7 @@ fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Valu
     let fix = if why == crate::capability::CEILING_REASON {
         format!(
             " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
-            crate::identity_state::reenrol_steps(&crate::display_name(), peer.address_form(), "shell", &[])
+            crate::identity_state::reenrol_steps(&crate::device_names::DeviceAddr::new(crate::display_name()), &peer.shown(), "shell", &[])
         )
     } else if why == crate::capability::SHELL_OFF_REASON {
         String::new()
@@ -286,7 +286,7 @@ fn resolve_login(remote_user: Option<String>) -> String {
 /// The destination on L2 is always `<login>@tunlion-<peer>`.
 async fn run_ssh(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     host: &str,
     login: &str,
@@ -298,7 +298,7 @@ async fn run_ssh(
     let _ = revive;
     #[cfg(target_os = "linux")]
     if std::env::var("TUNLION_NO_L3_SSH").as_deref() != Ok("1") {
-        if let Some((mesh_host, addr)) = l3_mesh_addr(peer, rport) {
+        if let Some((mesh_host, addr)) = l3_mesh_addr(peer.address_form(), rport) {
             // The peer IS on the overlay. PREFER L3 (survives link repairs); only
             // fall to L2 when the overlay genuinely can't carry ssh.
             if probe_sshd(addr, std::time::Duration::from_millis(600)) {
@@ -316,7 +316,7 @@ async fn run_ssh(
                 // L2 immediately. The user must never wait the revive ceiling for an
                 // interactive ssh; the next ssh will find L3 up if the revive worked.
                 crate::render::l3_overlay_reviving(peer);
-                let peer = peer.to_string();
+                let peer = peer.clone();
                 tokio::spawn(async move {
                     revive_l3(&peer, rport).await;
                 });
@@ -446,7 +446,7 @@ fn spawn_ssh_direct(
 
 fn spawn_ssh(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     relay: bool,
     host: &str,
     login: &str,
@@ -459,7 +459,7 @@ fn spawn_ssh(
     if relay {
         proxy.push_str(" --relay");
     }
-    proxy.push_str(&format!(" forward {peer}:{rport} --stdio", peer = crate::device_names::address_form(&peer)));
+    proxy.push_str(&format!(" forward {peer}:{rport} --stdio", peer = peer.address_form()));
 
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{host}");
@@ -536,10 +536,10 @@ fn probe_sshd(addr: std::net::SocketAddr, to: std::time::Duration) -> bool {
 /// stable overlay IP). The opened stream is discarded - the open itself is the
 /// nudge. Bounded (ctl's open has no internal timeout).
 #[cfg(target_os = "linux")]
-async fn revive_l3(peer: &str, rport: u16) {
+async fn revive_l3(peer: &crate::device_names::DeviceAddr, rport: u16) {
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::ctl::try_open(peer, rport),
+        crate::ctl::try_open(peer.address_form(), rport),
     )
     .await;
 }
@@ -730,7 +730,7 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
 
     let outcome = run_ssh(
         server,
-        peer.address_form(),
+        &peer,
         relay,
         &info.host,
         &info.login,
@@ -744,12 +744,12 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
     if outcome.code == 255 && info.took_fast_path {
-        crate::render::reauthenticating(peer.address_form());
+        crate::render::reauthenticating(&peer);
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
         let outcome = run_ssh(
             server,
-            peer.address_form(),
+            &peer,
             relay,
             &retry.host,
             &retry.login,
@@ -784,7 +784,7 @@ fn ssh_failed_hint(peer: &crate::device_names::DeviceAddr, outcome: &SshOutcome)
     if outcome.auth_refused {
         crate::render::line(&own_key_refusal(peer));
     } else {
-        crate::render::ssh_shell_tip(peer.address_form());
+        crate::render::ssh_shell_tip(&peer);
     }
 }
 

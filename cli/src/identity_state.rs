@@ -211,18 +211,18 @@ pub(crate) fn certify_local_device(
 ///
 /// `ceiling` is the device's current ceiling: `--allow` REPLACES the default
 /// ceiling, so what it already had is carried over rather than lost.
-pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling: &[String]) -> String {
+pub(crate) fn reenrol_steps(device: &crate::device_names::DeviceAddr, owner: &str, capability: &str, ceiling: &[String]) -> String {
     let mut caps: Vec<String> = ceiling.to_vec();
     if !caps.iter().any(|c| c == capability) {
         caps.push(capability.to_string());
     }
     let caps = caps.join(",");
-    let invite = format!("{device}-invite.txt", device = crate::device_names::address_form(&device));
+    let invite = format!("{device}-invite.txt", device = device.address_form());
     let on_owner = format!("on {owner}:");
-    let on_device = format!("on {device}:", device = crate::device_names::shown(&device));
+    let on_device = format!("on {device}:", device = device.shown());
     let w = on_owner.len().max(on_device.len());
     let pad = " ".repeat(w);
-    let (dw, iw) = (crate::refusal::word(device), crate::refusal::word(&invite));
+    let (dw, iw) = (crate::refusal::word(&device.shown()), crate::refusal::word(&invite));
     format!(
         "To give {device} {capability}, enrol it again with {capability} in its invitation:\n  \
          {on_owner:<w$}  tunlion devices forget {dw} -y\n  \
@@ -233,7 +233,7 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
          {pad}  tunlion join --invite-file {iw} --name {dw}\n  \
          {pad}  tunlion up --detach\n  \
          (reset clears {device}'s local tunlion state; the forget freed its name, so it rejoins as {device})",
-         device = crate::device_names::shown(&device)
+         device = device.shown()
     )
 }
 
@@ -243,12 +243,12 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
 /// used to read "exec denied by bravo", and bravo was never asked. The remedy
 /// is the re-enrolment that works (`reenrol_steps`), not a grant, which cannot
 /// widen a ceiling.
-pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, ceiling: &[String]) -> String {
+pub(crate) fn ceiling_refusal_here(verb: &str, peer: &crate::device_names::DeviceAddr, capability: &str, ceiling: &[String]) -> String {
     format!(
         "{verb} refused here, before contacting {peer}: {peer} joined with an invitation ceiling of ({}), which does not include {capability}, so it cannot serve {verb}. Nothing was sent.\n{}",
         ceiling.join(", "),
         reenrol_steps(peer, &crate::display_name(), capability, ceiling),
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     )
 }
 

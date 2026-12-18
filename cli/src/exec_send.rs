@@ -212,7 +212,7 @@ pub(crate) fn ends_soon_line(peer: &crate::device_names::DeviceAddr, ends: u64, 
     format!(
         "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
-        crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new(peer.address_form())),
+        crate::access_ask::ask_cmd(&peer),
         peer = peer.shown()
     )
 }
@@ -349,7 +349,7 @@ async fn exec_once(
     // session is hung up (forwarded signal, then close).
     let bring_up = tokio::time::timeout(
         std::time::Duration::from_secs(45),
-        l2::bring_up_to_known(server, peer.address_form(), relay, "exec"),
+        l2::bring_up_to_known(server, peer, relay, "exec"),
     );
     let (t, mut rx, guard, _diag) = tokio::select! {
         r = bring_up => match r {
@@ -477,7 +477,7 @@ async fn exec_once(
     };
     let ack: std::result::Result<Value, String> = ack_wait
     .map_err(|_| {
-        anyhow::anyhow!(filament_peerloop::l2::no_answer_message(peer.address_form()))
+        anyhow::anyhow!(filament_peerloop::l2::no_answer_message(&peer.shown()))
     })?;
     let ack = match ack {
         Ok(v) => v,
@@ -485,7 +485,7 @@ async fn exec_once(
             Some(code) => return Ok(spawn_refused(peer, opts.argv.first().map(String::as_str).unwrap_or("?"), &reason, code)),
             None => match &refused_frame {
                 // A refusal an approval could lift goes back to the ask flow.
-                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", &crate::device_names::DeviceAddr::new(peer.address_form()), v, "err")),
+                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", &peer, v, "err")),
                 None => bail!("{reason}"),
             },
         },
@@ -568,7 +568,7 @@ async fn exec_once(
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
                         if mux.transport().is_dead() {
-                            return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the output stream ended and the connection is closed)", ends_at));
+                            return Err(crate::identity_flow::link_died_error(&peer, "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
                         // and no `exec-close` carrying a status will follow, so waiting longer can
@@ -613,7 +613,7 @@ async fn exec_once(
                             }
                         }
                         if failed {
-                            return Err(crate::identity_flow::link_died_error(peer.address_form(), "mid-send", ends_at));
+                            return Err(crate::identity_flow::link_died_error(&peer, "mid-send", ends_at));
                         }
                     }
                     None => { stdin_done = true; }
@@ -677,7 +677,7 @@ async fn exec_once(
                     // anything else is ignored, with the 2s ticker as backstop.
                     Some(_) => {}
                     None => {
-                        return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the link's event channel closed)", ends_at));
+                        return Err(crate::identity_flow::link_died_error(&peer, "during exec (the link's event channel closed)", ends_at));
                     }
                 },
                 _ = ticker.tick() => {
@@ -685,7 +685,7 @@ async fn exec_once(
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
                     if mux.transport().is_dead() {
-                        return Err(crate::identity_flow::link_died_error(peer.address_form(), "during exec (the connection is closed)", ends_at));
+                        return Err(crate::identity_flow::link_died_error(&peer, "during exec (the connection is closed)", ends_at));
                     }
                 }
             }

@@ -1865,7 +1865,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // before opening anything, matching the #206 mount pre-check.
             if let Some(caps) = principal_ceiling_for(&peer) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
-                    bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &peer, "shell", &caps));
+                    bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
             }
             if opened_flow {
@@ -1944,7 +1944,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // serve one. Say so before opening anything, like #219 did.
             if let Some(caps) = principal_ceiling_for(&peer) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
-                    bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &peer, "shell", &caps));
+                    bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
             }
             if argv.is_empty() {

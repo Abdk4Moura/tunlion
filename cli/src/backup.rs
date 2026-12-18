@@ -96,7 +96,7 @@ pub async fn backup_cmd(
     cmd.arg(source);
     cmd.arg(format!("{dest_token}:{dest}"));
 
-    crate::render::backup_starting(source, peer.address_form(), dest);
+    crate::render::backup_starting(source, &peer, dest);
     let status = crate::l2::status_watching_auth(&mut cmd);
     match status {
         Ok(s) if s.code == 0 => {
@@ -107,7 +107,7 @@ pub async fn backup_cmd(
             let code = s.code;
             if code == 255 && info.took_fast_path && !s.auth_refused {
                 // Retry with fresh bootstrap.
-                crate::render::reauthenticating(peer.address_form());
+                crate::render::reauthenticating(&peer);
                 let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");

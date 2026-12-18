@@ -475,14 +475,14 @@ async fn sync_inner(
                     ));
                 }
                 crate::platform::member_stream::Opened::NoPath(why) => {
-                    return Err(fail(6, "unreachable", l2::key_member_unreachable(peer.address_form(), &[], &l2::member_cause(&why))));
+                    return Err(fail(6, "unreachable", l2::key_member_unreachable(&peer, &[], &l2::member_cause(&why))));
                 }
             }
         }
     } else {
         let (ct, crx, guard, _diag) = match tokio::time::timeout(
             Duration::from_secs(45),
-            l2::bring_up_to_known(server, peer.address_form(), relay, "sync"),
+            l2::bring_up_to_known(server, &peer, relay, "sync"),
         )
         .await
         {

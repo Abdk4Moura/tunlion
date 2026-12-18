@@ -170,7 +170,7 @@ pub async fn ping_cmd(
         return ping_json(server, peer, relay, way, timeout).await;
     }
 
-    crate::render::ping_header(&peer.shown(), None);
+    crate::render::ping_header(peer, None);
 
     match way {
         Reached::Daemon(mut v) => {
@@ -194,7 +194,7 @@ pub async fn ping_cmd(
             Some(kind) => Err(exit_codes::reported(kind)),
         },
         Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(peer.address_form()).await;
+            let (kind, why) = crate::l2::key_member_error_now(&peer).await;
             ui::critical(&format!(
                 "  {}   {}",
                 ui::paint(Tone::Err, "✗ unreachable"),
@@ -223,7 +223,7 @@ pub async fn reach_sibling(peer: &DeviceAddr, json_out: bool, timeout: Option<u6
     let budget = std::time::Duration::from_secs(timeout.unwrap_or(15).max(1));
     let deadline = std::time::Instant::now() + budget;
     if !json_out {
-        crate::render::ping_header(&peer.shown(), None);
+        crate::render::ping_header(peer, None);
     }
     let warm = loop {
         // Portable: off Unix there is no control socket and this is `None`.
@@ -302,7 +302,7 @@ pub async fn reach_until_direct(
         );
     }
     if !json_out {
-        crate::render::ping_header(&peer.shown(), Some(&format!("(until direct, {timeout_s}s)")));
+        crate::render::ping_header(peer, Some(&format!("(until direct, {timeout_s}s)")));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let last = loop {
@@ -494,7 +494,7 @@ fn warm_verdict_line(shown: &str, relayed: bool) -> String {
 /// probe `tunlion doctor` uses.
 async fn print_cold(server: &str, peer: &DeviceAddr, relay: bool, timeout: Option<u64>) -> Option<ExitKind> {
     let shown = peer.shown();
-    match crate::l2::establish_probe_within(server, peer.address_form(), relay, timeout).await {
+    match crate::l2::establish_probe_within(server, &peer, relay, timeout).await {
         Ok(o) if o.established => {
             ui::critical(&format!(
                 "  {}   {}",
@@ -559,10 +559,10 @@ async fn ping_json(
     let (out, kind) = match way {
         Reached::Daemon(v) => (reach_json_warm(v), None),
         Reached::MemberNoLink => {
-            let (kind, why) = crate::l2::key_member_error_now(peer.address_form()).await;
+            let (kind, why) = crate::l2::key_member_error_now(&peer).await;
             (reach_json_cold(false, 0, None, Some(&shown_text(&why)), Some(kind), None), Some(kind))
         }
-        Reached::Cold => match crate::l2::establish_probe_within(server, peer.address_form(), relay, timeout).await {
+        Reached::Cold => match crate::l2::establish_probe_within(server, &peer, relay, timeout).await {
             Ok(o) => {
                 let kind = (!o.established).then(|| probe_outcome_kind(&o));
                 (

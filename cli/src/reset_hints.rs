@@ -30,19 +30,19 @@ pub(crate) fn successor_of<'a>(peer: &str, names: impl IntoIterator<Item = &'a s
 
 /// The sentence a `send` to an offline known device ends with, before "Nothing
 /// was sent". Pure.
-pub(crate) fn offline_hint(peer: &str, successor: Option<&str>) -> String {
-    let pw = crate::refusal::word(peer);
+pub(crate) fn offline_hint(peer: &crate::device_names::DeviceAddr, successor: Option<&str>) -> String {
+    let pw = crate::refusal::word(&peer.shown());
     match successor {
         Some(s) => {
             let sw = crate::refusal::word(s);
             format!(
                 "{s} is also paired here, under a newer key: if {peer} was reset and joined again, that is the same machine. Send to {s}, and replace the stale record with `tunlion devices forget {pw} -y` then `tunlion devices rename {sw} {pw}`.",
-                peer = crate::device_names::shown(&peer)
+                peer = peer.shown()
             )
         }
         None => format!(
             "If {peer} was reset (its identity wiped), this key will never come back: drop the old record with `tunlion devices forget {pw} -y`, then pair it again under the same name (`tunlion add {pw}` here, `tunlion join` there).",
-            peer = crate::device_names::shown(&peer)
+            peer = peer.shown()
         ),
     }
 }
@@ -103,10 +103,10 @@ mod tests {
 
     #[test]
     fn the_hints_name_the_commands_that_fix_it() {
-        let reset = offline_hint("bravo", None);
+        let reset = offline_hint(&crate::device_names::DeviceAddr::new("bravo"), None);
         assert!(reset.contains("reset") && reset.contains("tunlion devices forget bravo"), "{reset}");
         assert!(reset.contains("tunlion add bravo") && reset.contains("tunlion join"), "{reset}");
-        let repaired = offline_hint("bravo", Some("bravo-2"));
+        let repaired = offline_hint(&crate::device_names::DeviceAddr::new("bravo"), Some("bravo-2"));
         assert!(repaired.contains("Send to bravo-2"), "{repaired}");
         assert!(repaired.contains("tunlion devices rename bravo-2 bravo"), "{repaired}");
         let taken = name_taken_note("bravo", Some("3h ago"));
@@ -122,8 +122,8 @@ mod tests {
     fn every_relink_hint_command_parses_in_order() {
         use clap::Parser;
         let hints = [
-            (offline_hint("p9-b", Some("p9-b-2")), vec!["tunlion devices forget p9-b -y", "tunlion devices rename p9-b-2 p9-b"]),
-            (offline_hint("p9-b", None), vec!["tunlion devices forget p9-b -y", "tunlion add p9-b", "tunlion join"]),
+            (offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), Some("p9-b-2")), vec!["tunlion devices forget p9-b -y", "tunlion devices rename p9-b-2 p9-b"]),
+            (offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), None), vec!["tunlion devices forget p9-b -y", "tunlion add p9-b", "tunlion join"]),
             (name_taken_note("p9-b", None), vec!["tunlion devices forget p9-b -y"]),
         ];
         for (text, want) in hints {

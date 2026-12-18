@@ -998,7 +998,7 @@ pub(super) async fn manage_cold_link(
         };
         #[cfg(not(feature = "forward-server"))]
         let role = "init";
-        let mux = match bring_up_to_known(&server, &peer, relay, role).await {
+        let mux = match bring_up_to_known(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), relay, role).await {
             Ok((t, rx, guard, mut diag)) => {
                 guard.forget();
                 diag.up("tunnel", "datachannel-or-direct");
@@ -1040,7 +1040,7 @@ pub(super) async fn manage_cold_link(
         backoff_ms = 500;
         attempt = 0;
         if had_link && fwd.is_none() {
-            crate::render::proxy_link_recovered(&peer);
+            crate::render::proxy_link_recovered(&crate::device_names::DeviceAddr::new(peer.as_str()));
         }
         // A RE-connected link gets one probe of the far port, off this loop
         // (a probe waits on the peer, the liveness watch must not). The first

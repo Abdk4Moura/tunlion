@@ -113,7 +113,10 @@ landed() {
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # Sentences name a device by its given name (device_names::address_shown).
 WARM="riding the local daemon's warm link to 'boxb'"
-SERVER_LOOK="found '$BKEY' on the tunlion server"
+# The send never looked boxb up on the server: the line it would print names
+# the device as shown (DeviceAddr::shown), by name or, before its name
+# reaches A, by key; neither may appear.
+SERVER_LOOK="on the tunlion server, connecting"
 MEMBER_REASON="is a member of this mesh without a pairing here"
 
 # ===================================================================== S1 ======
