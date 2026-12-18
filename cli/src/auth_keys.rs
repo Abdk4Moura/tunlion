@@ -545,7 +545,7 @@ pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
 /// `up` was given a key it could not use where it would have mattered: said,
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
-pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --join-key / --join-key-file or unset TUNLION_JOIN_KEY";
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; to join that mesh instead, run `tunlion reset` here first (this removes this device's own mesh), then join again";
 pub(crate) const KEY_NOT_USED_NOT_A_MEMBER: &str = "this device holds this key's mesh but is not a member of it, so the key was not used and nothing was joined; to join again, run `tunlion reset` here first";
 pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --join-key / --join-key-file or unset TUNLION_JOIN_KEY";
 
@@ -568,7 +568,7 @@ pub(crate) fn existing_store_verdict(
     now: u64,
 ) -> Result<()> {
     let ps = ps.context("read this device's mesh store")?;
-    if !filament_peerloop::authkey_access::store_holds_key(ps.store(), token) {
+    if !token.made_in(ps.store().root()) {
         return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
     }
     if ps.local_state().departed_at.is_some() {
@@ -786,6 +786,13 @@ mod tests {
         let m = msg(existing_store_verdict(Err(anyhow::anyhow!("store unreadable")), Ok(me), &token, now));
         assert!(m.contains("store unreadable"), "{m}");
         assert!(!m.contains("reset") && !m.contains("mesh than"), "{m}");
+        // The same mesh's key this store has not seen (another primary of the
+        // mesh minted it): the key is for THIS mesh, so a member has nothing to
+        // join, and the device is never told it belongs to "another mesh".
+        let unseen = AuthKeyToken::generate(&root).unwrap();
+        assert!(existing_store_verdict(open(), Ok(me), &unseen, now).is_ok(), "a member of the key's own mesh needs no key");
+        let m = msg(existing_store_verdict(open(), Ok([8u8; 32]), &unseen, now));
+        assert!(m.contains("is not a member of it"), "{m}");
         // Another mesh's key: not used.
         let other = AuthKeyToken::generate(&[9u8; 32]).unwrap();
         let m = msg(existing_store_verdict(open(), Ok(me), &other, now));

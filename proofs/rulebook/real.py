@@ -57,15 +57,14 @@ class Dev:
 class LocalMesh:
     mode = "userspace"
 
-    def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None):
+    def __init__(self, tunlion, backend_python=None, backend_dir=None):
         self.bin = tunlion
         # The previous build (the last release, or the parent commit): a device
         # starts on it when the journey says so, and `upgrade` moves it to `bin`.
         self.prev_bin = os.environ.get("RULEBOOK_PREVIOUS_BIN")
         self.py = backend_python or os.environ.get("RULEBOOK_BACKEND_PY")
         self.backend_dir = backend_dir or os.environ.get("RULEBOOK_BACKEND_DIR")
-        self.port = port or int(os.environ.get("RULEBOOK_PORT", "18590"))
-        self.server = f"http://127.0.0.1:{self.port}"
+        self.port = None        # taken at each start: a backend of its own, never a port another one is closing
         self.root = None
         self.devs = {}
         self.backend = None
@@ -137,12 +136,22 @@ class LocalMesh:
             return {}
 
     # ---------------------------------------------------------------- lifecycle
-    def start(self, labels, previous=()):
+    host = "127.0.0.1"
+
+    @property
+    def server(self):
+        return f"http://{self.host}:{self.port}"
+
+    def _take_port(self):
+        """A port nobody serves, asked of the kernel: each backend has its own,
+        so a start never waits on the socket a stopped backend is closing."""
         import socket
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
-                raise RuntimeError(f"port {self.port} is already served: a leaked backend would split the "
-                                   "mesh between two servers")
+        with socket.socket() as s:
+            s.bind(("0.0.0.0", 0))
+            self.port = s.getsockname()[1]
+
+    def start(self, labels, previous=()):
+        self._take_port()
         self.root = tempfile.mkdtemp(prefix="rulebook.")
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):

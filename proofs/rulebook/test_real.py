@@ -130,6 +130,35 @@ class Classify(unittest.TestCase):
                "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
         self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
 
+class OwnPort(unittest.TestCase):
+    """fuzz (root,2) seq 8: the shrink started a backend on the port the failed
+    sequence's backend was still closing, and died with "port is already
+    served". Each backend gets a port of its own: nothing waits on a socket."""
+
+    def test_each_start_takes_a_port_nobody_serves(self):
+        import socket
+        held = socket.socket()
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        try:
+            mesh = LocalMesh("x")
+            mesh._take_port()
+            self.assertNotEqual(mesh.port, held.getsockname()[1])
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", mesh.port))
+        finally:
+            held.close()
+
+    def test_the_server_address_follows_the_port(self):
+        mesh = LocalMesh("x")
+        mesh._take_port()
+        self.assertEqual(mesh.server, f"http://127.0.0.1:{mesh.port}")
+        first = mesh.port
+        mesh._take_port()
+        self.assertEqual(mesh.server, f"http://127.0.0.1:{mesh.port}")
+        self.assertNotEqual(first, 0)
+
+
 class JoinKeyToken(unittest.TestCase):
     def test_a_refused_join_key_is_reported_with_the_products_words(self):
         # fuzz seed 1839 [setup c, code_join b, owner_add b, reset_device c,

@@ -1195,12 +1195,22 @@ pub fn problem(headline: &str, detail: &str, steps: &[String]) {
 /// worked but left the thing it was aimed at in place must say so, or the
 /// operator loses nothing without being told (#244).
 pub fn caution(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to actually remove it:", steps);
+}
+
+/// The same block for a ceremony that stopped short of what was asked (a pairing
+/// that did not become one of your devices): the steps finish it.
+pub fn unfinished(headline: &str, detail: Option<&str>, steps: &[String]) {
+    shortfall(headline, detail, "to finish it:", steps);
+}
+
+fn shortfall(headline: &str, detail: Option<&str>, steps_heading: &str, steps: &[String]) {
     critical(&format!("{} {}", paint(Tone::Warn, glyph_warn()), paint(Tone::Bold, headline)));
     if let Some(d) = detail.filter(|d| !d.is_empty()) {
         critical(&format!("  {d}"));
     }
     if !steps.is_empty() {
-        critical(&format!("  {}", paint(Tone::Dim, "to actually remove it:")));
+        critical(&format!("  {}", paint(Tone::Dim, steps_heading)));
         for s in steps {
             critical(&format!("    {} {s}", paint(Tone::Brand, "•")));
         }
@@ -1288,8 +1298,17 @@ impl Drop for PromptOpen {
     }
 }
 
-/// Say what a ceremony is waiting for. See the block comment above.
-pub(crate) fn progress(line: &str) {
+/// The line clipped to leave the last column free: a line that wraps is cleared
+/// by its last row only.
+pub(crate) fn progress_fit(line: &str, width: usize) -> String {
+    crate::codeentry::fit(line, width.saturating_sub(1))
+}
+
+/// Say what a ceremony is waiting for (plain text; it is dimmed here). See the
+/// block comment above.
+pub(crate) fn progress(text: &str) {
+    let line = paint(Tone::Dim, &progress_fit(text, crate::codeentry::term_width()));
+    let line = line.as_str();
     let Ok(mut last) = PROGRESS_LAST.lock() else { return };
     let live = caps().live && caps().tty && std::io::stdout().is_terminal();
     match progress_decision(live, prompt_is_open(), last.as_deref(), line) {
@@ -2017,6 +2036,17 @@ mod progress_line_tests {
         assert_eq!(progress_decision(false, false, None, "waiting"), ProgressStep::Print);
         assert_eq!(progress_decision(false, false, Some("waiting"), "waiting"), ProgressStep::Skip);
         assert_eq!(progress_decision(false, false, Some("waiting"), "still waiting"), ProgressStep::Print);
+    }
+
+    #[test]
+    fn a_progress_line_never_wraps() {
+        // Captured in tmux, 55 columns: the 72-column line wrapped, the in-place
+        // clear took only the last row, and the first row stayed on screen.
+        let line = "  \u{b7} waiting for owner-host to confirm this is one of its owner's devices";
+        let fitted = progress_fit(line, 55);
+        assert!(fitted.chars().count() < 55, "{fitted}");
+        assert!(fitted.ends_with('\u{2026}'));
+        assert_eq!(progress_fit(line, 200), line, "a wide terminal keeps the whole line");
     }
 
     #[test]
