@@ -52,6 +52,45 @@ class CutOff(unittest.TestCase):
         self.assertFalse(any("c" in p for p in s.met))
 
 
+class RemovedWhileCutOff(unittest.TestCase):
+    """mesh-matrix fuzz (root, 1), seed 1275: the only other owner-key device
+    removes a while it is cut off. The removal is its own until a live link
+    carries it; the netns run showed exactly this, and the heal converging."""
+
+    def removed(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("group_join", {"d": "b"}), ("owned_join", {"d": "a"}),
+                           ("partition", {"d": "c"}), ("remove", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_removal_stays_with_the_remover_while_it_is_cut_off(self):
+        want = m.expect(self.removed())
+        self.assertTrue(want["listing"]["b>a"], "b has not heard")
+        self.assertFalse(want["listing"]["c>a"], "the remover has")
+        self.assertTrue(want["dns"]["a>c"], "a has not heard either: it still serves the names it remembers")
+        self.assertEqual(want["members"], ["a", "b", "c"], "b's listing still counts a")
+
+    def test_the_heal_carries_the_removal_and_tells_the_removed_device(self):
+        s = m.apply(self.removed(), "heal", {})
+        want = m.expect(s)
+        self.assertFalse(want["listing"]["b>a"])
+        self.assertEqual(want["members"], ["b", "c"])
+        self.assertIn(("a", ("out", "a")), s.knows, "a is told when c refuses its link")
+        self.assertFalse(any(k.startswith("a>") for k in want["dns"] if want["dns"][k]), "a serves no name")
+
+
+class JoinSettle(unittest.TestCase):
+    def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("group_join", {"d": "a"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        bad = oracle.compare(s, {"join_listing_after": 21.3})
+        self.assertEqual([b["what"] for b in bad], ["settle join listing"])
+        self.assertEqual(bad[0]["decision"], "link_sync")
+        self.assertEqual(oracle.compare(s, {"join_listing_after": 0.4}), [])
+
+
 class FleetHistories(unittest.TestCase):
     """The starting states of the real fleet: a build mix and a legacy join."""
 

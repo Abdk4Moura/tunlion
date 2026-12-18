@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 1 | 2 | yes | 52 |
+| membership | mapped | 3 | 2 | yes | 52 |
 | link_online | mapped | 3 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -29,15 +29,15 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | read_path | mapped | 0 | 2 | yes | 0 |
 | row_fields | mapped | 0 | 1 | yes | 0 |
 | dns_register | mapped | 0 | 2 | yes | 0 |
-| rules | mapped | 23 | 2 | yes | 0 |
+| rules | mapped | 24 | 2 | yes | 0 |
 | owner_ceremony | mapped | 0 | 2 | yes | 6 |
 | owner_authority | mapped | 0 | 1 | yes | 25 |
 | link_verdict | mapped | 0 | 1 | yes | 0 |
 | device_ref | mapped | 0 | 1 | yes | 2 |
-| state_store | mapped | 0 | 1 | yes | 3 |
+| state_store | mapped | 0 | 1 | yes | 0 |
 | access_decision | mapped | 0 | 1 | yes | 0 |
 | async_loop | mapped | 0 | 1 | yes | 0 |
-| link_sync | mapped | 1 | 3 | yes | 0 |
+| link_sync | mapped | 3 | 3 | yes | 0 |
 | cut_notice | mapped | 0 | 2 | yes | 4 |
 | login_account | mapped | 1 | 1 | yes | 0 |
 | target_name | mapped | 0 | 2 | yes | 0 |
@@ -53,7 +53,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | capability_ceiling | mapped | 0 | 2 | yes | 0 |
 | device_may | mapped | 0 | 1 | yes | 0 |
 
-## OPEN violations: 103
+## OPEN violations: 100
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -98,10 +98,6 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - **device_ref**: a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze: 2 site(s)
   - `cli/src/access_target.rs:94`
   - `cli/src/access_target.rs:153`
-- **state_store**: a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead: 3 site(s)
-  - `cli/src/device_names.rs:389`
-  - `cli/src/enrollment.rs:116`
-  - `cli/src/lan_pair_faults.rs:380`
 - **device_role**: a second reader or spelling of the device's role (identity_flow:422 reads the key to sign, not to name a role: review): 8 site(s)
   - `cli/src/device_view.rs:240`
   - `cli/src/device_view.rs:389`
@@ -125,8 +121,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/access_store.rs:908`
   - `crates/filament-peerloop/src/access_store.rs:956`
   - `crates/filament-peerloop/src/access_store.rs:1062`
-  - `crates/filament-peerloop/src/access_store.rs:2316`
-  - `crates/filament-peerloop/src/access_store.rs:3581`
+  - `crates/filament-peerloop/src/access_store.rs:2333`
+  - `crates/filament-peerloop/src/access_store.rs:3670`
   - `crates/filament-peerloop/src/authkey_access.rs:1275`
   - `crates/filament-peerloop/src/authkey_access.rs:1293`
   - `crates/filament-peerloop/src/recv/store.rs:1163`
@@ -299,6 +295,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - device_ref / crates: a copy of the one label rule (device_name::label): the name a person typed, the host name and the agreement name must not each carry their own: 0 sites
 - device_ref / cli: an exact-only name match beside device_names::resolve (the one name rule): `HomeBox` must mean the same device for exec and for freeze: 0 sites
 - device_ref / crates: a read of the raw link identity key outside the identity machine: a decision asks access_gate::peer_device_key, a sweep link_named_keys, a binding-checking caller Link::claimed_key(); guard: tests/link_identity_guard.rs: 0 sites
+- state_store / cli: a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead: 0 sites
 - link_sync / crates: a gossip hello is queued only by link_sync (the definition lives in control_links.rs): 0 sites
 - login_account / cli: a user drop built outside the one resolver's answer (review each site: is the account the resolver's?): 0 sites
 - target_name / cli: a verb matching the name it was handed against the pairing list itself (read a pairing through device_names::pairing_of, ask reachability through device_names::is_reachable_name; l2/proxy.rs matches a normalised label and asks the member resolver too): 0 sites

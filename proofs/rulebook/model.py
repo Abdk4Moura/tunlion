@@ -64,9 +64,11 @@ class State:
     grants: frozenset = frozenset()  # (a, b): a may open a shell on b
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
-    # What each device's store has learned, (viewer, device): a member's
-    # enrolment reaches a viewer only by gossip over a live link, so a device
-    # cut off while another joins does not list it until a link carries it.
+    # What each device's store has learned, (viewer, fact): a fact is a
+    # device's enrolment (its label) or its removal (("out", label)). Either
+    # reaches a viewer only by gossip over a live link, so a device cut off
+    # while another joins, or is removed, does not hear of it until a link
+    # carries it.
     knows: frozenset = frozenset()
     # Pairs that have had a live link, {a, b}: the names a responder serves
     # from memory are the names of devices it has had a verified link to
@@ -193,12 +195,19 @@ def r_rename(s, d):
     return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
 
 
+def remover(s: State, d):
+    """The owner-key device that removes d: the first online one other than d
+    (the real driver removes from it). None when there is none. Pure."""
+    return next((x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online), None)
+
+
 def r_remove(s, d):
     _need(is_member(s, d) or s.d(d).hist == DELEGATED, f"{d} is not a member")
-    others = [x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online]
-    _need(others, "removing needs another online owner-key device")
+    by = remover(s, d)
+    _need(by, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g)
+    # The removal is the remover's own until a live link carries it (spread).
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, knows=s.knows | {(by, ("out", d))})
 
 
 def r_grant(s, a, b):
@@ -291,25 +300,57 @@ def linked(s: State, a, b) -> bool:
     return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
 
 
+def knows_of(s: State, v, fact) -> bool:
+    return (v, fact) in s.knows
+
+
+def believes_member(s: State, v) -> bool:
+    """v counts itself a member: it is one, or it was removed and has not
+    heard of it yet (its store has no removal of it). Pure."""
+    h = s.d(v).hist
+    return h in MEMBER or (h == REVOKED and not knows_of(s, v, ("out", v)))
+
+
+def lists(s: State, v, x) -> bool:
+    """v's store holds x's enrolment and no removal of it. Pure."""
+    return s.d(x).hist in MEMBER | {REVOKED} and knows_of(s, v, x) and not knows_of(s, v, ("out", x))
+
+
 def spread(s: State) -> State:
-    """What the live links carry after a step. Each member knows itself; the
-    devices one live link apart pool what their stores know (the access
-    store's gossip), until nothing more spreads; and every linked pair has met.
-    A device with no live link (offline, or cut off by a partition) keeps what
-    it knew. Pure."""
+    """What the live links carry after a step: the access store's gossip.
+    Each member knows its own enrolment. Two online devices not cut apart,
+    each counting itself a member, hold a link unless one knows the other is
+    removed; over it they pool every fact their stores hold (enrolments and
+    removals alike), until nothing more spreads. A device that knows another
+    is removed refuses its link and tells it so (a refusal is not silence).
+    Every linked pair of members has met. A device with no live link (offline,
+    or cut off by a partition) keeps what it knew. Pure."""
     knows = set(s.knows) | {(l, l) for l in s.labels if is_member(s, l)}
     met = set(s.met)
-    pairs = [(a, b) for a in s.labels for b in s.labels if linked(s, a, b)]
-    for a, b in pairs:
-        met.add(frozenset((a, b)))
+    for a in s.labels:
+        for b in s.labels:
+            if linked(s, a, b):
+                met.add(frozenset((a, b)))
+    near = lambda a, b: (a != b and s.d(a).online and s.d(b).online and not separated(s, a, b)
+                         and s.d(a).hist in MEMBER | {REVOKED} and s.d(b).hist in MEMBER | {REVOKED})
     grew = True
     while grew:
         grew = False
-        for a, b in pairs:
-            for v, x in list(knows):
-                if v == b and (a, x) not in knows:
-                    knows.add((a, x))
-                    grew = True
+        for a in s.labels:
+            for b in s.labels:
+                if not near(a, b) or (b, ("out", b)) in knows or (a, ("out", a)) in knows:
+                    continue
+                if (a, ("out", b)) in knows or (b, ("out", a)) in knows:
+                    # Refused, and told: the removed end hears of its removal.
+                    for gone, teller in ((b, a), (a, b)):
+                        if (teller, ("out", gone)) in knows and (gone, ("out", gone)) not in knows:
+                            knows.add((gone, ("out", gone)))
+                            grew = True
+                    continue
+                for v, x in list(knows):
+                    if v == b and (a, x) not in knows:
+                        knows.add((a, x))
+                        grew = True
     return replace(s, knows=frozenset(knows), met=frozenset(met))
 
 
@@ -378,6 +419,12 @@ def host_name(label: str) -> str:
 
 NAME_SUFFIX = "-<key>"     # four hex digits of the device's key
 
+# A join is listed by every member within this many seconds of the step: the
+# admission crosses the links that already exist, pushed when the store
+# changes, not on the periodic gossip's rotation.
+JOINS = ("code_join", "group_join", "owned_join")
+JOIN_SETTLE_BOUND = 5.0
+
 
 def expect(s: State) -> dict:
     """What every consumer must observe in state `s`. Each key is the
@@ -385,6 +432,9 @@ def expect(s: State) -> dict:
     ls = s.labels
     members = [l for l in ls if is_member(s, l)]
     on = [l for l in members if s.d(l).online]
+    # Devices that count themselves members and can be asked: a removed device
+    # that has not heard of its removal still answers as one.
+    viewers = [l for l in ls if s.d(l).online and believes_member(s, l)]
     l3, dns, links, execs, sends = {}, {}, {}, {}, {}
     for a in ls:
         for b in ls:
@@ -402,7 +452,11 @@ def expect(s: State) -> dict:
             # merge_known). Remembered means a verified link once named it: a
             # device that joined while the other was cut off has never been
             # linked to it, so neither serves the other's name until they meet.
-            dns[k] = (a in on and b in on and GROUP not in (s.d(a).hist, s.d(b).hist)
+            # A removed device serves no name once it has heard of its removal
+            # (names_svc served_entries), and a viewer serves no name for a
+            # device it has heard is removed.
+            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b)
+                      and GROUP not in (s.d(a).hist, s.d(b).hist)
                       and (not separated(s, a, b) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
@@ -417,21 +471,25 @@ def expect(s: State) -> dict:
     # with "a device of another owner" and never has its l3-announce ignored as
     # "not a member". (Two answers in one daemon is the fleet bug of F-fleet.)
     listing, notice, ignored = {}, {}, {}
-    for a in on:
+    for a in viewers:
         for b in ls:
             if a == b:
                 continue
-            # Listed once its enrolment has reached a's store (gossip over a
-            # live link): a device cut off while b joined does not list b yet.
-            listing[f"{a}>{b}"] = b in members and (a, b) in s.knows
-            if b in on:
+            # Listed once its enrolment has reached a's store, and until its
+            # removal has (gossip over a live link): a device cut off while b
+            # joined, or while b was removed, does not hear of it yet.
+            listing[f"{a}>{b}"] = lists(s, a, b)
+            if a in on and b in on:
                 notice[f"{a}>{b}"] = False
                 ignored[f"{a}>{b}"] = False
     # What the owner is offered for a device the mesh does not count: only what
     # the core's one rule offers for a legacy record (remove; unfreeze when frozen).
     owner_actions = {b: ["remove"] for b in ls if s.d(b).hist == DELEGATED}
+    # What the viewers' listings add up to, with every member itself: a
+    # removed device still listed by a viewer that has not heard is counted.
+    counted = sorted(set(members) | {b for k, v in listing.items() if v for b in [k.split(">")[1]]})
     return {
-        "members": members,
+        "members": counted,
         "owner_actions": owner_actions,
         "listing": listing, "notice": notice, "ignored": ignored,
         "l3": l3, "dns": dns, "links": links,
