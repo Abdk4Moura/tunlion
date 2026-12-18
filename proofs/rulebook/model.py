@@ -345,7 +345,12 @@ def believes_member(s: State, v) -> bool:
 
 
 def lists(s: State, v, x) -> bool:
-    """v's store holds x's enrolment and no removal of it. Pure."""
+    """v's store holds x's enrolment and no removal of it. A member through a
+    group key lists one of the owner's devices only once it has had a link to
+    it (its fleet record; the owner's devices are not shown to a key member
+    from the store, cli device_names::enrolled_members_here). Pure."""
+    if joined_as(s, v) == GROUP and joined_as(s, x) in OWNER_DEVICE and frozenset((v, x)) not in s.met:
+        return False
     return s.d(x).hist in MEMBER | {REVOKED} and knows_of(s, v, x) and not knows_of(s, v, ("out", x))
 
 

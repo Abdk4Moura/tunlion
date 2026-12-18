@@ -117,6 +117,17 @@ class SeedsOfPr1336(unittest.TestCase):
         self.assertEqual(want["send"]["c>b"], "offline")
 
 
+class GroupViewerOfOwnerDevices(unittest.TestCase):
+    def test_a_group_member_lists_an_owner_device_once_it_has_had_a_link_to_it(self):
+        # fuzz (root, 2) seed 2844: c joined by group key while b was cut off.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "b"}), ("partition", {"d": "b"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertFalse(m.expect(s)["listing"]["c>b"])
+        self.assertTrue(m.expect(s)["listing"]["c>a"])
+        self.assertTrue(m.expect(m.apply(s, "heal", {}))["listing"]["c>b"])
+
+
 class JoinSettle(unittest.TestCase):
     def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
         s = m.initial(["a", "b", "c"])
