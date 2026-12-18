@@ -9233,6 +9233,91 @@ mod tests {
         assert!(other_live, "another device's credential is untouched");
     }
 
+    /// Every order of the owner's ledger actions over three devices, to depth 3,
+    /// on the real store and engine (not a model of them): after each one, a
+    /// credential the engine counts live is held on a device the engine counts
+    /// as a member in good standing (enrolled, not removed, not frozen). The
+    /// fuzzer reaches this ledger through the CLI by random sequences; this
+    /// visits every one of these orders, so "a removed device's credential
+    /// stays listed" is answered for all of them, not for the ones drawn.
+    #[test]
+    fn a_live_credential_is_always_held_on_a_device_in_good_standing() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let verifier = OwnerVerifier::tunlion();
+        let (_, srv) = gen_ed25519();
+        let (_, x) = gen_ed25519();
+        let (_, y) = gen_ed25519();
+        let (_, kx) = gen_ed25519();
+        let (_, ky) = gen_ed25519();
+        let cred = |pk: [u8; 32], on: [u8; 32]| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pk),
+            label: "x".into(),
+            held_on: Some(on),
+        };
+        let mut base = Store::new(owner_fingerprint(&phrase_pk));
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Enrol { device: srv, until: None, name: None },
+        ] {
+            base.insert(&sign_phrase(&phrase, o).encode(), &verifier).unwrap();
+        }
+        let actions: Vec<(&str, Object)> = vec![
+            ("enrol x", Object::Enrol { device: x, until: None, name: None }),
+            ("enrol y", Object::Enrol { device: y, until: None, name: None }),
+            ("cred on x", Object::CredAdd { cred: cred(kx, x) }),
+            ("cred on y", Object::CredAdd { cred: cred(ky, y) }),
+            ("remove x", Object::Remove { device: x }),
+            ("remove y", Object::Remove { device: y }),
+            ("freeze x", Object::Freeze { device: x }),
+            ("freeze y", Object::Freeze { device: y }),
+            ("cred x removed", Object::CredRm { key: PublicKey::ed25519(kx), keep: vec![] }),
+            ("cred y removed", Object::CredRm { key: PublicKey::ed25519(ky), keep: vec![] }),
+        ];
+        let holders = [(kx, x, "x"), (ky, y, "y")];
+        let mut visited = 0usize;
+        let mut violations: Vec<String> = Vec::new();
+        fn walk(
+            store: &Store,
+            path: &mut Vec<&'static str>,
+            depth: usize,
+            actions: &[(&'static str, Object)],
+            phrase: &RecoveryPhrase,
+            verifier: &OwnerVerifier,
+            holders: &[([u8; 32], [u8; 32], &'static str)],
+            srv: &[u8; 32],
+            visited: &mut usize,
+            violations: &mut Vec<String>,
+        ) {
+            *visited += 1;
+            let b = bridge_store(store, Some(srv), &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+            let e = Engine::new(&b.objects, &b.local, &b.world, 100);
+            for (k, dev, name) in holders {
+                let (live, declared) = e.credential(&cred_id(&PublicKey::ed25519(*k)));
+                let held_on = declared.and_then(|(_, h)| h);
+                if live && held_on == Some(device_id(dev)) && !e.device_ok(&device_id(dev)) && violations.len() < 6 {
+                    violations.push(format!("credential on {name} live, its device is not ok, after: {}", path.join(", ")));
+                }
+            }
+            if depth == 0 {
+                return;
+            }
+            for (label, obj) in actions {
+                let mut next = store.clone();
+                if next.insert(&sign_phrase(phrase, obj.clone()).encode(), verifier).is_err() {
+                    continue;
+                }
+                path.push(label);
+                walk(&next, path, depth - 1, actions, phrase, verifier, holders, srv, visited, violations);
+                path.pop();
+            }
+        }
+        walk(&base, &mut Vec::new(), 3, &actions, &phrase, &verifier, &holders, &srv, &mut visited, &mut violations);
+        assert!(visited > 1_000, "explored only {visited} states");
+        assert!(violations.is_empty(), "{} states visited; first violations:\n{}", visited, violations.join("\n"));
+    }
+
     #[test]
     fn unfreeze_enforces_rank_and_distinct_device_rules() {
         let dir = TempDir::new("unfreeze-rules");
