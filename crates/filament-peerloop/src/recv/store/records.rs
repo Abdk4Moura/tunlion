@@ -82,11 +82,25 @@ pub fn principal_from_records(
     cert: &DeviceCert,
     own_user_pub: Option<&[u8; 32]>,
 ) -> (PrincipalKind, Option<u64>, Option<u64>, Option<u64>) {
-    let record = records.iter().find(|record| {
-        DeviceCert::from_json(&record["deviceCert"])
-            .map(|stored| stored.device_pub == cert.device_pub)
-            .unwrap_or(false)
-    });
+    let is_same_owner = own_user_pub
+        .map(|owner| *owner == cert.user_pub)
+        .unwrap_or(false);
+    // The record of this device: by its certificate, or, for another owner's
+    // device, by its key (the code ceremony records a paired device's key and
+    // no certificate). A same-owner certificate is found by its certificate
+    // only, as before.
+    let record = records
+        .iter()
+        .find(|record| {
+            DeviceCert::from_json(&record["deviceCert"])
+                .map(|stored| stored.device_pub == cert.device_pub)
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            (!is_same_owner)
+                .then(|| records.iter().find(|record| record_key(record) == Some(cert.device_pub)))
+                .flatten()
+        });
     if let Some(record) = record {
         if record["principalKind"].is_null() {
             return (PrincipalKind::OwnerDevice, None, None, None);
@@ -110,18 +124,15 @@ pub fn principal_from_records(
             None,
         );
     }
-    let is_same_owner = own_user_pub
-        .map(|owner| *owner == cert.user_pub)
-        .unwrap_or(false);
-    if is_same_owner {
-        return (
-            PrincipalKind::Delegated { caps: Vec::new() },
-            Some(0),
-            None,
-            None,
-        );
-    }
-    (PrincipalKind::OwnerDevice, None, None, None)
+    // No record holds it: a stranger, whoever issued its certificate. A
+    // certificate proves who the peer is, not that it is anyone of this
+    // device's; another owner's certificate is no owner device here.
+    (
+        PrincipalKind::Delegated { caps: Vec::new() },
+        Some(0),
+        None,
+        None,
+    )
 }
 
 /// The capability ceiling of a device record: `Some(words)` for a delegated
