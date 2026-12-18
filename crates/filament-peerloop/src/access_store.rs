@@ -96,6 +96,16 @@ const LOCK_FILE: &str = "access.lock";
 /// decision, and of anything derived from the store's decisions, keys on the
 /// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
 /// the record each served command appends recomputes nothing.
+/// Did any of the objects `inserted` (just applied to `store`) change a
+/// decision ([`changes_decisions`])? What a newly applied object sets in
+/// motion beyond being held (a revocation sweep, dialing new members, the
+/// mesh's access) follows this, so audit records gossiped in set off none.
+pub fn any_changes_decisions(store: &Store, inserted: &[Hash]) -> bool {
+    inserted
+        .iter()
+        .any(|h| store.get(h).is_none_or(|s| changes_decisions(s.object.kind())))
+}
+
 pub fn changes_decisions(kind: Kind) -> bool {
     !matches!(kind, Kind::History)
 }

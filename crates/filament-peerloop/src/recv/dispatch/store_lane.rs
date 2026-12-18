@@ -115,6 +115,10 @@ pub(super) enum StoreDone {
         pid: String,
         outgoing: Vec<Value>,
         inserted: usize,
+        /// Whether any inserted object changes a decision
+        /// (`access_store::any_changes_decisions`): what a change of
+        /// decisions sets in motion on the loop follows this, not `inserted`.
+        changed_decisions: bool,
         newly_cut_devices: Vec<[u8; 32]>,
         tamper_alert: Option<(String, String, u64)>,
         propagate_to: Vec<(String, Value)>,
@@ -253,6 +257,40 @@ impl ReadLost {
 }
 
 impl StoreDone {
+    /// The variant's name, for a mark that names a slow application.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "fleet")]
+            StoreDone::FleetIndexed { .. } => "FleetIndexed",
+            StoreDone::LanLearned { .. } => "LanLearned",
+            StoreDone::LanDialPlanned { .. } => "LanDialPlanned",
+            StoreDone::CtlRead { .. } => "CtlRead",
+            StoreDone::ArmGateRead { .. } => "ArmGateRead",
+            StoreDone::FactsRefreshed { .. } => "FactsRefreshed",
+            StoreDone::HeldRead { .. } => "HeldRead",
+            StoreDone::DevicesScanned { .. } => "DevicesScanned",
+            StoreDone::WarmRead { .. } => "WarmRead",
+            StoreDone::ReadLost { .. } => "ReadLost",
+            StoreDone::Departed { .. } => "Departed",
+            StoreDone::CertRenewed { .. } => "CertRenewed",
+            StoreDone::CertAdopted { .. } => "CertAdopted",
+            StoreDone::ProvisionalCleared { .. } => "ProvisionalCleared",
+            StoreDone::IdentityExposed { .. } => "IdentityExposed",
+            StoreDone::Swept { .. } => "Swept",
+            StoreDone::RecvCompleted { .. } => "RecvCompleted",
+            StoreDone::GossipApplied { .. } => "GossipApplied",
+            StoreDone::GossipOutbound { .. } => "GossipOutbound",
+            StoreDone::Recorded { .. } => "Recorded",
+            StoreDone::AccessTick { .. } => "AccessTick",
+            StoreDone::AccessSynced { .. } => "AccessSynced",
+            StoreDone::ReconfigureSynced { .. } => "ReconfigureSynced",
+            StoreDone::AuthKeyHandled { .. } => "AuthKeyHandled",
+            StoreDone::AuthKeyDeparted { .. } => "AuthKeyDeparted",
+            #[cfg(feature = "mesh")]
+            StoreDone::L3AnnounceChecked { .. } => "L3AnnounceChecked",
+        }
+    }
+
     /// Did the job that finished change what the loop's facts hold, so they
     /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
     /// change nothing.

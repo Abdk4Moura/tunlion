@@ -419,9 +419,10 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                let changed_decisions = crate::access_store::any_changes_decisions(ps.store(), &step.inserted);
                 // A redemption this gossip brought is enrolled here at once
                 // when this is an owner device (the key carried the consent).
-                if inserted > 0 {
+                if changed_decisions {
                     for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
                         log.say(&crate::authkey_access::owned_enrol_line(&dk));
                     }
@@ -484,6 +485,7 @@ impl RecvLoop<'_> {
                     pid: pid.clone(),
                     outgoing,
                     inserted,
+                    changed_decisions,
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
@@ -1140,6 +1142,37 @@ mod audit_record_tests {
         assert_eq!(after, objects + 1, "a History record was appended");
         assert_eq!(done.len(), 1, "one result");
         assert!(!done[0].marks_facts_due(), "an audit record made the loop's facts due");
+    }
+
+    /// Audit records applied from gossip change no decision: what a change
+    /// of decisions sets in motion on the loop (a revocation sweep, dialing
+    /// new members, the mesh's access refresh) is not set off by them. It
+    /// was, by any object inserted: a member's loop spent over its budget on
+    /// the History records gossiped to it during warm execs.
+    #[tokio::test]
+    async fn applied_audit_records_change_no_decision() {
+        use crate::access_gate::test_store::TestMesh;
+        const PEER: [u8; 32] = [0x53; 32];
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let grant = m.grant(PEER, tunlion_objects::Verb::Shell);
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        ps.append_history(&me, crate::access_store::now_utc_secs(), PEER, "shell", "allowed", |msg| key.sign(msg).to_vec())
+            .unwrap()
+            .expect("a history record was appended");
+        let history: Vec<tunlion_objects::Hash> = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| s.object.kind() == tunlion_objects::Kind::History)
+            .map(|(h, _)| *h)
+            .collect();
+        assert!(!history.is_empty());
+        assert!(!crate::access_store::any_changes_decisions(ps.store(), &history), "an audit record counted as a change of decisions");
+        assert!(crate::access_store::any_changes_decisions(ps.store(), &[grant]), "a grant is a change of decisions");
+        assert!(crate::access_store::any_changes_decisions(ps.store(), &[history[0], grant]));
     }
 
     /// The record changes no decision (`access_store::changes_decisions`):

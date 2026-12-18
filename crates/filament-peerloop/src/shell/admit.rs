@@ -353,6 +353,7 @@ pub async fn admit_exec_open(
             return ShellAdmission::Ignored;
         }
     };
+    crate::test_hooks::latmark("exec admit-login");
     ShellAdmission::Admitted {
         login,
         transport: t,

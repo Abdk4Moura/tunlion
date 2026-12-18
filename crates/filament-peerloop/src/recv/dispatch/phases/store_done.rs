@@ -8,6 +8,25 @@ use super::*;
 /// CLI) can be on the loop.
 const FACTS_EVERY: Duration = Duration::from_secs(1);
 
+/// Marks (`TUNLION_TEST_LATMARK`) one finished lane job's application on
+/// the loop when it took more than a few ms.
+struct ApplyMark(&'static str, Instant);
+
+impl ApplyMark {
+    fn new(label: &'static str) -> Self {
+        Self(label, Instant::now())
+    }
+}
+
+impl Drop for ApplyMark {
+    fn drop(&mut self) {
+        let took = self.1.elapsed();
+        if took >= Duration::from_millis(5) {
+            crate::test_hooks::latmark(&format!("exec applied {} {}ms", self.0, took.as_millis()));
+        }
+    }
+}
+
 impl RecvLoop<'_> {
     /// Queue the rebuild of the loop's store facts on the store lane, no more
     /// often than `FACTS_EVERY` (budget phase `facts`).
@@ -150,6 +169,8 @@ impl RecvLoop<'_> {
             if done.marks_facts_due() {
                 *facts_read = None;
             }
+            // A gate names an application that holds the loop (test hooks).
+            let _applying = ApplyMark::new(done.label());
             match done {
                 #[cfg(feature = "mesh")]
                 StoreDone::L3AnnounceChecked(checked) => {
@@ -1088,7 +1109,8 @@ impl RecvLoop<'_> {
                 StoreDone::GossipApplied {
                     pid,
                     outgoing,
-                    inserted,
+                    inserted: _,
+                    changed_decisions,
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
@@ -1106,7 +1128,9 @@ impl RecvLoop<'_> {
                     // owner's statement of who is a member moved. Sweep NOW, so
                     // a sibling the owner removed loses its link at once, and
                     // re-try the fleet hellos held for not being a member yet.
-                    if inserted > 0 {
+                    // Only a change of decisions sets these in motion: audit
+                    // records gossiped in are held, and nothing more.
+                    if changed_decisions {
                         *revocation_sweep_now = true;
                         for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
                             if conn.links.contains_key(&hp) {
@@ -1123,7 +1147,7 @@ impl RecvLoop<'_> {
                             "history tamper detected for {dev}: {kind} at seq {seq}"
                         ));
                     }
-                    if !newly_cut_devices.is_empty() {
+                    if changed_decisions && !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
                             access_cache,
@@ -1152,7 +1176,7 @@ impl RecvLoop<'_> {
                     // access channel was refused, or passed over, while this device did
                     // not know it as a member: dial it now instead of when signaling
                     // next re-announces it.
-                    if inserted > 0 {
+                    if changed_decisions {
                         crate::recv::dispatch::dial_unlinked_members(
                             conn,
                             authkey_channels,
@@ -1163,13 +1187,11 @@ impl RecvLoop<'_> {
                         .await?;
                     }
                     #[cfg(feature = "mesh")]
-                    if inserted > 0 {
+                    if changed_decisions {
                         if let Some(m) = l3.as_ref() {
                             m.refresh_access().await;
                         }
                     }
-                    #[cfg(not(feature = "mesh"))]
-                    let _ = inserted;
                 }
                 StoreDone::GossipOutbound { messages } | StoreDone::Recorded { messages, .. } => {
                     spawn_send_controls(conn, gossip_sent_fp, gossip_owed, messages);
