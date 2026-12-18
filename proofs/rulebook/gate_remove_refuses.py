@@ -18,10 +18,11 @@ def main():
     p.add_argument("--tunlion", required=True)
     p.add_argument("--backend-py", required=True)
     p.add_argument("--backend-dir", required=True)
+    p.add_argument("--mesh", choices=["local", "netns"], default="local")
     p.add_argument("--service", choices=["root", "user"], default="user")
     a = p.parse_args()
     labels = ["a", "b", "c"]
-    be = build("local", a.tunlion, a.backend_py, a.backend_dir, a.service)
+    be = build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.service)
     be.start(labels, ())
     code = 1
     try:
