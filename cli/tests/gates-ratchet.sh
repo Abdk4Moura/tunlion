@@ -121,6 +121,8 @@ for entry in "${EXPECTED_GREEN[@]}"; do
   elif grep -aqF "FAIL: $fail_label" "$LOG"; then
     # It ran and it failed. This is the case that actually wants attention.
     printf '  FAILED     %s\n' "$want"
+    # What the gate said about itself (the unit gate names its failing tests).
+    grep -aF "FAIL: $fail_label" "$LOG" | head -n 3 | cut -c1-300 | sed 's/^/               /'
     missing=$((missing + 1))
   else
     # No PASS and no FAIL under either name: the gate produced no verdict, which
