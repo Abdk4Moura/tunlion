@@ -291,9 +291,11 @@ class LocalMesh:
         return None, buf
 
     @classmethod
-    def _ended(cls, pid, fd, bound):
-        """Read `pid`'s terminal to its end and say whether the process
-        ended within `bound` seconds. One that did not is stopped.
+    def _finish(cls, pid, fd, bound):
+        """Read `pid`'s terminal to its end and return (ended, status, text):
+        whether the process ended within `bound` seconds, its exit status
+        (None when it did not end or was killed by a signal) and everything it
+        printed. One that did not end is stopped.
 
         The end of the terminal is not the end of the process: its reads end
         when it closes the terminal, a moment before it is reapable. So the
@@ -301,20 +303,32 @@ class LocalMesh:
         right after the read took a command that had printed its result and
         exited for one that never finished."""
         end = time.time() + bound
-        cls._read_until(fd, r"\Z\A", bound)
+        _, text = cls._read_until(fd, r"\Z\A", bound)
         try:
             while True:
-                done, _ = os.waitpid(pid, os.WNOHANG)
+                done, st = os.waitpid(pid, os.WNOHANG)
                 if done:
-                    return True
+                    return True, (os.WEXITSTATUS(st) if os.WIFEXITED(st) else None), text
                 if time.time() >= end:
                     break
                 time.sleep(0.05)
             os.kill(pid, signal.SIGTERM)
             os.waitpid(pid, 0)
-            return False
+            return False, None, text
         except (ChildProcessError, ProcessLookupError):
-            return True
+            return True, None, text
+
+    @classmethod
+    def _ended(cls, pid, fd, bound):
+        return cls._finish(pid, fd, bound)[0]
+
+    @staticmethod
+    def _check_ceremony(what, ended, status, text):
+        """A ceremony is done when the command ended AND exited 0: ending
+        after the yes is not signing (a refusal ends too). The product's words
+        are in the failure, so a red says what it refused."""
+        assert ended, f"{what} did not finish: " + text[-300:]
+        assert status == 0, f"{what} ended with exit {status}: " + text[-400:]
 
     @staticmethod
     def _answer(fd, text):
@@ -463,9 +477,9 @@ class LocalMesh:
         self._answer(fd, "y")
         got, buf = self._read_until(fd, r"Sign with", 6)
         assert not got, f"{what} asked again after the owner's yes: " + buf[-300:]
-        ended = self._ended(pid, fd, 20)
+        ended, status, text = self._finish(pid, fd, 20)
         os.close(fd)
-        assert ended, f"{what} did not finish: " + buf[-300:]
+        self._check_ceremony(what, ended, status, buf + text)
 
     def do_rename(self, st, d):
         owner = self.owner_of(st)

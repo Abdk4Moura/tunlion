@@ -40,6 +40,41 @@ class TerminalCommandEnds(unittest.TestCase):
 
 
 
+class CeremonyExit(unittest.TestCase):
+    """fuzz seq 8 (bf64641c): a `rename` ceremony asked its question, got its
+    yes, ended, and no Rename existed in any device's store. The driver took
+    "it ended" for "it signed": the command's exit status and its words were
+    thrown away, so the red could not say whether the product refused or the
+    model was wrong."""
+
+    def _run(self, code, text):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.write(1, text.encode())
+            os._exit(code)
+        try:
+            return LocalMesh._finish(pid, fd, 5)
+        finally:
+            os.close(fd)
+
+    def test_the_exit_status_and_the_words_of_a_finished_command_are_kept(self):
+        ended, status, text = self._run(3, "Error: this device has not heard from your other devices\n")
+        self.assertTrue(ended)
+        self.assertEqual(status, 3)
+        self.assertIn("has not heard from your other devices", text)
+
+    def test_a_ceremony_that_ended_without_signing_is_reported_with_the_products_words(self):
+        ended, status, text = self._run(1, "Error: nothing was signed\n")
+        with self.assertRaises(AssertionError) as c:
+            LocalMesh._check_ceremony("rename", ended, status, text)
+        self.assertIn("exit 1", str(c.exception))
+        self.assertIn("nothing was signed", str(c.exception))
+
+    def test_a_ceremony_that_exited_zero_passes(self):
+        ended, status, text = self._run(0, "ok renamed\n")
+        LocalMesh._check_ceremony("rename", ended, status, text)
+
+
 class OwnerScreenQuestions(unittest.TestCase):
     """`remove` asks the owner `keep? [y/N]` once per item the removed device
     added that can be kept, then `Remove X now? [y/N]` (cli/src/freeze_cmd.rs,
