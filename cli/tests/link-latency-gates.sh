@@ -74,7 +74,10 @@ start_backend
 # m1 may run commands on m2 (exec rides the shell grant). The member pair is
 # the fleet's dovm -> build-1 shape: neither end holds the owner key.
 init_owner "$DA"
-start_acceptor "$DA"
+# The owner's daemon rebuilds its store facts only when something is due (a
+# write it finished, an access-sync), never on the periodic tick: L7 then
+# sees a change another process made only if that process told the daemon.
+TUNLION_TEST_FACTS_EVERY_MS=600000 start_acceptor "$DA"
 O_PID=${FIX_PIDS[-1]}
 enroll_delegate m1
 enroll_delegate m2

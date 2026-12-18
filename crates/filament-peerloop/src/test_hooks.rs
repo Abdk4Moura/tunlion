@@ -5,6 +5,17 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    /// How often the loop's store facts are rebuilt with nothing due: the
+    /// gate stretches it so a change another process made is seen only if
+    /// that process told the daemon (`access-sync`), not because a periodic
+    /// rebuild happened to fall in between.
+    pub fn facts_every(real: std::time::Duration) -> std::time::Duration {
+        std::env::var("TUNLION_TEST_FACTS_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(real)
+    }
     /// Shorten the "unheard before a member records a departure" window, so a
     /// two-machine arm that needs a departure does not have to wait half an
     /// hour per arm. Test-only: the production twin returns the real const.
@@ -316,6 +327,10 @@ mod on {
 
 #[cfg(not(feature = "test-hooks"))]
 mod off {
+    #[inline]
+    pub fn facts_every(real: std::time::Duration) -> std::time::Duration {
+        real
+    }
     /// No hook in a release build: the env is NEVER read, so setting it there
     /// changes nothing (pinned by `the_unheard_hook_is_inert_without_the_feature`).
     #[inline]

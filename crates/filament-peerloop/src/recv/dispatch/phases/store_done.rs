@@ -20,7 +20,7 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         loop_budget.enter("facts");
-        if facts_read.is_none_or(|t| t.elapsed() >= FACTS_EVERY) {
+        if facts_read.is_none_or(|t| t.elapsed() >= test_hooks::facts_every(FACTS_EVERY)) {
             *facts_read = Some(Instant::now());
             let facts = loop_facts.clone();
             store_lane.write("loop facts", move || {
