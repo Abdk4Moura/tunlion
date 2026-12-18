@@ -1090,7 +1090,7 @@ async fn bring_up_to_known_in_span(
                     if let Some(own) = own {
                         bail!(
                             "{}",
-                            crate::ping::exec_silent_peer_own_link(peer_name.address_form(), EXEC_SILENT_PEER.as_secs(), own)
+                            crate::ping::exec_silent_peer_own_link(&peer_name.shown(), EXEC_SILENT_PEER.as_secs(), own)
                         );
                     }
                     bail!(

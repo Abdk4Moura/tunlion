@@ -281,13 +281,13 @@ mod wording {
             Some(s) => format!(
                 "{} {} {}",
                 crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
-                crate::ui::paint(crate::ui::Tone::Brand, peer.address_form()),
+                crate::ui::paint(crate::ui::Tone::Brand, &peer.shown()),
                 crate::ui::paint(crate::ui::Tone::Dim, s)
             ),
             None => format!(
                 "{} {}",
                 crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
-                crate::ui::paint(crate::ui::Tone::Brand, peer.address_form())
+                crate::ui::paint(crate::ui::Tone::Brand, &peer.shown())
             ),
         }
     }

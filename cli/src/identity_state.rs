@@ -222,7 +222,7 @@ pub(crate) fn reenrol_steps(device: &crate::device_names::DeviceAddr, owner: &st
     let on_device = format!("on {device}:", device = device.shown());
     let w = on_owner.len().max(on_device.len());
     let pad = " ".repeat(w);
-    let (dw, iw) = (crate::refusal::word(device.address_form()), crate::refusal::word(&invite));
+    let (dw, iw) = (crate::refusal::word(&device.shown()), crate::refusal::word(&invite));
     format!(
         "To give {device} {capability}, enrol it again with {capability} in its invitation:\n  \
          {on_owner:<w$}  tunlion devices forget {dw} -y\n  \

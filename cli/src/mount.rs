@@ -207,7 +207,7 @@ pub async fn mount_cmd(
                 "  note: `tunlion mount` currently rides sshfs and needs an sshd on '{peer}'. \
                  A no-sshd mesh-native mount is in progress; for now run an sshd there, set \
                  TUNLION_SSH_PORT, or use `tunlion shell {}` for a shell.",
-                crate::refusal::word(&peer.address_form()),
+                crate::refusal::word(&peer.shown()),
                 peer = peer.shown()
             ));
             return Err(e);

@@ -142,7 +142,7 @@ pub(crate) struct AskCtx {
 /// fleet gates did exactly that). It used to end in `-- <command>`, a
 /// placeholder a shell cannot even parse. Pure.
 pub(crate) fn ask_cmd(peer: &crate::device_names::DeviceAddr) -> String {
-    format!("tunlion shell {} --request", crate::refusal::word(peer.address_form()))
+    format!("tunlion shell {} --request", crate::refusal::word(&peer.shown()))
 }
 
 /// The refusal text when nothing was asked: how to ask, and (because the

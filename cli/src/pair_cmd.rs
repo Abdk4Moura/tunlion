@@ -473,7 +473,7 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &crate::device_names::Device
         EnrolOutcome::Fine => return None,
         EnrolOutcome::OwnerBrowserNotFleet => {
             // A browser pairing is a success: what it is and what it is not, in one line.
-            ui::say(&format!("  {}", browser_paired(peer.address_form())));
+            ui::say(&format!("  {}", browser_paired(&peer.shown())));
             return None;
         }
         EnrolOutcome::OwnerNotEnrolled { offer_seen, failed_proof } => Shortfall::NotEnrolled { offer_seen: *offer_seen, failed_proof: *failed_proof },
@@ -488,7 +488,7 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &crate::device_names::Device
     } else {
         String::new()
     };
-    let words = shortfall_words(&shortfall, peer.address_form(), &crate::refusal::word(peer.address_form()), &own_word);
+    let words = shortfall_words(&shortfall, &peer.shown(), &crate::refusal::word(&peer.shown()), &own_word);
     ui::unfinished(&words.headline, words.detail.as_deref(), &words.steps);
     words.exit.map(|e| crate::exit_codes::reported_because(crate::exit_codes::ExitKind::Other, e))
 }
@@ -732,7 +732,7 @@ fn existing_owner_authority_here() -> bool {
 /// The final line of a pairing that made the peer one of your devices: on the
 /// owner side (we certified it) or on the device that was certified. Pure.
 pub(crate) fn enrolled_final_line(peer: &crate::device_names::DeviceAddr, this_device_joined: bool) -> String {
-    let p = ui::paint(ui::Tone::Bold, peer.address_form());
+    let p = ui::paint(ui::Tone::Bold, &peer.shown());
     if this_device_joined {
         format!("Done. This device and {p} are your devices")
     } else {
@@ -3349,7 +3349,7 @@ pub(crate) fn external_pairing_notice(
     me: &str,
     asked_to_own: bool,
 ) -> (String, String, Vec<String>) {
-    let peer_w = crate::refusal::word(peer.address_form());
+    let peer_w = crate::refusal::word(&peer.shown());
     let me_w = crate::refusal::word(me);
     let headline = format!("'{peer}' was filed as EXTERNAL, not as one of your devices", peer = peer.shown());
     let detail = if asked_to_own {

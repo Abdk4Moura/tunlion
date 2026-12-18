@@ -195,7 +195,7 @@ fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Valu
     let fix = if why == crate::capability::CEILING_REASON {
         format!(
             " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
-            crate::identity_state::reenrol_steps(&crate::device_names::DeviceAddr::new(crate::display_name()), peer.address_form(), "shell", &[])
+            crate::identity_state::reenrol_steps(&crate::device_names::DeviceAddr::new(crate::display_name()), &peer.shown(), "shell", &[])
         )
     } else if why == crate::capability::SHELL_OFF_REASON {
         String::new()

@@ -291,7 +291,7 @@ fn reset_hint_for(device: &crate::device_names::DeviceAddr, o: &crate::l2::Probe
     // Our own link to the server was over budget: the peer may be fine, and
     // the reset advice (forget, re-pair) would delete a healthy pairing.
     if let Some(own) = own.or_else(|| crate::ping::slow_own_link(o)) {
-        return Some(crate::ping::own_link_hint(device.address_form(), own));
+        return Some(crate::ping::own_link_hint(&device.shown(), own));
     }
     let successor = crate::reset_hints::successor_of(device.address_form(), names.iter().map(String::as_str));
     Some(crate::reset_hints::offline_hint(device, successor.as_deref()))

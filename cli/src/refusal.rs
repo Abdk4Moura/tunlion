@@ -92,7 +92,7 @@ pub(crate) fn shell_remedy_command(peer: &crate::device_names::DeviceAddr) -> St
     if f.in_mesh {
         owner_grant_shell_text(peer, &f)
     } else {
-        format!("tunlion shell {} --request", word(peer.address_form()))
+        format!("tunlion shell {} --request", word(&peer.shown()))
     }
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn shell_remedy_command(peer: &crate::device_names::DeviceAddr) -> St
 pub(crate) fn grant_target_for(peer: &crate::device_names::DeviceAddr, key_groups: Option<&[String]>) -> String {
     match key_groups {
         Some([g]) => word(&format!("group:{g}")),
-        _ => word(peer.address_form()),
+        _ => word(&peer.shown()),
     }
 }
 
@@ -168,7 +168,7 @@ pub(crate) fn owner_grant_connect_on(peer: &crate::device_names::DeviceAddr) -> 
     format!(
         "run here (it asks for owner proof): tunlion grant {} connect --on {}",
         word(&crate::display_name()),
-        word(peer.address_form())
+        word(&peer.shown())
     )
 }
 
@@ -334,7 +334,7 @@ pub(crate) fn remedy_for(
         Code::ShellOff | Code::NotGranted => (
             format!(
                 "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or its owner runs on '{peer}': {}  (or pairs this device again there with `tunlion add --for person --allow transfer,shell`)",
-                word(peer.address_form()),
+                word(&peer.shown()),
                 grant_there_cmd(me),
                 peer = peer.shown()
             ),
@@ -452,7 +452,7 @@ fn lockdown_text_raw(peer: &crate::device_names::DeviceAddr) -> String {
 /// only when `peer` is one of this device's owner's own devices (C4); anyone
 /// else reads that only its owner can. Pure.
 pub(crate) fn lockdown_text_for(peer: &crate::device_names::DeviceAddr, own: bool) -> String {
-    let w = word(peer.address_form());
+    let w = word(&peer.shown());
     let way = if own {
         format!("To turn it off from your own device:  {LOCKDOWN_OFF_CMD} --device {w}")
     } else {

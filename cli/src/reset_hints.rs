@@ -31,7 +31,7 @@ pub(crate) fn successor_of<'a>(peer: &str, names: impl IntoIterator<Item = &'a s
 /// The sentence a `send` to an offline known device ends with, before "Nothing
 /// was sent". Pure.
 pub(crate) fn offline_hint(peer: &crate::device_names::DeviceAddr, successor: Option<&str>) -> String {
-    let pw = crate::refusal::word(peer.address_form());
+    let pw = crate::refusal::word(&peer.shown());
     match successor {
         Some(s) => {
             let sw = crate::refusal::word(s);

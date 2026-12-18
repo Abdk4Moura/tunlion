@@ -33,9 +33,9 @@ pub fn render_same_person_success(device_name: &crate::device_names::DeviceAddr)
     format!(
         "  {ok} {name} connected \u{b7} your devices\n\n  {next}\n    tunlion send <file> --to {word}\n    tunlion devices",
         ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-        name = ui::paint(Tone::Bold, device_name.address_form()),
+        name = ui::paint(Tone::Bold, &device_name.shown()),
         next = ui::paint(Tone::Dim, "Next time, from here:"),
-        word = crate::refusal::word(device_name.address_form()),
+        word = crate::refusal::word(&device_name.shown()),
     )
 }
 

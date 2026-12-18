@@ -128,6 +128,106 @@ fn a_device_address_is_a_plain_string_only_at_the_machine_boundary() {
     assert!(gone.is_empty(), "no longer at the boundary (drop them from the list):\n{}", gone.join("\n"));
 }
 
+
+/// Where a device's ADDRESS (`address_form()`) is written into text, by file
+/// and a piece of the call that names it: only strings a program reads (an
+/// ssh ProxyCommand, an invitation's file name). A sentence names the device
+/// with `shown()`; a sentence built with `address_form()` printed the key
+/// that the reach header showed until this guard.
+const ADDRESS_IN_TEXT: &[(&str, &str)] = &[
+    ("cli/src/identity_state.rs", "-invite.txt"),
+    ("cli/src/l2/ssh.rs", " forward {peer}:{rport} --stdio"),
+];
+
+const MACROS: &[&str] = &["format!(", "bail!(", "anyhow!(", "println!(", "eprintln!(", "print!(", "eprint!(", "write!(", "writeln!(", "outln!(", "ensure!("];
+
+/// The index just past the `)` that closes the call opened before `i`.
+fn close_of(s: &[u8], mut i: usize) -> usize {
+    let (mut depth, mut instr, mut esc) = (1i32, false, false);
+    while i < s.len() && depth > 0 {
+        let c = s[i];
+        if instr {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                instr = false;
+            }
+        } else if c == b'"' {
+            instr = true;
+        } else if b"([{".contains(&c) {
+            depth += 1;
+        } else if b")]}".contains(&c) {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    i - 1
+}
+
+/// Every macro call: (start of the name, start of the arguments, the closing paren).
+fn calls(s: &str) -> Vec<(usize, usize, usize)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    for m in MACROS {
+        let mut from = 0;
+        while let Some(at) = s[from..].find(m) {
+            let start = from + at;
+            // A whole macro name: `format!(`, not `my_format!(`.
+            let whole = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+            let open = start + m.len();
+            if whole {
+                out.push((start, open, close_of(b, open)));
+            }
+            from = open;
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The call's own arguments, with nested macro calls blanked (their strings
+/// are theirs).
+fn own_args(s: &str, open: usize, close: usize, all: &[(usize, usize, usize)]) -> String {
+    let mut body: Vec<u8> = s.as_bytes()[open..close].to_vec();
+    for &(a, _, c) in all {
+        if a > open && c < close {
+            for k in (a - open)..=(c - open) {
+                if body[k] != b'\n' {
+                    body[k] = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+#[test]
+fn an_address_is_written_into_text_only_where_a_program_reads_it() {
+    let mut found = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let prod = tunlion_source_scan::production_keeping_lines(&text);
+        let all = calls(&prod);
+        for &(start, open, close) in &all {
+            let before = prod[start.saturating_sub(40)..start].trim_end().trim_end_matches('&').trim_end();
+            if before.ends_with("debug(") || before.ends_with("trace(") {
+                continue;
+            }
+            let own = own_args(&prod, open, close, &all);
+            if !own.contains(".address_form()") {
+                continue;
+            }
+            if ADDRESS_IN_TEXT.iter().any(|(f, piece)| *f == rel && own.contains(piece)) {
+                continue;
+            }
+            let line = prod[..start].matches('\n').count() + 1;
+            found.push(format!("{rel}:{line}"));
+        }
+    }
+    assert!(found.is_empty(), "a device's address is written into text a person reads; name it with shown():\n{}", found.join("\n"));
+}
+
 /// Every verb entry (and the helpers it hands the device to) that takes a
 /// device as a `DeviceAddr`. A verb joins this list when it is converted.
 const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[

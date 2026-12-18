@@ -1362,7 +1362,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                                     "to ask its owner for shell: {}",
                                     crate::ui::paint(
                                         crate::ui::Tone::Brand,
-                                        &format!("tunlion shell {} --request", crate::refusal::word(peer.address_form()))
+                                        &format!("tunlion shell {} --request", crate::refusal::word(&peer.shown()))
                                     )
                                 ),
                                 if facts.in_mesh {
