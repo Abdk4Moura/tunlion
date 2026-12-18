@@ -16,6 +16,12 @@
 #                  250 ms).
 #   T2 measured  : a cold send's wall time over the relay (direct blocked)
 #                  against the direct one, printed for the record.
+#   P1 punched   : rung-1 blocked, hole-punching on by default (no
+#                  TUNLION_HOLEPUNCH set) -> route "holepunched": the punched
+#                  path races beside the relay and outranks it (design 8.10).
+#   T4 punch cost: a cold send to an open (direct) peer is not slower with
+#                  hole-punching on (the default) than off: the offer's STUN
+#                  never holds it up (median of 3 each, within 250 ms).
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (1 s), not
@@ -23,7 +29,9 @@
 #
 # The TURN server is `turn::server` in process (examples/turn_fixture.rs) with
 # coturn's REST credential rule; the fixture backend hands it out through
-# FIL_TURN_HOST/FIL_TURN_SECRET as production does.
+# FIL_TURN_HOST/FIL_TURN_SECRET as production does. It answers STUN too, and
+# is listed as a STUN server, so a punch socket's server-reflexive address is
+# its loopback address and punching needs no network beyond this host.
 #
 # From the repository root, after building the CLI and the fixture (release):
 #   cargo build --release -p tunlion --bin tunlion
@@ -55,7 +63,7 @@ FIX_PIDS+=($!)
 _ceremony_wait "$WORK/turn.log" "turn fixture on" 15 || { echo "turn fixture did not start"; cat "$WORK/turn.log"; exit 2; }
 
 # The fixture backend hands the TURN fixture out in /api/config.
-export FIL_TURN_HOST="turn:127.0.0.1:$TURN_PORT" FIL_TURN_SECRET="$TURN_SECRET"
+export FIL_TURN_HOST="turn:127.0.0.1:$TURN_PORT,stun:127.0.0.1:$TURN_PORT" FIL_TURN_SECRET="$TURN_SECRET"
 start_backend
 
 BIG="$WORK/big.bin"; head -c 5000000 /dev/urandom >"$BIG"; H_BIG=$(hashof "$BIG")
@@ -128,6 +136,18 @@ else
   grep -h "DIRECT-\|route" "$WORK/r3-send.log" | head -20
 fi
 
+say "P1: direct paths blocked, hole-punching on by default -> the punched path wins over the relay"
+transfer p1 "TUNLION_DIRECT_TEST_BLOCK=1" ""
+if [ "$CELL_RC" -eq 0 ] && exact && grep -q "DIRECT-CONNECT ok (route: holepunched)" "$WORK/p1-send.log" \
+   && ! grep -q "route: relay" "$WORK/p1-send.log"; then
+  echo "  marker: $(grep -h 'DIRECT-CONNECT ok' "$WORK/p1-send.log" | head -1)"
+  ok "P1 hole-punched by default, byte-exact, relay unused"
+else
+  bad "P1 hole-punching by default"
+  echo "  rc=$CELL_RC exact=$(exact && echo yes || echo no)"
+  grep -h "DIRECT-\|route\|HOLEPUNCH\|punch" "$WORK/p1-send.log" | head -20
+fi
+
 # Cold sends of a small file to boxb's daemon, one wall time (ms) per line.
 # $1 env (KEY=VAL ...), $2 flags, $3 count.
 SMALL="$WORK/small.bin"; head -c 65536 /dev/urandom >"$SMALL"
@@ -153,6 +173,18 @@ if [ -n "$WITH" ] && [ -n "$WITHOUT" ] && [ "$WITH" -le $((WITHOUT + 250)) ] && 
   ok "T1 no delay from the relay (${WITH} ms vs ${WITHOUT} ms)"
 else
   bad "T1 the relay delayed a direct send (${WITH} ms vs ${WITHOUT} ms)"
+fi
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/t-up.log" 2>&1
+
+say "T4: hole-punching on (the default) does not slow a direct cold send"
+env TUNLION_CONFIG_DIR="$DB" "$BIN" up --detach --dir "$WORK/tdrop" --server "$SERVER" >>"$WORK/t-up.log" 2>&1
+PUNCH_ON=$(cold_sends "" "" 3 | median)
+PUNCH_OFF=$(cold_sends "TUNLION_HOLEPUNCH=0" "" 3 | median)
+echo "  cold send, direct: ${PUNCH_ON} ms with hole-punching on, ${PUNCH_OFF} ms off (median of 3)"
+if [ -n "$PUNCH_ON" ] && [ -n "$PUNCH_OFF" ] && [ "$PUNCH_ON" -le $((PUNCH_OFF + 250)) ] && ! grep -q "send failed" "$WORK/timing.log"; then
+  ok "T4 no delay from hole-punching (${PUNCH_ON} ms vs ${PUNCH_OFF} ms)"
+else
+  bad "T4 hole-punching delayed a direct send (${PUNCH_ON} ms vs ${PUNCH_OFF} ms)"
 fi
 env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/t-up.log" 2>&1
 

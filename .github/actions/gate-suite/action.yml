@@ -114,8 +114,8 @@ runs:
       run: |
         set -uo pipefail
         declare -A EXPECT=(
-          # 7: R1 R2 R3 T1 T2 T3 plus the pairing setup.
-          [cli/tests/relay-quic-gates.sh]=7
+          # 9: R1 R2 R3 P1 T1 T4 T2 T3 plus the pairing setup.
+          [cli/tests/relay-quic-gates.sh]=9
           [cli/tests/membership-gates.sh]=8
           [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
