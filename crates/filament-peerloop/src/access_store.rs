@@ -4129,15 +4129,14 @@ impl PersistentAccessStore {
         Self::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))
     }
 
-    /// This store with its local state read again from disk; the verified
-    /// objects are kept. For a change that touched no object.
-    fn with_fresh_local(&self) -> Result<Self> {
-        let local_state = {
-            let _lock = AccessLock::acquire(&self.lock_path)
-                .with_context(|| format!("lock {}", self.lock_path.display()))?;
-            read_local_state(&self.local_path)?
-        };
-        Ok(PersistentAccessStore {
+    /// This store brought up to the files on disk, the verified objects kept:
+    /// local state read again, objects appended to the log since this store
+    /// read it verified and inserted (only those), and a rewritten log (a
+    /// compaction, a new generation, a replaced file) read whole. The one
+    /// step `open_shared` takes after any change, so an object already
+    /// verified in this process is never verified again.
+    fn refreshed(&self) -> Result<Self> {
+        let mut next = PersistentAccessStore {
             dir: self.dir.clone(),
             lock_path: self.lock_path.clone(),
             objects_path: self.objects_path.clone(),
@@ -4146,13 +4145,15 @@ impl PersistentAccessStore {
             verifier: self.verifier.clone(),
             store: self.store.clone(),
             cached_store: self.cached_store.clone(),
-            local_state,
+            local_state: self.local_state.clone(),
             loaded_log_offset: self.loaded_log_offset,
             loaded_log_gen: self.loaded_log_gen,
             loaded_log_ino: self.loaded_log_ino,
             last_truncated_bytes: self.last_truncated_bytes,
-            revision: self.revision.saturating_add(1),
-        })
+            revision: self.revision,
+        };
+        next.reload_incremental()?;
+        Ok(next)
     }
 
     /// The verified store at `config_dir` for a reader that only reads: opened
@@ -4169,7 +4170,7 @@ impl PersistentAccessStore {
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let print = shared_fingerprint(config_dir);
-        let mut local_only: Option<Arc<PersistentAccessStore>> = None;
+        let mut cached: Option<Arc<PersistentAccessStore>> = None;
         {
             let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((seen, ps, used)) = guard.as_mut().and_then(|m| m.get_mut(config_dir)) {
@@ -4177,16 +4178,15 @@ impl PersistentAccessStore {
                     *used = now_tick;
                     return Ok(ps.clone());
                 }
-                // Only the local state (or the active marker) changed: the
-                // verified objects stand, so they are not read or checked again.
-                if seen[0] == print[0] && seen[1] == print[1] {
-                    local_only = Some(ps.clone());
-                }
+                cached = Some(ps.clone());
             }
         }
         // Read after the fingerprint: a write between the two is read here and
-        // seen by the next call's fingerprint, never missed.
-        let ps = match local_only.and_then(|old| old.with_fresh_local().ok()) {
+        // seen by the next call's fingerprint, never missed. A store this
+        // process already verified is brought forward (only what was appended
+        // is verified); only a first read, or a refresh the files refuse,
+        // opens and verifies the whole log.
+        let ps = match cached.and_then(|old| old.refreshed().ok()) {
             Some(fresh) => Arc::new(fresh),
             None => Arc::new(Self::open(config_dir)?),
         };

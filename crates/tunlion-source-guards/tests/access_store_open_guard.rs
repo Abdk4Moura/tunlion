@@ -49,7 +49,6 @@ fn the_guard_sees_a_reopen() {
 const MAY_OPEN: &[(&str, &str)] = &[
     ("crates/filament-peerloop/src/access_store.rs", "the definition of open and open_shared"),
     ("crates/filament-peerloop/src/authkey_access.rs", "writes the join-key root"),
-    ("crates/filament-peerloop/src/owner_authority.rs", "the owner signer opens the store it signs into"),
     ("crates/filament-peerloop/src/owner_ask/mod.rs", "open_store hands a store to the ask writers"),
     ("crates/filament-peerloop/src/sim/world.rs", "the simulator builds its own nodes"),
     ("crates/tunlion-core/src/lifecycle.rs", "writes a grant or revoke"),
