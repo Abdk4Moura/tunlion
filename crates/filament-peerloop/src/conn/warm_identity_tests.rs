@@ -11573,8 +11573,8 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
 
 /// A peer whose daemon loop is wedged while its transport lives gets no ack
 /// from its carrier (`LoopProgress`). Seen from here that is ack silence on a
-/// live transport: the verdict must go Suspect, then Down, and no request may
-/// be placed on the link while it is not Up.
+/// live transport: the verdict must go Suspect, then Down, and a Suspect link
+/// still carries requests (keep going), a Down link does not.
 #[tokio::test]
 async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -11603,47 +11603,11 @@ async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     t.acks_on.store(false, Ordering::Relaxed);
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
-    assert!(warm_link_for(&conn, &key_name).is_none(), "a Suspect link must not carry an exec");
+    assert!(warm_link_for(&conn, &key_name).is_some(), "a Suspect link keeps going: it carries the exec at once");
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
     assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
     assert!(!t.is_dead(), "the transport itself never died");
-}
-
-/// A link that missed a heartbeat reads Suspect for a few seconds and then
-/// comes back Up by itself (a Wi-Fi blip, 2026-12-18: five execs refused in 3 s
-/// with "holds no link"). Suspect is not Down: no request is placed on it, but
-/// none is refused either: the daemon holds it as a link in flight, and it is
-/// placed when the link is Up again or answered "no warm path" when the link
-/// is Down.
-#[tokio::test]
-async fn a_request_for_a_suspect_link_is_held_not_refused() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let key = [0x42u8; 32];
-    let t = FlapQuic::healthy();
-    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone());
-    link.trusted = false;
-    link.verified_name = None;
-    link.expected_secret = None;
-    link.peer_daemon = true;
-    // Long established: the in-flight window of a fresh link is long over.
-    link.established_at = Some(Instant::now() - Duration::from_secs(600));
-    conn.links.insert("sid-mac".into(), link);
-    conn.note_announced_key("sid-mac", key);
-    let tid = conn.links["sid-mac"].transport_id;
-    *t.ack_stamp.lock().unwrap() = Some(0);
-    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
-    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
-    assert!(!crate::conn::proof_in_flight(&conn, Instant::now()), "premise: an Up link is nothing in flight");
-
-    t.acks_on.store(false, Ordering::Relaxed);
-    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
-    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
-    assert!(crate::conn::proof_in_flight(&conn, Instant::now()), "a Suspect link may come back: a request waits for it");
-
-    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
-    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
-    assert!(!crate::conn::proof_in_flight(&conn, Instant::now()), "a Down link will not: the request is answered no warm path");
 }
 
 /// Whether an old link survives a signaling reconnect is the registry's
