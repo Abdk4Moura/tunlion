@@ -1438,6 +1438,29 @@ mod path_rank_tests {
         }
     }
 
+    /// The race (`direct::race_rank`) and link placement rank paths the same
+    /// way: what the race prefers is what `link_order` keeps.
+    #[test]
+    fn the_race_and_link_order_rank_paths_alike() {
+        use filament_transport::direct::{race_rank, RacePath};
+        let cases = [("direct-quic", RacePath::Direct), ("relay via tunlion", RacePath::RelayToRelay)];
+        for (la, pa) in cases {
+            for (lb, pb) in cases {
+                let (a, b) = (link("a", true, la, 1), link("b", true, lb, 1));
+                if path_rank(&a) <= path_rank(&b) {
+                    continue;
+                }
+                // `a` is the better link: every race connection over its path
+                // ranks above every one over `b`'s (lower race_rank is better).
+                for da in [true, false] {
+                    for db in [true, false] {
+                        assert!(race_rank(pa, da) < race_rank(pb, db), "{la} against {lb}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A relayed QUIC link ranks below any direct path and above a WebRTC
     /// link, whatever their ages; among equals the older one wins as before.
     #[test]

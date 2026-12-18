@@ -41,7 +41,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -1704,51 +1704,96 @@ fn preferred_grace(rtt: std::time::Duration) -> std::time::Duration {
     (DIRECT_BUDGET / 4).max(rtt * 4)
 }
 
-/// Take the race's winner from `set`: the first PREFERRED connection, or,
-/// once a non-preferred one has authenticated, whichever is held when `grace`
-/// more has passed with no preferred one. The grace starts at that first
-/// non-preferred authentication, never at the start of the race: started at
-/// the start (#71 to this fix), it capped the WHOLE race at `DIRECT_BUDGET / 4`
-/// (1.25 s), so on a path whose handshake plus authentication takes longer
-/// (about 800 ms RTT with loss, chaos finding 83e2d5588e) direct QUIC never won
-/// and every link fell back to a WebRTC data channel that crawled there. The
-/// caller's `DIRECT_BUDGET` still bounds the whole race. Errors are skipped
-/// (an unreachable candidate is noise; an auth failure is traced).
+/// The kind of path a connection in the race runs over, best first: rung 1's
+/// candidates from the shared endpoint, then relay to relay through TURN
+/// (design 4.4). A direct path ranks above a relayed one, as it does for
+/// links (peerloop's `path_rank`; its guard test ties the two orders).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RacePath {
+    Direct = 0,
+    RelayToRelay = 1,
+}
+
+impl RacePath {
+    pub fn relayed(self) -> bool {
+        matches!(self, RacePath::RelayToRelay)
+    }
+}
+
+/// THE rank of a connection in the race, 0 best: the path first, then the
+/// preferred direction (`preferred_connection`). Both ends compute the same
+/// rank for the same connection, which is what lets them take the same one.
+/// Pure.
+pub fn race_rank(path: RacePath, preferred_direction: bool) -> u8 {
+    (path as u8) * 2 + u8::from(!preferred_direction)
+}
+
+/// The least the race holds a relayed connection for a direct one before it
+/// takes the relayed one: one lost Initial on the direct path, whose first
+/// retransmit quinn sends about 1 s in (its 333 ms initial RTT estimate
+/// times three). A direct handshake that completed by then is waited for in
+/// any case (`pick_preferred`'s `best_answered`), so this only covers a
+/// direct path whose first flight was lost.
+pub const RELAY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the race holds a connection over `path` with this `rtt`,
+/// waiting for a better one, before taking it. Pure.
+fn hold_grace(path: RacePath, rtt: std::time::Duration) -> std::time::Duration {
+    if path.relayed() {
+        RELAY_GRACE.max(rtt * 4)
+    } else {
+        preferred_grace(rtt)
+    }
+}
+
+/// Take the race's winner from `set`: a connection of rank 0 at once, or,
+/// once a worse one has authenticated, the best held when `grace` of the
+/// best has passed with nothing better. The grace restarts whenever a better
+/// connection is taken into hand, and starts at that authentication, never
+/// at the start of the race: started at the start (#71 to this fix), it
+/// capped the WHOLE race at `DIRECT_BUDGET / 4` (1.25 s), so on a path whose
+/// handshake plus authentication takes longer (about 800 ms RTT with loss,
+/// chaos finding 83e2d5588e) direct QUIC never won and every link fell back
+/// to a WebRTC data channel that crawled there. The caller's `DIRECT_BUDGET`
+/// still bounds the whole race. Errors are skipped (an unreachable candidate
+/// is noise; an auth failure is traced).
 ///
 /// `answered` is set by the race's futures when a QUIC handshake completed,
-/// `preferred_answered` when the PREFERRED connection's handshake did. On a
+/// and `best_answered` holds the best rank whose handshake completed. On a
 /// path that answered the race may run to `answered_budget` (from the start)
 /// instead of ending at `budget`, in two cases, both only the authentication
 /// left in flight on a path that works:
 ///
 /// - nothing has authenticated yet;
-/// - the non-preferred connection is held and its grace ran out, but the
-///   preferred one's handshake completed. Taking the held one then dropped the
-///   preferred connection the other end was about to take (or had taken), and
-///   both ends saw "connection lost" with zero frames right after
-///   DIRECT-CONNECT ok (cold sends on send-slow-lossy-link). Waiting for it is
-///   consistent at both ends: its handshake completes at the dialer first, so
-///   an acceptor that saw it complete is matched by a dialer that waits too,
-///   and an end that gave up on it closes it, which ends the other end's wait
-///   (its future errors) on the held connection both have.
+/// - a connection is held and its grace ran out, but a better one's
+///   handshake completed. Taking the held one then dropped the better
+///   connection the other end was about to take (or had taken), and both
+///   ends saw "connection lost" with zero frames right after DIRECT-CONNECT
+///   ok (cold sends on send-slow-lossy-link). Waiting for it is consistent at
+///   both ends: its handshake completes at the dialer first, so an acceptor
+///   that saw it complete is matched by a dialer that waits too, and an end
+///   that gave up on it closes it, which ends the other end's wait (its
+///   future errors) on the held connection both have. An end cannot finish
+///   authenticating a connection the other end gave up on before its own
+///   handshake completed, so the two ends never take different ones.
 async fn pick_preferred<T, S>(
     set: &mut S,
-    is_preferred: impl Fn(&T) -> bool,
+    rank: impl Fn(&T) -> u8,
     grace: impl Fn(&T) -> std::time::Duration,
     budget: std::time::Duration,
     answered: &AtomicBool,
-    preferred_answered: &AtomicBool,
+    best_answered: &AtomicU8,
     answered_budget: std::time::Duration,
 ) -> Option<T>
 where
     S: futures_util::Stream<Item = Result<T>> + Unpin,
 {
     use futures_util::StreamExt;
-    let mut fallback: Option<T> = None;
-    // Nothing authenticated within `budget`: no direct path. Once one has,
-    // the wait for the preferred one is its grace, within the same budget (the
-    // caller's WebRTC fallback runs on that clock), and a connection held when
-    // the budget runs out is the winner, never dropped for the budget's sake.
+    let mut held: Option<(T, u8)> = None;
+    // Nothing authenticated within `budget`: no path. Once one has, the wait
+    // for a better one is its grace, within the same budget (the caller's
+    // WebRTC fallback runs on that clock), and a connection held when the
+    // budget runs out is the winner, never dropped for the budget's sake.
     let start = tokio::time::Instant::now();
     let extended = start + answered_budget.max(budget);
     let mut end = start + budget;
@@ -1758,10 +1803,9 @@ where
         let next = match tokio::time::timeout_at(deadline, set.next()).await {
             Ok(v) => v,
             Err(_) => {
-                let owed = if fallback.is_none() {
-                    answered.load(Ordering::Relaxed)
-                } else {
-                    preferred_answered.load(Ordering::Relaxed)
+                let owed = match &held {
+                    None => answered.load(Ordering::Relaxed),
+                    Some((_, r)) => best_answered.load(Ordering::Relaxed) < *r,
                 };
                 let more = end < extended || grace_until.is_some_and(|g| g < end);
                 if owed && more {
@@ -1772,18 +1816,19 @@ where
                     );
                     continue;
                 }
-                return fallback;
+                return held.map(|(w, _)| w);
             }
         };
-        let Some(res) = next else { return fallback };
+        let Some(res) = next else { return held.map(|(w, _)| w) };
         match res {
             Ok(w) => {
-                if is_preferred(&w) {
+                let r = rank(&w);
+                if r == 0 {
                     return Some(w);
                 }
-                if fallback.is_none() {
+                if held.as_ref().is_none_or(|(_, h)| r < *h) {
                     grace_until = Some(tokio::time::Instant::now() + grace(&w));
-                    fallback = Some(w);
+                    held = Some((w, r));
                 }
             }
             Err(e) => {
@@ -1796,6 +1841,27 @@ where
             }
         }
     }
+}
+
+/// One more way into the race beside the candidates dialed from the shared
+/// endpoint (design 4.4): its own endpoint, made ready asynchronously. A
+/// relayed leg waits for this process's allocation and the peer's relayed
+/// address, which a later offer may bring (trickle).
+pub struct RaceLeg {
+    pub ready: std::pin::Pin<Box<dyn std::future::Future<Output = Option<LegReady>> + Send>>,
+}
+
+/// A race leg ready to run (see [`RaceLeg`]).
+pub struct LegReady {
+    pub endpoint: Endpoint,
+    /// Dialed from `endpoint`: the address, the path it is, its route label.
+    pub dials: Vec<(SocketAddr, RacePath, &'static str)>,
+    /// How many inbound connections `endpoint` accepts, at most one per
+    /// path the peer can dial it over.
+    pub accepts: usize,
+    /// The path and route label of an inbound connection from this remote
+    /// address.
+    pub inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
 }
 
 /// The simultaneous-open race: run the acceptor AND dial every peer candidate
@@ -1852,7 +1918,7 @@ pub async fn race_connect_labeled(
     peer_uid: String,
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
-    route: &str,
+    route: &'static str,
     exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
@@ -1877,12 +1943,58 @@ pub async fn race_connect_answered(
     peer_uid: String,
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
-    route: &str,
+    route: &'static str,
     exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
 ) -> Option<UnreadTransport> {
+    race_connect_legs(
+        context,
+        endpoint,
+        peer_cands,
+        secret,
+        peer_id,
+        attempt,
+        my_uid,
+        peer_uid,
+        my_id,
+        tx,
+        route,
+        exchange,
+        peer_claimed,
+        server_public_dialed,
+        answered,
+        Vec::new(),
+    )
+    .await
+    .map(|(t, _)| t)
+}
+
+/// `race_connect_answered` with more legs raced beside the shared endpoint's
+/// (design 4.4: the relay beside rung 1, not after it). Every connection of
+/// every leg goes through the one `pick_preferred`, ranked by `race_rank`, so
+/// both ends take the same one. Returns the winner and its route label: the
+/// shared endpoint's `route`, or the label of the leg path that won.
+#[allow(clippy::too_many_arguments)]
+pub async fn race_connect_legs(
+    context: &crate::TransportContext,
+    endpoint: BoundEndpoint,
+    peer_cands: Vec<String>,
+    secret: &str,
+    peer_id: String,
+    attempt: AttemptId,
+    my_uid: String,
+    peer_uid: String,
+    my_id: String,
+    tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
+    route: &'static str,
+    exchange: bool,
+    peer_claimed: Option<SocketAddr>,
+    server_public_dialed: Arc<AtomicBool>,
+    answered: Arc<AtomicBool>,
+    legs: Vec<RaceLeg>,
+) -> Option<(UnreadTransport, &'static str)> {
     #[cfg(feature = "sim")]
     let endpoint = match endpoint {
         BoundEndpoint::Real(ep) => {
@@ -1900,7 +2012,8 @@ pub async fn race_connect_answered(
                         tx,
                         route: route.to_string(),
                     })
-                    .await;
+                    .await
+                    .map(|t| (t, route));
             }
             ep
         }
@@ -1919,7 +2032,8 @@ pub async fn race_connect_answered(
                         tx,
                         route: route.to_string(),
                     })
-                    .await;
+                    .await
+                    .map(|t| (t, route));
             }
             return None;
         }
@@ -1936,13 +2050,19 @@ pub async fn race_connect_answered(
     // hole-punch race carries a distinct label. It returns BEFORE any dial, so
     // `server_public_dialed` stays false and the fallback attribution stays
     // silent - the gate's negative control for "we never got to the candidate".
-    if route == "direct-quic" && test_block() {
-        // Fallback gate: pretend the direct path is unreachable. Drop the
-        // endpoint and let the budget expire so WebRTC takes over.
+    // With other legs (a relay) the blocked path is a black hole instead:
+    // its futures never complete, as on a network that drops the packets,
+    // and the other legs race as they would there.
+    let blocked = route == "direct-quic" && test_block();
+    if blocked {
         eprintln!("tunlion: DIRECT-BLOCKED (test), forcing WebRTC fallback");
-        tokio::time::sleep(DIRECT_BUDGET).await;
-        endpoint.close(0u32.into(), b"test-block");
-        return None;
+        if legs.is_empty() {
+            // Fallback gate: pretend the direct path is unreachable. Drop the
+            // endpoint and let the budget expire so WebRTC takes over.
+            tokio::time::sleep(DIRECT_BUDGET).await;
+            endpoint.close(0u32.into(), b"test-block");
+            return None;
+        }
     }
 
     let tkey = transport_key(secret);
@@ -2037,75 +2157,167 @@ pub async fn race_connect_answered(
         Ok(())
     }
 
-    let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(quinn::Connection, SendStream, RecvStream, bool)>> + Send>>> = Vec::new();
-    // Set when the PREFERRED connection's QUIC handshake completed (see
-    // `pick_preferred`).
-    let preferred_answered = Arc::new(AtomicBool::new(false));
+    /// One authenticated connection of the race and where it came from.
+    struct Authed {
+        conn: quinn::Connection,
+        send: SendStream,
+        recv: RecvStream,
+        dialer: bool,
+        path: RacePath,
+        label: &'static str,
+        /// The endpoint it rides, held for its lifetime.
+        ep: Endpoint,
+        /// It rides the shared endpoint (`endpoint`), which then stays open.
+        shared: bool,
+    }
+    type Attempt<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Authed>> + Send + 'a>>;
 
-    // Acceptor side: accept exactly one inbound, then auth as acceptor. The
-    // deterministic winner fallback below depends on this bound; an accept
-    // loop requires a new selection rule.
-    {
-        let ep = endpoint.clone();
-        let tkey = tkey;
+    // `answered` and `best_answered` are set when a QUIC handshake completed
+    // (see `pick_preferred`).
+    let best_answered = Arc::new(AtomicU8::new(u8::MAX));
+    let handshook = {
         let answered = answered.clone();
-        let preferred_answered = preferred_answered.clone();
-        futs.push(Box::pin(async move {
-            let incoming = ep.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
-            let conn = incoming.await.map_err(|e| handshake_error(e, "accept handshake"))?;
+        let best_answered = best_answered.clone();
+        move |path: RacePath, dialer: bool| {
             answered.store(true, Ordering::Relaxed);
-            if preferred_connection(false, answerer) {
-                preferred_answered.store(true, Ordering::Relaxed);
-            }
-            auth_conn(context, conn, tkey, false, exchange).await
-        }));
+            best_answered.fetch_min(race_rank(path, preferred_connection(dialer, answerer)), Ordering::Relaxed);
+        }
+    };
+
+    // Accept one inbound connection on `ep`, then auth as acceptor.
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_one(
+        context: &crate::TransportContext,
+        ep: Endpoint,
+        shared: bool,
+        tkey: [u8; 32],
+        exchange: bool,
+        inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
+        handshook: impl Fn(RacePath, bool) + Send,
+    ) -> Result<Authed> {
+        let incoming = ep.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
+        let conn = incoming.await.map_err(|e| handshake_error(e, "accept handshake"))?;
+        let (path, label) = inbound(conn.remote_address());
+        handshook(path, false);
+        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, false, exchange).await?;
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
     }
 
-    // Dialer side: one future per candidate, auth as dialer.
-    for cand in peer_cands {
-        let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
-        // #237: the fallback attribution ("X never answered") is only honest
-        // when the PEER CLAIMED server-asserted address, and only THAT address,
-        // was actually dialed. Mark the flag at the candidate that equals the
-        // claim (after a successful parse), so a claim that was never in the
-        // dial set - or that does not even parse - can never be named by the
-        // fallback. The fact and the sentence are tied to the same address.
-        if dials_claimed(peer_claimed, &cand) {
-            server_public_dialed.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        let ep = endpoint.clone();
-        let tkey = tkey;
-        let answered = answered.clone();
-        let preferred_answered = preferred_answered.clone();
-        futs.push(Box::pin(async move {
-            let connecting = ep
-                .connect(addr, "filament-direct")
-                .context("connect")?;
-            let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
-            answered.store(true, Ordering::Relaxed);
-            if preferred_connection(true, answerer) {
-                preferred_answered.store(true, Ordering::Relaxed);
+    // Dial `addr` from `ep`, then auth as dialer.
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_one(
+        context: &crate::TransportContext,
+        ep: Endpoint,
+        shared: bool,
+        addr: SocketAddr,
+        path: RacePath,
+        label: &'static str,
+        tkey: [u8; 32],
+        exchange: bool,
+        handshook: impl Fn(RacePath, bool) + Send,
+    ) -> Result<Authed> {
+        let connecting = ep.connect(addr, "filament-direct").context("connect")?;
+        let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
+        handshook(path, true);
+        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true, exchange).await?;
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
+    }
+
+    let mut futs: Vec<Attempt<'_>> = Vec::new();
+    if blocked {
+        // The black hole (see the test block above).
+        futs.push(Box::pin(std::future::pending()));
+    } else {
+        // Acceptor side: accept exactly one inbound on the shared endpoint.
+        // The deterministic winner fallback below depends on this bound
+        // (one connection per path and direction); an accept loop requires a
+        // new selection rule.
+        let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
+            Arc::new(move |_| (RacePath::Direct, route));
+        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, handshook.clone())));
+        // Dialer side: one future per candidate, auth as dialer.
+        for cand in peer_cands {
+            let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
+            // #237: the fallback attribution ("X never answered") is only honest
+            // when the PEER CLAIMED server-asserted address, and only THAT address,
+            // was actually dialed. Mark the flag at the candidate that equals the
+            // claim (after a successful parse), so a claim that was never in the
+            // dial set - or that does not even parse - can never be named by the
+            // fallback. The fact and the sentence are tied to the same address.
+            if dials_claimed(peer_claimed, &cand) {
+                server_public_dialed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            auth_conn(context, conn, tkey, true, exchange).await
-        }));
+            futs.push(Box::pin(dial_one(
+                context,
+                endpoint.clone(),
+                true,
+                addr,
+                RacePath::Direct,
+                route,
+                tkey,
+                exchange,
+                handshook.clone(),
+            )));
+        }
+    }
+
+    // Each leg's connections join the race once the leg is ready.
+    use futures_util::stream::{self, FuturesUnordered, StreamExt};
+    type Leg<'a> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Authed>> + Send + 'a>>;
+    let mut streams: Vec<Leg<'_>> = vec![Box::pin(futs.into_iter().collect::<FuturesUnordered<_>>())];
+    for leg in legs {
+        let handshook = handshook.clone();
+        streams.push(Box::pin(
+            stream::once(leg.ready)
+                .map(move |ready| {
+                    let set: FuturesUnordered<Attempt<'_>> = FuturesUnordered::new();
+                    if let Some(r) = ready {
+                        for _ in 0..r.accepts {
+                            set.push(Box::pin(accept_one(
+                                context,
+                                r.endpoint.clone(),
+                                false,
+                                tkey,
+                                exchange,
+                                r.inbound.clone(),
+                                handshook.clone(),
+                            )));
+                        }
+                        for (addr, path, label) in r.dials {
+                            set.push(Box::pin(dial_one(
+                                context,
+                                r.endpoint.clone(),
+                                false,
+                                addr,
+                                path,
+                                label,
+                                tkey,
+                                exchange,
+                                handshook.clone(),
+                            )));
+                        }
+                    }
+                    set
+                })
+                .flatten(),
+        ));
     }
 
     let race = async {
-        use futures_util::stream::FuturesUnordered;
-        let mut set: FuturesUnordered<_> = futs.into_iter().collect();
-        // Prefer the connection dialed by the non-answerer. If both directions
-        // authenticate, both ends see and choose that same connection. If only
-        // one direction exists, both ends fall back to that sole connection.
-        // The fallback is unique because mutual authentication plus this
-        // single accept bounds successful connections to one per direction;
-        // changing accept into a loop would require a new winner rule.
+        let mut set = stream::select_all(streams);
+        // Prefer the better path, then the connection dialed by the
+        // non-answerer (`race_rank`). If both directions authenticate, both
+        // ends see and choose that same connection. If only one exists, both
+        // ends fall back to that sole connection. The fallback is unique
+        // because mutual authentication plus one accept per path bounds
+        // successful connections to one per path and direction.
         pick_preferred(
             &mut set,
-            |w| preferred_connection(w.3, answerer),
-            |w| preferred_grace(w.0.rtt()),
+            |w: &Authed| race_rank(w.path, preferred_connection(w.dialer, answerer)),
+            |w: &Authed| hold_grace(w.path, w.conn.rtt()),
             DIRECT_BUDGET,
             &answered,
-            &preferred_answered,
+            &best_answered,
             DIRECT_ANSWERED_BUDGET,
         )
         .await
@@ -2121,13 +2333,17 @@ pub async fn race_connect_answered(
             return None;
         }
     };
+    if !winner.shared {
+        // Another leg won: the shared endpoint lost, as on a timeout.
+        endpoint.close(0u32.into(), b"direct-timeout");
+    }
 
-    let (conn, send, recv, _is_dialer) = winner;
+    let Authed { conn, send, recv, path, label, ep: endpoint, .. } = winner;
     // DEBUG, direct-connect diagnostic (the user-facing route label is the
     // `route:` line emitted in main.rs; this is the internal detail).
     crate::hooks::debug(&format!(
         "tunlion: DIRECT-CONNECT ok (route: {}) peer={} remote={}",
-        route,
+        label,
         peer_id,
         conn.remote_address()
     ));
@@ -2151,7 +2367,7 @@ pub async fn race_connect_answered(
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));
     // Unread: the caller announces it (DirectReady) and only then does the
     // reader start, so no frame from the peer can be queued ahead of it.
-    Some(make_transport_unread(
+    let unread = make_transport_unread(
         peer_id,
         conn,
         send,
@@ -2161,7 +2377,11 @@ pub async fn race_connect_answered(
         Some(ep_for_transport),
         true,
         Some(attempt),
-    ))
+    );
+    if path.relayed() {
+        unread.mark_relayed();
+    }
+    Some((unread, label))
 }
 
 #[cfg(test)]

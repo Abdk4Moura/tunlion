@@ -53,7 +53,7 @@ pub struct DirectRaceState {
     pub direct_gathering: HashMap<String, DirectGathering>,
     /// Finished gatherings, drained by `pump_builds`.
     pub direct_gathered: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
-    /// rung-3: this process's one TURN allocation, kept ahead of time
+    /// The relay leg's TURN allocation, one per process, kept ahead of time
     /// (`relay::pool`). Started by the first direct attempt that may relay.
     pub relay_pool: filament_transport::relay::pool::RelayPool,
 }
@@ -282,44 +282,11 @@ pub struct DirectPending {
     /// expiry, replacement) must also stop that task; otherwise it keeps
     /// advertising a direct dial we have already abandoned for several seconds.
     pub cancel: Arc<AtomicBool>,
-    /// rung-3: the peer's relayed address, from its offer's `relay`
+    /// The relay leg: the peer's relayed address, from its offer's `relay`
     /// candidate. A re-emitted offer can carry it after the first one did not
-    /// (trickle), so the race reads it when rung 3 starts, not at its start.
-    pub peer_relay: PeerRelay,
+    /// (trickle), so the race's relay leg reads it when it comes.
+    pub peer_relay: filament_transport::relay::leg::PeerRelay,
 }
-
-/// The peer's relayed address as its offers announce it (see
-/// `DirectPending::peer_relay`).
-#[derive(Clone)]
-pub struct PeerRelay(tokio::sync::watch::Sender<Option<std::net::SocketAddr>>);
-
-impl Default for PeerRelay {
-    fn default() -> Self {
-        PeerRelay(tokio::sync::watch::channel(None).0)
-    }
-}
-
-impl PeerRelay {
-    fn note(&self, addr: Option<std::net::SocketAddr>) {
-        if addr.is_some() {
-            self.0.send_replace(addr);
-        }
-    }
-
-    /// The peer's relayed address, waiting up to `bound` for a trickled one.
-    async fn within(&self, bound: Duration) -> Option<std::net::SocketAddr> {
-        let mut rx = self.0.subscribe();
-        let got = match tokio::time::timeout(bound, rx.wait_for(Option::is_some)).await {
-            Ok(Ok(v)) => *v,
-            _ => None,
-        };
-        got
-    }
-}
-
-/// How long rung 3 waits for the peer's trickled relay candidate once rungs
-/// 1 and 2 are spent. Its offers are re-emitted every 1.2 s.
-pub(super) const PEER_RELAY_WAIT: Duration = Duration::from_secs(3);
 
 /// A transport-offer held until its peer has a pending or a link:
 /// (candidates, srflx, server_public, proto, ch). `ch` is the meeting place
@@ -472,7 +439,7 @@ struct GatherJob {
     cancel: Arc<AtomicBool>,
     done: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
     wake: mpsc::UnboundedSender<Ev>,
-    /// rung-3: the process's allocation pool, when this attempt may relay.
+    /// The relay leg: the process's allocation pool, when this attempt may relay.
     /// Its allocation, if ready, rides the first offer; otherwise a re-emit
     /// carries it once it is (trickle). The offer never waits for it.
     relay_pool: Option<filament_transport::relay::pool::RelayPool>,
@@ -538,7 +505,7 @@ async fn gather_and_offer(job: GatherJob) {
             (cands, server_public, srflx)
         }
     };
-    // rung-3: the allocation rides this offer only if it is ready now.
+    // The relay leg: the allocation rides this offer only if it is ready now.
     let mut cands = cands;
     let mut relay_offered = false;
     if let Some(path) = relay_pool.as_ref().and_then(|p| p.current()) {
@@ -614,18 +581,26 @@ async fn gather_and_offer(job: GatherJob) {
     // the cross-machine stall. Re-emitting lets it catch a later offer and
     // dial our (reachable) candidates; the initiator only races the FIRST
     // offer it gets, so the extra emits are harmless once linked.
+    //
+    // Trickle: while our allocation is not in the offer, an allocation that
+    // becomes ready re-emits it at once instead of at the next tick, because
+    // the peer's race is already running and its relay leg waits for it.
+    const RE_EMIT: Duration = Duration::from_millis(1200);
     for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let ready = match relay_pool.as_ref().filter(|_| !relay_offered) {
+            Some(pool) => pool.ready_within(RE_EMIT).await,
+            None => {
+                tokio::time::sleep(RE_EMIT).await;
+                None
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Trickle: an allocation that became ready since rides this re-emit.
-        if !relay_offered {
-            if let Some(path) = relay_pool.as_ref().and_then(|p| p.current()) {
-                if let Some(addrs) = offer["addrs"].as_array_mut() {
-                    addrs.push(json!(relay_candidate(&path)));
-                    relay_offered = true;
-                }
+        if let Some(path) = ready {
+            if let Some(addrs) = offer["addrs"].as_array_mut() {
+                addrs.push(json!(relay_candidate(&path)));
+                relay_offered = true;
             }
         }
         let _ = sio
@@ -1382,14 +1357,7 @@ impl Conn {
         port
     }
 
-    /// No intent tears down a live link here. `Promote` (after PAKE) dials
-    /// alongside the serving WebRTC link and its winner becomes a standby that
-    /// replaces the link only through the handoff, once both ends agree.
-    /// Every other caller (known-peer appeared, warm-hold, re-dial) must leave
-    /// a healthy link alone too: dropping it is what broke
-    /// `warm_all_makes_first_contact_warm`, because warm-hold's whole job is to
-    /// have a link already up when first contact arrives.
-    /// rung-3's allocation pool for a new direct attempt: started (once) here,
+    /// The relay leg's allocation pool for a new direct attempt: started (once) here,
     /// from the cached `/api/config` when there is one. None for a
     /// same-machine peer, under `--no-relay`, or in the simulator.
     fn relay_pool_for(&self, is_local: bool) -> Option<filament_transport::relay::pool::RelayPool> {
@@ -1408,6 +1376,13 @@ impl Conn {
         Some(self.direct.relay_pool.clone())
     }
 
+    /// No intent tears down a live link here. `Promote` (after PAKE) dials
+    /// alongside the serving WebRTC link and its winner becomes a standby that
+    /// replaces the link only through the handoff, once both ends agree.
+    /// Every other caller (known-peer appeared, warm-hold, re-dial) must leave
+    /// a healthy link alone too: dropping it is what broke
+    /// `warm_all_makes_first_contact_warm`, because warm-hold's whole job is to
+    /// have a link already up when first contact arrives.
     pub(super) async fn start_direct_inner(
         &mut self,
         pid: &str,
@@ -1703,7 +1678,7 @@ impl Conn {
                 answered: Arc::new(AtomicBool::new(false)),
                 probe,
                 cancel: cancel_emitter.clone(),
-                peer_relay: PeerRelay::default(),
+                peer_relay: Default::default(),
             },
         );
         self.direct.direct_gathering
@@ -1756,7 +1731,6 @@ impl Conn {
         };
         p.punch_sock = punch_sock;
         p.my_srflx = my_srflx;
-        // rung-3 runs after rung-1 and rung-2, so its budget is added on.
         p.deadline = Instant::now() + direct_ladder_budget();
         // Bug 2: replay a transport-offer that was buffered while we had no
         // DirectPending (the sender re-dialed after a mid-transfer death), or
@@ -1815,7 +1789,7 @@ impl Conn {
         let Some(p) = self.direct_pending.get_mut(pid) else {
             return;
         };
-        // rung-3: a re-emitted offer may carry the peer's relay candidate the
+        // The relay leg: a re-emitted offer may carry the peer's relay candidate the
         // first one did not (trickle).
         p.peer_relay.note(peer_relay_addr(&peer_cands));
         if p.racing {
@@ -1859,7 +1833,7 @@ impl Conn {
         let standby = is_probe || (p.ephemeral && self.promote.entries.contains_key(pid));
         // rung-2: hand the punch socket + peer's srflx to the chained ladder.
         let punch_sock = p.punch_sock.take();
-        // rung-3: our allocation and the peer's relayed address.
+        // The relay leg: our allocation and the peer's relayed address.
         let relay_pool = self.direct.relay_pool.clone();
         let peer_relay = p.peer_relay.clone();
         let peer_srflx_addr = peer_srflx
@@ -1915,10 +1889,19 @@ impl Conn {
                     }
                 }
             }
-            // rung-1: direct-dial QUIC over host candidates. The answerer role is
-            // derived inside the race from both endpoint identity tuples, so the
-            // connector and offer-receiver cannot drift via caller literals.
-            if let Some(t) = direct::race_connect(
+            // rung-1: direct-dial QUIC over host candidates, with the relay
+            // raced beside them (design 4.4): ranked below every direct
+            // connection, so direct wins whenever it works, and a relayed
+            // link is up a grace after it authenticates instead of after
+            // rung 1's whole budget. The answerer role is derived inside the
+            // race from both endpoint identity tuples, so the connector and
+            // offer-receiver cannot drift via caller literals.
+            let legs = if relay_pool.started() {
+                vec![filament_transport::relay::leg::race_leg(relay_pool, peer_relay, direct::DIRECT_BUDGET)]
+            } else {
+                Vec::new()
+            };
+            if let Some((t, route)) = direct::race_connect_legs(
                 &context,
                 ep,
                 peer_cands,
@@ -1929,15 +1912,19 @@ impl Conn {
                 peer_uid.clone(),
                 my_id.clone(),
                 tx.clone(),
+                "direct-quic",
                 exchange,
                 peer_claimed,
                 server_public_dialed.clone(),
                 answered.clone(),
+                legs,
             )
             .await
             {
-                direct::test_setup_delay().await;
-                t.announce(&tx, |t| mk(pid_s, t, "direct-quic"));
+                if route == "direct-quic" {
+                    direct::test_setup_delay().await;
+                }
+                t.announce(&tx, |t| mk(pid_s, t, route));
                 return;
             }
             // Lost: nothing is owed any more, so the reaper falls back on its
@@ -1978,40 +1965,6 @@ impl Conn {
                         t.announce(&tx, |t| mk(pid_s, t, "holepunched"));
                         return;
                     }
-                }
-            }
-            // rung-3: the same QUIC race relay to relay, over this process's
-            // allocation (a view of it per link) and the peer's, which a
-            // re-emitted offer may have brought after the first (trickle).
-            let my_relay = if relay_pool.started() { relay_pool.current() } else { None };
-            let peer_relayed = match my_relay {
-                Some(_) => peer_relay.within(PEER_RELAY_WAIT).await,
-                None => None,
-            };
-            if let (Some(path), Some(peer_relayed)) = (my_relay, peer_relayed) {
-                let label = path.route_label();
-                log.trace(&format!("tunlion: direct rungs failed, racing over {label} to {peer_relayed}"));
-                if let Some(t) = path
-                    .race(
-                        &context,
-                        peer_relayed,
-                        &secret,
-                        pid_s.clone(),
-                        attempt,
-                        my_uid,
-                        peer_uid,
-                        my_id,
-                        tx.clone(),
-                        exchange,
-                        server_public_dialed,
-                        // Owed to the reaper like rung 1's: a relayed winner
-                        // queued for adoption is not retired under it.
-                        answered,
-                    )
-                    .await
-                {
-                    t.announce(&tx, |t| mk(pid_s, t, label));
-                    return;
                 }
             }
             // On None the per-tick reaper handles the WebRTC fallback at deadline.

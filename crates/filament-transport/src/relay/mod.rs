@@ -14,6 +14,7 @@
 //!   in-process `turn::server` (the gate) and against our coturn and Cloudflare
 //!   (the live check, an ignored test fed from a credentials file).
 
+pub mod leg;
 pub mod path;
 pub mod pool;
 pub mod probe;
