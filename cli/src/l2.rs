@@ -682,7 +682,12 @@ async fn bring_up_to_known_in_span(
                 }
                 None => match (crate::fleet_indexed_name(peer_name.address_form()), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
-                    _ if crate::device_names::is_key_member_only(peer_name.address_form()) => {
+                    // A member reached only over the daemon's link: a key
+                    // member, or one of the owner's devices this device met
+                    // (it holds no fleet secret to dial it cold).
+                    _ if crate::device_names::is_key_member_only(peer_name.address_form())
+                        || crate::device_names::is_unpaired_owner_device(peer_name.address_form()) =>
+                    {
                         return Err(key_member_err_now(peer_name).await)
                     }
                     _ => bail!(
