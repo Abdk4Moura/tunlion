@@ -31,6 +31,8 @@
 #                device by another process returned is refused
 #   L8 same pass a warm exec is served on the member daemon's loop pass its
 #                request arrived in, not after a store read on a later pass
+#   L9 budget    no pass of either daemon's loop is busy over 25 ms while the
+#                warm execs run (TUNLION_TEST_LOOP_BUDGET_MS)
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -244,6 +246,7 @@ def marks(path):
     return out
 m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
 later = []
+over_budget = []
 for line in open(os.path.join(w, "exec.windows")):
     i, s, e = (int(x) for x in line.split())
     seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
@@ -255,6 +258,7 @@ for line in open(os.path.join(w, "exec.windows")):
     print(f"## phases {i} total={(e - s) / 1000:.0f}ms refresh m1={refresh['m1']} m2={refresh['m2']}: {steps}")
     # Served on the pass its request woke the loop for: no new pass of the
     # member's loop between waking for the request and sending the open.
+    over_budget += [f"call {i}: {who}" for _, who in seen if "LOOP-BUDGET-EXCEEDED" in who]
     m1_seen = [who for _, who in seen if who.startswith("m1 ")]
     if "m1 exec daemon-req" in m1_seen:
         b = m1_seen.index("m1 exec daemon-req")
@@ -265,8 +269,15 @@ for line in open(os.path.join(w, "exec.windows")):
     else:
         later.append(i)
 open(os.path.join(w, "exec.later"), "w").write(" ".join(map(str, later)))
+open(os.path.join(w, "exec.overbudget"), "w").write("\n".join(over_budget))
 PY
 later=$(cat "$WORK/exec.later" 2>/dev/null)
+overbudget=$(cat "$WORK/exec.overbudget" 2>/dev/null)
+if [ -z "$overbudget" ]; then
+  ok "L9 budget: no loop pass of either daemon held its loop over 25 ms during the ${CALLS} warm execs"
+else
+  bad "L9 budget: loop passes over 25 ms during warm execs: $(printf '%s' "$overbudget" | head -5 | tr '\n' ';')"
+fi
 if [ -z "$later" ]; then
   ok "L8 same pass: each of ${CALLS} warm execs was served on the loop pass its request arrived in"
 else
