@@ -16,6 +16,12 @@
     "windows.installer_mb": "-setup.exe 15.91 -> 16.42: +0.51 measured (15.83 -> 16.34), same cause",
     "darwin.installer_mb": ".dmg 19.84 -> 20.01: +0.17 measured (19.77 -> 19.94), the shared peerloop and tokio growth (CLI +0.23 MB); installed 41.1 still fits 41.6"
   },
+  "_raised_2026_12_18_de888bc3": {
+    "_how": "Raised again 2026-12-18, same ruling (the old budget plus the measured growth). Baseline: run 50167207171 (563d2e3c), the measurement the block above was set from; measured: the desktop-weight run on de888bc3 (PR #1336 after its merge of fresh-mesh bf64641c). Only the CLI sidecar grew (desktop, tray and popover unchanged to 0.01 MB): Linux 31.0 -> 31.25 MB, Windows 39.62 -> 39.96 MB, macOS 24.03 -> 24.24 MB. Linux release CLI built locally at de888bc3, stripped 32,787,000 bytes against 32,535,016 at 563d2e3c (+252 KB). No dependency was added (Cargo.lock gains only a test crate); the growth is product code, 160 files and about 5,100 net lines under cli/ and crates/: the overlay route's one link decision, owner credentials retired on remove, the daemon view's key members, warm caps, pair_words, and this PR's group visibility and gossip push. Nothing to trim.",
+    "linux.installer_mb": ".deb 25.81 -> 25.92 (+0.11 measured, 25.8 -> 25.91) and .rpm 25.82 -> 25.93 (+0.11 measured, 25.81 -> 25.92): the CLI growth above; installed 56.9 still fits 56.9",
+    "windows.installer_mb": "-setup.exe 16.42 -> 16.51: +0.09 measured (16.34 -> 16.43), same cause; installed 57.6 still fits 58.1",
+    "darwin.installer_mb": ".dmg 20.01 -> 20.09: +0.08 measured (19.94 -> 20.02), same cause; installed 41.3 still fits 41.6"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -26,8 +32,8 @@
     "open_popover_private_mb": 16,
     "installed_mb": 56.9,
     "installer_mb": {
-      ".deb": 25.81,
-      ".rpm": 25.82,
+      ".deb": 25.92,
+      ".rpm": 25.93,
       ".AppImage": 100
     }
   },
@@ -40,7 +46,7 @@
     "open_popover_private_mb": 9,
     "installed_mb": 58.1,
     "installer_mb": {
-      "-setup.exe": 16.42
+      "-setup.exe": 16.51
     }
   },
   "darwin": {
@@ -52,7 +58,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 41.6,
     "installer_mb": {
-      ".dmg": 20.01
+      ".dmg": 20.09
     }
   }
 }
