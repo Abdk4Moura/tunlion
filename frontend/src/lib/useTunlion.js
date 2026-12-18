@@ -36,7 +36,7 @@ import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/a
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
 import pairWords from './pairWords.json'
-import { pairErrorSentenceIn } from './pairWords.js'
+import { pairErrorSentenceIn, pairFailureKey } from './pairWords.js'
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
 
 // Deterministic hue so a peer keeps the same color everywhere it appears.
@@ -355,7 +355,7 @@ export function useTunlion() {
   // (receiveWithCode), secret discarded, link trusted only for this session's
   // incoming transfer. Distinct from a remembered (stored) device.
   const ephemeralAuthRef = useRef(new Set())
-  const [pairStatus, setPairStatus] = useState(null) // 'pairing' | 'paired' | 'refused' | error string
+  const [pairStatus, setPairStatus] = useState(null) // 'pairing' | 'paired' | 'refused' | error string | { failure, text } for a refused code
   // Temporary access redeemed by code: { peerId, name, phase, reason, scope,
   // shell, lifetime } from the TemporaryGuest on that link, or null.
   const [temporaryAccess, setTemporaryAccess] = useState(null)
@@ -1074,7 +1074,7 @@ export function useTunlion() {
         // Only translate CLAIM failures (we typed a code) into user-facing
         // status. A create-side collision ('taken') is handled by generateCode's
         // own retry and must not flash an error here.
-        if (error !== 'taken') setPairStatus(pairErrorSentenceIn(pairWords.words, error, why))
+        if (error !== 'taken') setPairStatus({ failure: pairFailureKey(error, why), text: pairErrorSentenceIn(pairWords.words, error, why) })
         setRoomCode(null)
         setRoomScope((s) => (s === 'code' ? prevScopeRef.current || 'auto' : s))
       })
