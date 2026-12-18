@@ -8,15 +8,13 @@
 //! the loop: a writer under its lock, the lane's own snapshot read, and the
 //! shared reader itself.
 
-use std::path::Path;
-
 const FILES: &[&str] = &[
-    "src/recv/store.rs",
-    "src/recv/store/invitations.rs",
-    "src/recv/store/records.rs",
-    "src/recv/store/revocations.rs",
-    "src/recv/store/transfers.rs",
-    "src/owner_authority.rs",
+    "crates/filament-peerloop/src/recv/store.rs",
+    "crates/filament-peerloop/src/recv/store/invitations.rs",
+    "crates/filament-peerloop/src/recv/store/records.rs",
+    "crates/filament-peerloop/src/recv/store/revocations.rs",
+    "crates/filament-peerloop/src/recv/store/transfers.rs",
+    "crates/filament-peerloop/src/owner_authority.rs",
 ];
 
 /// The direct reads that stay, by their line: each is a writer under a lock,
@@ -30,17 +28,16 @@ const ALLOWED: &[&str] = &[
     "let mut lines: Vec<String> = std::fs::read_to_string(&p)",
 ];
 
-fn production(text: &str) -> &str {
-    let cut = text.find("\nmod tests;").or_else(|| text.find("\n#[cfg(test)]\nmod "));
-    cut.map_or(text, |at| &text[..at])
-}
-
 #[test]
 fn only_the_loop_safe_store_reads_touch_the_disk_directly() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for file in FILES {
-        let text = std::fs::read_to_string(root.join(file)).expect(file);
-        for (n, line) in production(&text).lines().enumerate() {
+    let mut seen = 0;
+    for (file, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if !FILES.contains(&file.as_str()) {
+            continue;
+        }
+        seen += 1;
+        let production = tunlion_source_scan::production_keeping_lines(&text);
+        for (n, line) in production.lines().enumerate() {
             let t = line.trim();
             if t.starts_with("//") || !(t.contains("std::fs::read(") || t.contains("std::fs::read_to_string(")) {
                 continue;
@@ -53,4 +50,5 @@ fn only_the_loop_safe_store_reads_touch_the_disk_directly() {
             );
         }
     }
+    assert_eq!(seen, FILES.len(), "a store file this guard names was not scanned");
 }
