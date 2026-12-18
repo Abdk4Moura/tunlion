@@ -767,6 +767,68 @@ async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The daemon, handed a warm exec while its link to the peer is in flight
+/// (key proven, caps not here), neither answers nor drops it: it holds it. The
+/// client sees nothing yet; the link's caps arriving (a link event, no timer)
+/// makes it ready; and past the hold it is answered "no warm path" at once
+/// (the client then takes the cold path).
+#[tokio::test]
+async fn the_daemon_holds_a_warm_exec_for_a_link_in_flight_and_answers_when_the_hold_ends() {
+    use crate::control::{Req, ReqKind};
+    use tokio::io::AsyncReadExt as _;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "caps-pending";
+    let mut link = direct_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let kn = crate::device_ref::DeviceRef::for_key(&[0x5a; 32], None).key_name;
+
+    let dir = std::env::temp_dir().join(format!("hd-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let mut client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let exec = |sock, hold_until| Req {
+        kind: ReqKind::Exec { peer: kn.clone(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until },
+        sock,
+    };
+    let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
+    let mut muxes = crate::l2::MuxMap::default();
+
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec(sock, None)).await;
+    assert_eq!(conn.held_exec_count(), 1, "the daemon holds the request");
+    let mut byte = [0u8; 1];
+    let silent = tokio::time::timeout(Duration::from_millis(150), client.read(&mut byte)).await;
+    assert!(silent.is_err(), "the client was answered while the link was in flight");
+
+    assert!(conn.take_ready_execs(now).is_empty(), "no link event since: still waiting");
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    let ready = conn.take_ready_execs(now);
+    assert_eq!(ready.len(), 1, "the caps arrived: the request is ready");
+
+    // Past the hold, with the link still in flight: answered, not held again.
+    conn.links.get_mut(pid).unwrap().peer_daemon = false;
+    let sock = {
+        let _client2 = tunlion_client::ControlStream::connect(&path).await.unwrap();
+        let s = listener.accept().await.unwrap();
+        std::mem::forget(_client2);
+        s
+    };
+    let past = Some(now - Duration::from_secs(1));
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec(sock, past)).await;
+    assert_eq!(conn.held_exec_count(), 0, "a request whose hold ended is answered, not held again");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
 /// that had proven a device key, or held sibling or owner standing, keeps
 /// none of it when the LAN binding no longer resolves, and a LAN pair is
