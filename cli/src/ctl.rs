@@ -583,7 +583,7 @@ mod imp {
                     }
                     _ => return,
                 };
-                filament_peerloop::test_latmark("exec ctl-to-loop");
+                filament_peerloop::test_latmark(&format!("exec ctl-to-loop op={}", v["op"].as_str().unwrap_or("?")));
                 let _ = tx.send(Req { kind, sock });
             });
         }

@@ -78,7 +78,9 @@ impl View {
             }
         }
         VIEWS_COMPUTED.with(|n| n.set(n.get() + 1));
+        filament_peerloop::test_latmark("exec view-compute");
         let view = Self::computed(me)?;
+        filament_peerloop::test_latmark("exec view-computed");
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, std::time::Instant::now(), view.clone()));
         Some(view)
     }
