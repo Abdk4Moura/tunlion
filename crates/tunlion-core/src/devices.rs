@@ -312,16 +312,19 @@ pub struct DeviceCounts {
     pub temporary: Tally,
 }
 
+/// Count devices by whether each is online now (`None`: not known). The one
+/// place an online number is made: the headline and every group below it.
+pub fn tally(onlines: impl IntoIterator<Item = Option<bool>>) -> Tally {
+    let mine: Vec<Option<bool>> = onlines.into_iter().collect();
+    let known = mine.iter().any(Option::is_some);
+    Tally { total: mine.len() as u32, online: known.then(|| mine.iter().filter(|on| **on == Some(true)).count() as u32) }
+}
+
 /// Count `rows` (each device's relationship and whether it is online now,
 /// `None` when that is not known). Pure; every surface counts through it.
 pub fn tally_devices(rows: &[(DeviceRelationship, Option<bool>)]) -> DeviceCounts {
     let tally = |wanted: &dyn Fn(DeviceRelationship) -> bool| {
-        let mine: Vec<Option<bool>> = rows.iter().filter(|(r, _)| wanted(*r)).map(|(_, on)| *on).collect();
-        let known = mine.iter().any(Option::is_some);
-        Tally {
-            total: mine.len() as u32,
-            online: known.then(|| mine.iter().filter(|on| **on == Some(true)).count() as u32),
-        }
+        tally(rows.iter().filter(|(r, _)| wanted(*r)).map(|(_, on)| *on))
     };
     let own = tally(&|r| r == DeviceRelationship::Fleet);
     DeviceCounts {
