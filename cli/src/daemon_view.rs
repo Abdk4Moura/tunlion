@@ -68,30 +68,36 @@ impl View {
         if !PersistentAccessStore::exists(&dir) {
             return None;
         }
-        // Computed once per change of what it is drawn from: the store's
-        // decisions (an audit record appended for every served command is
-        // not one), the device records and this device's key; and judged
-        // again at least every few seconds, as a standing is judged at a time.
+        // Computed once per change of what it is drawn from (the store's
+        // decisions, an audit record appended for every served command not
+        // being one, the device records and this device's key), and again
+        // when time alone changes an answer: the earliest end of a standing
+        // or of a join-key membership it holds.
         type Key = ([u8; 32], tunlion_objects::Hash, Option<filament_peerloop::recv::store::StatePrint>);
-        static LAST: std::sync::Mutex<Option<(Key, u64, View)>> = std::sync::Mutex::new(None);
-        const FRESH_SECS: u64 = 5;
-        let decisions = PersistentAccessStore::open_shared(&dir).ok()?.decision_print();
-        let key: Key = (me, decisions, filament_peerloop::recv::store::DeviceStore::open(&dir).records_print());
-        if let Some((seen, at, view)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if *seen == key && now < at + FRESH_SECS {
+        static LAST: std::sync::Mutex<Option<(Key, Option<u64>, View)>> = std::sync::Mutex::new(None);
+        let opened = PersistentAccessStore::open_shared(&dir).ok()?;
+        let key: Key = (me, opened.decision_print(), filament_peerloop::recv::store::DeviceStore::open(&dir).records_print());
+        if let Some((seen, until, view)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *seen == key && until.is_none_or(|u| now < u) {
                 return Some(view.clone());
             }
         }
         VIEWS_COMPUTED.with(|n| n.set(n.get() + 1));
         filament_peerloop::test_latmark("exec view-compute");
-        let view = Self::computed(me)?;
+        let (view, until) = Self::computed(me, &opened, now);
         filament_peerloop::test_latmark("exec view-computed");
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, now, view.clone()));
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, until, view.clone()));
         Some(view)
     }
 
-    fn computed(me: [u8; 32]) -> Option<View> {
-        let records = crate::access_book::records();
+    /// The answers at `now`, and until when time alone leaves them as they
+    /// are (`None`: no end).
+    fn computed(
+        me: [u8; 32],
+        opened: &filament_peerloop::access_store::PersistentAccessStore,
+        now: u64,
+    ) -> (View, Option<u64>) {
+        let records = crate::access_book::records_at(now);
         let given_names = crate::device_names::given_names_here();
         let enrolled_members = crate::device_names::enrolled_members_here();
         let key_members = crate::device_names::key_members_here();
@@ -107,8 +113,16 @@ impl View {
         );
         keys.sort();
         keys.dedup();
-        let standings = keys.into_iter().map(|k| (k, crate::device_names::standing_here(&k))).collect();
-        Some(View { me, standings, given_names, enrolled_members, key_member_keys, key_members, records })
+        let (words, standings_end) =
+            filament_peerloop::access_store::standings_until(opened.store(), Some(&me), opened.local_state(), &keys, now);
+        let members_end = key_members
+            .iter()
+            .filter(|m| m.until > now as i64 && m.until != i64::MAX)
+            .map(|m| m.until as u64)
+            .min();
+        let until = [standings_end, members_end].into_iter().flatten().min();
+        let standings = keys.into_iter().zip(words).collect();
+        (View { me, standings, given_names, enrolled_members, key_member_keys, key_members, records }, until)
     }
 
     pub(crate) fn to_json(&self) -> Value {

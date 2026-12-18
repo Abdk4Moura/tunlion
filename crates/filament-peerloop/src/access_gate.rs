@@ -2148,6 +2148,33 @@ mod tests {
         assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
     }
 
+    /// Time alone changes a standing only where an enrolment ends:
+    /// `standings_until` says the earliest such end among the keys asked
+    /// about, and at that moment the key is no longer in the mesh.
+    #[test]
+    fn standings_hold_until_the_earliest_enrolment_end() {
+        use super::test_store::TestMesh;
+        use crate::access_store::{standings_until, PersistentAccessStore, Standing};
+        const ME: [u8; 32] = [0x45; 32];
+        const FOREVER_M: [u8; 32] = [0x46; 32];
+        const BOUNDED: [u8; 32] = [0x47; 32];
+        const STRANGER: [u8; 32] = [0x48; 32];
+        let m = TestMesh::new(ME, &[FOREVER_M]);
+        let now = access_store::now_utc_secs();
+        m.owner(tunlion_objects::Object::Enrol { device: BOUNDED, until: Some(now + 3600), name: None });
+        let ps = PersistentAccessStore::open(&m.dir).unwrap();
+        let keys = [ME, FOREVER_M, BOUNDED, STRANGER];
+        let (at_now, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now);
+        assert_eq!(at_now, vec![Standing::InMesh, Standing::InMesh, Standing::InMesh, Standing::Outside]);
+        assert_eq!(until, Some(now + 3600), "the bounded enrolment's end");
+        let (after, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now + 3600);
+        assert_eq!(after[2], Standing::Outside, "lapsed at its end");
+        assert_eq!(until, None, "nothing left that ends");
+        let (unbounded, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys[..2], now);
+        assert_eq!(unbounded, vec![Standing::InMesh, Standing::InMesh]);
+        assert_eq!(until, None);
+    }
+
     #[test]
     fn no_store_refuses() {
         // A host with no access store (NoHost has no config dir) refuses a

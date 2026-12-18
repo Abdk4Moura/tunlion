@@ -132,6 +132,9 @@ struct HeldRecords {
     /// The access store's decisions the listing was judged on
     /// (`decision_print`): an audit record appended to the log is not one.
     decisions: Option<tunlion_objects::Hash>,
+    /// Until when time alone leaves the listing as it is: the earliest end
+    /// of an enrolment among the listed devices (`None`: no end).
+    until: Option<u64>,
     records: Vec<serde_json::Value>,
 }
 
@@ -142,6 +145,11 @@ static RECORDS: Mutex<Option<HeldRecords>> = Mutex::new(None);
 /// store (to know which sibling records the mesh still lists), so a verb that
 /// asks for them in several steps paid that open in each.
 pub(crate) fn records() -> Vec<serde_json::Value> {
+    records_at(filament_peerloop::access_store::now_utc_secs())
+}
+
+/// [`records`] as listed at `now` (unix seconds).
+pub(crate) fn records_at(now: u64) -> Vec<serde_json::Value> {
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &RECORD_FILES);
     let store = current();
@@ -149,14 +157,24 @@ pub(crate) fn records() -> Vec<serde_json::Value> {
     {
         let held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = held.as_ref() {
-            if h.dir == dir && h.stamp == stamp && h.decisions == decisions {
+            if h.dir == dir && h.stamp == stamp && h.decisions == decisions && h.until.is_none_or(|u| now < u) {
                 return h.records.clone();
             }
         }
     }
     // Listed with the lock released, for the reason `current` gives.
-    let records = crate::devices_store::store().devices_records_in(store.as_deref(), filament_peerloop::access_store::now_utc_secs());
-    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldRecords { dir, stamp, decisions, records: records.clone() });
+    let records = crate::devices_store::store().devices_records_in(store.as_deref(), now);
+    let until = store.as_deref().and_then(|ps| {
+        let keys: Vec<[u8; 32]> = records
+            .iter()
+            .filter_map(|r| filament_peerloop::recv::store::record_key_hex(r))
+            .filter_map(|h| hex::decode(h).ok()?.try_into().ok())
+            .collect();
+        let me = crate::overlay::existing_pubkey_bytes();
+        filament_peerloop::access_store::standings_until(ps.store(), me.as_ref(), ps.local_state(), &keys, now).1
+    });
+    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(HeldRecords { dir, stamp, decisions, until, records: records.clone() });
     records
 }
 

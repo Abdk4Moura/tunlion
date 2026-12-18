@@ -1064,6 +1064,45 @@ pub fn standing_of(
     }
 }
 
+/// The standing of each of `keys` at `clock_now` ([`standing_of`]), over one
+/// engine, and until when all of them hold: the earliest end of an owner
+/// enrolment among the keys in the mesh (`None`: none of them ends). A cut
+/// is not undone by time passing, and an outside key does not come in by
+/// it; an enrolment's end is the one way time alone changes a standing.
+pub fn standings_until(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    keys: &[DeviceKey],
+    clock_now: u64,
+) -> (Vec<Standing>, Option<u64>) {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine_now = now.min(i64::MAX as u64) as i64;
+    let engine = Engine::new(&b.objects, &b.local, &b.world, engine_now);
+    let mut until: Option<u64> = None;
+    let standings = keys
+        .iter()
+        .map(|peer| {
+            let id = device_id(peer);
+            if !engine.device_ok(&id) {
+                return if engine.is_frozen(&id) { Standing::Frozen } else { Standing::Removed };
+            }
+            let end = engine.owner_enrolled_until(&id);
+            if end > engine_now {
+                if end != tunlion_access::FOREVER {
+                    let end = end.max(0) as u64;
+                    until = Some(until.map_or(end, |u| u.min(end)));
+                }
+                Standing::InMesh
+            } else {
+                Standing::Outside
+            }
+        })
+        .collect();
+    (standings, until)
+}
+
 /// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
 /// a device with a bounded enrolment (`at` at or before now means it has lapsed),
 /// `None` for one enrolled with no end and for a device with no enrolment at all.
