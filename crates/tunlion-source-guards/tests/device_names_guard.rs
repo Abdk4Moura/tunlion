@@ -310,3 +310,29 @@ fn a_device_address_has_no_way_into_output_but_its_two_forms() {
         assert!(sig.contains("DeviceAddr"), "{rel}: {head} takes the device as a plain string again");
     }
 }
+
+/// Inside `send_cmd`, the target a transfer is for is a `DeviceAddr` at every
+/// binding that carries it (the --to device, the key-member and warm-link
+/// targets, the pairing and local-network targets, the fleet target, the
+/// repaired-link target), so no sentence in the transfer machinery can be
+/// built from its raw string. The link manager's match pair is the one
+/// machine copy, named so (`known_target_pair`).
+#[test]
+fn send_carries_its_target_as_a_device_addr() {
+    let send = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/send_cmd.rs"));
+    for binding in [
+        "let mut to: Option<DeviceAddr> = to;",
+        "let key_target: Option<DeviceAddr> =",
+        "let warm_name: Option<DeviceAddr> =",
+        "let lan_target: Option<(DeviceAddr, String)> =",
+        "let fleet_target_name: DeviceAddr =",
+        "let brokered_target: Option<(DeviceAddr, String)> =",
+        "let known_target: Option<(DeviceAddr, String)> =",
+        "let retry_target: Option<(DeviceAddr, Option<String>)> =",
+    ] {
+        assert!(send.contains(binding), "send_cmd.rs: `{binding}` is gone; its target is a plain string again");
+    }
+    for plain in ["let to: Option<String>", "let mut to: Option<String>", "known_target: Option<(String, String)>"] {
+        assert!(!send.contains(plain), "send_cmd.rs carries its target as a plain string: `{plain}`");
+    }
+}
