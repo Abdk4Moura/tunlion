@@ -315,7 +315,7 @@ pub(super) struct Ticks {
     pub(super) gossip_cursor: usize,
     /// The transport each link was last sent a fingerprint hello on: one
     /// hello per link instance, decided in one place (`link_sync`).
-    pub(super) hello_sent: std::collections::HashMap<String, u64>,
+    pub(super) hello_sent: std::collections::HashMap<String, (u64, u64)>,
     pub(super) settle_ticks: u32,
 }
 

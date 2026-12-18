@@ -429,7 +429,8 @@ impl RecvLoop<'_> {
                 peer_key: self.gossip_peer_key(pid),
             })
             .collect();
-        let due = links_due_hello(&seen, &mut self.ticks.hello_sent);
+        let objects = self.reads.access_cache.objects_now();
+        let due = links_due_hello(&seen, objects, &mut self.ticks.hello_sent);
         for (pid, dk) in due {
             self.queue_gossip_hello(&pid, dk);
         }
@@ -1385,21 +1386,26 @@ pub(in crate::recv::dispatch) struct LinkSeen {
 /// THE decision that a link can sync: it is Up and its peer's device key is
 /// known (whichever of the two came last, so a key proven after the channel
 /// opened, or on a replacement link, loses nothing), and it has not been sent
-/// a hello on this transport. One fingerprint hello per link instance (pid and
-/// transport); `sent` is updated and forgets links that are gone. The periodic
-/// object gossip is only the backstop. Pure over its inputs.
+/// a hello on this transport since the store last changed. One fingerprint
+/// hello per link instance (pid and transport) and per store content
+/// (`objects`, the store's object count: it only grows): an object written
+/// here, or applied from one peer, reaches every other live link at once
+/// instead of on the rotation of the periodic gossip, which is only the
+/// backstop. `sent` is updated and forgets links that are gone. Pure over its
+/// inputs.
 pub(in crate::recv::dispatch) fn links_due_hello(
     links: &[LinkSeen],
-    sent: &mut std::collections::HashMap<String, u64>,
+    objects: u64,
+    sent: &mut std::collections::HashMap<String, (u64, u64)>,
 ) -> Vec<(String, [u8; 32])> {
     sent.retain(|pid, _| links.iter().any(|l| &l.pid == pid));
     let mut due = Vec::new();
     for l in links {
         let Some(key) = l.peer_key.filter(|_| l.up) else { continue };
-        if sent.get(&l.pid) == Some(&l.transport_id) {
+        if sent.get(&l.pid) == Some(&(l.transport_id, objects)) {
             continue;
         }
-        sent.insert(l.pid.clone(), l.transport_id);
+        sent.insert(l.pid.clone(), (l.transport_id, objects));
         due.push((l.pid.clone(), key));
     }
     due
@@ -1418,14 +1424,29 @@ mod link_sync_tests {
     #[test]
     fn a_link_syncs_when_its_key_is_known_whichever_came_last_and_once() {
         let mut sent = Default::default();
-        assert!(links_due_hello(&[link("p", 1, true, None)], &mut sent).is_empty(), "no key yet");
-        let due = links_due_hello(&[link("p", 1, true, Some(7))], &mut sent);
+        assert!(links_due_hello(&[link("p", 1, true, None)], 1, &mut sent).is_empty(), "no key yet");
+        let due = links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent);
         assert_eq!(due, vec![("p".to_string(), [7; 32])]);
-        assert!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).is_empty(), "once per link instance");
+        assert!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).is_empty(), "once per link instance");
         // A link that is not Up yet waits for it.
         let mut sent = Default::default();
-        assert!(links_due_hello(&[link("q", 1, false, Some(7))], &mut sent).is_empty());
-        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], &mut sent).len(), 1);
+        assert!(links_due_hello(&[link("q", 1, false, Some(7))], 1, &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], 1, &mut sent).len(), 1);
+    }
+
+    /// A link that has synced is told again when the store gains an object
+    /// (one written here, or applied from another peer), and only then: a
+    /// group member's admission recorded by the owner reached the group's
+    /// other members only on the periodic gossip's rotation, 21 to 158 s
+    /// later (mesh-matrix fuzz, seed 1943).
+    #[test]
+    fn a_synced_link_is_told_again_when_the_store_gains_an_object() {
+        let mut sent = Default::default();
+        let links = [link("p", 1, true, Some(7)), link("q", 1, true, Some(8))];
+        assert_eq!(links_due_hello(&links, 5, &mut sent).len(), 2);
+        assert!(links_due_hello(&links, 5, &mut sent).is_empty(), "nothing new");
+        assert_eq!(links_due_hello(&links, 6, &mut sent).len(), 2, "one object more: every live link");
+        assert!(links_due_hello(&links, 6, &mut sent).is_empty());
     }
 
     /// A replacement transport on the same pid is a new link instance: it is
@@ -1433,10 +1454,10 @@ mod link_sync_tests {
     #[test]
     fn a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten() {
         let mut sent = Default::default();
-        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).len(), 1);
-        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "new transport");
-        assert!(links_due_hello(&[], &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).len(), 1);
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "new transport");
+        assert!(links_due_hello(&[], 1, &mut sent).is_empty());
         assert!(sent.is_empty());
-        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "back again");
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "back again");
     }
 }

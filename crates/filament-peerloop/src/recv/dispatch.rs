@@ -1475,7 +1475,7 @@ async fn recv_run(
     // validity refresh, or a newly-established link.
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
-    let hello_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let hello_sent: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
     let access_cache = crate::access_store::SharedAccessStore::new();
     let _ = access_cache.refresh_cut_snapshot(
         &host.config_dir(),

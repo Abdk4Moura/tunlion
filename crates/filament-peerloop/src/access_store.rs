@@ -3654,6 +3654,9 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// How many objects the store held at the last publication: the store is
+    /// append-only, so a change in it is a change in what a peer may lack.
+    objects: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SharedAccessStore {
@@ -3963,7 +3966,14 @@ impl SharedAccessStore {
         }
     }
 
+    /// How many objects the store held when it was last read or written
+    /// here (0 before that). Lock-free; what link sync compares.
+    pub fn objects_now(&self) -> u64 {
+        self.objects.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn publish_decision(&self, ps: &PersistentAccessStore) {
+        self.objects.store(ps.store.len() as u64, std::sync::atomic::Ordering::SeqCst);
         let revision = ps.revision;
         if self
             .decision_revision
