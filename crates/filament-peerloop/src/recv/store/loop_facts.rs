@@ -76,6 +76,7 @@ impl LoopFacts {
     /// Blocking: call it off the loop. With nothing changed since the last
     /// refresh it is a few stats.
     pub fn refresh(&self) {
+        crate::test_hooks::latmark("FACTS-REFRESH");
         let files: Vec<PathBuf> = self.files.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let stores: Vec<PathBuf> = self.stores.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let mut next = Facts::default();

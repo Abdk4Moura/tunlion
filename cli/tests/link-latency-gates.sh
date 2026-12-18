@@ -83,7 +83,7 @@ enroll_delegate m1
 enroll_delegate m2
 up_member() {  # $1 name
   mkdir -p "$WORK/$1-drop"
-  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
     >"$WORK/up-$1.log" 2>&1 &
   FIX_PIDS+=($!)
 }
@@ -218,11 +218,39 @@ times=()
 fails=0
 for ((i = 1; i <= CALLS; i++)); do
   s=$(date +%s%N)
-  "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || fails=$((fails + 1))
+  "${M1_ENV[@]}" TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || fails=$((fails + 1))
   e=$(date +%s%N)
   times+=($(( (e - s) / 1000000 )))
+  echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
 done
 echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
+# Where each call spent its time: the marks of the client (exec.N.err), the
+# member daemon (up-m1.log) and the acceptor (up-m2.log), in ms from the
+# call's start, and the facts rebuilds each daemon ran during the call.
+python3 - "$WORK" <<'PY'
+import sys, os, collections
+w = sys.argv[1]
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, pid, what = line.rstrip("\n").split(" ", 3)
+                out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
+    seen += [(us, "m1 " + what) for us, what in m1 if s <= us <= e]
+    seen += [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    refresh = collections.Counter(who.split()[0] for _, who in seen if who.endswith("FACTS-REFRESH"))
+    steps = " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen if not who.endswith("FACTS-REFRESH"))
+    print(f"## phases {i} total={(e - s) / 1000:.0f}ms refresh m1={refresh['m1']} m2={refresh['m2']}: {steps}")
+PY
 over=$(for t in "${times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
 if [ "$fails" = 0 ] && [ "$over" = 0 ]; then
   ok "L3 exec: ${CALLS} warm execs each <= ${exec_budget} ms (2 RTT + 50), max $(printf '%s\n' "${times[@]}" | sort -n | tail -1) ms"

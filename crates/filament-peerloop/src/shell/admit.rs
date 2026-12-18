@@ -326,7 +326,9 @@ pub async fn admit_exec_open(
     };
     note_inbound_sid(t.as_ref(), sid, "exec-open");
     note_inbound_sid(t.as_ref(), plan.err_sid, "exec-open stderr");
+    crate::test_hooks::latmark("exec admit-start");
     let gate = shell_gate(conn, pid);
+    crate::test_hooks::latmark("exec admit-decided");
     if !gate.allowed() {
         let refusal = gate.refusal();
         return ShellAdmission::Denied(ShellDenial {

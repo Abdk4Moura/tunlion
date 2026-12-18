@@ -5,6 +5,16 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    /// `TUNLION_TEST_LATMARK=1`: print `LATMARK <unix us> <pid> <what>` to
+    /// stderr at a moment of a served command, so a gate can name the phase
+    /// a slow call spent its time in, across the client and both daemons.
+    pub fn latmark(what: &str) {
+        if std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+            return;
+        }
+        let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+        eprintln!("LATMARK {us} {} {what}", std::process::id());
+    }
     /// How often the loop's store facts are rebuilt with nothing due: the
     /// gate stretches it so a change another process made is seen only if
     /// that process told the daemon (`access-sync`), not because a periodic
@@ -331,6 +341,8 @@ mod off {
     pub fn facts_every(real: std::time::Duration) -> std::time::Duration {
         real
     }
+    #[inline]
+    pub fn latmark(_what: &str) {}
     /// No hook in a release build: the env is NEVER read, so setting it there
     /// changes nothing (pinned by `the_unheard_hook_is_inert_without_the_feature`).
     #[inline]

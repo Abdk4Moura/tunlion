@@ -381,6 +381,7 @@ pub async fn serve_exec(
         cwd,
         env,
     };
+    crate::test_hooks::latmark("exec spawn");
     let mut child = match process.spawn(spec) {
         Ok(child) => child,
         Err(e) => {
@@ -490,6 +491,7 @@ pub async fn serve_exec(
     loop {
         tokio::select! {
             status = child.wait() => {
+                crate::test_hooks::latmark("exec child-exited");
                 if forwarded.is_some() && child.group_alive() {
                     // The leader's INT trap may have exited while a background
                     // child ignored INT. End that child BEFORE waiting for pipe
@@ -502,6 +504,7 @@ pub async fn serve_exec(
                 }
                 let out_bytes = out_task.await.unwrap_or(0);
                 let err_bytes = err_task.await.unwrap_or(0);
+                crate::test_hooks::latmark("exec output-drained");
                 let mut close = json!({ "type": "exec-close", "sid": sid, "out_bytes": out_bytes, "err_bytes": err_bytes });
                 if let Ok(exit) = status {
                     if let Some(code) = exit.wire_code() {

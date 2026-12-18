@@ -1984,6 +1984,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn main_inner() -> std::process::ExitCode {
+    filament_peerloop::test_latmark("exec cli-start");
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();
@@ -2047,8 +2048,10 @@ fn main_inner() -> std::process::ExitCode {
             // `lockdown` returns, every admission there decides on it. No
             // daemon, nothing to tell.
             if filament_peerloop::access_store::take_store_written() {
+                filament_peerloop::test_latmark("exec cli-access-sync");
                 let _ = rt.block_on(crate::ctl::try_access_sync());
             }
+            filament_peerloop::test_latmark("exec cli-done");
             // Never let the runtime's drop hold the exit. Dropping a runtime
             // waits for EVERY blocking-pool task, including an uncancellable
             // stdin read that nobody will ever satisfy, and by then the
