@@ -57,3 +57,13 @@ fn the_desktops_words_and_the_phones_words_are_the_same() {
     assert_eq!(api_types::route_shown("unknown"), None);
     assert_eq!(api_types::route_shown(""), None);
 }
+
+/// `reach` shows a device by the name the owner gave it: the warm line's
+/// verified name goes through `verified_mark` (the one shown-name step), never
+/// printed as the daemon sent it (a key name for a device with no pairing name).
+#[test]
+fn the_warm_line_shows_the_given_name() {
+    let ping = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("cli/src/ping.rs"));
+    assert!(ping.contains("verified_mark(name,"), "print_warm_line must show the verified name through verified_mark");
+    assert!(!ping.contains("format!(\"✓ {name}\")"), "the verified name is printed raw");
+}
