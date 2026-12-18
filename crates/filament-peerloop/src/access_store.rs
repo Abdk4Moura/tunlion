@@ -4970,7 +4970,10 @@ impl PersistentAccessStore {
         let mut audit = None;
         if scope == GossipPeerScope::OwnerEnrolled && step.exchange_valid {
             let mut local_dirty = false;
-            if now > self.local_state.last_heard {
+            // Liveness stamps are soft state: moved on disk once per period
+            // at most (`LIVENESS_PERSIST_SECS`), not with every message.
+            let period = crate::recv::store::LIVENESS_PERSIST_SECS;
+            if now >= self.local_state.last_heard.saturating_add(period) {
                 self.local_state.last_heard = now;
                 local_dirty = true;
             }
@@ -4980,7 +4983,7 @@ impl PersistentAccessStore {
                 let (_, restamped) = self.restamp_seen_for_floor(self_key, now);
                 local_dirty |= restamped;
                 let heard = effective_now(now, &self.store, self_key, &self.local_state);
-                if self.local_state.seen.get(&id).is_none_or(|t| heard > *t) {
+                if self.local_state.seen.get(&id).is_none_or(|t| heard >= t.saturating_add(period)) {
                     self.local_state.seen.insert(id, heard);
                     local_dirty = true;
                 }
