@@ -1156,13 +1156,28 @@ impl<'a> Engine<'a> {
                 let a = Ask::Connect(svc);
                 (self.by_grant(t, s, &a), a)
             }
+            // Nothing published on that port: the shell it reached it through
+            // reached its own end. The refusal is that end (ENDED names when),
+            // never "not shared", which says there never was any reach.
+            _ if matches!(r.1, Reason::NoGrant | Reason::OwnerShell) && self.lapsed_end(t, s, &shell).is_some() => {
+                (r, shell)
+            }
             _ => ((false, Reason::Expose), Ask::Connect(Service::Loopback(port))),
         }
     }
 
+    /// The latest own end among the unrevoked grants matching `ask` (as asked,
+    /// not its basis) whose end has passed. Pure over the store.
+    fn lapsed_end(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
+        self.matching(t, s, ask)
+            .filter(|g| !self.is_revoked(g) && g.until <= self.now)
+            .map(|g| g.until)
+            .max()
+    }
+
     /// The ask a decision rests on: a loopback connect rests on the published
     /// service's grant or on shell; every other ask on itself.
-    fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
+    pub fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
         match ask {
             Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).1,
             other => other.clone(),
@@ -1419,11 +1434,7 @@ impl<'a> Engine<'a> {
         if !matches!(self.decide(t, s, ask), (false, Reason::NoGrant | Reason::OwnerShell)) {
             return None;
         }
-        let ask = &self.basis(t, s, ask);
-        self.matching(t, s, ask)
-            .filter(|g| !self.is_revoked(g) && g.until <= self.now)
-            .map(|g| g.until)
-            .max()
+        self.lapsed_end(t, s, &self.basis(t, s, ask))
     }
 
     /// How long `t` and `s` stay as they are to each other: both members of

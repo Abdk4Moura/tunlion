@@ -56,7 +56,7 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Some("mount-open-ack") | Some("sync-open-ack")`.
+    /// `Some("mount-open-ack") | Some("sync-open-ack") | Some("pty-open-ack")`.
     pub(in crate::recv::dispatch) async fn on_stream_open_ack(&mut self, pid: String, v: Value) {
         let RecvLoop { ref mut l2_muxes, .. } = *self;
         if let Some(sid) = l2::wire_sid(&v) {
@@ -489,11 +489,17 @@ impl RecvLoop<'_> {
                 .link(&pid)
                 .map(|l| crate::conn::refused_name(l, &pid))
                 .unwrap_or_else(|| pid.clone());
+            let key = conn.link(&pid).and_then(crate::access_gate::peer_device_key).map(hex::encode);
+            let code = v["code"].as_str().and_then(crate::refusal::Code::from_wire);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            crate::conn::record_refusal(&mut conn.refused, name, why.to_string(), now);
+            crate::conn::record_refusal(
+                &mut conn.refused,
+                name,
+                crate::conn::HeldRefusal { why: why.to_string(), at: now, code, key },
+            );
         }
         log.debug(&format!(
             "link-revoked from {pid}: {} (nonce {})",

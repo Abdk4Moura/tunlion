@@ -129,7 +129,9 @@ fn build_env(
     )?;
     // Last, so an explicit `--env` cannot clear it.
     env.retain(|(k, _)| !k.eq_ignore_ascii_case(super::user_env::REMOTE_SESSION_ENV));
-    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), "1".to_string()));
+    // Its value names the serving daemon, so lockdown ends this daemon's
+    // sessions and never another's on the same host.
+    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), crate::served_procs::session_marker()));
     Ok(env)
 }
 

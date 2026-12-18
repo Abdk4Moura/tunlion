@@ -41,6 +41,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow mount
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 mkdir -p "$WORK/share"
 echo "written before the revoke" > "$WORK/share/before.txt"

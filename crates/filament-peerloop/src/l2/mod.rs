@@ -47,6 +47,50 @@ mod peer_sid_tests;
 
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
+/// The mux a verb opens a stream on over `t`, the link `warm_link_for` chose
+/// for `pid`. The map's mux is that link's only while it rides THAT transport:
+/// a link replaced under the same peer id (a new generation, a direct path
+/// that took over) leaves the old mux holding the old transport, and every
+/// open sent on it went into a link the peer had already closed. The daemon
+/// saw no answer, read the live link as a zombie, and a member's shell could
+/// never come back over its daemon's new link. Here a mux on another
+/// transport is replaced by one on `t`; the old one is shut down when its
+/// transport is dead (its streams went with it). The new mux numbers its
+/// streams on from the old one: the peer retires every sid it saw.
+pub fn mux_for_link(
+    muxes: &mut MuxMap,
+    pid: &str,
+    t: &Arc<dyn filament_transport::net::Transport>,
+    host: Arc<dyn crate::host::HostServices>,
+    log: &Arc<dyn crate::host::LogSink>,
+) -> Arc<mux::Mux> {
+    if let Some(m) = muxes.get(pid) {
+        if same_transport(&m.transport(), t) {
+            return m.clone();
+        }
+    }
+    let fresh = mux::Mux::new(t.clone(), host);
+    if let Some(old) = muxes.get(pid) {
+        // The peer fences every sid it already saw on this peer id.
+        fresh.continue_sids_from(old);
+    }
+    if let Some(old) = muxes.insert(pid.to_string(), fresh.clone()) {
+        log.say(&format!("l2: the mux for {pid} rode a replaced link; opens now ride the live one"));
+        if !old.transport().is_alive() {
+            tokio::spawn(async move { old.shutdown_all().await });
+        }
+    }
+    fresh
+}
+
+/// Whether two handles name the same transport object. Pure.
+pub fn same_transport(
+    a: &Arc<dyn filament_transport::net::Transport>,
+    b: &Arc<dyn filament_transport::net::Transport>,
+) -> bool {
+    std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
+}
+
 pub use mux::{
     ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem,
     StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,

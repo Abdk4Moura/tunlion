@@ -1069,10 +1069,12 @@ pub struct Conn {
     /// ChannelReady). On deadline expiry with no DirectReady the entry is
     /// dropped and the normal WebRTC `establish` runs; the fallback is unchanged.
     pub direct_pending: SimHashMap<String, DirectPending>,
-    /// Links the link key exchange refused, by the peer's name (or uid, or
-    /// sid when it has neither): the reason and when (unix seconds). `status`
-    /// shows them until the peer links again.
-    pub refused: SimHashMap<String, (String, u64)>,
+    /// Links the peer refused, by the peer's name (or uid, or sid when it
+    /// has neither): what it said, when, its typed code and the refusing
+    /// device's key ([`HeldRefusal`]). `status` shows them until the peer
+    /// links again, and a member's verb reads its peer's here (it has no cold
+    /// path that could hear the refusal itself).
+    pub refused: SimHashMap<String, HeldRefusal>,
     pub direct: DirectRaceState,
     pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
@@ -3181,7 +3183,8 @@ impl Conn {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                record_refusal(&mut self.refused, name, why, now);
+                let key = crate::access_gate::peer_device_key(l).map(hex::encode);
+                record_refusal(&mut self.refused, name, HeldRefusal { why, at: now, code: None, key });
             }
         }
         // C26: collect the announcement, print after the borrow ends so the
@@ -4128,12 +4131,24 @@ pub fn refused_name(l: &Link, pid: &str) -> String {
 /// How many refused links `status` keeps: the most recent ones.
 pub const REFUSED_KEEP: usize = 16;
 
+/// A refusal a peer gave this device: its words, when (unix seconds), the
+/// typed code its frame carried (a link-revoked frame carries one; a refused
+/// key exchange does not), and the refusing device's key when its link had
+/// proved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRefusal {
+    pub why: String,
+    pub at: u64,
+    pub code: Option<crate::refusal::Code>,
+    pub key: Option<String>,
+}
+
 /// Record a refusal, keeping only the [`REFUSED_KEEP`] most recent, so a peer
 /// that re-dials under fresh session ids cannot grow the list. Pure.
-pub fn record_refusal(map: &mut SimHashMap<String, (String, u64)>, name: String, why: String, at: u64) {
-    map.insert(name, (why, at));
+pub fn record_refusal(map: &mut SimHashMap<String, HeldRefusal>, name: String, held: HeldRefusal) {
+    map.insert(name, held);
     while map.len() > REFUSED_KEEP {
-        let oldest = map.iter().min_by(|a, b| a.1 .1.cmp(&b.1 .1).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
+        let oldest = map.iter().min_by(|a, b| a.1.at.cmp(&b.1.at).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
                 map.remove(&k);
@@ -4151,7 +4166,7 @@ mod refused_record_tests {
     fn the_refused_list_keeps_only_the_most_recent() {
         let mut m = SimHashMap::default();
         for i in 0..(REFUSED_KEEP as u64 + 10) {
-            record_refusal(&mut m, format!("sid-{i} (unverified)"), "why".into(), i);
+            record_refusal(&mut m, format!("sid-{i} (unverified)"), HeldRefusal { why: "why".into(), at: i, code: None, key: None });
         }
         assert_eq!(m.len(), REFUSED_KEEP);
         assert!(!m.contains_key("sid-0 (unverified)"), "the oldest went first");

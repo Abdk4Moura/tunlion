@@ -117,7 +117,7 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
 
 /// The key of the device a person calls `name` (as the CLI resolves names: the
 /// paired name, the owner's given name, a key name).
-fn key_called(name: &str) -> Option<[u8; 32]> {
+pub(crate) fn key_called(name: &str) -> Option<[u8; 32]> {
     key_named(&known_devices(), &given_names_here(), name)
 }
 

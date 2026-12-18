@@ -607,6 +607,10 @@ if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ]; then
     DPID=$(cat "$DB/up.pid" 2>/dev/null)
     GROUPS_BEFORE=$(wc -l <"$DB/exec.groups" 2>/dev/null || echo 0)
     kill -9 "$DPID" 2>/dev/null
+    # The daemon is this shell's child (start_acceptor): reap it, or it stays a
+    # zombie that kill -0 still finds, and the restart below meets "a daemon
+    # is running but is not responding" instead of the leftovers it must end.
+    wait "$DPID" 2>/dev/null
     t0=$(date +%s)
     gone_within 5 '^/bin/sleep 3017$'; goneQ1=$?
     gone_within 5 "^/bin/sh -c /bin/sleep 3018 & /bin/sleep 3019; wait\$"; goneLeader=$?
@@ -763,13 +767,19 @@ grep -q "riding the local daemon's warm link" "$WORK/W4probe.err" || echo "## th
     /bin/sh -c 'echo START; sleep 8; echo DONE' >"$WORK/WK.out" 2>"$WORK/WK.err" </dev/null
   echo $? >"$WORK/WK.rc" ) &
 CPID=$!
-sleep 2
+# Mid-exec means after the command's first output: the kill waits for START
+# (the read returns on the byte, lib/ceremony.sh), not a fixed 2 s that a
+# loaded box can spend before the command has even started.
+started=0; _ceremony_wait "$WORK/WK.out" "START" 20 && started=1
 APID=$(cat "$DA/up.pid" 2>/dev/null || true)
 kill -9 "$APID" 2>/dev/null
 wait "$CPID" 2>/dev/null
 rcK=$(cat "$WORK/WK.rc" 2>/dev/null || echo missing)
-echo "## (daemon killed mid-exec pid=$APID) rc=$rcK out='$(cat "$WORK/WK.out")'"
-if [ "$rcK" != "0" ] && grep -q START "$WORK/WK.out" && ! grep -q DONE "$WORK/WK.out"; then
+echo "## (daemon killed mid-exec pid=$APID, started=$started) rc=$rcK out='$(cat "$WORK/WK.out")'"
+if [ "$started" != 1 ]; then
+  echo "-- WK.err --"; cat "$WORK/WK.err"
+  bad "gateW4: the warm exec never printed START, so daemon death mid-exec was not exercised (rc=$rcK)"
+elif [ "$rcK" != "0" ] && grep -q START "$WORK/WK.out" && ! grep -q DONE "$WORK/WK.out"; then
   ok "gateW4: daemon death mid-exec failed loudly and the command was never replayed (rc=$rcK)"
 else
   echo "-- WK.err --"; cat "$WORK/WK.err"
@@ -789,7 +799,10 @@ else
 import json, secrets, sys
 p = sys.argv[1]
 d = json.load(open(p))
-d.append({"name": "ghost", "secret": secrets.token_hex(32)})
+# A pairing record as the product writes one: label, device key, secret. A
+# record with the retired "name" field is no record at all, so the exec
+# failed at name lookup (exit 3) and never waited.
+d.append({"label": "ghost", "deviceKey": secrets.token_hex(32), "secret": secrets.token_hex(32)})
 json.dump(d, open(p, "w"))
 PY
   "$PYV" - "$BIN" "$DA" "$SERVER" >"$WORK/W6.txt" <<'PY'
@@ -895,6 +908,9 @@ else
     TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
     "$BIN" up --dir "$RDROP" --server "$SERVER" --shell-user nobody >"$WORK/upL.log" 2>&1 &
   sleep 4
+  # W4 killed boxa's daemon, and a member reaches boxb only over the link its
+  # own daemon holds: bring it up and wait for its link to the root acceptor.
+  start_initiator || echo "## boxa holds no link to the root acceptor"
   OUTL=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- id -un 2>"$WORK/L.err" </dev/null)
   rcL=$?
   echo "## (--shell-user nobody) rc=$rcL out='$OUTL'"
@@ -920,6 +936,8 @@ else
   for p in $(pgrep -f -- "--dir $RDROP" 2>/dev/null); do "${AS_ROOT[@]}" kill "$p" 2>/dev/null; done
   sleep 1
   "${AS_ROOT[@]}" chown -R "$(id -u):$(id -g)" "$DR" "$RHOME" "$RDROP" 2>/dev/null
+  # L stopped the unprivileged acceptor; R needs boxb serving again.
+  start_acceptor up-after-L.log
 fi
 
 # ===================================================================== GATE R ==

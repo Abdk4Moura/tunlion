@@ -95,10 +95,7 @@ pub async fn handle_warm_exec(
         "warm-exec: '{peer}' placed on {}",
         conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
-    let mux = muxes
-        .entry(pid.clone())
-        .or_insert_with(|| Mux::new(t.clone(), conn.host.clone()))
-        .clone();
+    let mux = crate::l2::mux_for_link(muxes, &pid, &t, conn.host.clone(), &conn.log);
     let board = conn.verdict_board.clone();
     board.note(&pid, conn.link_liveness(&pid));
     let tx = tx.clone();

@@ -115,7 +115,17 @@ pub(crate) fn report(
             // It used to be the invitation's deadline when there was one,
             // which hid a 1 hour grant behind a deadline months away (#881).
             let all = d["accessUntil"].as_u64().filter(|t| *t > now).map(|t| (t, None));
-            let caps = cap_ends(perms, name, now).into_iter().map(|(c, t)| (t, Some(c)));
+            // A capability's own end, from the capability store's rows and
+            // from the row's `capEnds` (the access engine's answer, which is
+            // the only place a member's approved window lives: a member has
+            // no device record to hold one). `devices --json` shows that same
+            // `capEnds`, so both listings name one end.
+            let row_ends = d["capEnds"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(c, t)| t.as_u64().filter(|t| *t > now).map(|t| (c.clone(), t)));
+            let caps = cap_ends(perms, name, now).into_iter().chain(row_ends).map(|(c, t)| (t, Some(c)));
             let (until, cap) = all.into_iter().chain(caps).min_by_key(|(t, _)| *t)?;
             (until - now < SOON_SECS).then(|| api::EndingSoon {
                 cap,
@@ -238,6 +248,17 @@ mod tests {
         );
         assert!(r.ending_soon[0].heads_up(NOW));
         assert!(!r.ending_soon[1].heads_up(NOW));
+    }
+
+    /// A member's approved window is an engine grant: it is in the row's
+    /// `capEnds` (as `devices --json` shows it) and in no capability-store
+    /// row. `requests --json` names the same end.
+    #[test]
+    fn a_member_window_in_cap_ends_is_ending_soon() {
+        let devices = vec![json!({"name": "charlie", "state": "active", "caps": ["shell"], "capEnds": {"shell": NOW + 120}})];
+        let r = report(&[], None, &devices, &[], NOW);
+        let got: Vec<(String, Option<String>, u64)> = r.ending_soon.iter().map(|e| (e.name.clone(), e.cap.clone(), e.ends)).collect();
+        assert_eq!(got, vec![("charlie".into(), Some("shell".into()), NOW + 120)]);
     }
 
     /// The counts are your own devices: three online CI leases and a

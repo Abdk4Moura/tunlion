@@ -40,7 +40,9 @@ pub enum ReqKind {
     /// `keep`: the client NAMED this session (`TUNLION_SHELL_SESSION`) so a
     /// later run can pick it up. When such a client goes away the bridge
     /// DETACHES the remote session instead of ending it (#927).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool, account: Option<String> },
+    /// `resume_from`: a reattach of `session` by a client that already showed
+    /// that many bytes of it (resume-only, the replay starts there).
+    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool, account: Option<String>, resume_from: Option<u64> },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.

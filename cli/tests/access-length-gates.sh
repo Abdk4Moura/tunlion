@@ -79,14 +79,16 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 T_START=$(now)
+# bravo and charlie become the owner's devices the way a person makes one:
+# `add --for device` on the owner, `join <code>` on the device (lib/ceremony.sh
+# through access_make_device). One mesh per owner: an invitation-file join
+# leaves a paired device outside the owner's mesh (the owner's `pending` says
+# so and names this ceremony), and the owner's store is the one both hold.
 for n in bravo charlie; do
-  out=$(fs_bounded 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for "$n" --out "$WORK/$n-inv.txt" --yes)
-  [ "$(fs_state)" = ok ] || fixture_die "setup: add --for $n: $out"
-  out=$(fs_bounded 45 as_node "$n" join --invite-file "$WORK/$n-inv.txt" --name "$n" --no-interactive)
-  [ "$(fs_state)" = ok ] || fixture_die "setup: $n join: $out"
+  as_node "$n" set name "$n" >/dev/null 2>&1 || fixture_die "setup: naming $n failed"
+  access_make_device "$DA" "$WORK/$n" >"$WORK/$n-member.log" 2>&1 \
+    || fixture_die "setup: $n did not become the owner's device: $(tail -3 "$WORK/$n-member.log" | tr '\n' ' ')"
 done
-HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" >"$WORK/charlie-access.log" 2>&1 \
-  || fixture_die "setup: access store on charlie failed: $(tail -3 "$WORK/charlie-access.log" | tr '\n' ' ')"
 up_node bravo; up_node charlie
 CHARLIE_PID="${FIX_PIDS[-1]}"
 wait_log "$WORK/up-bravo.log" "fleet device 'charlie' joined the mesh" 60 || fixture_die "setup: bravo and charlie never met"

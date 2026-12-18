@@ -576,9 +576,10 @@ jobs:
             # its remote shell) + L1/L2 (10 open+close cycles leave nothing and
             # a shell still opens, #927) + X1/X2 (exec releases its streams;
             # SIGHUP ends a warm exec) + N1 (a half-closed one-shot is not a
-            # hangup) + N2 (a dropped link keeps the same shell) + H3/H4 (a cold
-            # client's SIGHUP / SIGTERM ends its shell). 16: K1 (a named
-            # session only detaches) + F0-F2 (freezing a device in the access
+            # hangup) + N2 (a dropped link keeps the same shell for the
+            # reattach) + H3 (SIGHUP of the reattached client ends its shell)
+            # + H4 (SIGTERM of a cold client, a paired device, ends its shell).
+            # 16: K1 (a named session only detaches, warm and cold) + F0-F2 (freezing a device in the access
             # store ends its attached and detached shells; another device's
             # detached shell survives).
             [cli/tests/shell-hangup-gates.sh]=16

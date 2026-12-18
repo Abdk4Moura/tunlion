@@ -235,7 +235,9 @@ Invariants:
   ENDED       ended_at names a time exactly when decide refuses for want of a
               grant (NO-GRANT, or OWNERSHELL: an owner device with no shell
               grant is refused for want of one) and an unrevoked grant matching
-              the ask reached its own end
+              the ask (its basis: a loopback port nothing published rests on
+              the shell grant that reached it, so its refusal once that grant
+              lapsed is that end, never EXPOSE) reached its own end
               at or before now; the time is the latest such end (a refusal says
               the access ended, not that there never was any). It never changes
               a decision.
@@ -1081,6 +1083,11 @@ class Engine:
         if sh[1] == "CASCADE":
             # the shell it rested on ended: say so, not "not shared"
             return sh, ("shell", None)
+        if (svc is None and sh[1] in ("NO-GRANT", "OWNERSHELL") and self.lapsed_end(t, s, "shell", None) is not None
+                and MUTANT != "lapsed-shell-not-shared"):
+            # nothing published there, and the shell grant it was reached
+            # through reached its own end: the refusal is that end (ENDED)
+            return sh, ("shell", None)
         if svc is None:
             return (False, "EXPOSE"), ("connect", arg)
         return (False, self.refusal(t, s, "connect", svc)), ("connect", svc)
@@ -1280,6 +1287,11 @@ class Engine:
         if allow or (reason not in ("NO-GRANT", "OWNERSHELL") and MUTANT != "ended-any-refusal"):
             return None
         verb, arg = self.basis(t, s, verb, arg)
+        return self.lapsed_end(t, s, verb, arg)
+
+    def lapsed_end(self, t, s, verb, arg=None):
+        """The latest own end among the unrevoked grants matching (verb, arg)
+        as asked (not its basis) whose end has passed, or None."""
         ends = [g[4] for g in self.matching(t, s, verb, arg)
                 if (g not in self.revoked or MUTANT == "ended-revoked") and g[4] <= self.now]
         return max(ends, default=None)
@@ -1753,7 +1765,10 @@ def check_ended(e, q, got):
     """ENDED for one query, from the grants the engine holds."""
     t, s, verb, arg = q
     ea = e.ended_at(*q)
-    lapsed = [g[4] for g in e.matching(t, s, verb, arg) if g not in e.revoked and g[4] <= e.now]
+    # the grants the decision rests on: a loopback connect rests on shell
+    # when that is what reached it
+    bverb, barg = e.basis(t, s, verb, arg)
+    lapsed = [g[4] for g in e.matching(t, s, bverb, barg) if g not in e.revoked and g[4] <= e.now]
     if ea is not None and (got[0] or got[1] not in ("NO-GRANT", "OWNERSHELL")):
         return f"ENDED violated: {t} {s} {verb} {arg or ''} decides {got} but ended_at says {ea}"
     if ea is not None and ea not in lapsed:
@@ -4982,9 +4997,16 @@ def owner_shell_grant_check():
     e = Engine(objs + [lapsed], local, 5)
     if e.decide("mac", "pop", "shell", None) != (False, "OWNERSHELL") or e.ended_at("mac", "pop", "shell") != 3:
         return 2, f"ENDED violated: a lapsed shell grant on an owner device reads {e.decide('mac', 'pop', 'shell', None)} ended {e.ended_at('mac', 'pop', 'shell')}"
+    # A forward to a loopback port nothing published rode that shell grant: once
+    # it lapsed, the refusal is its end, not "not shared".
+    lo = ("lo", 9171)
+    if e.decide("mac", "pop", "connect", lo) != (False, "OWNERSHELL") or e.ended_at("mac", "pop", "connect", lo) != 3:
+        return 2, f"ENDED violated: a loopback connect after its shell grant lapsed reads {e.decide('mac', 'pop', 'connect', lo)} ended {e.ended_at('mac', 'pop', 'connect', lo)}"
     e = Engine(objs + [lapsed, ("revoke", lapsed, "mac")], local, 5)
     if e.ended_at("mac", "pop", "shell") is not None:
         return 2, "ENDED violated: a revoked shell grant on an owner device reads as one that ended"
+    if e.decide("mac", "pop", "connect", lo) != (False, "EXPOSE"):
+        return 2, f"ENDED violated: a loopback connect whose shell grant was revoked reads {e.decide('mac', 'pop', 'connect', lo)}"
     return 2, None
 
 
@@ -5514,6 +5536,9 @@ def main(argv):
         for m in ("owner-shell-open", "owner-shell-closed"):
             _, err = with_mutant(m, owner_shell_grant_check)
             ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        _, err = with_mutant("lapsed-shell-not-shared", owner_shell_grant_check)
+        ok &= report("lapsed-shell-not-shared", "ENDED",
+                     "a loopback forward whose shell grant lapsed is refused as not shared", err)
         for m, what in LOCKDOWN_MUTANTS:
             ok &= report(m, "LOCKDOWN", what, with_mutant(m, lockdown_check)[1])
         _, err = with_mutant("no-fail-closed", fail_closed_check)

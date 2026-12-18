@@ -306,6 +306,13 @@ impl Mux {
         self.host.delegated_access_for(key).is_some()
     }
 
+    /// Continue `prev`'s sid numbering: a mux that replaces another for the
+    /// same peer id (its link was replaced) must never hand out a sid the
+    /// peer already saw on that peer id, which it fences as retired.
+    pub fn continue_sids_from(&self, prev: &Mux) {
+        self.next_sid.fetch_max(prev.next_sid.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     pub fn alloc_sid(&self) -> u32 {
         // Mask the counter to the low 30 bits so a long-lived link never escapes
         // into the L2 flag (0x80000000) OR the answerer-role bit (0x40000000).
@@ -1798,6 +1805,7 @@ mod tests {
                 "",
                 None,
                 None,
+                None,
                 Duration::from_millis(50),
             )
             .await;
@@ -1851,7 +1859,7 @@ mod tests {
                     m.on_close(L2_SID_BASE, Some(crate::refusal::Refused::plain(reason))).await;
                 });
                 crate::l2::open_pty_stream_verified(
-                    &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_secs(5),
+                    &mux, "s", 80, 24, "xterm", "", None, None, None, Duration::from_secs(5),
                 )
                 .await
             }
@@ -1904,6 +1912,66 @@ mod tests {
             matches!(verdict, crate::l2::WarmPtyVerdict::Opened(sid, _, _) if sid == L2_SID_BASE),
             "an acked pty that has printed nothing is open"
         );
+    /// A warm REATTACH is resume-only from the bytes its client already
+    /// showed, and the acceptor's ack verifies it: a session whose program
+    /// printed nothing since has nothing to replay, and a verify that waited
+    /// for output read that live link as a zombie and dropped it.
+    #[tokio::test]
+    async fn a_warm_reattach_is_resume_only_and_verified_by_the_ack() {
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(NoHost));
+        let m = mux.clone();
+        tokio::spawn(async move {
+            while !m.has_stream(L2_SID_BASE).await {
+                tokio::task::yield_now().await;
+            }
+            // The acceptor reattached; no output follows.
+            loop {
+                if let Some(tx) = m.take_open_ack(L2_SID_BASE).await {
+                    let _ = tx.send(OpenOutcome::Opened(json!({ "type": "pty-open-ack", "sid": L2_SID_BASE })));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let verdict = crate::l2::open_pty_stream_verified(
+            &mux, "s", 80, 24, "xterm", "", None, None, Some(42), Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            matches!(verdict, crate::l2::WarmPtyVerdict::Opened(sid, None, _) if sid == L2_SID_BASE),
+            "an acked reattach with nothing to replay is open"
+        );
+        assert!(crate::daemon_ctl::warm_pty_keeps_link(&verdict));
+        let sent = t.controls.lock().unwrap().clone();
+        let open = sent.iter().find(|c| c["type"] == "pty-open").expect("a pty-open was sent");
+        assert_eq!(open["resume"], json!(true), "a reattach never starts a fresh shell: {open}");
+        assert_eq!(open["resume_from"], json!(42), "the replay starts where the client is: {open}");
+        // A first open is not a reattach.
+        let frame = crate::l2::warm::pty_open_frame(1, "s", 80, 24, "xterm", "", None, None, None);
+        assert!(frame.get("resume").is_none() && frame.get("resume_from").is_none(), "{frame}");
+    }
+
+    /// A warm open rides the mux of the transport the link manager chose. A
+    /// link replaced under the same peer id left the old mux (and its dead
+    /// transport) in the map, so every open went into the closed link; the
+    /// replacement numbers its sids on, because the peer fences any sid it
+    /// already saw on that peer id.
+    #[tokio::test]
+    async fn a_replaced_link_gets_a_mux_on_the_live_transport() {
+        let log: Arc<dyn crate::host::LogSink> = Arc::new(crate::host::NoLog);
+        let mut muxes = crate::l2::MuxMap::new();
+        let first: Arc<dyn Transport> = MockTransport::new();
+        let a = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log);
+        let b = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log);
+        assert!(Arc::ptr_eq(&a, &b), "the same link keeps its mux");
+        let used = a.alloc_sid();
+        let second: Arc<dyn Transport> = MockTransport::new();
+        let c = crate::l2::mux_for_link(&mut muxes, "p", &second, Arc::new(NoHost), &log);
+        assert!(!Arc::ptr_eq(&a, &c), "a replaced link gets a new mux");
+        assert!(crate::l2::same_transport(&c.transport(), &second), "on the live transport");
+        assert!(Arc::ptr_eq(muxes.get("p").unwrap(), &c), "the map routes to it");
+        assert!(c.alloc_sid() > used, "never a sid the peer already saw");
     }
 
     /// An open whose send fails releases the sid it registered: nothing is
@@ -1919,7 +1987,7 @@ mod tests {
         assert_eq!(mux.live_streams().await, 0);
         {
             let verdict = crate::l2::open_pty_stream_verified(
-                &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_millis(50),
+                &mux, "s", 80, 24, "xterm", "", None, None, None, Duration::from_millis(50),
             )
             .await;
             assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));

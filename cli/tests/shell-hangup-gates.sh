@@ -9,7 +9,9 @@
 #   TUNLION_BIN=/path/to/tunlion ./shell-hangup-gates.sh
 #
 # The client device (bravo) runs its own daemon, so its shells ride the warm
-# link (the product topology); the cold gates run after that daemon is gone.
+# link (the product topology: a member is never dialed cold). The cold path
+# still exists for a PAIRED device, so the cold gates run from delta, paired
+# with alpha by a code and granted a shell, with no daemon.
 # Every remote shell `exec`s into an idle `sleep 92700`, which writes nothing:
 # the shape that hid the leak (an idle prompt gives the bridge nothing to fail
 # on). The instrument counts those processes on the serving side.
@@ -28,11 +30,13 @@
 #   N1  negative control: a half-closed warm client (a scripted one-shot at
 #       stdin EOF) is NOT taken for a hangup; its command finishes and is read
 #   N2  negative control: the client's daemon dying (a dropped warm link, the
-#       client alive) keeps the SAME remote shell for the cold reattach
-#   H3  SIGHUP to a cold client (that reattached session) ends its shell
-#   H4  SIGTERM to a fresh cold client ends its remote shell
+#       client alive) keeps the SAME remote shell, which the client reattaches
+#       once its daemon is back
+#   H3  SIGHUP to that reattached client ends its shell
+#   H4  SIGTERM to a fresh cold client (delta, paired) ends its remote shell
 #   K1  a NAMED session (TUNLION_SHELL_SESSION) is detached, not ended, when
-#       its client is closed (the owner's choice: naming asks to outlive it)
+#       its client is closed, warm (bravo) and cold (delta) alike (the
+#       owner's choice: naming asks to outlive it)
 #   F0  control: before a freeze the frozen device has a detached and an
 #       attached shell and the other device a detached one
 #   F1  freezing a device in the access store ends ALL its shells promptly
@@ -64,9 +68,19 @@ env TUNLION_CONFIG_DIR="$DB" "$BIN" set verbosity debug >/dev/null 2>&1 \
   || fixture_die "setup: could not save verbosity debug for bravo"
 start_spoke "$DB" bravo
 BRAVO_UP_PID="${FIX_PIDS[-1]}"
+start_member "$DC" charlie
+# delta: PAIRED with alpha (a code, `add --for person`), never enrolled, and
+# granted a shell by alpha's owner. A paired device dials cold; it runs no
+# daemon, so every shell it opens is a cold one.
+DD="$WORK/delta"
+access_pair "$DA" alpha "$DD" delta >"$WORK/delta-pair.log" 2>&1 \
+  || fixture_die "setup: pairing delta with alpha failed: $(tail -3 "$WORK/delta-pair.log" | tr '\n' ' ')"
+access_grant "$DA" "$DD" "$DA" shell >"$WORK/delta-grant.log" 2>&1 \
+  || fixture_die "setup: granting delta a shell on alpha failed: $(tail -3 "$WORK/delta-grant.log" | tr '\n' ' ')"
 
 # The driver: run the client on a pty and act on a plan. Steps:
 #   wait TEXT SECS | send TEXT | sleep SECS | signal NAME | exit SECS
+#   | waitfile PATH SECS (the gate says when, by creating PATH)
 # Writes a JSON report (each step, and the client's exit code).
 cat > "$WORK/drive.py" <<'PY'
 import json, os, pty, select, signal, sys, time
@@ -109,6 +123,11 @@ for step in plan:
         end = time.monotonic() + arg
         while time.monotonic() < end:
             pump(0.1)
+    elif kind == "waitfile":
+        end = time.monotonic() + step[2]
+        while time.monotonic() < end and not os.path.exists(arg):
+            pump(0.2)
+        rep["steps"].append({"waitfile": arg, "ok": os.path.exists(arg)})
     elif kind == "signal":
         os.kill(pid, getattr(signal, arg))
         rep["steps"].append({"signal": arg})
@@ -152,10 +171,12 @@ opened() { [ "$(jq_get "$1" 'any(x.get("ok") for x in d["steps"] if x.get("wait"
 plan() {  # $1 = steps (JSON), $2 = marker (default $MARK)
   python3 -c 'import json,sys; print(json.dumps([["sleep", 2], ["send", "echo READY-$((6*7))\r"], ["wait", "READY-42", 30], ["send", "exec sleep " + sys.argv[2] + "\r"], ["sleep", 1.5]] + json.loads(sys.argv[1])))' "$1" "${2:-$MARK}"
 }
-shell_client() {  # $1 = tag, $2 = plan steps (JSON)
+shell_client() {  # $1 = tag, $2 = plan steps (JSON), $3 = config dir (default bravo's)
   python3 "$WORK/drive.py" "$WORK/$1.tty" "$WORK/$1.json" "$(plan "$2")" \
-    env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha
+    env TUNLION_CONFIG_DIR="${3:-$DB}" "$BIN" --server "$SERVER" shell alpha
 }
+# Reattaches of a live session, as the acceptor (alpha) logs each one.
+reattaches() { grep -c "l2: pty REATTACHED" "$WORK/up.log" 2>/dev/null || true; }
 
 for _ in $(seq 1 40); do
   grep -q "✓ alpha" "$WORK/up-bravo.log" 2>/dev/null && break
@@ -284,66 +305,74 @@ else
 fi
 
 # ==================================================================== N2 H3 ==
-say "N2 H3 the warm link drops (client alive), then the client is closed"
-# The open must ride the warm link, or killing the daemon drops nothing.
-sleep 3
-opens_before=$(l2_joins)
-# The marker's pid before and after the drop: the SAME process must survive.
+say "N2 H3 the client's daemon dies (client alive), comes back, then the client is closed"
+# The client is closed only once the gate has seen the reattach (n2.go).
 python3 "$WORK/drive.py" "$WORK/n2.tty" "$WORK/n2.json" \
-  "$(plan '[["sleep", 25], ["signal", "SIGHUP"], ["exit", 10]]')" \
+  "$(plan "[[\"waitfile\", \"$WORK/n2.go\", 90], [\"signal\", \"SIGHUP\"], [\"exit\", 10]]")" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha &
 DRV=$!
 for _ in $(seq 1 120); do [ "$(remote)" -ge 1 ] && break; sleep 0.25; done
 pid_before=$(pgrep -f "^sleep $MARK\$" | head -1)
-before=$(l2_joins)
-[ "$before" = "$opens_before" ] \
-  || echo "  note: the N2 open made $((before - opens_before)) cold attach(es) (no warm link?)"
+before=$(reattaches)
 kill -KILL "$BRAVO_UP_PID" 2>/dev/null
-# The client falls back to a cold, resume-only attach of the same session.
-for _ in $(seq 1 80); do [ "$(l2_joins)" -gt "$before" ] && break; sleep 0.25; done
-sleep 6
+timeout 10 tail --pid="$BRAVO_UP_PID" -f /dev/null
+# Started again, as its service manager would. A member has no cold path:
+# the session comes back over this daemon's link or not at all.
+log_from=$(( $(wc -l <"$WORK/up.log") + 1 ))
+start_spoke "$DB" bravo
+BRAVO_UP_PID="${FIX_PIDS[-1]}"
+# Block on alpha's log until it records the reattach (one bound, no poll).
+timeout 60 grep -m1 -q "l2: pty REATTACHED" < <(exec tail -n +"$log_from" -F "$WORK/up.log" 2>/dev/null)
 pid_after=$(pgrep -f "^sleep $MARK\$" | head -1)
-reattached=$(( $(l2_joins) - before ))
+reattached=$(( $(reattaches) - before ))
+touch "$WORK/n2.go"
 if [ -n "$pid_before" ] && [ "$pid_before" = "$pid_after" ] && [ "$reattached" -ge 1 ]; then
-  ok "N2: the dropped warm link kept the same remote shell ($pid_before) for the cold reattach"
+  ok "N2: the dropped warm link kept the same remote shell ($pid_before), reattached once the daemon was back"
 else
-  bad "N2: before=$pid_before after=$pid_after cold attaches=$reattached"
+  bad "N2: before=$pid_before after=$pid_after reattaches=$reattached"
 fi
 wait "$DRV"
 left=$(settle 0 8)
 if opened "$WORK/n2.json" && [ "$reattached" -ge 1 ] && [ "$left" = "0" ]; then
-  ok "H3: SIGHUP to the reattached cold client ended its remote shell"
+  ok "H3: SIGHUP to the reattached client ended its remote shell"
 else
-  bad "H3: $left remote shell(s) left after the cold client was closed"
+  bad "H3: $left remote shell(s) left after the reattached client was closed"
   pkill -f "^sleep $MARK\$"
 fi
 
 # ======================================================================= H4 ==
 say "H4 a fresh cold client closed by SIGTERM"
-shell_client h4 '[["signal", "SIGTERM"], ["exit", 10]]'
+# delta is paired, not a member, and runs no daemon: its shell is a cold one.
+before=$(l2_joins)
+shell_client h4 '[["signal", "SIGTERM"], ["exit", 10]]' "$DD"
+h4cold=$(( $(l2_joins) - before ))
 left=$(settle 0 8)
-if opened "$WORK/h4.json" && [ "$left" = "0" ]; then
+if opened "$WORK/h4.json" && [ "$h4cold" -ge 1 ] && [ "$left" = "0" ]; then
   ok "H4: SIGTERM to a cold client ended its remote shell (exit $(jq_get "$WORK/h4.json" 'd["exited"]'))"
 else
-  bad "H4: opened=$(opened "$WORK/h4.json" && echo yes || echo no), $left remote shell(s) left after SIGTERM"
+  bad "H4: opened=$(opened "$WORK/h4.json" && echo yes || echo no), cold attaches=$h4cold, $left remote shell(s) left after SIGTERM"
   pkill -f "^sleep $MARK\$"
 fi
 
 # ==================================================================== K1 ==
 say "K1 a NAMED session only detaches when its client is closed"
-# Cold clients from here on (bravo's daemon is gone). The owner keeps this:
-# naming a session is how a user asks for it to outlive the terminal.
+# bravo's named shell rides its daemon's link (the daemon detaches it), delta's
+# is a cold one (the client's own hangup path detaches it). The owner keeps
+# this: naming a session is how a user asks for it to outlive the terminal.
 named_client() {  # $1 = tag, $2 = config dir, $3 = session name, $4 = marker, $5 = steps
   python3 "$WORK/drive.py" "$WORK/$1.tty" "$WORK/$1.json" "$(plan "$5" "$4")" \
     env TUNLION_SHELL_SESSION="$3" TUNLION_CONFIG_DIR="$2" "$BIN" --server "$SERVER" shell alpha
 }
 named_client k1 "$DB" keep-b 92703 '[["signal", "SIGHUP"], ["exit", 10]]'
+named_client k1-cold "$DD" keep-d 92706 '[["signal", "SIGHUP"], ["exit", 10]]'
 sleep 4
-if opened "$WORK/k1.json" && [ "$(remote 92703)" = "1" ]; then
-  ok "K1: a named session survived its client's SIGHUP (detached, not ended)"
+if opened "$WORK/k1.json" && [ "$(remote 92703)" = "1" ] \
+   && opened "$WORK/k1-cold.json" && [ "$(remote 92706)" = "1" ]; then
+  ok "K1: a named session survived its client's SIGHUP (detached, not ended), warm and cold"
 else
-  bad "K1: opened=$(opened "$WORK/k1.json" && echo yes || echo no), named shells alive: $(remote 92703)"
+  bad "K1: warm opened=$(opened "$WORK/k1.json" && echo yes || echo no) alive $(remote 92703), cold opened=$(opened "$WORK/k1-cold.json" && echo yes || echo no) alive $(remote 92706)"
 fi
+pkill -f "^sleep 92706\$" 2>/dev/null
 
 # ==================================================================== F0-F2 ==
 say "F0-F2 freezing a device ends its shells, attached and detached"
@@ -355,14 +384,8 @@ python3 "$WORK/drive.py" "$WORK/f-att.tty" "$WORK/f-att.json" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha &
 FDRV=$!
 for _ in $(seq 1 120); do [ "$(remote 92705)" -ge 1 ] && break; sleep 0.25; done
-BHEX=$(python3 - "$DA/devices.json" <<'PY2'
-import json, sys
-for d in json.load(open(sys.argv[1])):
-    if d.get("name") == "bravo":
-        print((d.get("deviceCert") or {}).get("devicePub", ""))
-        break
-PY2
-)
+# bravo's own device key: the key the freeze below names.
+BHEX=$(access_key "$DB")
 pre="b:$(remote 92703)/$(remote 92705) c:$(remote 92704)"
 if [ "$pre" = "b:1/1 c:1" ] && [ -n "$BHEX" ]; then
   ok "F0: before the freeze: bravo has a detached and an attached shell, charlie a detached one"
