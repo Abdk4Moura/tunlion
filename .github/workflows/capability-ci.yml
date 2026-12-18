@@ -102,11 +102,14 @@ jobs:
         include:
           - {os: ubuntu-latest, shards: 3}
     steps: &smoke_build_steps
-      - uses: actions/checkout@v4
+      - &sb1
+        uses: actions/checkout@v4
 
-      - name: Run sccache
+      - &sb2
+        name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Fall back to uncached builds if the cache backend is down
+      - &sb3
+        name: Fall back to uncached builds if the cache backend is down
         shell: bash
         run: |
           # The Actions cache backend can refuse service ("Egress is over the
@@ -127,7 +130,8 @@ jobs:
       # Reported on the runner image that exhibits the failure, which is better
       # evidence than any developer machine. Never fails the job: this is a
       # measurement, not a gate.
-      - name: Probe UDP socket buffer limits (diagnostic)
+      - &sb4
+        name: Probe UDP socket buffer limits (diagnostic)
         continue-on-error: true
         shell: bash
         run: |
@@ -158,7 +162,8 @@ jobs:
       # completing direct-QUIC.
       #
       # Linux baseline, measured: hairpin works, so this is not the blocker there.
-      - name: Probe same-host UDP hairpin (diagnostic)
+      - &sb5
+        name: Probe same-host UDP hairpin (diagnostic)
         continue-on-error: true
         shell: bash
         run: python3 experiments/py/hairpin_probe.py
@@ -166,7 +171,8 @@ jobs:
       # Only main saves this cache: a PR-scoped entry can be read by no other
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
-      - name: Cache cargo registry
+      - &sb6
+        name: Cache cargo registry
         if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
@@ -177,7 +183,8 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
-      - name: Cache cargo registry (restore only on PRs)
+      - &sb7
+        name: Cache cargo registry (restore only on PRs)
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
@@ -192,7 +199,8 @@ jobs:
       # Only main saves this cache: a PR-scoped entry can be read by no other
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
-      - name: Cache target dir (deps + fingerprints)
+      - &sb8
+        name: Cache target dir (deps + fingerprints)
         if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
@@ -204,7 +212,8 @@ jobs:
           key: ${{ runner.os }}-target-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-target-
-      - name: Cache target dir (deps + fingerprints) (restore only on PRs)
+      - &sb9
+        name: Cache target dir (deps + fingerprints) (restore only on PRs)
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
@@ -217,7 +226,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-target-
 
-      - name: Build tunlion (test-hooks)
+      - &sb10
+        name: Build tunlion (test-hooks)
         working-directory: cli
         run: cargo build --features test-hooks --release
         env:
@@ -227,7 +237,8 @@ jobs:
           CC: ${{ runner.os != 'Windows' && 'sccache cc' || '' }}
           CXX: ${{ runner.os != 'Windows' && 'sccache c++' || '' }}
 
-      - name: Codesign binary (macOS)
+      - &sb11
+        name: Codesign binary (macOS)
         if: runner.os == 'macOS'
         run: codesign --force --sign - target/release/tunlion
 
@@ -235,14 +246,16 @@ jobs:
       # (ack-loss reproducer, Windows installer); the harness compile below may
       # relink it, and the harness and the Linux gates after it used that one.
       # Both are handed on, so every step runs the same bytes as before.
-      - name: Keep the pre-harness binary
+      - &sb12
+        name: Keep the pre-harness binary
         shell: bash
         run: |
           mkdir -p smoke-out
           ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
           cp "target/release/tunlion$ext" "smoke-out/tunlion-preharness$ext"
 
-      - name: Build the capability harness (no run)
+      - &sb13
+        name: Build the capability harness (no run)
         working-directory: cli
         shell: bash
         run: |
@@ -267,31 +280,18 @@ jobs:
           CC: ${{ runner.os != 'Windows' && 'sccache cc' || '' }}
           CXX: ${{ runner.os != 'Windows' && 'sccache c++' || '' }}
 
-      - uses: actions/upload-artifact@v4
+      - &sb14
+        uses: actions/upload-artifact@v4
         with:
           name: smoke-bins-${{ matrix.os }}
           path: smoke-out/
           if-no-files-found: error
           retention-days: 3
 
-      - name: Show sccache stats
+      - &sb15
+        name: Show sccache stats
         if: always()
         run: sccache --show-stats
-
-  capability-smoke-build-macos:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
-    name: smoke build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    env: *smoke_build_env
-    timeout-minutes: 30
-    continue-on-error: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: macos-latest, shards: 1}
-    steps: *smoke_build_steps
 
   capability-smoke-build-windows:
     needs: changes
@@ -322,24 +322,29 @@ jobs:
           - {os: ubuntu-latest, shard: 2, shards: 3}
           - {os: ubuntu-latest, shard: 3, shards: 3}
     steps: &smoke_shard_steps
-      - uses: actions/checkout@v4
+      - &ss1
+        uses: actions/checkout@v4
 
-      - name: Setup Python
+      - &ss2
+        name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Python deps
+      - &ss3
+        name: Install Python deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
 
-      - name: Download the smoke build
+      - &ss4
+        name: Download the smoke build
         uses: actions/download-artifact@v4
         with:
           name: smoke-bins-${{ matrix.os }}
           path: ${{ runner.temp }}/smoke-bins
       # The pre-harness binary goes where the old job's build left it, for the
       # steps before the harness.
-      - name: Place the pre-harness binary
+      - &ss5
+        name: Place the pre-harness binary
         shell: bash
         run: |
           set -euo pipefail
@@ -373,7 +378,8 @@ jobs:
       # Windows daemons record without panicking and the verdict tolerates
       # exactly that label there; any other label, or that one on Linux or
       # macOS, still fails the job.
-      - name: Arm the loop budget
+      - &ss6
+        name: Arm the loop budget
         shell: bash
         run: |
           echo "TUNLION_TEST_LOOP_BUDGET_PANIC=1" >> "$GITHUB_ENV"
@@ -384,7 +390,8 @@ jobs:
       # this is the only place in CI where the reproducer can produce a verdict.
       # It asserts PROMPTNESS: with the receiver vanishing at the ack, a sender
       # that detects the dead connection gives up once and never re-probes.
-      - name: Ack-loss reproducer (fault injection)
+      - &ss7
+        name: Ack-loss reproducer (fault injection)
         if: runner.os == 'Linux' && matrix.shard == 1
         env:
           TUNLION_SKIP_BUILD: "1"
@@ -424,7 +431,8 @@ jobs:
       #   - downloading the release zip from GitHub. cli-release.yml owns the
       #     release asset; -Archive keeps this test independent of which
       #     release is current.
-      - name: Windows installer (syntax, scopes, per-user install)
+      - &ss8
+        name: Windows installer (syntax, scopes, per-user install)
         if: runner.os == 'Windows' && matrix.shard == 1
         shell: pwsh
         run: |
@@ -772,7 +780,8 @@ jobs:
 
       # The harness's binary: the one the harness compile left (the old job's
       # harness step and every Linux gate after it ran this file).
-      - name: Place the harness binary
+      - &ss9
+        name: Place the harness binary
         shell: bash
         run: |
           ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
@@ -781,7 +790,8 @@ jobs:
           cp "$src/tunlion$ext" "target/release/tunlion$ext"
           chmod +x "target/release/tunlion$ext"
 
-      - name: Run capability harness (shard ${{ matrix.shard }} of ${{ matrix.shards }})
+      - &ss10
+        name: Run capability harness (shard ${{ matrix.shard }} of ${{ matrix.shards }})
         working-directory: cli
         shell: bash
         run: |
@@ -817,7 +827,8 @@ jobs:
           TUNLION_DIRECT_LOOPBACK_ONLY: ${{ runner.os == 'macOS' && '0' || '1' }}   # macOS ARM64 webrtc-rs gathers no loopback host candidates; allow all interfaces so the runner's bridge IP provides a candidate
         timeout-minutes: 15
 
-      - name: Expiry/close race gate (Linux)
+      - &ss11
+        name: Expiry/close race gate (Linux)
         if: runner.os == 'Linux' && matrix.shard == 1
         shell: bash
         run: bash cli/tests/expiry-race-gates.sh
@@ -825,7 +836,8 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
-      - name: Loop-stall exit gate (Linux)
+      - &ss12
+        name: Loop-stall exit gate (Linux)
         if: runner.os == 'Linux' && matrix.shard == 1
         shell: bash
         run: bash cli/tests/loop-stall-exit-gates.sh
@@ -838,7 +850,8 @@ jobs:
       # runs a command in the shell; the time limit ends it; a port-only code
       # gives no shell. It reuses this job's test-hooks binary (the hook only
       # shortens the claim window so the limit is reached in the step).
-      - uses: actions/setup-node@v4
+      - &ss13
+        uses: actions/setup-node@v4
         if: runner.os == 'Linux' && matrix.shard == 2
         with:
           node-version: "22"
@@ -852,7 +865,8 @@ jobs:
       # assertions had passed so far (three PRs red, no product failure). A slow
       # mirror now costs time here, with one retry, and never eats the gate's
       # own bound.
-      - name: Temporary access browser gate, app build and Chromium (Linux)
+      - &ss14
+        name: Temporary access browser gate, app build and Chromium (Linux)
         if: runner.os == 'Linux' && matrix.shard == 2
         shell: bash
         run: |
@@ -867,7 +881,8 @@ jobs:
           done
           [ "$ok" = 1 ]
         timeout-minutes: 25
-      - name: Temporary access browser gate (Linux)
+      - &ss15
+        name: Temporary access browser gate (Linux)
         if: runner.os == 'Linux' && matrix.shard == 2
         shell: bash
         run: |
@@ -876,7 +891,8 @@ jobs:
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 12
-      - name: Temporary access evidence
+      - &ss16
+        name: Temporary access evidence
         if: always() && runner.os == 'Linux' && matrix.shard == 2
         uses: actions/upload-artifact@v4
         with:
@@ -896,7 +912,8 @@ jobs:
       # a passing record on identical inputs, which a single step cannot hold.
       # relay-upgrade-nightly.yml also runs it every night. A missing or silent coturn
       # fails the step (TUNLION_REQUIRE_TURN=1), never skips it.
-      - name: Relay upgrade gate (Linux, coturn)
+      - &ss17
+        name: Relay upgrade gate (Linux, coturn)
         if: runner.os == 'Linux' && matrix.shard == 3
         shell: bash
         run: |
@@ -911,7 +928,8 @@ jobs:
           TUNLION_REQUIRE_TURN: "1"
         timeout-minutes: 10
 
-      - name: Loop budget verdict
+      - &ss18
+        name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -925,7 +943,8 @@ jobs:
           fi
           echo "no daemon loop iteration over budget"
 
-      - name: Upload harness log (macOS)
+      - &ss19
+        name: Upload harness log (macOS)
         if: runner.os == 'macOS' && always()
         uses: actions/upload-artifact@v4
         with:
@@ -933,18 +952,59 @@ jobs:
           path: /tmp/harness-macos.log
           if-no-files-found: warn
 
+  # macOS builds and runs its harness in ONE job (the same steps as the
+  # build and shard jobs, by anchor): the account runs at most five macOS jobs
+  # at once, and a separate macOS shard job queued again for a slot (up to 34
+  # minutes on 2026-12-18). The job uploads its build and downloads it back,
+  # exactly as a separate shard would, so the shard steps run unchanged.
   capability-smoke-macos:
-    needs: [changes, capability-smoke-build-macos]
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build-macos.result == 'success' }}
-    name: smoke (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    name: smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env: *smoke_build_env
     timeout-minutes: 30
+    continue-on-error: false
     strategy:
       fail-fast: false
       matrix:
         include:
           - {os: macos-latest, shard: 1, shards: 1}
-    steps: *smoke_shard_steps
+    steps:
+      - *sb1
+      - *sb2
+      - *sb3
+      - *sb4
+      - *sb5
+      - *sb6
+      - *sb7
+      - *sb8
+      - *sb9
+      - *sb10
+      - *sb11
+      - *sb12
+      - *sb13
+      - *sb14
+      - *sb15
+      - *ss1
+      - *ss2
+      - *ss3
+      - *ss4
+      - *ss5
+      - *ss6
+      - *ss7
+      - *ss8
+      - *ss9
+      - *ss10
+      - *ss11
+      - *ss12
+      - *ss13
+      - *ss14
+      - *ss15
+      - *ss16
+      - *ss17
+      - *ss18
+      - *ss19
 
   capability-smoke-windows:
     needs: [changes, capability-smoke-build-windows]
