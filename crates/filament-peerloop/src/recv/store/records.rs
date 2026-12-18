@@ -650,3 +650,44 @@ mod bind_enrolled_key_tests {
         assert!(bind_enrolled_key(&mut arr, "twin", "s2", &k).is_err());
     }
 }
+
+#[cfg(test)]
+mod principal_default_tests {
+    use super::*;
+
+    fn cert(device: u8, user: u8) -> DeviceCert {
+        DeviceCert { device_pub: [device; 32], user_pub: [user; 32], expires: u64::MAX, issued: 0, sig: [0; 64] }
+    }
+
+    /// A certificate of another owner that no record holds is a stranger: it
+    /// proves who the peer is, not that it is anyone of this device's. Its
+    /// principal is the empty ceiling, never an owner device.
+    #[test]
+    fn another_owners_certificate_with_no_record_is_a_stranger() {
+        let own = [1u8; 32];
+        let foreign = cert(9, 2);
+        let (kind, not_after, _, _) = principal_from_records(&[], &foreign, Some(&own));
+        assert_eq!(kind, PrincipalKind::Delegated { caps: Vec::new() }, "a stranger is not an owner device");
+        assert_eq!(not_after, Some(0), "a stranger's ceiling has already ended");
+        // A record of some other device does not make it anyone of this device's.
+        let unrelated = vec![json!({"label": "laptop", "deviceKey": hex::encode([7u8; 32])})];
+        let (kind, _, _, _) = principal_from_records(&unrelated, &foreign, Some(&own));
+        assert_eq!(kind, PrincipalKind::Delegated { caps: Vec::new() });
+        // With no owner key here at all, an unknown certificate is a stranger too.
+        let (kind, _, _, _) = principal_from_records(&[], &foreign, None);
+        assert_eq!(kind, PrincipalKind::Delegated { caps: Vec::new() });
+    }
+
+    /// The paired device of another owner keeps what its pairing gives: a
+    /// record holding its key (the code ceremony stores the key, not a
+    /// certificate) or its certificate.
+    #[test]
+    fn another_owners_paired_device_keeps_its_record() {
+        let own = [1u8; 32];
+        let paired = cert(9, 2);
+        let by_key = vec![json!({"label": "dave", "deviceKey": hex::encode([9u8; 32])})];
+        assert_eq!(principal_from_records(&by_key, &paired, Some(&own)).0, PrincipalKind::OwnerDevice);
+        let by_cert = vec![json!({"label": "dave", "deviceCert": paired.to_json()})];
+        assert_eq!(principal_from_records(&by_cert, &paired, Some(&own)).0, PrincipalKind::OwnerDevice);
+    }
+}
