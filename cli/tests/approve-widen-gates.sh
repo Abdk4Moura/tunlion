@@ -71,7 +71,11 @@ p,i,c=sys.argv[1],int(sys.argv[2]),sys.argv[3]
 try: reqs=json.load(open(p))
 except Exception: reqs=[]
 reqs.append({"id":i,"peer":sys.argv[4],"capability":c,"timestamp":int(time.time()),"status":"pending","granted_at":None,"device":sys.argv[5]})
-json.dump(reqs,open(p,"w"))
+# Written as the daemon writes it, a new file renamed over the old: the
+# daemon reads the queue at any moment, and a file open("w") has just
+# truncated reads as no request at all.
+import os
+t=p+".tmp"; json.dump(reqs,open(t,"w")); os.replace(t,p)
 PY
 }
 owner_row() { # the owner's `devices --json` row for $PEER's device key (a name is only a label)
@@ -146,7 +150,11 @@ r={"id":i,"peer":sys.argv[5],"capability":c,"timestamp":int(time.time()),"status
 if w=="never": r["wants_no_end"]=True
 elif w: r["wants_secs"]=int(w)
 reqs.append(r)
-json.dump(reqs,open(p,"w"))
+# Written as the daemon writes it, a new file renamed over the old: the
+# daemon reads the queue at any moment, and a file open("w") has just
+# truncated reads as no request at all.
+import os
+t=p+".tmp"; json.dump(reqs,open(t,"w")); os.replace(t,p)
 PY
 }
 has_cap() { # has_cap CAP -> yes/no
