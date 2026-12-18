@@ -68,7 +68,10 @@ pub(crate) fn access_inputs_for(
     // The same presence test the daemon gates use: any access file at all
     // means a store, and a store that cannot be read fails closed below.
     if filament_peerloop::access_store::PersistentAccessStore::has_files(config_dir) {
-        return match cache.with_store(config_dir, |ps| {
+        // Read through the process's one verified read (`open_shared`): this
+        // cache keeps only the cut snapshot it publishes, never a store of its
+        // own that read and verified each append again.
+        let read = |ps: &filament_peerloop::access_store::PersistentAccessStore| {
             let mut local = ps.local_state().clone();
             if local.explicit_only.is_none() && has_local_user_key {
                 local.explicit_only = Some(true);
@@ -96,7 +99,7 @@ pub(crate) fn access_inputs_for(
                 None
             };
             let store = ps.store_arc();
-            Ok((
+            (
                 cuts_privs,
                 HostAccess {
                     self_key,
@@ -104,8 +107,9 @@ pub(crate) fn access_inputs_for(
                     local,
                     now_utc,
                 },
-            ))
-        }) {
+            )
+        };
+        return match filament_peerloop::access_store::PersistentAccessStore::open_shared(config_dir).map(|ps| read(&ps)) {
             Ok((cuts_privs, host)) => {
                 if let Some((cuts, privs, held, rev)) = cuts_privs {
                     cache.set_snapshots_for_rev(

@@ -572,6 +572,24 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 4 ] || { echo "::error::idle-cpu-gates passed $got of 4"; exit 1; }
 
+      # A warm link is as fast as ssh over a reused connection, and a daemon at
+      # rest reads nothing that did not change: three devices of one owner
+      # over a loopback with an emulated 100 ms round trip (its own network
+      # namespace and netem, so root). The fleet ran at 50% of a core per
+      # daemon re-verifying its access log, and a warm exec took 1-5 s.
+      - name: Link latency gates
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          work_root="$RUNNER_TEMP/latency"
+          mkdir -p "$work_root"
+          # The debug test-hooks daemon spends a few percent of a core at rest
+          # where a release one spends one; the reads gate (L2) holds the line.
+          out="$(sudo -E env "PATH=$PATH" TMPDIR="$work_root" IDLE_PCT=10 LOG_GRANTS=100 TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 900 bash cli/tests/link-latency-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          got=$(printf '%s\n' "$out" | grep -c '^PASS: L' || true)
+          [ "$got" -eq 6 ] || { echo "::error::link-latency-gates passed $got of 6"; exit 1; }
+
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash

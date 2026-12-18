@@ -845,7 +845,7 @@ impl RecvDaemon for SimDaemon {
     }
 
     async fn list_warm(&mut self, req: Req, conn: &Conn) {
-        crate::daemon_ctl::handle_list_warm(conn, req).await;
+        crate::daemon_ctl::handle_list_warm(conn, req, None).await;
     }
 
     async fn mount(&mut self, req: Req, server: &str, relay: bool) {

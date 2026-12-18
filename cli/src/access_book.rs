@@ -73,24 +73,40 @@ struct Held {
 
 static BOOK: Mutex<Option<Held>> = Mutex::new(None);
 
+thread_local! {
+    static BOOK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread asked for the access store (cached or
+/// not): what a guard counts to hold a command the daemon answered to none.
+pub(crate) fn reads_in_thread() -> u64 {
+    BOOK_READS.with(|n| n.get())
+}
+
 /// The store as the files hold it now: `None` when this device has no access
 /// store files, or they do not open. Opened at most once while the files stay
 /// as they are.
 pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
+    BOOK_READS.with(|n| n.set(n.get() + 1));
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &STORE_FILES);
-    let mut book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(held) = book.as_ref() {
-        if held.dir == dir && held.stamp == stamp {
-            return held.store.clone();
+    {
+        let book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = book.as_ref() {
+            if held.dir == dir && held.stamp == stamp {
+                return held.store.clone();
+            }
         }
     }
+    // Opened with the book unlocked: an open can wait on the store's file
+    // lock behind another process's write, and in the daemon the event loop
+    // asks here too, so it must never wait for a reader on another thread.
     let store = PersistentAccessStore::has_files(&dir)
         .then(|| PersistentAccessStore::open_shared(&dir).ok())
         .flatten();
     // Stamped before the open could have raced a writer: a write that lands
     // while the store is read moves the stamp, and the next read opens again.
-    *book = Some(Held { dir, stamp, store: store.clone() });
+    *BOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Held { dir, stamp, store: store.clone() });
     store
 }
 
@@ -129,14 +145,17 @@ static RECORDS: Mutex<Option<HeldRecords>> = Mutex::new(None);
 pub(crate) fn records() -> Vec<serde_json::Value> {
     let dir = crate::settings::config_dir();
     let stamp = Stamp::of(&dir, &RECORD_FILES);
-    let mut held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(h) = held.as_ref() {
-        if h.dir == dir && h.stamp == stamp {
-            return h.records.clone();
+    {
+        let held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = held.as_ref() {
+            if h.dir == dir && h.stamp == stamp {
+                return h.records.clone();
+            }
         }
     }
+    // Listed with the lock released, for the reason `current` gives.
     let records = crate::devices_store::store().devices_records_in(current().as_deref(), filament_peerloop::access_store::now_utc_secs());
-    *held = Some(HeldRecords { dir, stamp, records: records.clone() });
+    *RECORDS.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldRecords { dir, stamp, records: records.clone() });
     records
 }
 

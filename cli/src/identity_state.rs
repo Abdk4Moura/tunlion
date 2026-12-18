@@ -254,7 +254,9 @@ pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, cei
 /// delegated (joined) device. None for an owner device or a plain pair, which
 /// are not ceiling-restricted.
 pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
-    let arr = crate::devices_store::store().devices_records();
+    // The records as every reader lists them (the daemon's answers when it
+    // gave them, else the store).
+    let arr = crate::listing_snapshot::device_records();
     let record = arr
         .iter()
         .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;

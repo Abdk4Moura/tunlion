@@ -229,7 +229,9 @@ mod imp {
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
         s.flush().await.ok()?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 16384))
+        // The reply carries the daemon's answers about the access store
+        // (device records included) beside the links: bounded, not small.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 4 << 20))
             .await.ok()?.ok()?;
         let v: Value = serde_json::from_str(&reply).ok()?;
         (v["ok"].as_bool() == Some(true)).then_some(v)

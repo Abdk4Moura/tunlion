@@ -100,6 +100,22 @@ thread_local! {
 pub fn opens_in_process() -> u64 {
     OPENS.with(|n| n.get())
 }
+
+// How many logged objects this thread has handed to signature verification
+// while reading a store: a whole log on a full read, the appended objects on
+// a refresh. What a guard counts to hold a reader to "verified once".
+thread_local! {
+    static VERIFIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The logged objects the calling thread has verified while reading stores.
+pub fn objects_verified_in_process() -> u64 {
+    VERIFIED.with(|n| n.get())
+}
+
+fn note_verified(n: usize) {
+    VERIFIED.with(|c| c.set(c.get() + n as u64));
+}
 const OBJECTS_LOG: &str = "objects.log";
 const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
@@ -3214,6 +3230,16 @@ pub struct AccessLock {
     _file: File,
 }
 
+/// How many `access.lock`s this process holds right now. While it holds one
+/// no other process can (the lock is exclusive), which is what lets an
+/// admission tell its own process's write from another's.
+static LOCKS_HELD_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Does this process hold an `access.lock` right now?
+pub fn access_lock_held_here() -> bool {
+    LOCKS_HELD_HERE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// How long a DECISION waits for the access store (its in-process cache and
 /// the cross-process `access.lock`). Decisions run on async threads, the
 /// daemon's event loop among them; a lock held by another process (a CLI
@@ -3398,12 +3424,14 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
+        LOCKS_HELD_HERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Some(AccessLock { _file: file }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
+        LOCKS_HELD_HERE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -3634,6 +3662,18 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
+    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A write in flight that changes no access decision; see
+/// [`SharedAccessStore::soft_write`].
+pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SoftWrite {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SharedAccessStore {
@@ -4014,6 +4054,9 @@ impl SharedAccessStore {
             }
             return Err(e);
         }
+        // What other processes wrote is published before this write runs,
+        // so an admission made while it holds the store decides on it.
+        self.publish_decision(ps);
         match f(ps) {
             Ok(v) => {
                 self.publish_decision(ps);
@@ -4024,6 +4067,31 @@ impl SharedAccessStore {
                 *guard = None;
                 Err(e)
             }
+        }
+    }
+
+    /// Mark a write this process makes that changes no access decision (a
+    /// history record of what was admitted, the liveness stamps) for as long
+    /// as the returned guard lives. An admission does not wait behind it.
+    pub fn soft_write(&self) -> SoftWrite {
+        self.soft_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SoftWrite(self.soft_writes.clone())
+    }
+
+    /// Is a write that changes no decision in flight in this process?
+    pub fn soft_write_in_flight(&self) -> bool {
+        self.soft_writes.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// The decisions last published, whatever the files say now. Only for an
+    /// admission while this process holds the store for a write that changes
+    /// no decision: every change made before that write began was published
+    /// when the write reloaded the store (`with_guard`), so these are the
+    /// current decisions.
+    pub fn published_decision(&self) -> Option<Arc<DecisionSnapshot>> {
+        match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -4055,6 +4123,13 @@ impl PersistentAccessStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Which object log this store holds: the log's inode, the offset read
+    /// up to and its generation. Two stores with the same identity and the
+    /// same local state hold the same objects and decide the same.
+    pub fn log_identity(&self) -> (Option<u64>, u64, u64) {
+        (self.loaded_log_ino, self.loaded_log_offset, self.loaded_log_gen)
     }
 
     pub fn is_self_enrolled(&self, self_key: &DeviceKey) -> bool {
@@ -4113,15 +4188,14 @@ impl PersistentAccessStore {
         Self::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))
     }
 
-    /// This store with its local state read again from disk; the verified
-    /// objects are kept. For a change that touched no object.
-    fn with_fresh_local(&self) -> Result<Self> {
-        let local_state = {
-            let _lock = AccessLock::acquire(&self.lock_path)
-                .with_context(|| format!("lock {}", self.lock_path.display()))?;
-            read_local_state(&self.local_path)?
-        };
-        Ok(PersistentAccessStore {
+    /// This store brought up to the files on disk, the verified objects kept:
+    /// local state read again, objects appended to the log since this store
+    /// read it verified and inserted (only those), and a rewritten log (a
+    /// compaction, a new generation, a replaced file) read whole. The one
+    /// step `open_shared` takes after any change, so an object already
+    /// verified in this process is never verified again.
+    fn refreshed(&self) -> Result<Self> {
+        let mut next = PersistentAccessStore {
             dir: self.dir.clone(),
             lock_path: self.lock_path.clone(),
             objects_path: self.objects_path.clone(),
@@ -4130,13 +4204,15 @@ impl PersistentAccessStore {
             verifier: self.verifier.clone(),
             store: self.store.clone(),
             cached_store: self.cached_store.clone(),
-            local_state,
+            local_state: self.local_state.clone(),
             loaded_log_offset: self.loaded_log_offset,
             loaded_log_gen: self.loaded_log_gen,
             loaded_log_ino: self.loaded_log_ino,
             last_truncated_bytes: self.last_truncated_bytes,
-            revision: self.revision.saturating_add(1),
-        })
+            revision: self.revision,
+        };
+        next.reload_incremental()?;
+        Ok(next)
     }
 
     /// The verified store at `config_dir` for a reader that only reads: opened
@@ -4153,7 +4229,7 @@ impl PersistentAccessStore {
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let print = shared_fingerprint(config_dir);
-        let mut local_only: Option<Arc<PersistentAccessStore>> = None;
+        let mut cached: Option<Arc<PersistentAccessStore>> = None;
         {
             let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((seen, ps, used)) = guard.as_mut().and_then(|m| m.get_mut(config_dir)) {
@@ -4161,16 +4237,15 @@ impl PersistentAccessStore {
                     *used = now_tick;
                     return Ok(ps.clone());
                 }
-                // Only the local state (or the active marker) changed: the
-                // verified objects stand, so they are not read or checked again.
-                if seen[0] == print[0] && seen[1] == print[1] {
-                    local_only = Some(ps.clone());
-                }
+                cached = Some(ps.clone());
             }
         }
         // Read after the fingerprint: a write between the two is read here and
-        // seen by the next call's fingerprint, never missed.
-        let ps = match local_only.and_then(|old| old.with_fresh_local().ok()) {
+        // seen by the next call's fingerprint, never missed. A store this
+        // process already verified is brought forward (only what was appended
+        // is verified); only a first read, or a refresh the files refuse,
+        // opens and verifies the whole log.
+        let ps = match cached.and_then(|old| old.refreshed().ok()) {
             Some(fresh) => Arc::new(fresh),
             None => Arc::new(Self::open(config_dir)?),
         };
@@ -4340,6 +4415,7 @@ impl PersistentAccessStore {
                 read_object_log_from(&self.objects_path, self.loaded_log_offset, true)?;
             self.last_truncated_bytes = truncated;
             if !raws.is_empty() {
+                note_verified(raws.len());
                 let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
                 let refused = self.store.insert_many(&refs, self.verifier.as_ref());
                 if let Some((idx, reason)) = refused.first() {
@@ -4551,7 +4627,8 @@ impl PersistentAccessStore {
     pub fn record_heard(&mut self, now: u64) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
-        if now <= self.local_state.last_heard {
+        // Soft state: moved on disk once per period at most.
+        if now < self.local_state.last_heard.saturating_add(crate::recv::store::LIVENESS_PERSIST_SECS) {
             return Ok(());
         }
         self.local_state.last_heard = self.local_state.last_heard.max(now);
@@ -4579,7 +4656,9 @@ impl PersistentAccessStore {
         for (dk, at) in seen {
             let at = &at.saturating_add(shift);
             let id = device_id(dk);
-            if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
+            // Soft state: a stamp moves on disk once per period at most (a
+            // device first seen is written at once).
+            if self.local_state.seen.get(&id).is_none_or(|t| *at >= t.saturating_add(crate::recv::store::LIVENESS_PERSIST_SECS)) {
                 self.local_state.seen.insert(id, *at);
                 dirty = true;
             }
@@ -4891,7 +4970,10 @@ impl PersistentAccessStore {
         let mut audit = None;
         if scope == GossipPeerScope::OwnerEnrolled && step.exchange_valid {
             let mut local_dirty = false;
-            if now > self.local_state.last_heard {
+            // Liveness stamps are soft state: moved on disk once per period
+            // at most (`LIVENESS_PERSIST_SECS`), not with every message.
+            let period = crate::recv::store::LIVENESS_PERSIST_SECS;
+            if now >= self.local_state.last_heard.saturating_add(period) {
                 self.local_state.last_heard = now;
                 local_dirty = true;
             }
@@ -4901,7 +4983,7 @@ impl PersistentAccessStore {
                 let (_, restamped) = self.restamp_seen_for_floor(self_key, now);
                 local_dirty |= restamped;
                 let heard = effective_now(now, &self.store, self_key, &self.local_state);
-                if self.local_state.seen.get(&id).is_none_or(|t| heard > *t) {
+                if self.local_state.seen.get(&id).is_none_or(|t| heard >= t.saturating_add(period)) {
                     self.local_state.seen.insert(id, heard);
                     local_dirty = true;
                 }
@@ -5098,6 +5180,7 @@ fn load_own_log<B: AsRef<[u8]>>(
     if raws.is_empty() {
         return Ok(0);
     }
+    note_verified(raws.len());
     let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
     let refused = store.insert_many(&refs, verifier);
     let Some(first) = refused.first().copied() else { return Ok(0) };
@@ -5753,6 +5836,48 @@ mod tests {
         other.update_local_settings(|l| l.departed_at = Some(1234)).unwrap();
         let after = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
         assert_eq!(after, Some(1234), "a local-state write by another handle was not seen");
+    }
+
+    /// A change to the object log verifies only what was appended: a store
+    /// this process already verified is brought forward, never read and
+    /// verified whole again. Twenty appends by another handle, each read
+    /// straight after: no second full read, and exactly the twenty new
+    /// objects verified. Before, each append made the next shared read open
+    /// and verify the whole log (the daemon's idle spin on a fleet whose log
+    /// moves).
+    #[test]
+    fn an_append_verifies_only_the_appended_objects() {
+        let dir = TempDir::new("shared-append");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let cred = |key| Credential { kind: CredKind::Phrase, key, label: "k".into(), held_on: None };
+        let mut other = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        other.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Genesis { cred: cred(phrase_pk.clone()) })).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 3600, until: None })).unwrap();
+        for _ in 0..10 {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+        }
+        let first = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert_eq!(first.store().of_kind(Kind::Enrol).count(), 10);
+
+        let (opens, verified) = (opens_in_process(), objects_verified_in_process());
+        for n in 1..=20usize {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+            let seen = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+            assert_eq!(seen.store().of_kind(Kind::Enrol).count(), 10 + n, "append {n} not seen");
+        }
+        assert_eq!(opens_in_process() - opens, 0, "an append made a shared read open the whole store again");
+        assert_eq!(objects_verified_in_process() - verified, 20, "only the twenty appended objects are verified");
+
+        // Nothing changed: nothing is read or verified.
+        let verified = objects_verified_in_process();
+        for _ in 0..50 {
+            PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        }
+        assert_eq!(objects_verified_in_process() - verified, 0, "an unchanged store was verified again");
     }
 
     struct TempDir(PathBuf);

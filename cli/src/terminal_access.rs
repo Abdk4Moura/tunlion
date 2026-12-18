@@ -209,7 +209,7 @@ impl Drop for TerminalJob {
 }
 
 fn terminal_size() -> (u16, u16) {
-    crossterm::terminal::size().unwrap_or((80, 24))
+    crate::platform::terminal_size().unwrap_or(filament_peerloop::shell::UNKNOWN_SIZE)
 }
 
 /// Poll stdin with a bounded timeout so it can stop when the terminal ends.
