@@ -2100,13 +2100,13 @@ pub(crate) async fn async_main() -> Result<()> {
                     // ssh ProxyCommand contract). `forward` owns the role; --stdio
                     // is the second plumbing.
                     require_known_device(&peer)?;
-                    l2::netcat_cmd(&server, &peer, rport, relay).await
+                    l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 } else if socks {
                     l2::proxy_cmd(&server, &bind, port, http_port, relay, allow_remote).await
                 } else {
                     require_known_device(&peer)?;
                     let lport = lport.unwrap_or(rport);
-                    l2::forward_cmd(&server, lport, &peer, rport, relay).await
+                    l2::forward_cmd(&server, lport, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 }
             }
         }
@@ -2130,7 +2130,7 @@ pub(crate) async fn async_main() -> Result<()> {
             #[cfg(feature = "forward-server")]
             {
                 require_known_device(&peer)?;
-                l2::netcat_cmd(&server, &peer, rport, relay).await
+                l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
             }
         }
         Cmd::Expose {

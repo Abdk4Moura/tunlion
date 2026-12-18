@@ -1880,33 +1880,33 @@ pub(crate) fn forward_ready_word(rport: u16, target: ForwardTarget) -> String {
 
 /// The final line a forward prints when the peer's policy stops it.
 #[cfg(feature = "forward-server")]
-pub(crate) fn forward_denied_line(peer: &str, rport: u16, reason: &str) -> String {
+pub(crate) fn forward_denied_line(peer: &crate::device_names::DeviceAddr, rport: u16, reason: &str) -> String {
     format!(
         "tunlion: forward to {peer}:{rport} stopped: {peer} no longer allows it ({reason}); not listening any more (exit {FORWARD_DENIED_EXIT})",
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     )
 }
 
 /// What a forward prints when a connection waited the whole bound for a peer
 /// that never answered.
 #[cfg(feature = "forward-server")]
-pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
+pub(crate) fn forward_unreachable_line(peer: &crate::device_names::DeviceAddr, secs: u64) -> String {
     format!(
         "tunlion: cannot reach {peer} (no answer within {secs}s); closed the connection, and new ones are closed at once until {peer} is back (check with `tunlion reach {peer}`)",
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     )
 }
 
 /// The remedy lines for a policy refusal, when the reason carries a known code.
 #[cfg(feature = "forward-server")]
-fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<(String, Option<String>)> {
+fn forward_refusal_fix(peer: &crate::device_names::DeviceAddr, refused: &filament_peerloop::refusal::Refused) -> Option<(String, Option<String>)> {
     let reason = refused.reason.as_str();
     let code = refused.code?;
     // Access that reached its end: ask again for the grant that ended (a
     // forward to a port nothing published rode the shell grant), never a
     // connect grant it never had.
     if let Some((action, _)) = filament_peerloop::refusal::grant_ended_from_reason(reason) {
-        let (text, ask) = crate::refusal::ended_remedy("forward", peer, &action);
+        let (text, ask) = crate::refusal::ended_remedy("forward", peer.address_form(), &action);
         return Some((text, Some(ask)));
     }
     // A forward asks to connect, never for a shell: a missing grant is the
@@ -1916,7 +1916,7 @@ fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused
         c => c,
     };
     let me = refused.as_name.clone().or_else(|| crate::refusal::name_from_reason(reason)).unwrap_or_else(crate::display_name);
-    Some(crate::refusal::remedy_from_reason(code, peer, &me, reason))
+    Some(crate::refusal::remedy_from_reason(code, peer.address_form(), &me, reason))
 }
 
 /// G: `forward` rides the shell grant, so a device without one was refused
@@ -1925,7 +1925,7 @@ fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused
 /// shell, also name the route that works for an exposed port: the device name,
 /// directly with a kernel TUN or through the daemon's SOCKS5 proxy. Pure.
 #[cfg(feature = "forward-server")]
-pub(crate) fn forward_exposed_note(peer: &str, rport: u16, refused: &filament_peerloop::refusal::Refused) -> Option<String> {
+pub(crate) fn forward_exposed_note(peer: &crate::device_names::DeviceAddr, rport: u16, refused: &filament_peerloop::refusal::Refused) -> Option<String> {
     use crate::refusal::Code;
     let code = refused.code?;
     matches!(
@@ -1933,12 +1933,12 @@ pub(crate) fn forward_exposed_note(peer: &str, rport: u16, refused: &filament_pe
         Code::ShellOff | Code::TunnelOff | Code::NotGranted | Code::Revoked | Code::Ceiling
     )
     .then(|| {
-        let host = crate::l3::device_host(peer, crate::l3::mesh_name().as_deref());
+        let host = crate::l3::device_host(peer.address_form(), crate::l3::mesh_name().as_deref());
         format!(
             "If '{peer}' exposed port {rport} (`tunlion expose {rport}` there), no shell is needed: \
              open {host}:{rport} directly, or through the SOCKS5 proxy `tunlion up` runs here \
              (`tunlion status` shows its curl line), e.g. curl -x socks5h://... http://{host}:{rport}/",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         )
     })
 }
@@ -1948,13 +1948,13 @@ pub(crate) fn forward_exposed_note(peer: &str, rport: u16, refused: &filament_pe
 /// reason and its remedy; a refusal of the target port itself (nothing
 /// listening there yet) is a warning, since a service may start later.
 #[cfg(feature = "forward-server")]
-fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<ForwardTarget> {
+fn forward_probe_verdict(peer: &crate::device_names::DeviceAddr, rport: u16, probe: ForwardProbe) -> Result<ForwardTarget> {
     match probe {
         ForwardProbe::Accepted | ForwardProbe::Silent => Ok(ForwardTarget::Open),
         ForwardProbe::Refused(refused) => match classify_forward_refusal(&refused) {
             ForwardRefusal::Policy => {
                 let reason = refused.reason.as_str();
-                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &refused) {
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer.address_form(), &refused) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
                         format!("tunlion: {first}\n  {files}"),
@@ -1968,13 +1968,13 @@ fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<
                 if let Some(note) = forward_exposed_note(peer, rport, &refused) {
                     fix.push_str(&format!("\n  {note}"));
                 }
-                bail!("tunlion: {peer}:{rport} refused the connection: {reason}{fix}", peer = crate::device_names::shown(&peer));
+                bail!("tunlion: {peer}:{rport} refused the connection: {reason}{fix}", peer = peer.shown());
             }
             ForwardRefusal::NothingListening => {
                 let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
                     "tunlion: {peer}:{rport} refused a test connection: {reason}. Nothing is accepting on port {rport} there right now; connections will fail until something listens on it.",
-                    peer = crate::device_names::shown(&peer)
+                    peer = peer.shown()
                 ));
                 Ok(ForwardTarget::NothingListening)
             }
@@ -1982,7 +1982,7 @@ fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<
                 let reason = refused.reason.as_str();
                 crate::ui::critical(&format!(
                     "tunlion: {peer}:{rport} refused a test connection: {reason}. The forward stays up; connections may fail until that clears.",
-                    peer = crate::device_names::shown(&peer)
+                    peer = peer.shown()
                 ));
                 Ok(ForwardTarget::Open)
             }
@@ -2074,16 +2074,17 @@ pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
 /// `tunlion netcat <peer> <rport>`: wire this process's stdio to one L2 stream.
 /// This is the ssh ProxyCommand primitive.
 #[cfg(feature = "forward-server")]
-pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Result<()> {
+pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rport: u16, relay: bool) -> Result<()> {
     // WARM-LINK FAST PATH: if a local `up` daemon already holds a link to `peer`,
     // ride it (no signaling, no establishment, ~1s saved). Skipped under --relay
     // (the user forced a relay path; a warm link may be direct) and self-heals: any
     // miss / no daemon / dead stream falls through to a fresh establish below.
     if !relay {
-        match crate::ctl::try_open_reason(peer, rport).await {
+        match crate::ctl::try_open_reason(peer.address_form(), rport).await {
             Ok(sock) => {
                 crate::ui::trace(&format!(
-                    "tunlion: reusing warm link to '{peer}' (no establish)"
+                    "tunlion: reusing warm link to '{peer}' (no establish)",
+                    peer = peer.address_form()
                 ));
                 return pump_stdio_over(sock).await;
             }
@@ -2095,7 +2096,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
                 if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
-                        crate::refusal::explain_refused("forward", peer, &refused),
+                        crate::refusal::explain_refused("forward", peer.address_form(), &refused),
                     ));
                 }
             }
@@ -2111,28 +2112,28 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
         .unwrap_or(45);
     let (t, rx, guard, mut diag) = match tokio::time::timeout(
         std::time::Duration::from_secs(connect_secs),
-        bring_up_to_known(server, peer, relay, "init"),
+        bring_up_to_known(server, peer.address_form(), relay, "init"),
     )
     .await
     {
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion netcat: can't reach '{peer}'", peer = crate::device_names::shown(&peer)),
+                &format!("tunlion netcat: can't reach '{peer}'", peer = peer.shown()),
                 &format!(
                     "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
-                    peer = crate::device_names::shown(&peer)
+                    peer = peer.shown()
                 ),
                 &[
                     format!(
                         "check it's reachable: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = crate::device_names::shown(&peer)))
+                        crate::ui::paint(crate::ui::Tone::Brand, &format!("tunlion reach {peer}", peer = peer.shown()))
                     ),
                     format!(
                         "diagnose the connect: {}",
                         crate::ui::paint(
                             crate::ui::Tone::Brand,
-                            &format!("tunlion doctor {peer}", peer = crate::device_names::shown(&peer))
+                            &format!("tunlion doctor {peer}", peer = peer.shown())
                         )
                     ),
                 ],
@@ -2199,10 +2200,10 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
         if classify_forward_refusal(&refused) == ForwardRefusal::Policy {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Denied,
-                crate::refusal::explain_refused("forward", peer, &refused),
+                crate::refusal::explain_refused("forward", peer.address_form(), &refused),
             ));
         }
-        bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason, peer = crate::device_names::shown(&peer));
+        bail!("forward to {peer}:{rport} closed by {peer}: {}", refused.reason, peer = peer.shown());
     }
     let _ = reader.await;
     mux.drop_stream(sid).await;
@@ -2214,7 +2215,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
     Ok(())
 }
 
-fn port_in_use_msg(lport: u16, peer: &str, rport: u16) -> String {
+fn port_in_use_msg(lport: u16, peer: &crate::device_names::DeviceAddr, rport: u16) -> String {
     let suggested = lport.saturating_add(1);
     // The suggestion must be a command that PARSES. It used to print the
     // positional form `forward <lport> <peer> <rport>`, which the CLI rejects
@@ -2224,7 +2225,7 @@ fn port_in_use_msg(lport: u16, peer: &str, rport: u16) -> String {
     // a_suggested_forward_command_parses pins that.
     format!(
         "tunlion: local port {lport} is already in use, pick another (e.g. tunlion forward {peer}:{rport} --lport {suggested})",
-        peer = crate::device_names::shown(&peer)
+        peer = peer.shown()
     )
 }
 
@@ -2346,14 +2347,14 @@ struct ForwardActivity {
     /// The peer could not be reached within `cold_link_bound` and no live link
     /// has appeared since: new connections are closed at once rather than held.
     unreachable: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    peer: String,
+    peer: crate::device_names::DeviceAddr,
     rport: u16,
 }
 
 #[cfg(feature = "forward-server")]
 impl ForwardActivity {
     fn new(
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         rport: u16,
         view: crate::forward_view::ForwardView,
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
@@ -2362,7 +2363,7 @@ impl ForwardActivity {
             view,
             denied,
             unreachable: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            peer: peer.to_string(),
+            peer: peer.clone(),
             rport,
         };
         (me, denied_rx)
@@ -2384,7 +2385,7 @@ impl ForwardActivity {
     /// forward stops the same way whichever learned it first.
     fn denied_by_policy(&self, refused: &filament_peerloop::refusal::Refused) {
         let reason = refused.reason.as_str();
-        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, refused) {
+        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer.shown(), refused) {
             crate::ui::critical(&format!("tunlion: {first}"));
             crate::ui::critical(&format!("  {files}"));
             let _ = self.denied.send(reason.trim().to_string());
@@ -2392,7 +2393,7 @@ impl ForwardActivity {
         }
         crate::ui::critical(&format!(
             "tunlion: {}:{} refused the connection: {reason}",
-            self.peer, self.rport
+            self.peer.shown(), self.rport
         ));
         if let Some((text, cmd)) = forward_refusal_fix(&self.peer, refused) {
             crate::ui::critical(&format!("  {text}"));
@@ -2552,29 +2553,29 @@ async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::Moun
 pub async fn forward_cmd(
     server: &str,
     lport: u16,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     rport: u16,
     relay: bool,
 ) -> Result<()> {
     use crate::forward_view::{ForwardView, Mode};
     // Refuse a forward to THIS device before doing anything: it would just loop back,
     // and the generic "no known device" error hides what actually happened.
-    if forward_target_is_self(peer) {
+    if forward_target_is_self(peer.address_form()) {
         bail!(
             "tunlion: '{peer}' is this device - a forward reaches a DIFFERENT machine. \
              Whatever runs on this host's :{rport} is already here as 127.0.0.1:{rport}; \
              point the forward at another peer (see `tunlion devices`).",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         );
     }
     // Resolve the peer against the paired devices UP FRONT, so an unknown/typo'd
     // target fails immediately with a clear message instead of after a premature
     // "ready" (the warm path used to announce success before ever reaching the peer).
-    if !crate::device_names::is_reachable_name(peer) {
+    if !crate::device_names::is_reachable_name(peer.address_form()) {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
              then `tunlion devices` shows who you can reach.",
-             peer = crate::device_names::shown(&peer)
+             peer = peer.shown()
         );
     }
     // Bind first so a port conflict fails fast, before any network work.
@@ -2588,13 +2589,13 @@ pub async fn forward_cmd(
                 "tunlion: cannot bind 127.0.0.1:{lport}: permission denied. Local ports below \
                  1024 need root; pick a higher local port (e.g. `tunlion forward {peer}:{rport} --lport 8{lport:0>3}`) \
                  or run with sudo.",
-                 peer = crate::device_names::shown(&peer)
+                 peer = peer.shown()
             );
         }
         Err(e) => {
             return Err(anyhow::Error::new(e).context(format!(
                 "tunlion: failed to bind 127.0.0.1:{lport} for forward to {peer}:127.0.0.1:{rport}",
-                peer = crate::device_names::shown(&peer)
+                peer = peer.shown()
             )));
         }
     };
@@ -2613,7 +2614,7 @@ pub async fn forward_cmd(
     // Requests go by the address `peer` (a key name once the record holds
     // the device's key); what the forward SAYS names the device by its name,
     // through the one display edge.
-    let shown = crate::device_names::address_shown(peer);
+    let shown = peer.shown();
     let view = ForwardView::new(lport, &shown, rport, mode);
     let ready = crate::forward_view::ready_sentence(lport, &shown, rport, crate::forward_view::this_machine());
     // The panel's header line, printed once above it (and again after a resize
@@ -2635,7 +2636,7 @@ pub async fn forward_cmd(
     // WATCHES its liveness, and reconnects on loss, reporting into the view.
     // Published via a watch channel the accept loop reads. Not started on the warm
     // path (that would create the extra presence we are avoiding).
-    let (activity, mut denied_rx) = ForwardActivity::new(&shown, rport, view.clone());
+    let (activity, mut denied_rx) = ForwardActivity::new(peer, rport, view.clone());
     // Set once this process runs its own cold link (the warm-miss fallback), so
     // the daemon watcher stops reporting the daemon's link as the forward's.
     let cold_started = Arc::new(AtomicBool::new(false));
@@ -2644,7 +2645,7 @@ pub async fn forward_cmd(
         // hold a live warm link (then connections really are instant) or none yet.
         // Ask once through the daemon, so a refusal ends the forward here with
         // its reason instead of reaching the first client as an empty reply.
-        let probe = crate::ctl::forward_probe(peer, rport).await;
+        let probe = crate::ctl::forward_probe(peer.address_form(), rport).await;
         let target = match &probe {
             Some(Err(said)) => {
                 forward_probe_verdict_quiet(peer, rport, ForwardProbe::Refused(crate::refusal::from_client(said.clone())), &view)?
@@ -2655,7 +2656,7 @@ pub async fn forward_cmd(
             }
             None => ForwardTarget::Open,
         };
-        let linked = match crate::ctl::try_ping(peer).await {
+        let linked = match crate::ctl::try_ping(peer.address_form()).await {
             Some(facts) => {
                 let route = facts["route"].as_str().unwrap_or("link").to_string();
                 view.link_up(Some(&route));
@@ -2691,7 +2692,7 @@ pub async fn forward_cmd(
         crate::ui::status(&format!("tunlion: bringing up the link to {shown} ..."));
         let (tx, mut rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
         {
-            let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
+            let (server, peer_s, act) = (server.to_string(), peer.address_form().to_string(), activity.handle());
             tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((act, rport))).await });
         }
         // Wait for the first link so "ready" is honest, but BOUNDED: the
@@ -2730,10 +2731,9 @@ pub async fn forward_cmd(
                 }
             }
             Ok(false) => {
-                let peer = crate::device_names::shown(&peer);
                 bail!(
                     "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)",
-                    peer = crate::device_names::shown(&peer)
+                    peer = peer.shown()
                 )
             }
             Err(_) => {
@@ -2833,7 +2833,7 @@ pub async fn forward_cmd(
         // Warm path: bridge this connection straight to the daemon's link. Retried
         // per connection so it is used whenever the daemon holds a warm link.
         if warm {
-            match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(peer, rport))
+            match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(peer.address_form(), rport))
                 .await
                 .unwrap_or(Err(None))
             {
@@ -2863,7 +2863,7 @@ pub async fn forward_cmd(
                     // connection does. The cold fallback below cannot hear it
                     // again: a device the owner made has no pairing to dial with,
                     // and the peer refuses this device on any link.
-                    if let Some(refused) = held_refusal(peer).await.filter(|r| r.code.is_some()) {
+                    if let Some(refused) = held_refusal(peer.address_form()).await.filter(|r| r.code.is_some()) {
                         activity.view.conn_tried();
                         activity.refused_once(&refused);
                         drop(sock);
@@ -2879,11 +2879,12 @@ pub async fn forward_cmd(
         // exists, then serve over the current live link.
         if cold_rx.is_none() {
             crate::ui::debug(&format!(
-                "tunlion: no warm link to {peer}, using a direct link for forwarding"
+                "tunlion: no warm link to {peer}, using a direct link for forwarding",
+                peer = peer.address_form()
             ));
             cold_started.store(true, Ordering::Relaxed);
             let (tx, rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
-            let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
+            let (server, peer_s, act) = (server.to_string(), peer.address_form().to_string(), activity.handle());
             tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((act, rport))).await });
             cold_rx = Some(rx);
         }
@@ -2919,7 +2920,7 @@ pub async fn forward_cmd(
 /// the forward at startup with its reason and remedy, on either path.
 #[cfg(feature = "forward-server")]
 fn forward_probe_verdict_quiet(
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     rport: u16,
     probe: ForwardProbe,
     view: &crate::forward_view::ForwardView,
@@ -2957,14 +2958,14 @@ async fn watch_daemon_link(act: ForwardActivity, linked: bool, probed_at_start: 
         if cold.load(Ordering::Relaxed) {
             return;
         }
-        match crate::ctl::try_ping_verdict(&act.peer).await {
+        match crate::ctl::try_ping_verdict(act.peer.address_form()).await {
             Ok(facts) => {
                 let turn = ping.observe(true);
                 act.view.link_up(Some(facts["route"].as_str().unwrap_or("link")));
                 let reconnect = turn == Some(PingTurn::Up) && act.view.should_probe_on_reconnect();
                 if reconnect || owe_probe {
                     owe_probe = false;
-                    let probe = match crate::ctl::forward_probe(&act.peer, act.rport).await {
+                    let probe = match crate::ctl::forward_probe(act.peer.address_form(), act.rport).await {
                         Some(Ok(())) => ForwardProbe::Accepted,
                         Some(Err(r)) => ForwardProbe::Refused(crate::refusal::from_client(r)),
                         None => ForwardProbe::Silent,
@@ -3197,10 +3198,10 @@ mod forward_exposed_note_tests {
             ("shell not granted to 'b' here", Code::NotGranted),
         ] {
             let refused = filament_peerloop::refusal::Refused::coded(reason, code);
-            let n = forward_exposed_note("Alpha", 7777, &refused).unwrap_or_else(|| panic!("{reason}"));
+            let n = forward_exposed_note(&crate::device_names::DeviceAddr::new("Alpha"), 7777, &refused).unwrap_or_else(|| panic!("{reason}"));
             assert!(n.contains("alpha:7777") && n.contains("expose 7777") && n.contains("SOCKS5"), "{n}");
         }
-        assert!(forward_exposed_note("alpha", 7777, &filament_peerloop::refusal::Refused::plain("connection refused")).is_none());
+        assert!(forward_exposed_note(&crate::device_names::DeviceAddr::new("alpha"), 7777, &filament_peerloop::refusal::Refused::plain("connection refused")).is_none());
     }
 }
 
@@ -3329,14 +3330,14 @@ mod forward_refusal_tests {
     #[test]
     fn a_nothing_listening_probe_reports_that_state() {
         let t = forward_probe_verdict(
-            "bravo",
+            &crate::device_names::DeviceAddr::new("bravo"),
             39998,
             ForwardProbe::Refused(filament_peerloop::refusal::Refused::plain("Connection refused (os error 111)")),
         )
         .expect("a closed port must not end the forward");
         assert_eq!(t, ForwardTarget::NothingListening);
         assert_eq!(
-            forward_probe_verdict("bravo", 39998, ForwardProbe::Accepted).unwrap(),
+            forward_probe_verdict(&crate::device_names::DeviceAddr::new("bravo"), 39998, ForwardProbe::Accepted).unwrap(),
             ForwardTarget::Open
         );
     }
@@ -3345,7 +3346,7 @@ mod forward_refusal_tests {
     fn a_policy_probe_ends_the_forward_with_the_reason() {
         let _config = crate::tests::scratch_config_dir("a_policy_probe_ends_the_forward_with_the_reason");
         let e = forward_probe_verdict(
-            "bravo",
+            &crate::device_names::DeviceAddr::new("bravo"),
             8000,
             ForwardProbe::Refused(filament_peerloop::refusal::Refused::coded(crate::capability::TUNNEL_OFF_REASON, crate::refusal::Code::TunnelOff)),
         )
@@ -3423,7 +3424,7 @@ mod forward_refusal_tests {
 
     #[test]
     fn unreachable_line_names_the_peer_and_the_bound() {
-        let l = forward_unreachable_line("alpha", 10);
+        let l = forward_unreachable_line(&crate::device_names::DeviceAddr::new("alpha"), 10);
         assert!(l.contains("cannot reach alpha"), "{l}");
         assert!(l.contains("10s"), "{l}");
         assert!(l.contains("closed"), "{l}");
@@ -3432,7 +3433,7 @@ mod forward_refusal_tests {
     #[test]
     fn denied_line_names_the_reason_and_the_exit_code() {
         assert_eq!(FORWARD_DENIED_EXIT, 4);
-        let l = forward_denied_line("bravo", 8000, "access revoked");
+        let l = forward_denied_line(&crate::device_names::DeviceAddr::new("bravo"), 8000, "access revoked");
         assert!(l.contains("access revoked"), "{l}");
         assert!(l.contains("exit 4"), "{l}");
         assert!(l.contains("bravo:8000"), "{l}");
@@ -3451,7 +3452,7 @@ mod forward_refusal_tests {
     fn only_a_policy_refusal_signals_the_accept_loop() {
         let _config = crate::tests::scratch_config_dir("only_a_policy_refusal_signals_the_accept_loop");
         let view = crate::forward_view::ForwardView::new(8000, "bravo", 8000, crate::forward_view::Mode::Lines);
-        let (act, mut rx) = ForwardActivity::new("bravo", 8000, view);
+        let (act, mut rx) = ForwardActivity::new(&crate::device_names::DeviceAddr::new("bravo"), 8000, view);
         act.refused_once(&filament_peerloop::refusal::Refused::plain("Connection refused (os error 111)"));
         act.refused_once(&filament_peerloop::refusal::Refused::plain("too many streams"));
         assert!(

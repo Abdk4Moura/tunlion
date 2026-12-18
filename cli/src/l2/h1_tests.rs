@@ -784,7 +784,7 @@ async fn reattach_preserves_terminal_mode_bytes_without_injecting_resets() {
 #[test]
 fn a_suggested_forward_command_parses() {
     use clap::Parser;
-    let msg = port_in_use_msg(8080, "laptop", 22);
+    let msg = port_in_use_msg(8080, &crate::device_names::DeviceAddr::new("laptop"), 22);
     let start = msg.find("e.g. ").expect("the message offers an example") + "e.g. ".len();
     let cmd = msg[start..].trim_end_matches(')').trim();
     let argv: Vec<&str> = cmd.split_whitespace().collect();
@@ -800,7 +800,7 @@ fn a_suggested_forward_command_parses() {
 /// staring at a "port in use" error can recover in one copy-paste.
 #[test]
 fn port_in_use_msg_names_port_and_suggests_forward() {
-    let msg = port_in_use_msg(8080, "laptop", 22);
+    let msg = port_in_use_msg(8080, &crate::device_names::DeviceAddr::new("laptop"), 22);
     assert!(
         msg.contains("8080"),
         "message must name the conflicting port: {msg}"
@@ -828,7 +828,7 @@ fn port_in_use_msg_names_port_and_suggests_forward() {
 /// for binding but is a confusing retry hint).
 #[test]
 fn port_in_use_msg_saturates_at_u16_max() {
-    let msg = port_in_use_msg(u16::MAX, "laptop", 22);
+    let msg = port_in_use_msg(u16::MAX, &crate::device_names::DeviceAddr::new("laptop"), 22);
     assert!(
         msg.contains(&format!("{}", u16::MAX)),
         "must name the conflicting port: {msg}"

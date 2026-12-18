@@ -249,6 +249,11 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn offline_message_with("),
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn final_refusal_remedy("),
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn unrecognized_message("),
+    ("cli/src/l2.rs", "pub async fn netcat_cmd("),
+    ("cli/src/l2.rs", "pub async fn forward_cmd("),
+    ("cli/src/l2.rs", "pub(crate) fn forward_denied_line("),
+    ("cli/src/l2.rs", "pub(crate) fn forward_unreachable_line("),
+    ("cli/src/l2.rs", "pub(crate) fn forward_exposed_note("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through
