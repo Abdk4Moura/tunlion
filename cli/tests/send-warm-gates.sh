@@ -88,23 +88,45 @@ A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 # boxb is a member of boxa's mesh: every device names it by its key name.
 BKEY=$(access_key "$DB" | cut -c1-20)
 
+# $1 a daemon's log, $2 the line count before it was started, $3 seconds:
+# return once that daemon logs that it is up ("tunlion up, "), read as the
+# lines arrive (its control socket is bound before it says so), so nothing
+# asks it before it can answer. A cold first start of a debug build took more
+# than the 2 s the gate used to give it: `reach --until-direct` then found no
+# daemon and gave up at once, and S1 and S3 failed with "no daemon is running
+# here" while the daemon came up a moment later.
+daemon_up() {
+  local log=$1 from=$2 secs=$3 line tfd tpid rc=1
+  exec {tfd}< <(exec timeout "$secs" tail -n "+$((from + 1))" -F "$log" 2>/dev/null)
+  tpid=$!
+  while IFS= read -r line <&"$tfd"; do
+    if [[ $line == *"tunlion up, "* ]]; then rc=0; break; fi
+  done
+  kill "$tpid" 2>/dev/null; exec {tfd}<&-
+  return $rc
+}
+lines_of() { wc -l <"$1" 2>/dev/null || echo 0; }
+
 start_b() {
+  local from; from=$(lines_of "$WORK/upB.log")
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
     "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >>"$WORK/upB.log" 2>&1 &
   BPID=$!; pids+=($BPID)
+  daemon_up "$WORK/upB.log" "$from" 60 || echo "## boxb's daemon never said it was up"
 }
 start_b
 start_a() {
+  local from; from=$(lines_of "$WORK/upA.log")
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
     "$BIN" up --dir "$WORK/Adrop" --server "$SERVER" >>"$WORK/upA.log" 2>&1 &
   APID=$!; pids+=($APID)
+  daemon_up "$WORK/upA.log" "$from" 60 || { echo "-- upA.log --"; tail -20 "$WORK/upA.log"; return 1; }
   # The daemon holds the link to boxb: its `devices` row says online.
   access_link_up "$DA" "$DB" && return 0
   echo "-- upA.log --"; tail -20 "$WORK/upA.log"
   return 1
 }
 start_a || echo "## A's daemon never reported a held link to boxb; S1 will say what happened"
-sleep 2
 
 # $1 file name in Bdrop, $2 local source: landed byte-exact?
 landed() {
