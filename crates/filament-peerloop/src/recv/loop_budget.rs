@@ -286,8 +286,14 @@ impl IterationBudget {
         } else {
             PauseClock::global()
         };
+        // A gate can ask for a tighter budget (`TUNLION_TEST_LOOP_BUDGET_MS`)
+        // to name the phase a slow call's loop pass spent its time in.
+        let budget = std::env::var("TUNLION_TEST_LOOP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(BUDGET, Duration::from_millis);
         let mut b = Self::new(
-            BUDGET,
+            budget,
             std::env::var(PANIC_ENV).as_deref() == Ok("1"),
             clock,
         );
@@ -387,6 +393,7 @@ impl IterationBudget {
     pub fn finish_and_report(&mut self, log: &dyn LogSink) -> Option<Exceeded> {
         let verdict = self.finish()?;
         let line = verdict.line();
+        crate::test_hooks::latmark(&format!("exec {line}"));
         log.critical(&line);
         if let Some(path) = &self.record {
             use std::io::Write;

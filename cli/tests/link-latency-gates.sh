@@ -85,7 +85,7 @@ enroll_delegate m1
 enroll_delegate m2
 up_member() {  # $1 name
   mkdir -p "$WORK/$1-drop"
-  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
     >"$WORK/up-$1.log" 2>&1 &
   FIX_PIDS+=($!)
 }
