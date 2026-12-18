@@ -146,10 +146,7 @@ pub fn fleet_arm_skips_pair_link(
 /// installs, so after the sibling restarted the link never came back.
 pub fn fleet_arm_blocked_by_pair_link(conn: &Conn, pid: &str, devices: &[(String, String)]) -> bool {
     let link = conn.link(pid);
-    let live = matches!(
-        conn.link_liveness(pid),
-        crate::link_manager::liveness::Liveness::Up { .. }
-    );
+    let live = conn.link_liveness(pid).answering();
     let trusted = link.map(|l| l.trusted).unwrap_or(false);
     let expected = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.as_str()));
     // Whether the link's secret is a pairing this device keeps is read from the

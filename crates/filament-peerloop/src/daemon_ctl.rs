@@ -286,7 +286,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
             // heartbeat answering on this generation. An open transport
             // alone proves nothing.
             let verdict = conn.link_liveness(pid);
-            if !matches!(verdict, crate::link_manager::liveness::Liveness::Up { .. }) {
+            if !verdict.answering() {
                 return None;
             }
             Some(json!({

@@ -27,6 +27,14 @@ impl Liveness {
         !matches!(self, Self::Down)
     }
 
+    /// Does the peer answer NOW: identity proven and a heartbeat answered on
+    /// this generation (Up)? For what is shown or announced (who is online, a
+    /// verified route, a presence) and for "freshly proven". Never for "may
+    /// this link still be used": that is [`Self::usable_for_continuity`].
+    pub fn answering(self) -> bool {
+        matches!(self, Self::Up { .. })
+    }
+
     pub fn rtt_ms(self) -> Option<u64> {
         match self {
             Self::Up { rtt_ms } => Some(rtt_ms),

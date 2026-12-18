@@ -176,7 +176,7 @@ pub fn record_invitation_use_at(
     // write below, so the whole read-modify-write is one critical section.
     let _lock = StoreLock::acquire(&invitation_use_lock_path(path))
         .map_err(|_| InvitationRefusal::Unverifiable)?;
-    let mut entries = match std::fs::read_to_string(path) {
+    let mut entries = match super::loop_facts::fs_read_to_string(path) {
         Ok(raw) => parse_invitation_uses(&raw)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return Err(InvitationRefusal::Unverifiable),
@@ -208,7 +208,7 @@ pub fn record_invitation_use_at(
 }
 
 fn read_invitation_uses(path: &Path) -> std::result::Result<Vec<Value>, InvitationRefusal> {
-    match std::fs::read_to_string(path) {
+    match super::loop_facts::fs_read_to_string(path) {
         Ok(raw) => parse_invitation_uses(&raw),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(_) => Err(InvitationRefusal::Unverifiable),
@@ -380,7 +380,7 @@ impl ArmedStore {
     }
 
     fn read_armed_strict(&self) -> Result<Vec<ArmedInvitation>> {
-        let raw = match std::fs::read_to_string(self.armed_path()) {
+        let raw = match super::loop_facts::fs_read_to_string(&self.armed_path()) {
             Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(anyhow::anyhow!("read armed.json: {e}")),

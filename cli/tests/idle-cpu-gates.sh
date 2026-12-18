@@ -84,7 +84,7 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 
 # $1 config dir, $2 name, $3 drop dir, $4 log.
 start_daemon() {
-  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS="${GATE_TRANSPORTS:-direct,relay}" \
+  env TUNLION_LOG=debug TUNLION_TEST_STORE_READ_TRACE=1 TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS="${GATE_TRANSPORTS:-direct,relay}" \
     "$BIN" up --dir "$3" --server "$SERVER" >"$4" 2>&1 &
   case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
 }
@@ -100,8 +100,10 @@ start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
 start_daemon "$WORK/A" boxa "$WORK/Adrop" "$WORK/upA.log"
 
 # Wait (bounded) until A's link to boxb is Up (the daemon's own verdict line),
-# then leave both alone.
-wait_line "$WORK/upA.log" 'link verdict .* -> Up .*name="boxb"' 60 && linked=1 || linked=0
+# then leave both alone. A has no other link, and the Up line names the peer
+# only if its fleet hello was indexed before the first heartbeat answer: a
+# line naming "fleet: unverified" is the same link, Up.
+wait_line "$WORK/upA.log" 'link verdict .* -> Up ' 60 && linked=1 || linked=0
 [ "$linked" = 1 ] || { echo "setup: A's link to boxb never came Up"; tail -20 "$WORK/upA.log"; exit 2; }
 interval "$SETTLE_SECS"
 
@@ -166,7 +168,7 @@ churn_once() {
   local mark; mark=$(wc -l <"$WORK/upA.log")
   start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
   # The next Up verdict for boxb after the restart: read only what A logged since.
-  grep -qE 'link verdict .* -> Up .*name="boxb"' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
+  grep -qE 'link verdict .* -> Up ' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
 s_first=$(socks "$a_pid")
@@ -203,6 +205,18 @@ if python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
   ok "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
 else
   bad "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"
+fi
+
+# The loop reads the store through its facts (recv/store/loop_facts.rs). Both
+# daemons ran with the read trace on for the whole gate, churn included: any
+# store read the loop made itself, a disk read or a path its facts did not
+# hold, is a line in its log with the frames that asked.
+loop_reads=$(cat "$WORK/upA.log" "$WORK/upB.log" | grep -c 'STORE-READ-ON-LOOP' || true)
+if [ "$loop_reads" -eq 0 ]; then
+  ok "I5 loop reads: neither daemon's loop read the store itself (idle, polled and through the churn)"
+else
+  grep -h 'STORE-READ-ON-LOOP' "$WORK/upA.log" "$WORK/upB.log" | cut -c1-260 | sort | uniq -c | sort -rn | head -8 | sed 's/^/  /'
+  bad "I5 loop reads: the daemons' loops made ${loop_reads} store read(s) of their own"
 fi
 
 echo

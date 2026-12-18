@@ -1197,10 +1197,7 @@ impl Conn {
         // data path is frozen (idle past the flowing bound) must not block
         // the rescue candidate - that discard strands relay establishment
         // behind a heartbeat-alive, data-dead link.
-        if matches!(
-            self.link_liveness(&built.peer_id),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ) && self.link_flowing(&built.peer_id)
+        if self.link_liveness(&built.peer_id).answering() && self.link_flowing(&built.peer_id)
         {
             if built.replace == Replace::RelayRescue {
                 // A peer's relay offer never displaces a link THIS end sees
@@ -2238,10 +2235,9 @@ impl Conn {
         self.log.debug(&format!("tunlion: ladder ended sid={pid} reason={reason}"));
         // A link the manager holds Up is not stuck, whatever an attempt
         // around it did: never retire or drop it for a ladder's sake.
-        if matches!(
-            self.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ) {
+        // (Answering, not merely usable: a stuck ladder IS the repair of a link
+        // that stopped answering.)
+        if self.link_liveness(pid).answering() {
             self.log.debug(&format!(
                 "stuck ladder for {pid} not ended: the link is up"
             ));
@@ -2268,10 +2264,7 @@ impl Conn {
         self.links.iter().any(|(sid, other)| {
             sid != pid
                 && other.uid.as_deref() == Some(uid)
-                && matches!(
-                    self.link_liveness(sid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && self.link_liveness(sid).usable_for_continuity()
         })
     }
 

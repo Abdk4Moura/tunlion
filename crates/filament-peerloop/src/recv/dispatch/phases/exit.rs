@@ -159,10 +159,7 @@ impl RecvLoop<'_> {
         // at 120 s, once same-host transfers stopped falling back to WebRTC).
         let no_healthy_link = conn.links.iter().all(|(pid, l)| {
             !matches!(l.presence, Presence::Ready)
-                || !matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                || !conn.link_liveness(pid).answering()
         });
         let links_clear = if !test_hooks::disable_modeb_drop() {
             no_healthy_link

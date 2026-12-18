@@ -544,10 +544,7 @@ impl Session {
 
     async fn advance_end(&mut self, conn: &crate::conn::Conn, pid: &str) -> bool {
         let transport = self.mux.as_ref().map(|mux| mux.transport());
-        let connected = matches!(
-            conn.link_liveness(pid),
-            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-        );
+        let connected = end_link_connected(conn.link_liveness(pid));
         let step = self.end_exchange.poll(std::time::Instant::now(), connected);
         let mut failed = false;
         for message in step.messages {
@@ -579,6 +576,27 @@ impl Session {
         self.review_cancel.store(true, Ordering::Release);
         if let Some(thread) = self.review_thread.take() { let _ = thread.join(); }
         self.review_result = None;
+    }
+}
+
+/// Does the link still carry the end exchange? Everything short of Down: a
+/// link that missed a heartbeat (Suspect, a busy box or a Wi-Fi blip) comes
+/// back by itself, and ending the exchange as "peer disconnected" on it threw
+/// away a receipt that was already on its way.
+fn end_link_connected(verdict: filament_peerloop::link_manager::liveness::Liveness) -> bool {
+    verdict.usable_for_continuity()
+}
+
+#[cfg(test)]
+mod end_link_tests {
+    use super::end_link_connected;
+    use filament_peerloop::link_manager::liveness::Liveness;
+
+    #[test]
+    fn a_suspect_link_still_carries_the_end_exchange_and_only_down_ends_it() {
+        assert!(end_link_connected(Liveness::Up { rtt_ms: 5 }));
+        assert!(end_link_connected(Liveness::Suspect), "a missed heartbeat is not a disconnect");
+        assert!(!end_link_connected(Liveness::Down));
     }
 }
 

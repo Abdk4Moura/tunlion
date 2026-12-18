@@ -90,10 +90,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
         sess.tick(&sio).await;
         if !sent {
             let goodbye = conn.links.iter().find_map(|(pid, l)| {
-                if !matches!(
-                    conn.link_liveness(pid),
-                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                ) {
+                if !conn.link_liveness(pid).usable_for_continuity() {
                     return None;
                 }
                 l.transport.as_ref().map(|t| (pid.clone(), t.clone()))

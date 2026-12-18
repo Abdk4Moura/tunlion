@@ -541,7 +541,7 @@ pub fn sweep_stale_provisional(dir: &Path, now: u64) -> usize {
         if !is_provisional {
             continue;
         }
-        let stored_at = std::fs::read_to_string(&path)
+        let stored_at = super::loop_facts::fs_read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v["storedAt"].as_u64())

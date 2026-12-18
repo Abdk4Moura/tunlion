@@ -55,7 +55,7 @@ pub fn link_reads_down(
 ) -> bool {
     use filament_proto::link_liveness::Liveness;
     if !has_transport {
-        return !matches!(verdict, Liveness::Up { .. });
+        return !verdict.answering();
     }
     !verdict.usable_for_continuity()
         || heard_ms == Some(u64::MAX)

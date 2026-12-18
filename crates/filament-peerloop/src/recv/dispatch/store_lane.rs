@@ -40,6 +40,8 @@ pub(super) enum StoreDone {
     /// The arm gate's reads: the enrollment channel of the owner key (none on
     /// a device that holds no owner key) and whether any invitation is armed.
     ArmGateRead { channel: Option<String>, armed: bool },
+    /// The loop's store facts were rebuilt off the loop.
+    FactsRefreshed,
     /// The store read the held events wait for (held_reads.rs): read `seq`,
     /// the view they are handled against and the prune of the held pairs.
     HeldRead {

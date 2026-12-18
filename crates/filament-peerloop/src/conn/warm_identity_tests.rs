@@ -11573,8 +11573,8 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
 
 /// A peer whose daemon loop is wedged while its transport lives gets no ack
 /// from its carrier (`LoopProgress`). Seen from here that is ack silence on a
-/// live transport: the verdict must go Suspect, then Down, and no request may
-/// be placed on the link while it is not Up.
+/// live transport: the verdict must go Suspect, then Down, and a Suspect link
+/// still carries requests (keep going), a Down link does not.
 #[tokio::test]
 async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -11603,7 +11603,7 @@ async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     t.acks_on.store(false, Ordering::Relaxed);
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
-    assert!(warm_link_for(&conn, &key_name).is_none(), "a Suspect link must not carry an exec");
+    assert!(warm_link_for(&conn, &key_name).is_some(), "a Suspect link keeps going: it carries the exec at once");
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
     assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
