@@ -51,7 +51,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# The tree whose Cargo.lock is keyed: this checkout, or CI_BUILD_STORE_ROOT
+# when the script runs from a copy (the mesh-matrix previous build).
+ROOT = Path(os.environ.get("CI_BUILD_STORE_ROOT") or Path(__file__).resolve().parent.parent)
 MANIFEST = "build-store-manifest.json"
 
 
@@ -75,11 +77,13 @@ def normalise_features(features: str) -> list[str]:
     return sorted({f.strip() for f in features.replace(",", " ").split() if f.strip()})
 
 
-def inputs(variant: str, target: str, profile: str, features: str, cmd: str) -> dict:
+def inputs(variant: str, target: str, profile: str, features: str, cmd: str, commit: str | None = None) -> dict:
     lock = (ROOT / "Cargo.lock").read_bytes()
     return {
         "variant": variant,
-        "commit": os.environ.get("GITHUB_SHA") or _cmd("git", "-C", str(ROOT), "rev-parse", "HEAD"),
+        # The commit whose tree is built: this run's (GITHUB_SHA) unless the
+        # job builds another commit (the mesh-matrix previous build).
+        "commit": commit or os.environ.get("GITHUB_SHA") or _cmd("git", "-C", str(ROOT), "rev-parse", "HEAD"),
         "runner": f"{os.environ.get('RUNNER_OS', '?')}-{os.environ.get('RUNNER_ARCH', '?')}",
         "target": target,
         "profile": profile,
@@ -149,11 +153,13 @@ def usable_artifact(art: dict, repo_id: int, sha: str) -> bool:
             and run.get("head_sha") == sha)
 
 
-def find_artifact(repo: str, name: str, repo_id: int, sha: str) -> dict | None:
+def find_artifact(repo: str, name: str, repo_id: int, sha: str | None) -> dict | None:
+    """sha None: any head of this repository (the key names the built commit)."""
     q = urllib.parse.urlencode({"name": name, "per_page": 20})
     arts = _api(f"/repos/{repo}/actions/artifacts?{q}").get("artifacts", [])
     for a in arts:
-        if usable_artifact(a, repo_id, sha):
+        run = a.get("workflow_run") or {}
+        if usable_artifact(a, repo_id, sha if sha is not None else run.get("head_sha")):
             return a
     return None
 
@@ -204,11 +210,15 @@ def cmd_find(a) -> int:
     polls = 0
     try:
         while True:
-            art = find_artifact(repo, a.name, repo_id, sha)
+            art = find_artifact(repo, a.name, repo_id, None if a.any_head else sha)
             if art:
                 run_id = art["workflow_run"]["id"]
                 print(f"REUSED: {a.name} from run {run_id} (artifact {art['id']}, {art.get('size_in_bytes', 0)} bytes)")
                 _out(run_id=str(run_id))
+                return 0
+            if a.wait_minutes <= 0:
+                print(f"no {a.name}: building here")
+                _out(run_id="")
                 return 0
             if polls % 2 == 0:
                 pending, why = producer_pending(repo, sha, a.producer_workflow, a.producer_job, event)
@@ -293,14 +303,16 @@ def main(argv: list[str]) -> int:
     k.add_argument("--profile", required=True)
     k.add_argument("--features", default="")
     k.add_argument("--cmd", dest="build_cmd", required=True)
+    k.add_argument("--commit", help="the commit built, when it is not this run's")
     s = sub.add_parser("seal")
     s.add_argument("--variant", required=True)
     s.add_argument("--dir", required=True)
     f = sub.add_parser("find")
     f.add_argument("--variant", required=True)
     f.add_argument("--name", required=True)
-    f.add_argument("--producer-workflow", required=True)
-    f.add_argument("--producer-job", required=True)
+    f.add_argument("--producer-workflow", default="")
+    f.add_argument("--producer-job", default="")
+    f.add_argument("--any-head", action="store_true", help="accept a build from any head of this repository (the key names a fixed commit)")
     f.add_argument("--wait-minutes", type=float, default=20)
     v = sub.add_parser("verify")
     v.add_argument("--variant", required=True)
@@ -308,7 +320,7 @@ def main(argv: list[str]) -> int:
     sub.add_parser("self-test")
     a = ap.parse_args(argv)
     if a.action == "key":
-        inp = inputs(a.variant, a.target, a.profile, a.features, a.build_cmd)
+        inp = inputs(a.variant, a.target, a.profile, a.features, a.build_cmd, a.commit)
         _inputs_file(a.variant).write_text(json.dumps(inp, sort_keys=True))
         print(json.dumps(inp, indent=1, sort_keys=True))
         key = key_of(inp)

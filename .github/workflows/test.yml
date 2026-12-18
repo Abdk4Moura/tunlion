@@ -1491,6 +1491,8 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     uses: ./.github/workflows/mesh-matrix.yml
+    # The R2 sccache credentials for its build job (read-only outside main).
+    secrets: inherit
     # The same sequence budget as before (pull request 2 x 10, main 5 x 20 per
     # service), cut into more, shorter shards: a 10-sequence shard ran 25 to 28
     # minutes and a 4-sequence one up to 20 on a red commit (a failing
