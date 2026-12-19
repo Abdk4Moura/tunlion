@@ -835,7 +835,7 @@ impl Core {
 
 /// This device's certificate for identity-expose: the stored local cert,
 /// else a self-certification from the overlay key (the CLI's `expose_cert`).
-fn redeem_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::DeviceCert> {
+pub(crate) fn local_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::DeviceCert> {
     let path = store.local_device_cert_path();
     if path.is_file() {
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -885,7 +885,7 @@ fn redeem_persist_grant(
         }
         cert.verify(filament_id::now_secs())
             .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
-        if let Some(existing) = redeem_expose_cert(dir, store) {
+        if let Some(existing) = local_expose_cert(dir, store) {
             if !existing.is_self_cert() && existing.user_pub == cert.user_pub {
                 return Err(CoreError::Refused(
                     "this device already holds a certificate; refusing to overwrite it".into(),
@@ -1030,12 +1030,12 @@ async fn run_redeem(
     sio.emit("pair-claim", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
 
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
-    let local_cert = redeem_expose_cert(&dir, &store);
+    let local_cert = local_expose_cert(&dir, &store);
     let has_owner_authority = filament_peerloop::owner_authority::owner_authority(&dir).holds_authority_here();
     let certless_at_start = local_cert.is_none()
         || !store.local_device_cert_path().is_file()
         || !has_owner_authority;
-    let expose_cert = redeem_expose_cert(&dir, &store);
+    let expose_cert = local_expose_cert(&dir, &store);
     let caps = pair_v2_caps();
     let scope = filament_id::IntroScope::Device.to_byte();
     let mut cer = Ceremony::new(&my_words, &my_nameplate, caps.clone(), scope);

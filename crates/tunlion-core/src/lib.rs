@@ -23,6 +23,7 @@ mod devices;
 mod engine_log;
 mod enrollment;
 mod join_codes;
+mod owner_join;
 mod join_input;
 mod lifecycle;
 mod recovery;
@@ -55,6 +56,7 @@ pub use join_codes::{
     OwnerProofStep, RedeemState, RedeemStatus, CODE_ALREADY_USED, MAX_WAIT_SECS,
     OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
+pub use owner_join::{OwnerJoinQuestion, OwnerJoinRequest, OwnerJoinState, OwnerJoinStatus};
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
 pub use join_input::{classify_join_text, format_join_text, JoinTextKind, JoinTextView};
 pub use link::{DeviceFacts, LinkProbe};
@@ -517,6 +519,8 @@ pub struct Core {
     /// Code redemptions in flight on this Core (join_codes.rs). In-memory
     /// only, like join codes: no durable state until a redemption commits.
     redeems: join_codes::Redeems,
+    /// Own-device joins this Core is hosting (owner_join.rs). In memory only.
+    owner_joins: owner_join::OwnerJoins,
     /// The running daemon engine's in-process control channel (`probe`).
     control: ControlSlot,
 }
@@ -799,6 +803,7 @@ impl Core {
             engine_seq: AtomicU64::new(0),
             join_codes: join_codes::JoinCodes::default(),
             redeems: join_codes::Redeems::default(),
+            owner_joins: owner_join::OwnerJoins::default(),
             control: ControlSlot::default(),
         })
     }

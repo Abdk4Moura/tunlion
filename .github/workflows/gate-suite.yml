@@ -100,6 +100,11 @@
 #                              and a blank Core joins it through
 #                              `Core::join_invitation`: preview, stored transfer
 #                              ceiling, local cert/name, and the owner's record
+#   core-owner-join-gates.sh   the Core hosts one of the owner's own devices
+#                              joining by code (`Core::owner_join_begin`) and a
+#                              blank CLI joins: one question with the full key,
+#                              the signed Enrol, listed as the owner's by the
+#                              store alone, no devices.json mark, a no adds nothing
 #   core-key-join-gates.sh     a real CLI owner makes a join key and a blank
 #                              Core joins with it through `Core::join_with_key`:
 #                              bad keys refused, the key's group, no owner
@@ -182,6 +187,7 @@ on:
       - 'cli/tests/core-send-e2e-gates.sh'
       - 'cli/tests/core-invitation-join-gates.sh'
       - 'cli/tests/core-key-join-gates.sh'
+      - 'cli/tests/core-owner-join-gates.sh'
       - 'cli/tests/demo-gates.sh'
       - 'cli/tests/pair-bystander-gates.sh'
       - 'cli/tests/promote-mbb-gates.sh'
@@ -358,7 +364,7 @@ jobs:
       # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
       # the core-web shard runs them.
       - name: Build Core E2E helpers
-        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
+        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key --bin owner-join
 
       # The in-process TURN server the relayed-QUIC gates point the fixture
       # backend at (cli/tests/relay-quic-gates.sh).
@@ -368,7 +374,7 @@ jobs:
       - name: Stage
         run: |
           mkdir -p gate-bins
-          for b in tunlion receive-code send-code join-invitation join-key; do
+          for b in tunlion receive-code send-code join-invitation join-key owner-join; do
             cp "target/ci-test/$b" "gate-bins/$b"
           done
           cp target/ci-test/examples/turn_fixture gate-bins/turn_fixture
