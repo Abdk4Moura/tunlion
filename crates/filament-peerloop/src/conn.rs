@@ -807,6 +807,38 @@ impl LinkPetname for Link {
 pub const RETIRED_SID_TTL: Duration = Duration::from_secs(2 * 60);
 pub const RETIRED_SID_TTL_CAP: Duration = Duration::from_secs(30 * 60);
 
+/// The heal-detection bound: a member presence that holds no live link is
+/// dialled again at least this often, whatever its retry ladders earned. A
+/// partition that heals elsewhere makes no event here (the sid stays on
+/// signaling and nothing signals), so only a dial finds the path back, and
+/// this is the longest that takes; a local network change dials at once
+/// (`member_redial_due`). 30 s: inside the rule book's settle bound (75 s,
+/// proofs/rulebook/real.py BOUND) with a ladder and an exchange to spare,
+/// where the 2 minute first window alone would not be. A member that never
+/// answers costs one ladder per bound (the warm tick restarted one every ten
+/// seconds before any window). Strangers keep the longer windows
+/// (`retired_sid_ttl`).
+pub const MEMBER_HEAL_BOUND: Duration = Duration::from_secs(30);
+
+/// The one member-redial decision: whether a member presence with no live
+/// link is dialled now. Not retired: yes. Retired by an exhausted ladder
+/// (`retired`: when, how many times): once its window has passed, the window
+/// capped at [`MEMBER_HEAL_BOUND`], or once the local network changed after
+/// the retirement. A digest suppression with no retirement record is never
+/// redialled here. Pure.
+pub fn member_redial_due(
+    suppressed: bool,
+    retired: Option<(Instant, u32)>,
+    net_changed_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !suppressed {
+        return true;
+    }
+    let Some((at, level)) = retired else { return false };
+    now.duration_since(at) >= retired_sid_ttl(level).min(MEMBER_HEAL_BOUND) || net_changed_at.is_some_and(|c| c > at)
+}
+
 /// The retirement window for a sid retired `level` times before. Pure.
 pub fn retired_sid_ttl(level: u32) -> Duration {
     RETIRED_SID_TTL
@@ -1760,6 +1792,7 @@ impl Conn {
                 warm_cutover: SimHashSet::default(),
                 upgrade_probe: SimHashMap::default(),
                 iface_snapshot: Vec::new(),
+                net_changed_at: None,
                 in_flight_since: SimHashMap::default(),
                 direct_flap: SimHashMap::default(),
                 flap_params: stall::direct_flap_params(),
@@ -2468,6 +2501,17 @@ impl Conn {
                 .is_none_or(|(at, level)| at.elapsed() < retired_sid_ttl(*level))
     }
 
+    /// Whether the member presence `pid`, holding no live link, is dialled now
+    /// ([`member_redial_due`]).
+    pub fn member_redial_due(&self, pid: &str) -> bool {
+        member_redial_due(
+            self.digest.suppressed_digest_adoptions.contains(pid),
+            self.digest.retired_at.get(pid).copied(),
+            self.resil.net_changed_at,
+            Instant::now(),
+        )
+    }
+
     /// The retry ladder (or the link cap) gave up on `pid`: retire it, for
     /// longer each time the same sid is given up on again. The level survives
     /// the re-adoption a lapsed window allows (that is a re-announce, not the
@@ -2515,6 +2559,26 @@ impl Conn {
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
+    /// Test entry for a local network change now (`note_network_change`).
+    #[cfg(test)]
+    pub(crate) fn network_changed_for_test(&mut self) {
+        self.resil.net_changed_at = Some(Instant::now());
+    }
+
+    /// Test entry for a sid retired `level` times before, the last time `ago`.
+    #[cfg(test)]
+    pub(crate) fn retire_sid_ago_for_test(&mut self, pid: &str, level: u32, ago: Duration) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let at = Instant::now().checked_sub(ago).expect("a past instant");
+        self.digest.retired_at.insert(pid.to_string(), (at, level));
+    }
+
+    /// Test entry for a ladder giving up on `pid` (`retire_sid`).
+    #[cfg(test)]
+    pub(crate) fn retire_sid_for_test(&mut self, pid: &str) {
+        self.retire_sid(pid);
+    }
+
     /// `retire_sid` without raising the level: the retirement window stays
     /// what the sid's history earned. For a ladder stop that says nothing
     /// about the path (the sid left, or never offered).
@@ -2522,6 +2586,28 @@ impl Conn {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         let level = self.digest.retired_at.get(pid).map_or(0, |(_, level)| *level);
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
+    /// The sid `pid` sent us the signal payload `data`. It is there either way,
+    /// so a departure noted for it is void. Only a signal that STARTS
+    /// something from the peer (an offer, a transport-offer or hint, a PAKE
+    /// or any other control) is contact that lifts a retirement: an answer or
+    /// a candidate only continues one of our own attempts, and a peer that
+    /// answers after the attempt was abandoned (a tunlion-core client ~20 s
+    /// late, 2026-12-19) otherwise lifted the retirement its exhausted ladder
+    /// earned after every rung, so the ladder never ended.
+    pub fn note_sid_signal(&mut self, pid: &str, data: &Value) {
+        let continues_ours = data["type"].as_str() == Some("candidate")
+            || (data["type"].as_str() == Some("description")
+                && data["description"]["type"].as_str() == Some("answer"));
+        if continues_ours && self.sid_retired(pid) {
+            self.builds.departed.remove(pid);
+            self.log.debug(&format!(
+                "tunlion: retired sid {pid} sent a late answer or candidate; still retired (only a new attempt from it lifts that)"
+            ));
+            return;
+        }
+        self.note_sid_contact(pid);
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.

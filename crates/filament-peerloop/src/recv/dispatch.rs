@@ -2282,6 +2282,20 @@ pub(in crate::recv::dispatch) async fn dial_unlinked_members(
     );
     for p in waiting {
         let pid = p["id"].as_str().unwrap_or_default().to_string();
+        // A presence is not the sid making contact: `maybe_adopt` is a Contact
+        // and lifts a retirement, and this runs on every warm-hold tick, which
+        // restarted a fresh five-rung ladder ten seconds after each
+        // exhaustion, forever, toward a sid that never answers. So a member
+        // whose ladder gave up waits for the one member-redial decision: its
+        // window, capped at the heal-detection bound, or a local network
+        // change. Contact from the sid itself (`note_sid_contact`) or a new
+        // sid still dials at once.
+        if !conn.member_redial_due(&pid) {
+            log.debug(&format!(
+                "member {pid} not dialled: its retry ladder gave up; it is dialled again within the heal bound or on a network change"
+            ));
+            continue;
+        }
         let r = conn.maybe_adopt(&p, true).await;
         peer_step(true, &pid, "member adoption", r, log)?;
     }
@@ -2302,6 +2316,115 @@ pub(in crate::recv::dispatch) fn mesh_backoff_active(
 mod member_presence_tests {
     use super::unlinked_member_presences;
     use serde_json::json;
+
+    /// dovm, 2026-12-19: a member presence whose retry ladder was exhausted
+    /// (`STALL-LADDER-EXHAUSTED`, the sid retired) was dialled again by the
+    /// warm-hold tick ten seconds later through `dial_unlinked_members`, whose
+    /// `maybe_adopt` is a Contact and lifted the retirement it never checked:
+    /// a fresh five-rung ladder toward a sid that never answers, forever
+    /// (one peer-connection build every ~17 s on the owner daemon). A retired
+    /// member stays retired for its window; the presence is not contact.
+    #[tokio::test]
+    async fn a_member_presence_whose_ladder_gave_up_is_not_dialled_again_in_its_window() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut conn = crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        );
+        let pid = "sid-never-answers";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_for_test(pid);
+        assert!(conn.sid_retired(pid));
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(conn.sid_retired(pid), "the member dial lifted the retirement of a sid its ladder gave up on");
+        assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "a retired member was dialled again");
+    }
+
+    fn member_conn(sio: filament_signal::Client) -> crate::conn::Conn {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        )
+    }
+
+    /// The rule book's heal (setup b, owned_join c, owned_join a, partition b,
+    /// remove a, heal): a partition that heals elsewhere makes no event on
+    /// this device, so a member whose ladders gave up during it is found again
+    /// only by a dial. A member retired four times (a 30 minute window) is
+    /// still dialled once the heal-detection bound has passed since its last
+    /// retirement: the bound on finding a healed path, whatever the ladders
+    /// earned.
+    #[tokio::test]
+    async fn a_member_retired_longer_than_the_heal_bound_is_dialled_again() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-healed";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 4, crate::conn::RETIRED_SID_TTL + std::time::Duration::from_secs(1));
+        assert!(conn.sid_retired(pid), "within its 30 minute window");
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a member past the heal bound was left retired: a healed path is never found");
+    }
+
+    /// A local network change (an interface back, a new address) is the one
+    /// local event that a lost path may exist again: a member whose ladder
+    /// gave up a moment ago is dialled at once, not after its window.
+    #[tokio::test]
+    async fn a_local_network_change_dials_a_retired_member_at_once() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-path-back";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 0, std::time::Duration::from_secs(1));
+        conn.network_changed_for_test();
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a network change after the retirement did not dial the member");
+    }
+
+    /// The member-redial decision, every branch. Pure.
+    #[test]
+    fn the_member_redial_decision() {
+        use crate::conn::{member_redial_due, MEMBER_HEAL_BOUND};
+        use std::time::Duration;
+        let at = filament_transport::clock::now();
+        let s = Duration::from_secs(1);
+        assert!(member_redial_due(false, None, None, at), "not retired: dialled");
+        assert!(!member_redial_due(true, None, None, at + MEMBER_HEAL_BOUND), "a digest suppression alone is not redialled here");
+        assert!(!member_redial_due(true, Some((at, 0)), None, at + s), "within its window");
+        assert!(member_redial_due(true, Some((at, 0)), None, at + MEMBER_HEAL_BOUND), "its window passed");
+        assert!(member_redial_due(true, Some((at, 4)), None, at + MEMBER_HEAL_BOUND), "a long window is capped at the heal bound");
+        assert!(member_redial_due(true, Some((at, 4)), Some(at + s), at + s + s), "a network change after the retirement");
+        assert!(!member_redial_due(true, Some((at + s, 4)), Some(at), at + s + s), "a network change before it is not one");
+    }
 
     /// One way to link a member the registry vouches for: the warm tick and a
     /// registry that learned members both call `dial_unlinked_members`, and

@@ -6008,6 +6008,31 @@ async fn a_serving_link_never_gets_a_fresh_responder() {
     assert!(!serving.is_dead(), "the serving transport was closed");
 }
 
+/// dovm, 2026-12-19: a tunlion-core client answered every offer ~20 s late,
+/// after the attempt it answered was abandoned. Each late answer and its
+/// trickled candidates counted as the sid making contact and lifted the
+/// retirement its exhausted ladder had earned, so the next tick dialled it
+/// again: a rebuild every ~17 s, forever. Only a signal that starts something
+/// from the peer (an offer, a transport-offer or hint) is contact; an answer
+/// or a candidate only continues one of OUR attempts.
+#[tokio::test]
+async fn only_a_signal_that_starts_an_attempt_lifts_a_retirement() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-answers-late";
+    conn.retire_sid(pid);
+    let answer = json!({ "type": "description", "pc": 3, "description": { "type": "answer", "sdp": "v=0" } });
+    let cand = json!({ "type": "candidate", "pc": 3, "candidate": { "candidate": "candidate:1 1 udp 1 10.0.0.9 9 typ host" } });
+    conn.note_sid_signal(pid, &answer);
+    conn.note_sid_signal(pid, &cand);
+    assert!(conn.sid_retired(pid), "a late answer or candidate for an abandoned attempt lifted the retirement");
+    let offer = json!({ "type": "description", "pc": 4, "description": { "type": "offer", "sdp": "v=0" } });
+    conn.note_sid_signal(pid, &offer);
+    assert!(!conn.sid_retired(pid), "an offer from the sid is contact");
+    conn.retire_sid(pid);
+    conn.note_sid_signal(pid, &json!({ "type": "transport-offer", "v": 1, "addrs": [] }));
+    assert!(!conn.sid_retired(pid), "a transport-offer from the sid is contact");
+}
+
 /// The owner's Mac and dovm, 2026-12-19: a fleet WebRTC link was Up, the
 /// path dropped, and dovm (the offerer) rebuilt its peer connection, closing
 /// the old one; the close never reached the Mac, so nothing latched the Mac's
