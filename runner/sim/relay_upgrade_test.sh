@@ -27,6 +27,9 @@
 # ASSERTS (deterministic; RUNS x):
 #   RUN U (heal -> UPGRADE):
 #     (a) the session FELL to the relay route (the trapdoor we're escaping),
+#     (a2) that relay route is the same QUIC link relayed through TURN (step 3
+#         of docs/design/quic-over-turn.md): rung (d) re-races with only the
+#         relay candidate, and no WebRTC link is ever built between two CLIs,
 #     (b) the prober DETECTED a direct path and UPGRADED back ("upgraded back to a
 #         direct path") within the expected window,
 #     (c) the session stayed intact + byte-EXACT across the upgrade (sha256),
@@ -92,7 +95,11 @@ UPGRADE_VERIFY_IDLE_MS="${UPGRADE_VERIFY_IDLE_MS:-900}"  # idle guard during ver
 # built at the first stall (about 2 s in, on both ends), so 80MB finished before
 # the heal (UNBLOCK_MS) and the prober's verify window and the upgrade was not
 # observable (2 of 8 U runs). The assertions are unchanged.
-BIG_BYTES="${BIG_BYTES:-240000000}"
+# 800MB since the relay phase is relayed QUIC (rung d over QUIC): it moves
+# about 70 MiB/s through the loopback coturn, where the WebRTC relay crawled,
+# so 240MB finished about 3 s into the relay phase, before the heal, and there
+# was no transfer left for the upgrade to land in. The assertions are unchanged.
+BIG_BYTES="${BIG_BYTES:-800000000}"
 RUNS="${RUNS:-2}"                          # determinism: repeat the whole gate
 RETRIES="${RETRIES:-10}"                   # re-seats for the independently-flaky initial dial
 
@@ -146,7 +153,10 @@ sleep 2
 # bind (port taken, a distro service holding it) leaves no relay at all, and
 # every later "fell to relay" check would then be measuring nothing.
 turn_listening() {
-  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)$TURN_PORT\$"
+  # grep reads all of its input (no -q): under pipefail an early-exiting grep
+  # fails the pipeline when awk takes SIGPIPE, which a host with many sockets
+  # (a long ss listing) hits every time.
+  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -E "(^|:)$TURN_PORT\$" >/dev/null
 }
 if kill -0 "$OWN_TURN" 2>/dev/null && turn_listening; then
   ok "coturn up and listening on udp 127.0.0.1:$TURN_PORT (relay candidates available)"
@@ -267,6 +277,9 @@ one_attempt() {
   A_RELAYED=0; grep -hqi "on relay, via a TURN server" "$SENDLOG" "$UPLOG" 2>/dev/null && A_RELAYED=1
   A_UPGRADED=0; grep -hq "upgraded back to a direct path" "$SENDLOG" "$UPLOG" 2>/dev/null && A_UPGRADED=1
   A_NOFLAP=0;  grep -hq "staying on relay (no flap)" "$SENDLOG" "$UPLOG" 2>/dev/null && A_NOFLAP=1
+  # Which relay: a QUIC link over the TURN allocation, or a WebRTC build.
+  A_QUIC_RELAY=0; grep -hq "DIRECT-CONNECT ok (route: relay via" "$SENDLOG" "$UPLOG" 2>/dev/null && A_QUIC_RELAY=1
+  A_WEBRTC=0;  grep -hq "tunlion: ESTABLISH peer=" "$SENDLOG" "$UPLOG" 2>/dev/null && A_WEBRTC=1
 }
 
 # Evidence for a re-seat: what the attempt's two ends said, and what landed in
@@ -333,6 +346,11 @@ for n in $(seq 1 "$RUNS"); do
     ok "[$tagU] (a) session FELL to the relay route (the one-way trapdoor)"
   else
     bad "[$tagU] (a) never reached relay — nothing to upgrade away from"; GATE_OK=0
+  fi
+  if [ "$A_QUIC_RELAY" = "1" ] && [ "$A_WEBRTC" = "0" ]; then
+    ok "[$tagU] (a2) the relay route is relayed QUIC, no WebRTC link built"
+  else
+    bad "[$tagU] (a2) the relay route was not relayed QUIC (quic_relay=$A_QUIC_RELAY webrtc_build=$A_WEBRTC)"; GATE_OK=0
   fi
   if [ "$A_UPGRADED" = "1" ]; then
     ok "[$tagU] (b) prober DETECTED direct + UPGRADED back ('upgraded back to a direct path')"

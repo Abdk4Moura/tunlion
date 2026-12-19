@@ -72,8 +72,14 @@ pub struct LinkObs<'a> {
     pub has_transport: bool,
     /// The transport's own liveness verdict.
     pub alive: bool,
-    /// An authenticated direct (QUIC) link rather than WebRTC/relay.
+    /// An authenticated direct (QUIC) link rather than WebRTC/relay. A
+    /// relayed QUIC link is direct here: it is the same QUIC link, with its
+    /// own keepalive and heartbeat lane. Where it goes is [`Self::route`].
     pub direct: bool,
+    /// The kind of path a direct link's route label names (`Link::direct_route`
+    /// read by `RouteKind::parse`): lan, direct, or relay for a relayed QUIC
+    /// link. `None` for a WebRTC link or an unknown label.
+    pub route: Option<crate::route_kind::RouteKind>,
     /// Milliseconds since the transport last moved bytes either way.
     pub idle_ms: u64,
     /// Milliseconds since the link was established (`Link::established_at`).
@@ -178,10 +184,10 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
                         serves_requests(chosen, peer),
                         || format!("link_manager chose ineligible link pid={pid} for peer={peer}"),
                     );
-                    let any_direct = links.iter().any(|l| serves_requests(l, peer) && l.direct);
+                    let best = links.iter().filter(|l| serves_requests(l, peer)).map(path_rank).max();
                     crate::sim::assertions::record_always(
                         "lm_p6_prefer_direct",
-                        !any_direct || chosen.direct,
+                        best.is_none_or(|b| path_rank(chosen) == b),
                         || format!("link_manager picked relay pid={pid} while direct existed"),
                     );
                 }
@@ -223,13 +229,26 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
     }
 }
 
+/// THE rank of a link's path, higher is preferred: a QUIC link over a direct
+/// or local path (2), a QUIC link over a TURN relay (1), a WebRTC link (0).
+/// The one place paths are ranked (docs/design/quic-over-turn.md 4.4). Pure.
+pub fn path_rank(l: &LinkObs<'_>) -> u8 {
+    use crate::route_kind::RouteKind;
+    match (l.direct, l.route) {
+        (false, _) => 0,
+        (true, Some(RouteKind::Relay)) => 1,
+        (true, _) => 2,
+    }
+}
+
 /// THE order between two links to one device, for everything that picks one
-/// of them ([`place`], [`route_link`]): a direct link over a relayed one, then
-/// the longest-lived, then the smallest pid, so the same link set always
-/// yields the same choice. `max_by` with this picks the preferred link. Pure.
+/// of them ([`place`], [`route_link`]): the better path ([`path_rank`]: a
+/// direct QUIC link over a relayed QUIC one over a WebRTC one), then the
+/// longest-lived, then the smallest pid, so the same link set always yields
+/// the same choice. `max_by` with this picks the preferred link. Pure.
 pub fn link_order(a: &LinkObs<'_>, b: &LinkObs<'_>) -> std::cmp::Ordering {
-    a.direct
-        .cmp(&b.direct)
+    path_rank(a)
+        .cmp(&path_rank(b))
         .then_with(|| age_rank(a).cmp(&age_rank(b)))
         // Reversed so `max_by` picks the SMALLEST pid on a full tie.
         .then_with(|| b.pid.cmp(a.pid))
@@ -631,6 +650,7 @@ mod tests {
             has_transport: true,
             alive: true,
             direct: false,
+            route: None,
             idle_ms: 0,
             age_ms: Some(0),
             peer_daemon: true,
@@ -1393,5 +1413,80 @@ mod tests {
         assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
         assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
         assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Wait);
+    }
+}
+
+#[cfg(test)]
+mod path_rank_tests {
+    use super::*;
+    use crate::route_kind::RouteKind;
+
+    fn link<'a>(pid: &'a str, direct: bool, label: &str, age: u64) -> LinkObs<'a> {
+        LinkObs {
+            pid,
+            verified_name: Some("dvps"),
+            lan_device_name: None,
+            identity_known: true,
+            has_transport: true,
+            alive: true,
+            direct,
+            route: if direct { RouteKind::parse(label) } else { None },
+            idle_ms: 0,
+            age_ms: Some(age),
+            peer_daemon: true,
+            device_key: None,
+        }
+    }
+
+    /// The race (`direct::race_rank`) and link placement rank paths the same
+    /// way: what the race prefers is what `link_order` keeps.
+    #[test]
+    fn the_race_and_link_order_rank_paths_alike() {
+        use filament_transport::direct::{race_rank, RacePath};
+        let cases = [
+            ("direct-quic", RacePath::Direct),
+            ("holepunched", RacePath::Punched),
+            ("relay via cloudflare", RacePath::Relay),
+            ("relay via tunlion", RacePath::Relay),
+        ];
+        for (la, pa) in cases {
+            for (lb, pb) in cases {
+                let (a, b) = (link("a", true, la, 1), link("b", true, lb, 1));
+                if path_rank(&a) <= path_rank(&b) {
+                    continue;
+                }
+                // `a` is the better link: every race connection over its path
+                // ranks above every one over `b`'s (lower race_rank is better).
+                for da in [true, false] {
+                    for db in [true, false] {
+                        assert!(race_rank(pa, da) < race_rank(pb, db), "{la} against {lb}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A relayed QUIC link ranks below any direct path and above a WebRTC
+    /// link, whatever their ages; among equals the older one wins as before.
+    #[test]
+    fn a_relayed_quic_link_ranks_between_direct_and_webrtc() {
+        let direct = link("d", true, "direct over eth0", 1);
+        let lan = link("l", true, "lan (direct over wlan0)", 1);
+        let relayed = link("r", true, "relay via tunlion over tls", 1_000_000);
+        let webrtc = link("w", false, "relay", 9_000_000);
+        assert_eq!(path_rank(&direct), 2);
+        assert_eq!(path_rank(&lan), 2);
+        assert_eq!(path_rank(&relayed), 1);
+        assert_eq!(path_rank(&webrtc), 0);
+        let all = [webrtc.clone(), relayed.clone(), direct.clone()];
+        assert_eq!(place(Work::Interactive, "dvps", &all), Placement::Reuse { pid: "d".into() });
+        let no_direct = [webrtc.clone(), relayed.clone()];
+        assert_eq!(place(Work::Interactive, "dvps", &no_direct), Placement::Reuse { pid: "r".into() });
+        let older_relay = link("r2", true, "relay via tunlion", 2_000_000);
+        assert_eq!(
+            place(Work::Interactive, "dvps", &[relayed, older_relay]),
+            Placement::Reuse { pid: "r2".into() },
+            "two relayed links: the longest-lived"
+        );
     }
 }

@@ -152,6 +152,7 @@ fn is_keepalive(v: &Value) -> bool {
 /// this returned "relay", so the banner it promises on every relayed transfer
 /// never printed once.
 pub const ROUTE_RELAY: &str = "relay";
+
 /// A link whose path could not be read (its ICE pair was not available in
 /// time). Shown as is: never mapped to relay or to direct.
 pub const ROUTE_UNKNOWN: &str = "unknown";
@@ -895,6 +896,24 @@ pub trait Transport: Send + Sync {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
+    /// Does this transport ride a TURN relay? A relayed QUIC link says so
+    /// here (its socket is an allocation); a WebRTC link's relay is read from
+    /// its ICE pair instead (`describe_path`).
+    fn relayed(&self) -> bool {
+        false
+    }
+
+    /// Our relayed address, when this link rides an allocation of ours (the
+    /// leg won on our relay endpoint): it moves when that allocation rotates.
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// The link went quiet: check what it rides, off the caller. A link on
+    /// an allocation of ours asks the TURN server whether the allocation is
+    /// still there, and a refusal or no answer makes the link dead
+    /// (`is_dead`). Nothing for any other path.
+    fn check_path(&self) {}
     /// The underlying QUIC connection, when this transport has one.
     ///
     /// Exists so a caller can run its own authenticated exchange over the SAME
@@ -2908,6 +2927,7 @@ pub async fn describe_path(t: &dyn Transport, peer: Option<&Peer>) -> PathInfo {
     } else if peer.is_some() {
         info.key_exchange = Some(WEBRTC_KEY_EXCHANGE.to_string());
     }
+    info.relay = t.relayed();
     if let Some(ra) = t.remote_addr() {
         info.remote = Some(ra.to_string());
         info.class = Some(crate::hooks::ip_class(ra.ip()));

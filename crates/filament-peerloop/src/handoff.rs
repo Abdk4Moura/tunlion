@@ -1,4 +1,6 @@
-//! Make-before-break promotion of a serving WebRTC link to direct QUIC.
+//! Make-before-break promotion of a serving WebRTC link to direct QUIC, and
+//! the same frame-boundary move for a send riding a relayed link when it
+//! upgrades to direct (`l2::warm_send::hand_off_sessions`).
 //!
 //! After a one-time code's PAKE confirms, both ends hold an authenticated
 //! WebRTC link and race direct QUIC keyed by the ceremony secret. The link that
@@ -274,6 +276,15 @@ impl Transport for HandoffTransport {
     }
     fn has_flowed(&self) -> bool {
         self.current().has_flowed()
+    }
+    fn relayed(&self) -> bool {
+        self.current().relayed()
+    }
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        self.current().relay_allocation()
+    }
+    fn check_path(&self) {
+        self.current().check_path()
     }
 }
 

@@ -360,12 +360,18 @@ jobs:
       - name: Build Core E2E helpers
         run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
 
+      # The in-process TURN server the relayed-QUIC gates point the fixture
+      # backend at (cli/tests/relay-quic-gates.sh).
+      - name: Build the TURN fixture
+        run: cargo build --profile ci-test --locked -p tunlion-transport --example turn_fixture
+
       - name: Stage
         run: |
           mkdir -p gate-bins
           for b in tunlion receive-code send-code join-invitation join-key; do
             cp "target/ci-test/$b" "gate-bins/$b"
           done
+          cp target/ci-test/examples/turn_fixture gate-bins/turn_fixture
           sha256sum gate-bins/*
 
       - uses: actions/upload-artifact@v4

@@ -463,7 +463,8 @@ impl Conn {
         if link.source == source {
             return true;
         }
-        matches!(inner, Ev::Control(..) | Ev::Chunk(..)) && link.worker_sources.contains(&source)
+        matches!(inner, Ev::Control(..) | Ev::Chunk(..))
+            && (link.worker_sources.contains(&source) || self.draining_for(pid, source))
     }
 
     /// Buffer a pre-adoption event for a registered source. Per-source and total

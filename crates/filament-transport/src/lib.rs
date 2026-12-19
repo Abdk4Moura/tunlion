@@ -32,4 +32,5 @@ pub mod http;
 pub mod lan;
 pub mod live;
 pub mod net;
+pub mod relay;
 pub mod turn_bridge;

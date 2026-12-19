@@ -1662,6 +1662,7 @@ fn with_link_observations<R>(
                 v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
             },
             direct: l.direct,
+            route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
             idle_ms: if conn.link_liveness(pid).answering() {
                 0
             } else {
@@ -1744,6 +1745,7 @@ impl Conn {
                 rescue_hold: SimHashMap::default(),
                 rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
+                draining: SimHashMap::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
                 upgrade_probe: SimHashMap::default(),
