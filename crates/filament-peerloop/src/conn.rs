@@ -42,6 +42,8 @@
 //!     frozen `recv_cmd`; the abstraction waits on the `Link` move.
 //!   - `crate::test_hooks` and the FLEET/REJOIN constants: process/test facts, not
 //!     host services.
+mod arbiter_glue;
+pub use arbiter_glue::{LINK_KEEP, LINK_KEEP_ACK};
 mod builds;
 mod digest;
 mod direct;
@@ -1057,11 +1059,11 @@ pub struct Conn {
     /// and is dropped there; the answer to the other side's later hello
     /// carries it again. Cleared with the link.
     pub lan_hello_answered: SimHashSet<String>,
-    /// LAN links this end dialed (the rest it accepted). Two siblings that
-    /// dial each other at once get two links; the tie-break keeps the one the
-    /// lower device key dialed (`lan_glue::lan_duplicates`). Cleared with the
-    /// link.
-    pub lan_dialed: SimHashSet<String>,
+    /// Per device key, which of its links stays (`link_arbiter`).
+    pub arbiters: SimHashMap<[u8; 32], crate::link_arbiter::Arbiter>,
+    /// Links an arbiter closed from a context that cannot close (an unlink,
+    /// a tick); the next arbiter call hands them to a caller that does.
+    pub(crate) arbiter_closes: Vec<String>,
     pub active: Option<String>, // the transfer-target sid (send side)
     /// A code-claimed receive is bound to the peer that completed PAKE. The sid
     /// may change on signaling reconnect, so retain its install uid as well.
@@ -1579,6 +1581,17 @@ pub fn warm_link_for_in(
     with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
+                // Work for a device goes on the link both ends keep of its
+                // links (`link_arbiter`), when that one serves the request.
+                let kept = links
+                    .iter()
+                    .find(|l| l.pid == pid)
+                    .and_then(|l| l.device_key)
+                    .and_then(|k| conn.arbiter_primary(&k));
+                let pid = match kept {
+                    Some(k) if k != pid && links.iter().any(|l| l.pid == k && crate::link_manager::serves_requests(l, peer)) => k,
+                    _ => pid,
+                };
                 let t = conn.links.get(&pid)?.transport.clone()?;
                 Some((pid, t))
             }
@@ -1737,7 +1750,8 @@ impl Conn {
             direct: DirectRaceState::default(),
             lan: None,
             lan_hello_answered: SimHashSet::default(),
-            lan_dialed: SimHashSet::default(),
+            arbiters: SimHashMap::default(),
+            arbiter_closes: Vec::new(),
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
@@ -2781,8 +2795,8 @@ impl Conn {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
+        self.arbiter_link_gone(pid);
         self.lan_hello_answered.remove(pid);
-        self.lan_dialed.remove(pid);
         // A drop invalidates the build that produced the dying link, never a
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.

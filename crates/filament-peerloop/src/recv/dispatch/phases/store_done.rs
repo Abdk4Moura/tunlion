@@ -457,18 +457,14 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
-                            .links
-                            .iter()
-                            .map(|(sid, l)| {
-                                (sid.clone(), l.swept_key(), l.peer_daemon, l.direct_route == filament_transport::lan::ROUTE_LAN)
-                            })
-                            .collect();
-                        for old in crate::recv::identity::superseded_daemon_links_lan(&held, &pid, &cert.device_pub) {
-                            log.debug(&format!(
-                                "  {pid} proved the device {old} was: retiring the earlier daemon link"
-                            ));
-                            conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+                        // The proven link joins its device's arbiter: which
+                        // of the links to it stays is one choice by one end,
+                        // never this end's proof order (`link_arbiter`).
+                        if let Some(mine) = ports.identity.local_device_cert() {
+                            for old in conn.arbiter_link_ready(&pid, &mine.device_pub) {
+                                log.debug(&format!("  link arbiter: closing {old}, the device keeps another link"));
+                                conn.retire_link(&old, crate::conn::DropReason::Refused);
+                            }
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {

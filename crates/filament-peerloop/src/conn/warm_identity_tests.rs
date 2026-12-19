@@ -10134,11 +10134,13 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
 struct AtAddr {
     addr: std::net::SocketAddr,
     alive: bool,
+    binding: Vec<u8>,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
 }
 impl AtAddr {
     fn new(addr: std::net::SocketAddr, alive: bool) -> Self {
-        Self { addr, alive, beat_nonce: std::sync::Mutex::new(None) }
+        Self { addr, alive,
+            binding: vec![0xaa; 32], beat_nonce: std::sync::Mutex::new(None) }
     }
 }
 #[async_trait::async_trait]
@@ -10183,7 +10185,7 @@ impl Transport for AtAddr {
         Some(self.addr)
     }
     fn channel_binding(&self) -> Option<Vec<u8>> {
-        Some(vec![0xaa; 32])
+        Some(self.binding.clone())
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -10398,81 +10400,77 @@ async fn a_lan_fleet_link_proven_only_by_possession_stays_unverified() {
     assert!(unverified_lan_fleet_held(&conn).is_empty());
 }
 
-/// A link that proved a sibling's key by possession alone never takes part in
-/// the duplicate-link tie-break: whichever side dialed it and however the
-/// links sort, the admitted sibling link is never dropped for it. Two
-/// admitted links still reduce to one.
+/// Which of a sibling's admitted links stays is one choice by one end, and
+/// nothing is closed before the other end holds the kept link: the follower
+/// (the higher key) never closes one, and the keeper (the lower key) closes
+/// the rest only on the follower's ack. (Replaces the per-end duplicate
+/// rule, which closed by local facts and could keep a different link on each
+/// end.)
 #[tokio::test]
-async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
+async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
     let sib = [9u8; 32];
-    for (proof_pid, real_pid) in [("lan-a", "lan-z"), ("lan-z", "lan-a")] {
-        for ours_lower in [true, false] {
-            let our_pub = if ours_lower { [0u8; 32] } else { [0xffu8; 32] };
-            let (mut conn, _far, _rx) = test_conn().await;
-            let proof = lan_proof_only(proof_pid, "192.168.1.9", sib, PrincipalKind::OwnerDevice);
-            let mut real = lan_proof_only(real_pid, "192.168.1.7", sib, PrincipalKind::OwnerDevice);
-            real.identity_proven_fps = None;
-            real.admit_fleet([1; 32], sib, u64::MAX);
-            conn.links.insert(proof_pid.into(), proof);
-            conn.links.insert(real_pid.into(), real);
-            conn.observe_heartbeats();
-            conn.observe_heartbeats();
-            // The tie-break keeps a link we dialed when our key is lower,
-            // else one the sibling dialed: make the proof-only link that one.
-            if ours_lower {
-                conn.lan_dialed.insert(proof_pid.into());
-            } else {
-                conn.lan_dialed.insert(real_pid.into());
-            }
-            assert!(
-                crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib).is_empty(),
-                "proof-only {proof_pid}, admitted {real_pid}, ours lower: {ours_lower}"
-            );
-            // Allowed arm: once a fleet-hello admits it too, one is dropped
-            // (which one is the lowest channel binding's call, the same on
-            // both ends: `lan_duplicates`).
-            conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
-            conn.observe_heartbeats();
-            conn.observe_heartbeats();
-            let dropped = crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib);
-            assert_eq!(dropped.len(), 1, "two admitted links reduce to one: {dropped:?}");
-            assert!(dropped[0] == real_pid || dropped[0] == proof_pid, "{dropped:?}");
+    let link = |pid: &str, ip: &str, b: u8| {
+        let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
+        l.identity_proven_fps = None;
+        l.transport = Some(Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) }));
+        l.admit_fleet([1; 32], sib, u64::MAX);
+        l
+    };
+    for keeper in [true, false] {
+        let ours = if keeper { [0u8; 32] } else { [0xffu8; 32] };
+        let (mut conn, _far, _rx) = test_conn().await;
+        conn.links.insert("lan-a".into(), link("lan-a", "192.168.1.7", 1));
+        conn.links.insert("lan-z".into(), link("lan-z", "192.168.1.9", 2));
+        conn.observe_heartbeats();
+        conn.observe_heartbeats();
+        assert!(conn.arbiter_link_ready("lan-z", &ours).is_empty(), "keeper {keeper}: closed on a ready");
+        assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty(), "keeper {keeper}: closed on a ready");
+        let ack = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 1 });
+        let keep = serde_json::json!({ "type": crate::conn::LINK_KEEP, "binding": hex::encode([1u8; 32]), "epoch": 1 });
+        if keeper {
+            // The lowest binding stays (lan-a, announced second: epoch 2); the
+            // other closes once the follower acks holding it. An ack for the
+            // earlier announce closes nothing.
+            assert!(conn.arbiter_frame("lan-a", &ack, &ours).is_empty(), "closed on a stale ack");
+            let ack2 = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 2 });
+            let closes = conn.arbiter_frame("lan-a", &ack2, &ours);
+            assert!(closes == vec!["lan-z".to_string()], "keeper: {closes:?}");
+        } else {
+            assert!(conn.arbiter_frame("lan-a", &keep, &ours).is_empty(), "the follower closed a link");
+            assert!(conn.arbiter_frame("lan-a", &ack, &ours).is_empty(), "the follower closed a link");
+            assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-a"), "the follower uses the kept link");
         }
     }
 }
 
-/// #965 review: the duplicate-link tie-break counts only LAN links on which
-/// the sibling's key is PROVEN. A second link that merely carries the key,
-/// unproven, is neither kept nor dropped by it.
+/// #965 review: a device's arbiter counts only links on which the sibling's
+/// key is PROVEN. A second link that merely carries the key, unproven, is
+/// neither kept nor closed by it.
 #[tokio::test]
-async fn lan_duplicates_count_only_proven_links() {
+async fn a_devices_arbiter_counts_only_proven_links() {
     let (mut conn, _far, _rx) = test_conn().await;
     let sib = [9u8; 32];
-    let lan = |pid: &str| {
-        let mut l = direct_link(pid, "sib", "sib", FakeQuic::flowing());
-        l.trusted = false;
-        l.direct_route = filament_transport::lan::ROUTE_LAN.into();
-        l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
-        l
+    let at = |ip: &str, b: u8| -> Arc<dyn Transport> {
+        Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) })
     };
-    let mut proven = lan("lan-p");
+    let mut proven = lan_proof_only("lan-p", "192.168.1.7", sib, PrincipalKind::OwnerDevice);
+    proven.identity_proven_fps = None;
+    proven.transport = Some(at("192.168.1.7", 2));
     proven.admit_fleet([1; 32], sib, u64::MAX);
-    let mut unproven = lan("lan-u");
+    let mut unproven = direct_link("lan-u", "sib", "sib", at("192.168.1.8", 1));
+    unproven.trusted = false;
+    unproven.direct_route = filament_transport::lan::ROUTE_LAN.into();
     unproven.identity_device_pub = Some(sib);
     conn.links.insert("lan-p".into(), proven);
     conn.links.insert("lan-u".into(), unproven);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.lan_dialed.insert("lan-u".into());
-    // Our key is lower, so the tie-break would keep a link WE dialed: only
-    // the unproven one is ours. It must not be kept, and the proven one must
-    // not be dropped in its favour.
-    assert!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib).is_empty());
-    // Once both are proven, the rule applies.
-    conn.links.get_mut("lan-u").unwrap().admit_fleet([1; 32], sib, u64::MAX);
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib), vec!["lan-p".to_string()]);
+    assert!(conn.arbiter_link_ready("lan-p", &[0u8; 32]).is_empty());
+    assert!(conn.arbiter_link_ready("lan-u", &[0u8; 32]).is_empty());
+    // Only the proven link joined the arbiter; the unproven one (with the
+    // lower binding) is not weighed and is never the kept link.
+    assert_eq!(conn.arbiters.get(&sib).map(|a| a.held().count()), Some(1));
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-p"));
 }
 
 /// The CLI end that offered first answers the peer's later renegotiation (a
@@ -11365,7 +11363,7 @@ async fn a_relay_rescue_hold_ends_at_its_bound() {
     assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived its bound");
 }
 
-/// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)
+/// Red-first: LAN discovery dedup (`has_lan_link_to`, the link arbiter)
 /// and `direct_paths` must read ONLY the link verdict (`Up` only), never raw
 /// transport `is_alive()` / `!is_dead()`. A half-open LAN link whose transport
 /// is still `is_alive()` after peer restart must not block LAN redial once
@@ -11404,10 +11402,9 @@ async fn lan_dedup_and_paths_require_verdict_up() {
     dup.identity_state = filament_cap::capability::IdentityState::Resolved;
     dup.identity_binding = BindingStrength::Proven;
     conn.links.insert("lan-bravo-2".into(), dup);
-    conn.lan_dialed.insert(pid.into());
     assert!(
-        crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &[1u8; 32]).is_empty(),
-        "Dialing LAN links must not be treated as live duplicates"
+        conn.arbiter_link_ready("lan-bravo-2", &[0u8; 32]).is_empty() && conn.arbiter_link_ready(pid, &[0u8; 32]).is_empty(),
+        "Dialing LAN links must not be closed as duplicates"
     );
     conn.links.remove("lan-bravo-2");
 

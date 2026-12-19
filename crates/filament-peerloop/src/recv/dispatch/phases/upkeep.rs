@@ -33,6 +33,13 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // The keeper re-announces an unacked keep (a lost frame), and a close
+        // an arbiter decided where no caller could close is carried out.
+        conn.arbiter_tick();
+        for pid in std::mem::take(&mut conn.arbiter_closes) {
+            log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
+            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+        }
         // Link self-heal (#3): drop links whose transport has DIED so the KnownPeer
         // re-dial (re-pushed on signaling reconnect + periodic sync) can rebuild
         // them. Same action as the on-demand DropLink handler, just proactive; the
