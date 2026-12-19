@@ -26,12 +26,21 @@ observes it per viewer.
   loop-free, not that the product agrees.
 * One exhaustive walk runs on the product's own store and engine:
   `access_store::tests::a_live_credential_is_always_held_on_a_device_in_good_standing`
-  (crates/filament-peerloop) applies every order of 10 owner ledger actions
-  (enrol, credential add, remove, freeze and credential remove, each for two
-  devices) to depth 3: 1111 orders, 176 distinct stores, about 1.5 s. It runs
-  in the peerloop shard of `test.yml` under a 60 s nextest budget
+  (crates/filament-peerloop) applies every order of 12 owner ledger actions
+  (enrol, credential add, remove, freeze, unfreeze and credential remove, each
+  for two devices) to depth 5: 271453 orders, 1586 distinct stores judged
+  (a store already walked with as many steps left is not walked again), about
+  1 s. It runs in the peerloop shard of `test.yml` under a 60 s nextest budget
   (`.config/nextest.toml`). It checks one claim: a credential the engine counts
-  live is held on a device in good standing. Unfreeze is not among its actions.
+  live is held on a device in good standing.
+* One cross-end guard runs on the real gossip code:
+  `access_store::tests::what_a_device_shows_a_peer_the_peer_accepts_for_every_pair_of_roles`.
+  Five devices (two owner devices, a group member, an owned-key member, a
+  paired device), stores grown by seeded random gossip pushes; after every
+  push, for every ordered pair, what `visible_set_at` shows is what the peer's
+  gossip filter takes. Same budget. It found the grant hang's class: a key
+  member's own history, a paired device's request, and objects an owned-key
+  member signed were shown and refused, so two fingerprints never agreed.
 * Nothing else runs every action order against the product. The mesh actions
   (joins, partitions, grants, renames) are reached only by the random sequences.
 
@@ -90,5 +99,5 @@ compared. (`dec` is the MAPPING decision the divergence is stamped with.)
    not yet removed, and each removed one as cut); the reset line. Red first.
 2. `freeze`/`unfreeze`, `never`, `grants` list, standing after a reset,
    routes.
-3. The exhaustive ledger walk (above) runs at depth 3 without unfreeze: add
-   unfreeze, and depth 4 if it stays inside the budget.
+3. The ledger walk checks one claim; the engine's other ledger facts
+   (standing after a freeze, a reset) are not yet claims of the walk.
