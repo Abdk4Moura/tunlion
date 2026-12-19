@@ -42,6 +42,15 @@
     "darwin.installed_mb": "41.6 -> 42.0: the measured size (41.5 -> 42.0; CLI +0.45 MB), same cause",
     "darwin.installer_mb": ".dmg 20.15 -> 20.36: the measured size (20.14 -> 20.36), same cause"
   },
+  "_raised_2026_12_19_bd3de8793": {
+    "_how": "Raised 2026-12-19, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50472048698 on fresh-mesh 82796bbe, the measurement the block above was set from; measured: run 50517238549 on fresh-mesh bd3de8793. Only the bundled CLI grew: Linux 32.09 -> 32.29 MB, Windows 41.16 -> 41.45 MB, macOS 24.94 -> 25.12 MB; desktop, tray and popover are unchanged. Linux release CLI built on build-1 at both commits, stripped 33,667,336 -> 33,874,368 bytes (+207,032; .text +170,688, unwind tables +13,968); by crate: tokio +56 KB (the new async state machines), filament_peerloop +41 KB (l3 MTU/PTB and datagram pump, link arbiter, access store and gossip convergence), core and alloc +39 KB, tunlion +14 KB (login accounts, owner-ask frames off the loop), filament_transport +10 KB (l3 datagrams and relay legs), tunlion_access +2 KB, tunlion_client +1.5 KB. Cargo.lock is unchanged, nothing test-only is linked, and the 101 commits since 82796bbe are product code, so nothing to trim.",
+    "linux.installed_mb": "57.7 -> 57.9: +0.2 measured (57.7 -> 57.9; CLI +0.20 MB), the CLI growth above",
+    "linux.installer_mb": ".deb 26.32 -> 26.41 and .rpm 26.33 -> 26.42: the measured sizes (26.32 -> 26.41 and 26.33 -> 26.42), same cause",
+    "windows.installed_mb": "58.9 -> 59.1: +0.2 measured (58.9 -> 59.1; CLI +0.29 MB), same cause",
+    "windows.installer_mb": "-setup.exe 16.7 -> 16.76: +0.06 measured (16.7 -> 16.76), same cause",
+    "darwin.installed_mb": "42.0 -> 42.2: +0.2 measured (42.0 -> 42.2; CLI +0.18 MB), same cause",
+    "darwin.installer_mb": ".dmg 20.36 -> 20.43: +0.07 measured (20.36 -> 20.43), same cause"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -50,10 +59,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 57.7,
+    "installed_mb": 57.9,
     "installer_mb": {
-      ".deb": 26.32,
-      ".rpm": 26.33,
+      ".deb": 26.41,
+      ".rpm": 26.42,
       ".AppImage": 100
     }
   },
@@ -64,9 +73,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 58.9,
+    "installed_mb": 59.1,
     "installer_mb": {
-      "-setup.exe": 16.7
+      "-setup.exe": 16.76
     }
   },
   "darwin": {
@@ -76,9 +85,9 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.0,
+    "installed_mb": 42.2,
     "installer_mb": {
-      ".dmg": 20.36
+      ".dmg": 20.43
     }
   }
 }
