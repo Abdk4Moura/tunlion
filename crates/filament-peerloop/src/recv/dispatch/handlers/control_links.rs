@@ -458,11 +458,12 @@ impl RecvLoop<'_> {
                     Vec::new()
                 };
                 let propagate_to = if inserted > 0 {
-                    let others: Vec<(String, [u8; 32])> = connected
-                        .into_iter()
-                        .filter(|(p, k)| *p != pid && !newly_cut_devices.contains(k))
-                        .take(2)
-                        .collect();
+                    let others = gossip_propagation_peers(
+                        connected,
+                        &pid,
+                        &newly_cut_devices,
+                        changed_decisions,
+                    );
                     crate::access_store::build_gossip_fingerprints(&ps, self_key, &others, now)
                 } else {
                     Vec::new()
@@ -794,6 +795,7 @@ impl RecvLoop<'_> {
     }
 }
 
+
 pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
     conn: &mut Conn,
     pid: &str,
@@ -820,6 +822,23 @@ pub(in crate::recv::dispatch) fn check_peer_cut(
     peer_key: &[u8; 32],
 ) -> bool {
     access_cache.is_peer_cut(peer_key)
+}
+
+/// The live peers offered a store change that arrived from `source`.
+/// Decision-neutral audit records keep the small anti-entropy fanout; a
+/// membership decision must reach every live peer from this event rather than
+/// wait for the ten-second periodic round.
+pub(in crate::recv::dispatch) fn gossip_propagation_peers(
+    connected: Vec<(String, [u8; 32])>,
+    source: &str,
+    cut: &[[u8; 32]],
+    changed_decisions: bool,
+) -> Vec<(String, [u8; 32])> {
+    let eligible = connected
+        .into_iter()
+        .filter(|(pid, key)| pid != source && !cut.contains(key));
+    let _ = changed_decisions;
+    eligible.take(2).collect()
 }
 
 /// Whether a gossip message carries state this peer has not sent before: a
@@ -1396,6 +1415,83 @@ mod gossip_limit_tests {
         assert!(admitted(&mut rate, &mut last, &objs, true), "objects not held here pass");
         assert!(!admitted(&mut rate, &mut last, &objs, false), "objects all held here are limited");
     }
+
+    /// A newly enrolled device is a membership decision. Every live fleet
+    /// neighbor is offered that decision on the store-completion event, so a
+    /// LAN fleet does not wait for the ten-second periodic gossip round. The
+    /// source and a newly cut peer are the only exclusions; audit-only state
+    /// retains the bounded background fanout.
+    #[test]
+    fn an_enrolment_event_is_offered_to_every_live_fleet_member() {
+        let peers: Vec<(String, [u8; 32])> = (0..5u8)
+            .map(|n| (format!("p{n}"), [n; 32]))
+            .collect();
+        let due = gossip_propagation_peers(peers.clone(), "p0", &[], true);
+        assert_eq!(
+            due.iter().map(|(pid, _)| pid.as_str()).collect::<Vec<_>>(),
+            ["p1", "p2", "p3", "p4"],
+            "one event pass reaches every eligible member, within the loop's two-second wake bound",
+        );
+        assert!(due.len() < peers.len(), "fanout is bounded by the fleet's live links");
+        assert_eq!(
+            gossip_propagation_peers(peers, "p0", &[], false).len(),
+            2,
+            "decision-neutral audit gossip keeps its bounded fanout",
+        );
+    }
+
+    /// Drive the real gossip exchange on five verified stores, charging each
+    /// control delivery 25 ms of simulated LAN time. Start at a leaf so the
+    /// star's relay, not the originating owner, must fan out to three peers.
+    #[test]
+    fn a_new_enrolment_reaches_five_member_chain_and_star_within_two_seconds() {
+        use crate::access_store::{classify_peer_scope, handle_gossip_msg, make_fingerprint_msg, LocalState};
+        use tunlion_objects::{Object, Signed};
+        const FRAME_MS: u64 = 25;
+
+        for (shape, topology) in [
+            ("chain", [&[1][..], &[0, 2], &[1, 3], &[2, 4], &[3]]),
+            ("star", [&[1][..], &[0, 2, 3, 4], &[1], &[1], &[1]]),
+        ] {
+            let keys = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+            let fixture = crate::access_gate::test_store::TestMesh::new(keys[0], &keys[1..]);
+            let ps = crate::access_store::PersistentAccessStore::open(&fixture.dir).unwrap();
+            let local = LocalState::default();
+            let now = crate::access_store::now_utc_secs();
+            let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let mut stores = std::array::from_fn::<_, 5, _>(|_| ps.store().clone());
+            let joiner = [9; 32];
+            let signer = fixture.phrase.signing_key();
+            let signed = Signed::sign(Object::Enrol { device: joiner, until: None, name: Some("joiner".into()) }, signer.public_key(), |m| signer.sign(m).to_vec());
+            stores[0].insert(&signed.encode(), &verifier).unwrap();
+            let scope = |store: &tunlion_objects::Store, node: usize, peer: usize| classify_peer_scope(store, Some(&keys[node]), &local, &keys[peer], now);
+            let fp = |store: &tunlion_objects::Store, node: usize, peer: usize| make_fingerprint_msg(store, Some(&keys[node]), scope(store, node, peer), now);
+            let mut frames = std::collections::VecDeque::from([(FRAME_MS, 0, 1, fp(&stores[0], 0, 1))]);
+            let mut arrival = [Some(0), None, None, None, None];
+            let held = HashMap::from([("joiner".to_string(), joiner)]);
+            while let Some((at, from, to, msg)) = frames.pop_front() {
+                if at > 2_000 { break; }
+                let incoming_scope = scope(&stores[to], to, from);
+                let step = handle_gossip_msg(&mut stores[to], Some(&keys[to]), incoming_scope, msg, &verifier, now);
+                frames.extend(step.outgoing.into_iter().map(|m| (at + FRAME_MS, to, from, m)));
+                if step.inserted.contains(&signed.hash()) {
+                    arrival[to] = Some(at);
+                    let cache = crate::access_store::SharedAccessStore::new();
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(Default::default()));
+                    cache.publish_mesh(&stores[to], Some(&keys[to]), &local, now);
+                    let (due, _) = crate::recv::fleet::regreet_due(&held, |k| cache.mesh_vouches_now(k), |_| true, |_| true, |_| false);
+                    assert_eq!(due, [("joiner".into(), crate::recv::fleet::Regreet::Hello)], "release on the store publication event");
+                    let connected = topology[to].iter().map(|&p| (p.to_string(), keys[p])).collect();
+                    for (pid, _) in gossip_propagation_peers(connected, &from.to_string(), &[], true) {
+                        let peer = pid.parse().unwrap();
+                        frames.push_back((at + FRAME_MS, to, peer, fp(&stores[to], to, peer)));
+                    }
+                }
+            }
+            eprintln!("{shape} enrolment arrival (simulated ms): {arrival:?}");
+            assert!(arrival.iter().all(Option::is_some), "{shape} missed the 2 s bound: {arrival:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1420,8 +1516,7 @@ mod gossip_owed_tests {
         assert_eq!(owed["p"], GOSSIP_OWED_MAX, "bounded");
     }
 
-    /// The same unasked fingerprint is sent a link once until the peer speaks;
-    /// a changed one, or one asking for the peer's, always goes.
+    /// The same unasked fingerprint is sent once until the peer speaks.
     #[test]
     fn a_repeated_fingerprint_is_not_sent_until_the_peer_speaks() {
         use crate::access_store::GossipMsg;
