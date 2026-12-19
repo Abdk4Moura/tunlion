@@ -237,19 +237,63 @@ pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(
     }
 }
 
+/// The socket buffers a link's UDP socket asks for, each way.
+const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Give a link's UDP socket `want` bytes of kernel buffer each way, and the
+/// size it really got.
+///
+/// `SO_RCVBUF` never fails for being too large: Linux silently caps it at
+/// `net.core.rmem_max` (212992 by default, so 416 KiB once doubled). The
+/// 8 MiB this asked for was therefore 416 KiB on every default host, and a
+/// burst of a tunneled TCP window overflowed it: at 20 ms RTT the receiver's
+/// UDP `RcvbufErrors` matched the link's lost packets, run for run, and every
+/// one was an inner retransmit. A daemon that holds CAP_NET_ADMIN (the kernel
+/// overlay needs it) may exceed the cap with `SO_RCVBUFFORCE`; one that does
+/// not keeps the capped size, and says so once.
+pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let v = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX);
+        for opt in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+            // SAFETY: a valid fd and a c_int option value of the right size.
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    &v as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    // The plain request applies where the forced one did not (no privilege,
+    // another OS); it never lowers a forced size below `want`.
+    if sock.recv_buffer_size().unwrap_or(0) < want {
+        sock.set_recv_buffer_size(want).context("set SO_RCVBUF")?;
+    }
+    if sock.send_buffer_size().unwrap_or(0) < want {
+        sock.set_send_buffer_size(want).context("set SO_SNDBUF")?;
+    }
+    let got = sock.recv_buffer_size().unwrap_or(0);
+    if got < want {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::hooks::trace(&format!(
+                "tunlion: UDP receive buffer is {got} bytes, under the {want} asked for (net.core.rmem_max caps it without CAP_NET_ADMIN); a fast link may drop bursts"
+            ));
+        });
+    }
+    Ok(())
+}
+
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
-    let buf_size: usize = 8 * 1024 * 1024; // 8 MiB
-    sock.set_recv_buffer_size(buf_size)
-        .or_else(|_| sock.set_recv_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_recv_buffer_size(1024 * 1024))
-        .context("set SO_RCVBUF")?;
-    sock.set_send_buffer_size(buf_size)
-        .or_else(|_| sock.set_send_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_send_buffer_size(1024 * 1024))
-        .context("set SO_SNDBUF")?;
+    size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
