@@ -326,6 +326,13 @@ jobs:
           name: gates-core-log
           path: /tmp/gates.log
           if-no-files-found: warn
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-ratchet-${{ github.run_attempt }}
 
   unit:
     needs: changes
@@ -488,6 +495,13 @@ jobs:
             exit 1
           fi
           echo "no daemon loop iteration over budget"
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-unit-${{ github.run_attempt }}
 
   direct-flap:
     needs: changes
@@ -598,6 +612,13 @@ jobs:
             ${{ runner.temp }}/loop-budget.record
           retention-days: 7
           if-no-files-found: warn
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-direct-flap-${{ github.run_attempt }}
 
   # A warm link is as fast as ssh over a reused connection, and a daemon at
   # rest reads nothing that did not change: three devices of one owner over a
@@ -660,3 +681,10 @@ jobs:
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS: L' || true)
           [ "$got" -eq 9 ] || { echo "::error::link-latency-gates passed $got of 9"; exit 1; }
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-link-latency-${{ github.run_attempt }}

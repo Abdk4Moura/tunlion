@@ -399,6 +399,13 @@ jobs:
       - uses: ./.github/actions/gate-suite
         with:
           shard: ${{ matrix.shard }}
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-gate-suite-${{ matrix.shard }}-${{ github.run_attempt }}
 
   gate-suite-core-web:
     needs: [changes, build]
@@ -411,6 +418,13 @@ jobs:
       - uses: ./.github/actions/gate-suite
         with:
           shard: core-web
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-gate-suite-core-web-${{ github.run_attempt }}
 
   # REVOKE GATES. These shards were their own workflow (revoke-gates.yml) with
   # their own `changes` job and their own build job, which ran the identical
@@ -825,6 +839,13 @@ jobs:
           if [ "$got" -lt "$want" ]; then echo "::error::$g passed $got gates but at least $want are expected"; exit 1; fi
           if [ "$got" -gt "$want" ]; then echo "::warning::$g passed $got gates and want=$want: raise it to $got"; fi
           echo "$g: $got/$want gates passed"
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-revoke-gates-${{ matrix.shard }}-${{ github.run_attempt }}
 
   # Fail fast on a red push, and re-run what that cancelled once a re-run
   # passes (fail-fast.yml says why this removes nothing a merge needs). The

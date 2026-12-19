@@ -56,5 +56,6 @@ jobs:
         run: |
           python3 scripts/check_gate_work_logs.py --self-test
           python3 scripts/check_gate_work_logs.py
+          python3 -I scripts/collect_gate_logs.py --self-test
       - name: Release channel rule
         run: bash scripts/release-channel.sh --self-test
