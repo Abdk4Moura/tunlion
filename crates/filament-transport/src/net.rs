@@ -1055,6 +1055,9 @@ where
 
 pub struct DataChannelTransport {
     raw: Arc<RawDataChannel>,
+    /// The link key exchange's transcript hash: the same on both ends of this
+    /// connection, and on no other (`kex::Keys::binding`).
+    binding: [u8; 32],
     /// The peer connection, for ICE gathering state (`is_gathering`).
     pc: std::sync::Weak<RTCPeerConnection>,
     heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
@@ -1166,6 +1169,11 @@ impl DataChannelTransport {
 
 #[async_trait]
 impl Transport for DataChannelTransport {
+    /// The key exchange's transcript hash, which both ends hold alike.
+    fn channel_binding(&self) -> Option<Vec<u8>> {
+        Some(self.binding.to_vec())
+    }
+
     fn heartbeat_ready(&self) -> bool {
         self.heartbeat.as_ref().is_some_and(|lane| lane.ready())
     }
@@ -3333,7 +3341,7 @@ async fn open_keyed(
             })
             .await
             .unwrap_or(Err(KexFailure::TimedOut));
-            let (sealer, mut opener, heartbeat) = match keyed {
+            let (sealer, mut opener, heartbeat, link_binding) = match keyed {
                 Ok(keys) => {
                     let binding = keys.binding();
                     crate::hooks::trace(&format!(
@@ -3353,7 +3361,7 @@ async fn open_keyed(
                         st.binding = Some(binding);
                         st.heartbeat = Some(heartbeat.clone());
                     }
-                    (sealer, opener, heartbeat)
+                    (sealer, opener, heartbeat, binding)
                 }
                 Err(why) => {
                     refuse_link(&peer_id, &why, &kex_state, &pc);
@@ -3626,6 +3634,7 @@ async fn open_keyed(
                 }
                 let transport: Arc<dyn Transport> =
                     Arc::new(DataChannelTransport {
+                        binding: link_binding,
                         heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data,
                         peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,
