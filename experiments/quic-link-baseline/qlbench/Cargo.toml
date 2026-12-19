@@ -1,0 +1,12 @@
+[package]
+name = "qlbench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tunlion-transport = { path = "../../crates/filament-transport" }
+tunlion-peerloop = { path = "../../crates/filament-peerloop", features = ["l3"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+bytes = "1"

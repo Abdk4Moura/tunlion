@@ -1,0 +1,4 @@
+config=raw netem_rtt_ms=20 kernel=6.8.0-149-generic load=30.36 27.72 28.35
+run=1 raw-stream bytes=1951399936 secs=10.01 mbps=1560 rtt_ms=20 rx_cpu_s=5.07 tx_cpu_s=5.87 cpu_s=10.84 gb=1.951 cpu_s_per_gb=5.55 idle_rate_jps=9
+run=2 raw-stream bytes=1876951040 secs=10.05 mbps=1494 rtt_ms=20 rx_cpu_s=4.66 tx_cpu_s=5.30 cpu_s=10.01 gb=1.876 cpu_s_per_gb=5.33 idle_rate_jps=8
+run=3 raw-stream bytes=1810890752 secs=10.04 mbps=1443 rtt_ms=20 rx_cpu_s=4.76 tx_cpu_s=5.53 cpu_s=10.66 gb=1.810 cpu_s_per_gb=5.88 idle_rate_jps=6
