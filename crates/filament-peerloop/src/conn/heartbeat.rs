@@ -154,6 +154,12 @@ impl Conn {
             let facts = self.link_facts(&pid, link);
             if let Some(prev) = self.heartbeat.tell(&pid, generation, kind) {
                 lines.push(format!("link verdict {prev} -> {kind} ({cause}): {facts}"));
+                // A relay server never says it dropped an allocation: a link
+                // going quiet asks it (design 4.7), so a lost allocation is a
+                // dead link now, not at Down.
+                if kind == "Suspect" {
+                    t.check_path();
+                }
             }
         }
         if !lines.is_empty() {

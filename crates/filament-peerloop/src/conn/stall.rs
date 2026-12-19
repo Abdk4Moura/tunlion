@@ -932,32 +932,75 @@ impl Conn {
         true
     }
 
-    /// Arm (or re-arm) the relay-only probe of rung (d) over QUIC for `pid`.
+    /// Design 4.6, 4.7 (step 4): every link riding an allocation of ours that
+    /// is no longer the pool's current one (rotated before its credential
+    /// expires) moves to the current one, make before break: a relay-only
+    /// probe races on the current allocation beside it, and the switch moves
+    /// the sends at a frame boundary and releases the old link once quiet.
+    /// The pool releases the old allocation once nothing rides it.
+    fn move_links_off_rotated_allocations(&mut self) {
+        let Some(current) = self.direct.relay_pool.current().map(|p| p.relayed()) else {
+            return;
+        };
+        let stale: Vec<String> = self
+            .links
+            .iter()
+            .filter(|(_, l)| {
+                l.transport
+                    .as_ref()
+                    .and_then(|t| t.relay_allocation())
+                    .is_some_and(|ours| ours != current)
+            })
+            .map(|(pid, _)| pid.clone())
+            .filter(|pid| !self.resil.upgrade_probe.get(pid).is_some_and(|u| u.relay_only))
+            .collect();
+        for pid in stale {
+            self.log.debug(&format!(
+                "tunlion: RELAY-ROTATE peer={pid}: moving the link onto the current allocation"
+            ));
+            self.arm_relay_rescue(&pid);
+        }
+    }
+
+    /// Arm (or re-arm) the relay-only probe of rung (d) over QUIC for `pid`,
+    /// to fire now. A probe for direct still in flight (the upgrade prober
+    /// of a relayed link) is withdrawn: left to run out its budget, its
+    /// failure backed the relay-only probe off by a whole probe interval.
     pub(super) fn arm_relay_rescue(&mut self, pid: &str) {
         let up = self
             .resil
             .upgrade_probe
             .entry(pid.to_string())
             .or_insert_with(UpgradeProbe::armed);
-        if up.standby.is_none() && up.retiring.is_none() {
-            up.relay_only = true;
-            up.next_at = Some(Instant::now());
+        if up.standby.is_some() || up.retiring.is_some() {
+            return;
+        }
+        let was_relay_only = std::mem::replace(&mut up.relay_only, true);
+        up.next_at = Some(Instant::now());
+        if !was_relay_only && self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
+            let _ = self.take_direct_pending(pid);
         }
     }
 
     /// The peer asked to move a send on link `pid` onto its new path
-    /// (`path-promote`, with no post-PAKE promotion for that link: a relayed
-    /// link upgrading to direct). Answer `path-promoted` once this end reads
-    /// the new path, that is its link is direct and not relayed: every frame
-    /// the old path carried before the ask was processed first, because the
-    /// ask rode that path after them. While this end's own upgrade is still
-    /// verifying, the answer waits for the adoption (or its failure). With no
-    /// upgrade under way, `path-declined`.
+    /// (`path-promote`, with no post-PAKE promotion for that link: a link
+    /// switching paths, to direct, onto the relay, or onto a fresh
+    /// allocation). Answer `path-promoted` once this end reads the new path,
+    /// that is once it has adopted it and is draining the old one
+    /// (`draining`): every frame the old path carried before the ask was
+    /// processed first, because the ask rode that path after them. While
+    /// this end's own switch is still verifying, the answer waits for the
+    /// adoption (or its failure). With no switch under way, `path-declined`.
     pub(super) async fn on_upgrade_path_promote(&mut self, pid: &str) {
-        let on_direct = self.links.get(pid).is_some_and(|l| {
-            l.direct && l.transport.as_ref().is_some_and(|t| !t.is_dead() && !t.relayed())
-        });
-        if !on_direct {
+        let moved = self
+            .resil
+            .draining
+            .values()
+            .any(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed));
+        self.log.debug(&format!(
+            "tunlion: UPGRADE-HANDOFF peer={pid}: asked to move a send (this end moved: {moved})"
+        ));
+        if !moved {
             if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
                 up.handoff_asked = true;
                 return;
@@ -965,7 +1008,7 @@ impl Conn {
         }
         // Answered before the next event is handled, as a promotion's is.
         if let Some(t) = self.transport_of(pid) {
-            let msg = Self::upgrade_handoff_answer(pid, on_direct, self.log.as_ref());
+            let msg = Self::upgrade_handoff_answer(pid, moved, self.log.as_ref());
             let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
         }
     }
@@ -1095,6 +1138,7 @@ impl Conn {
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
+        self.move_links_off_rotated_allocations();
         if self.resil.upgrade_probe.is_empty() {
             return;
         }
@@ -1341,19 +1385,23 @@ impl Conn {
 /// How much longer than the peer's verify window a send's move may wait for
 /// the peer's answer: its own upgrade may still be verifying when we ask.
 const UPGRADE_HANDOFF_SLACK: Duration = Duration::from_secs(5);
-/// A held relay is released once nothing has crossed it for this long (the
-/// sends on it have moved, frames the peer queued on it have been read)...
-const RELEASE_QUIET: Duration = Duration::from_millis(500);
-/// ...or at this bound, whatever still rides it.
+/// A held relay is released at this bound, whatever still rides it.
 const RELEASE_BOUND: Duration = Duration::from_secs(30);
 
-/// Release a held relay once it is quiet (`RELEASE_QUIET`) or at
-/// `RELEASE_BOUND`: releasing it while a send still rode it cut that send,
-/// which then resumed on the direct link at the acked offset.
+/// Release a held relay once it is quiet, or at `RELEASE_BOUND`: releasing
+/// it while a send still rode it cut that send, which then resumed on the
+/// new path at the acked offset. Quiet means nothing crossed it for longer
+/// than a send's move may hold its frames: the moving end's barrier pauses
+/// them until our answer, for up to the verify window plus
+/// `UPGRADE_HANDOFF_SLACK`, and its ask may wait behind its own frames; a
+/// second more for the round trip. A 500 ms quiet read that pause as
+/// "nothing rides it" and released the relay under the paused send
+/// (relay-quic-gates R4, with rotations every 6.4 s).
 async fn release_retiring_when_quiet(retiring: RetiringLink) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        while Instant::now() < until && !t.is_dead() && t.idle_ms() < Self::RELEASE_QUIET.as_millis() as u64 {
+        let quiet = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK + Duration::from_secs(1);
+        while Instant::now() < until && !t.is_dead() && t.idle_ms() < quiet.as_millis() as u64 {
             // allowance: time (quiet is time since the last byte crossed the relay)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1689,6 +1737,7 @@ fn release_retiring(retiring: RetiringLink) {
             return;
         }
         let route = link.direct_route.clone();
+        let old_route = retiring.direct_route.clone();
         self.resil.relay_committed.remove(pid);
         // Make before break for the sends too: every send riding the relay
         // moves onto the direct link at a frame boundary (the peer answers
@@ -1710,7 +1759,13 @@ fn release_retiring(retiring: RetiringLink) {
             Self::release_retiring_when_quiet(retiring).await;
             released.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        if crate::route_kind::RouteKind::is_relay(&route) {
+        if crate::route_kind::RouteKind::is_relay(&route) && crate::route_kind::RouteKind::is_relay(&old_route) {
+            // A rotated allocation (step 4): the link moved onto the current one.
+            self.log.critical(&self.log.paint(
+                Tone::Dim,
+                &format!("  moved onto a fresh relay allocation (route: {route}), the old one released once nothing rides it"),
+            ));
+        } else if crate::route_kind::RouteKind::is_relay(&route) {
             // Rung (d) over QUIC: the wedged direct link moved onto the relay.
             self.log.critical(&self.log.paint(
                 Tone::Warn,

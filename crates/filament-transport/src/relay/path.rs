@@ -210,6 +210,9 @@ pub async fn allocate_first(servers: Vec<RelayServer>) -> Option<RelayPath> {
             }
         }
     }
+    if won.is_none() {
+        crate::hooks::debug("tunlion: relay allocation: no leg allocated within the budget");
+    }
     // A slower leg that allocates after the winner is released, off this task.
     tokio::spawn(async move {
         while let Some((_, r)) = attempts.next().await {

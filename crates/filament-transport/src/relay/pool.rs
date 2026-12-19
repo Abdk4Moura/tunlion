@@ -19,8 +19,12 @@ use tokio::sync::watch;
 use super::path::{allocate_first, RelayPath};
 use super::servers::{relay_groups, relay_servers, RelayServer};
 
-/// After a round that found no server or no allocation, the next try.
+/// After a round that found no server or no allocation, the next try waits
+/// `RETRY_FIRST`, doubling up to `RETRY_AFTER`: a relay that was away for a
+/// moment (a restart; the loss of our allocation with it) is allocated on
+/// again about a second after it is back, not a whole `RETRY_AFTER` later.
 pub const RETRY_AFTER: Duration = Duration::from_secs(20);
+const RETRY_FIRST: Duration = Duration::from_secs(1);
 
 struct Inner {
     current: watch::Sender<Option<RelayPath>>,
@@ -99,26 +103,86 @@ async fn servers_from_config(context: &crate::TransportContext, server: &str) ->
     }
 }
 
+/// How long after an allocation is made it is rotated: at 80 % of its
+/// credential's remaining life (design 8.3, 4.6). A REST credential's
+/// username is its expiry (`<unix seconds>[:<user>]`, coturn's
+/// `use-auth-secret` rule); any other is taken to live `DEFAULT_CREDENTIAL_LIFE`
+/// from now. Rotation is the same make-before-break as a loss, so running it
+/// every credential life keeps that path in use. Pure.
+pub fn rotation_after(username: &str, now_unix: u64) -> Duration {
+    let life = username
+        .split(':')
+        .next()
+        .and_then(|e| e.parse::<u64>().ok())
+        .filter(|&expiry| expiry > now_unix)
+        .map(|expiry| Duration::from_secs(expiry - now_unix))
+        .unwrap_or(DEFAULT_CREDENTIAL_LIFE);
+    (life * 4 / 5).max(MIN_ROTATION)
+}
+
+/// A credential with no readable expiry (Cloudflare's) is taken to live this
+/// long: what `/api/config` mints (`FIL_TURN_TTL`, 1 h).
+pub const DEFAULT_CREDENTIAL_LIFE: Duration = Duration::from_secs(3600);
+/// Never rotate sooner than this after an allocation.
+const MIN_ROTATION: Duration = Duration::from_secs(5);
+/// An old allocation is released once nothing rides it, or at this bound.
+const RELEASE_BOUND: Duration = Duration::from_secs(120);
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Allocate on the relays of a fresh config, in order.
+async fn allocate_fresh(
+    context: &crate::TransportContext,
+    server: &str,
+    first: Option<Vec<RelayServer>>,
+) -> Option<RelayPath> {
+    let servers = match first {
+        Some(s) => s,
+        None => servers_from_config(context, server).await,
+    };
+    // Our relay first, the next one only when it allocated nothing
+    // (decision 8.2, `relay_groups`).
+    for group in relay_groups(&servers) {
+        if let Some(p) = allocate_first(group).await {
+            crate::hooks::debug(&format!("tunlion: relay allocated {} on {:?}", p.relayed(), p.server));
+            return Some(p);
+        }
+    }
+    crate::hooks::debug(&format!("tunlion: relay allocation: none of {} relay legs allocated", servers.len()));
+    None
+}
+
+/// Release a rotated-out allocation once no link rides it any more (its
+/// views and links hold the socket), or at `RELEASE_BOUND`.
+async fn release_when_unused(old: RelayPath) {
+    let until = tokio::time::Instant::now() + RELEASE_BOUND;
+    while Arc::strong_count(&old.socket) > 1 && tokio::time::Instant::now() < until && !old.socket.lost() {
+        // allowance: time (links let go of the old allocation as they move; nothing signals the last)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(3), old.socket.release()).await;
+    crate::hooks::debug(&format!("tunlion: relay allocation {} released", old.relayed()));
+}
+
 async fn keeper(
     pool: Weak<Inner>,
     context: crate::TransportContext,
     server: String,
     mut first: Option<Vec<RelayServer>>,
 ) {
+    // An allocation made by a rotation, to publish next.
+    let mut next: Option<RelayPath> = None;
+    let mut retry = RETRY_FIRST;
     loop {
-        let servers = match first.take() {
-            Some(s) => s,
-            None => servers_from_config(&context, &server).await,
+        let got = match next.take() {
+            Some(p) => Some(p),
+            None => allocate_fresh(&context, &server, first.take()).await,
         };
-        // Our relay first, the next one only when it allocated nothing
-        // (decision 8.2, `relay_groups`).
-        let mut got = None;
-        for group in relay_groups(&servers) {
-            got = allocate_first(group).await;
-            if got.is_some() {
-                break;
-            }
-        }
         let Some(inner) = pool.upgrade() else {
             if let Some(p) = got {
                 let _ = p.socket.release().await;
@@ -127,13 +191,38 @@ async fn keeper(
         };
         match got {
             Some(path) => {
+                retry = RETRY_FIRST;
                 let socket = path.socket.clone();
-                inner.current.send_replace(Some(path));
+                inner.current.send_replace(Some(path.clone()));
                 drop(inner);
-                // Until it is lost, or the pool is gone (then give it back).
+                let mut rotate_at =
+                    tokio::time::Instant::now() + rotation_after(&path.server.creds.username, now_unix());
+                // Until it is lost, rotated, or the pool is gone (then give
+                // it back).
                 loop {
                     tokio::select! {
                         _ = socket.until_lost() => break,
+                        // allowance: time (rotation is due at a time, the credential's 80 %)
+                        _ = tokio::time::sleep_until(rotate_at) => {
+                            // Make before break: the next allocation is made and
+                            // published while this one still carries; the links
+                            // on this one move to it (each a relay-only re-race,
+                            // `Conn::tick_upgrade_prober`), and this one is
+                            // released once none rides it.
+                            match allocate_fresh(&context, &server, None).await {
+                                Some(fresh) => {
+                                    crate::hooks::debug(&format!(
+                                        "tunlion: relay allocation rotated: {} -> {}",
+                                        path.relayed(),
+                                        fresh.relayed()
+                                    ));
+                                    tokio::spawn(release_when_unused(path));
+                                    next = Some(fresh);
+                                    break;
+                                }
+                                None => rotate_at = tokio::time::Instant::now() + RETRY_FIRST.max(retry),
+                            }
+                        }
                         // allowance: time (a dropped pool is noticed on this schedule)
                         _ = tokio::time::sleep(Duration::from_secs(30)) => {
                             if pool.strong_count() == 0 {
@@ -142,6 +231,9 @@ async fn keeper(
                             }
                         }
                     }
+                }
+                if next.is_some() {
+                    continue;
                 }
                 crate::hooks::debug(&format!(
                     "tunlion: relay allocation lost ({}), allocating anew",
@@ -153,8 +245,27 @@ async fn keeper(
             None => {
                 drop(inner);
                 // allowance: time (the next attempt at a relay is a schedule, not an event)
-                tokio::time::sleep(RETRY_AFTER).await;
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(RETRY_AFTER);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A REST credential rotates at 80 % of its remaining life; one with no
+    /// readable expiry (or already past it) is taken to live an hour; never
+    /// sooner than the floor.
+    #[test]
+    fn an_allocation_rotates_at_four_fifths_of_its_credential() {
+        let now = 1_700_000_000;
+        assert_eq!(rotation_after("1700000100", now), Duration::from_secs(80));
+        assert_eq!(rotation_after("1700003600:tunlion", now), Duration::from_secs(2880));
+        assert_eq!(rotation_after("cloudflare-opaque", now), DEFAULT_CREDENTIAL_LIFE * 4 / 5);
+        assert_eq!(rotation_after("1699999000", now), DEFAULT_CREDENTIAL_LIFE * 4 / 5);
+        assert_eq!(rotation_after("1700000002", now), MIN_ROTATION);
     }
 }

@@ -297,6 +297,7 @@ pub async fn hand_off_sessions(
         list.iter().filter_map(std::sync::Weak::upgrade).collect()
     };
     let mut out = HandOffs { moved: 0, stayed: 0 };
+    log.debug(&format!("tunlion: WARM-HANDOFF peer={pid}: {} session(s) on the link", live.len()));
     let ask = crate::handoff::message(crate::handoff::PATH_PROMOTE);
     let stay = crate::handoff::message(crate::handoff::PATH_STAY);
     for gate in live {

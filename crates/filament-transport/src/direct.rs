@@ -524,6 +524,8 @@ pub struct DirectTransport {
     /// never read back from its route label (peerloop's `RouteKind` is the
     /// one reader of labels).
     relayed: std::sync::atomic::AtomicBool,
+    /// The allocation of ours the link rides (`UnreadTransport::ride_allocation`).
+    relay_socket: std::sync::OnceLock<Arc<crate::relay::socket::RelaySocket>>,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
@@ -990,6 +992,9 @@ impl Transport for DirectTransport {
         // its delivery-ack write half is still owed.
         self.dead.load(std::sync::atomic::Ordering::Relaxed)
             || (self.primary && self.rx_ended.load(std::sync::atomic::Ordering::Relaxed))
+            // The allocation it rides is gone (a refused refresh or rebind,
+            // or the server's port refusing us): nothing will cross again.
+            || self.relay_socket.get().is_some_and(|s| s.lost())
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -1089,6 +1094,20 @@ impl Transport for DirectTransport {
 
     fn relayed(&self) -> bool {
         self.relayed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        self.relay_socket.get().map(|s| s.relayed())
+    }
+
+    fn check_path(&self) {
+        if let Some(s) = self.relay_socket.get().cloned() {
+            tokio::spawn(async move {
+                if let Err(e) = s.check().await {
+                    crate::hooks::debug(&format!("tunlion: relay allocation {} gone: {e}", s.relayed()));
+                }
+            });
+        }
     }
 
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
@@ -1391,6 +1410,15 @@ impl UnreadTransport {
     /// The transport, for callers that must inspect it before announcing.
     /// Mark a link the race made over a TURN allocation as relayed
     /// (`Transport::relayed`).
+    /// The link rides this allocation of ours: it is dead once the
+    /// allocation is lost, and moves when the allocation rotates
+    /// (`Transport::relay_allocation`).
+    pub fn ride_allocation(&self, socket: Arc<crate::relay::socket::RelaySocket>) {
+        if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
+            let _ = d.relay_socket.set(socket);
+        }
+    }
+
     pub fn mark_relayed(&self) {
         if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
             d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1513,6 +1541,7 @@ pub fn make_transport_unread(
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
         conn,
         relayed: std::sync::atomic::AtomicBool::new(false),
+        relay_socket: std::sync::OnceLock::new(),
         datagrams: std::sync::OnceLock::new(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
@@ -1879,6 +1908,10 @@ pub struct LegReady {
     /// The path and route label of an inbound connection from this remote
     /// address.
     pub inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
+    /// The allocation of ours `endpoint` rides, when it does: a link won on
+    /// it dies with the allocation and moves when the allocation rotates
+    /// (`Transport::relay_allocation`).
+    pub relay: Option<Arc<crate::relay::socket::RelaySocket>>,
 }
 
 /// The simultaneous-open race: run the acceptor AND dial every peer candidate
@@ -2186,6 +2219,8 @@ pub async fn race_connect_legs(
         ep: Endpoint,
         /// It rides the shared endpoint (`endpoint`), which then stays open.
         shared: bool,
+        /// The allocation of ours it rides (`LegReady::relay`).
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
     }
     type Attempt<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Authed>> + Send + 'a>>;
 
@@ -2210,6 +2245,7 @@ pub async fn race_connect_legs(
         tkey: [u8; 32],
         exchange: bool,
         inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
     ) -> Result<Authed> {
         let incoming = ep.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -2217,7 +2253,7 @@ pub async fn race_connect_legs(
         let (path, label) = inbound(conn.remote_address());
         handshook(path, false);
         let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, false, exchange).await?;
-        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
     // Dial `addr` from `ep`, then auth as dialer.
@@ -2231,13 +2267,14 @@ pub async fn race_connect_legs(
         label: &'static str,
         tkey: [u8; 32],
         exchange: bool,
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
     ) -> Result<Authed> {
         let connecting = ep.connect(addr, "filament-direct").context("connect")?;
         let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
         handshook(path, true);
         let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true, exchange).await?;
-        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
     let mut futs: Vec<Attempt<'_>> = Vec::new();
@@ -2251,7 +2288,7 @@ pub async fn race_connect_legs(
         // new selection rule.
         let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
             Arc::new(move |_| (RacePath::Direct, route));
-        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, handshook.clone())));
+        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, None, handshook.clone())));
         // Dialer side: one future per candidate, auth as dialer.
         for cand in peer_cands {
             let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
@@ -2273,6 +2310,7 @@ pub async fn race_connect_legs(
                 route,
                 tkey,
                 exchange,
+                None,
                 handshook.clone(),
             )));
         }
@@ -2292,6 +2330,7 @@ pub async fn race_connect_legs(
                     if let Some(r) = ready {
                         let shared = r.endpoint.is_none();
                         let ep = r.endpoint.unwrap_or_else(|| shared_ep.clone());
+                        let relay = r.relay.clone();
                         for _ in 0..r.accepts {
                             set.push(Box::pin(accept_one(
                                 context,
@@ -2300,6 +2339,7 @@ pub async fn race_connect_legs(
                                 tkey,
                                 exchange,
                                 r.inbound.clone(),
+                                relay.clone(),
                                 handshook.clone(),
                             )));
                         }
@@ -2313,6 +2353,7 @@ pub async fn race_connect_legs(
                                 label,
                                 tkey,
                                 exchange,
+                                relay.clone(),
                                 handshook.clone(),
                             )));
                         }
@@ -2358,7 +2399,7 @@ pub async fn race_connect_legs(
         endpoint.close(0u32.into(), b"direct-timeout");
     }
 
-    let Authed { conn, send, recv, path, label, ep: endpoint, .. } = winner;
+    let Authed { conn, send, recv, path, label, ep: endpoint, relay, .. } = winner;
     // DEBUG, direct-connect diagnostic (the user-facing route label is the
     // `route:` line emitted in main.rs; this is the internal detail).
     crate::hooks::debug(&format!(
@@ -2400,6 +2441,9 @@ pub async fn race_connect_legs(
     );
     if path.relayed() {
         unread.mark_relayed();
+    }
+    if let Some(socket) = relay {
+        unread.ride_allocation(socket);
     }
     Some((unread, label))
 }

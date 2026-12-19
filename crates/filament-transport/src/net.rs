@@ -902,6 +902,18 @@ pub trait Transport: Send + Sync {
     fn relayed(&self) -> bool {
         false
     }
+
+    /// Our relayed address, when this link rides an allocation of ours (the
+    /// leg won on our relay endpoint): it moves when that allocation rotates.
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// The link went quiet: check what it rides, off the caller. A link on
+    /// an allocation of ours asks the TURN server whether the allocation is
+    /// still there, and a refusal or no answer makes the link dead
+    /// (`is_dead`). Nothing for any other path.
+    fn check_path(&self) {}
     /// The underlying QUIC connection, when this transport has one.
     ///
     /// Exists so a caller can run its own authenticated exchange over the SAME

@@ -33,14 +33,14 @@
 #   R5 loss      : two daemons on the relay (direct blocked), a send riding
 #                  their link; the TURN server goes away mid-send and comes
 #                  back: the end whose allocation the link rides notices within
-#                  1.5 s (the server's port refusing it, not a heartbeat
-#                  timeout), a new allocation is made within 3 s of the relay
+#                  7 s (at once when the server's port refuses it, else at the
+#                  verdict's Suspect, design 4.7), a new allocation is made within 3 s of the relay
 #                  being back, and the send completes byte-exact, never
 #                  restarted from zero (what was in flight on the lost
 #                  allocation resumes at the acked offset). The link's
 #                  replacement time is printed, not asserted: it is bounded by
 #                  how a link one end dropped is re-established.
-#   R4 rotation  : the same, with 12 s TURN credentials: each allocation is
+#   R4 rotation  : the same, with 8 s TURN credentials: each allocation is
 #                  replaced at 80 % of its credential's life, make before
 #                  break: the link moves onto the fresh allocation mid-send with
 #                  no cut and no resume, and the old allocation is released.
@@ -343,8 +343,10 @@ relay_session r5
 kill "$TURN_PID" 2>/dev/null; wait "$TURN_PID" 2>/dev/null
 L0=$(date +%s%N)
 R5_NOTICED=""
-# The end whose allocation the link rides notices: from the server's port
-# refusing it, at the next packet, not at a heartbeat timeout.
+# The end whose allocation the link rides notices (design 4.7): at once when
+# the server's port refuses its next packet, or, when it only meets silence,
+# at the verdict's Suspect (6 s) when it asks the server about the allocation.
+# Never at the 21 s idle timeout.
 if wait_line2 "$DA/daemon.log" "$((LA + 1))" "$DB/daemon.log" "$((LB + 1))" 'relay allocation (lost|.* gone)|TURN server .* refused' 10; then
   R5_NOTICED=$(( ($(date +%s%N) - L0) / 1000000 ))
 fi
@@ -368,7 +370,7 @@ fi
 wait "$CELL_SEND"; R5_RC=$?
 R5_ZERO=$(grep -q "resuming at 0 B" "$WORK/r5-send.log" && echo yes || echo no)
 echo "  loss noticed ${R5_NOTICED:-never} ms after it; reallocated ${R5_REALLOC:-never} ms after the relay was back; link replaced ${R5_MS:-never} ms after the loss (measured); send rc=$R5_RC; cut or resumed: $(cut_or_resumed r5); restarted from zero: $R5_ZERO"
-if [ -n "$R5_NOTICED" ] && [ "$R5_NOTICED" -le 1500 ] && [ -n "$R5_REALLOC" ] && [ "$R5_REALLOC" -le 3000 ] \
+if [ -n "$R5_NOTICED" ] && [ "$R5_NOTICED" -le 7000 ] && [ -n "$R5_REALLOC" ] && [ "$R5_REALLOC" -le 3000 ] \
    && [ "$R5_RC" -eq 0 ] && [ "$R5_ZERO" = no ] \
    && [ -f "$WORK/r5drop/huge.bin" ] && [ "$(hashof "$WORK/r5drop/huge.bin")" = "$H_HUGE" ]; then
   ok "R5 loss noticed in ${R5_NOTICED} ms, reallocated in ${R5_REALLOC} ms, send byte-exact"
@@ -381,9 +383,11 @@ relay_session_end r5
 
 say "R4: allocations rotate before their credentials expire, mid-send, with no cut"
 backend_stop "${BACKEND_PID:-}"
-# 12 s credentials: each allocation rotates about 9.6 s after it is made, well
-# inside the 2 GB send however fast this host moves it.
-FIL_TURN_TTL=12 start_backend
+# 8 s credentials: each allocation rotates about 6.4 s after it is made, so
+# the move (a relay-only race plus the 2.5 s verify window) lands well inside
+# the 2 GB send however fast this host moves it, and the link moves again at
+# each later rotation.
+FIL_TURN_TTL=8 start_backend
 relay_session r4
 R4_ROT=no; R4_MOVED=no; R4_REL=no
 wait_line "$DA/daemon.log" "$((LA + 1))" 'relay allocation rotated' 40 && R4_ROT=yes

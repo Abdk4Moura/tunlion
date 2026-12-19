@@ -293,3 +293,105 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
     tb.force_close();
     srv.close().await.expect("close");
 }
+
+/// Design 4.7: a link riding an allocation of ours is dead the moment the
+/// allocation is gone (here released; a refused refresh or rebind, or the
+/// server's port refusing us, latch the same), not at the heartbeat's Down
+/// or quinn's idle timeout. A link that rides the peer's allocation is not
+/// ours to judge by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_on_a_lost_allocation_is_dead_at_once() {
+    use super::leg::{race_legs, PeerRelay, PeerRelayCand};
+    use super::pool::RelayPool;
+
+    let (srv, addr) = server().await;
+    let servers = relay_servers(&config(addr));
+    let alloc = || async {
+        tokio::time::timeout(BOUND, allocate_first(servers.clone()))
+            .await
+            .expect("bounded")
+            .expect("allocation")
+    };
+    let (a, b) = (alloc().await, alloc().await);
+    let (sa, sb) = (a.socket.clone(), b.socket.clone());
+    let ctx = crate::TransportContext::default();
+    let (txa, _rxa) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let (txb, _rxb) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let cand = |p: &super::path::RelayPath| PeerRelayCand {
+        addr: p.relayed(),
+        label: p.route_label(),
+        to_relay: p.server.name.relays_to_itself(),
+    };
+    let end = |me: super::path::RelayPath, other: PeerRelayCand, my: &'static str, peer: &'static str, tx| {
+        let ctx = ctx.clone();
+        async move {
+            let pool = RelayPool::default();
+            pool.set(Some(me));
+            let peer_relay = PeerRelay::default();
+            peer_relay.note(Some(other));
+            let (ep, _) = crate::direct::bind_endpoint().expect("shared endpoint");
+            #[cfg(feature = "sim")]
+            let ep = crate::direct::BoundEndpoint::Real(ep);
+            crate::direct::race_connect_legs(
+                &ctx,
+                ep,
+                Vec::new(),
+                "pair-secret-for-the-lost-allocation",
+                format!("pid-{peer}"),
+                AttemptId::next(),
+                format!("uid-{my}"),
+                format!("uid-{peer}"),
+                format!("id-{my}"),
+                tx,
+                "direct-quic",
+                true,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                race_legs(pool, peer_relay, vec!["127.0.0.1".parse().unwrap()], BOUND),
+            )
+            .await
+        }
+    };
+    let (ca, cb) = (cand(&a), cand(&b));
+    let (wa, wb) = tokio::time::timeout(BOUND, async {
+        tokio::join!(end(a, cb, "a", "b", txa.clone()), end(b, ca, "b", "a", txb.clone()))
+    })
+    .await
+    .expect("race bounded");
+    let ((wa, _), (wb, _)) = (wa.expect("a won"), wb.expect("b won"));
+    let mut ta: Option<Arc<dyn Transport>> = None;
+    let mut tb: Option<Arc<dyn Transport>> = None;
+    wa.announce(&txa, |t| {
+        ta = Some(t);
+        Ev::BuildWake
+    });
+    wb.announce(&txb, |t| {
+        tb = Some(t);
+        Ev::BuildWake
+    });
+    let (ta, tb) = (ta.expect("a's transport"), tb.expect("b's transport"));
+    // At least one end rides its own allocation (it accepted on it, or the
+    // pair is relay to relay); that end's link reports it.
+    let (rider, socket) = match (ta.relay_allocation(), tb.relay_allocation()) {
+        (Some(r), _) => {
+            assert_eq!(r, sa.relayed());
+            (ta.clone(), sa.clone())
+        }
+        (None, Some(r)) => {
+            assert_eq!(r, sb.relayed());
+            (tb.clone(), sb.clone())
+        }
+        (None, None) => panic!("neither link rides an allocation of its own end"),
+    };
+    assert!(!rider.is_dead(), "premise: the link is alive while its allocation is");
+    tokio::time::timeout(BOUND, socket.release())
+        .await
+        .expect("release bounded")
+        .expect("released");
+    assert!(socket.lost());
+    assert!(rider.is_dead(), "a link on a lost allocation must be dead at once");
+    ta.force_close();
+    tb.force_close();
+    srv.close().await.expect("close");
+}

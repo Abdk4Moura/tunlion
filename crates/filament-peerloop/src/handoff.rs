@@ -280,6 +280,12 @@ impl Transport for HandoffTransport {
     fn relayed(&self) -> bool {
         self.current().relayed()
     }
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        self.current().relay_allocation()
+    }
+    fn check_path(&self) {
+        self.current().check_path()
+    }
 }
 
 /// `t` is a handoff wrapper.
