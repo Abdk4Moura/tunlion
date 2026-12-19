@@ -26,9 +26,10 @@
 #                  (TUNLION_DIRECT_TEST_BLOCK=file:..., punching off); a large
 #                  send runs over that link; direct is unblocked; the link must
 #                  be upgraded to direct within 30 s, make before break, while
-#                  the send is still running, and the send completes byte-exact,
-#                  never restarted from zero (a send riding the daemon's link
-#                  resumes at the acked offset on the upgraded link).
+#                  the send is still running, and the send completes byte-exact
+#                  with no cut and no resume: it moves to the direct link at a
+#                  frame boundary (crate::handoff), and neither end releases the
+#                  relay while a send still rides it.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (1 s), not
@@ -199,15 +200,18 @@ if wait_line "$DA/daemon.log" "$((LA + 1))" 'upgraded back to a direct path' 30;
 fi
 wait "$U1_SEND"; U1_RC=$?
 U1_WARM=$(grep -q "no warm link" "$WORK/u1-send.log" && echo no || echo yes)
-# What the switch did to the transfer: moved with no interruption, or resumed
-# at the receiver-acked offset (nothing resent). Never restarted from zero.
-U1_RESUME=$(grep -o "resuming at [^(]*" "$WORK/u1-send.log" | head -1)
-U1_RESTARTED=$(grep -q "resuming at 0 B\|restarting from" "$WORK/u1-send.log" && echo yes || echo no)
-echo "  the transfer across the switch: ${U1_RESUME:-not interrupted}; restarted from zero: $U1_RESTARTED"
+# What the switch did to the transfer: it must move at a frame boundary, with
+# no cut (the warm link dying, the send interrupted) and no resume.
+U1_CUT=no
+if grep "interrupted\|resuming at\|warm link ended\|warm link died" "$WORK/u1-send.log" >/dev/null \
+   || dlogs | grep "warm-send to 'boxb' ended (the warm link died" >/dev/null; then U1_CUT=yes; fi
+U1_MOVED=$(dlogs | grep -c "WARM-HANDOFF.*outcome=Moved" || true)
+echo "  the transfer across the switch: cut or resumed: $U1_CUT; moved at a frame boundary: ${U1_MOVED}x"
+grep -h "interrupted\|resuming at" "$WORK/u1-send.log" | head -2 | sed 's/^/    send: /'
 echo "  relayed first: $U1_RELAYED; send on the daemon link: $U1_WARM; upgraded ${U1_UP:-never} ms after direct opened; send still running then: $U1_RUNNING; send rc=$U1_RC"
 if [ "$U1_RELAYED" = yes ] && [ "$U1_WARM" = yes ] && [ -n "$U1_UP" ] && [ "$U1_UP" -le 30000 ] && [ "$U1_RUNNING" = yes ] \
-   && [ "$U1_RESTARTED" = no ] && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
-  ok "U1 relayed link upgraded to direct in ${U1_UP} ms mid-transfer, byte-exact"
+   && [ "$U1_CUT" = no ] && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
+  ok "U1 relayed link upgraded to direct in ${U1_UP} ms mid-transfer, no cut, byte-exact"
 else
   bad "U1 relayed link did not upgrade to direct mid-transfer"
   dlogs | grep -h "UPGRADE\|upgraded\|DIRECT-CONNECT\|DIRECT-BLOCKED" | tail -12
