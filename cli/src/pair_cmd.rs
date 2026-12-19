@@ -698,8 +698,9 @@ impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
         // daemon: tell the daemon on this write, so the members' fanout starts
         // now and not on its periodic round. The ceremony loop that awaits
         // this signing wakes only on its own events, so telling it from there
-        // came up to two seconds late.
-        crate::membership_confirm::store_changed_here_blocking();
+        // came up to two seconds late. The ceremony still waits for the
+        // device, so it does not wait for the members here.
+        let _ = tunlion_client::tell_daemon_access_changed(self.config_dir, tunlion_client::Confirm::DoNotWait);
         Ok(())
     }
 }

@@ -121,18 +121,37 @@ pub fn config_dir_key(dir: &Path) -> String {
 }
 
 
-/// Tell the daemon serving `config_dir`'s control socket that the access store
-/// changed, and wait for its answer (it rebuilds what it decides on first, then
-/// answers once the members it told have confirmed or are gone). Blocking:
-/// for writers that are not async (the app's core). No daemon running is a
-/// no-op (`None`).
-pub fn tell_daemon_access_changed(config_dir: &Path) -> Option<serde_json::Value> {
+/// Whether the writer waits for the members to confirm a change it told the
+/// daemon about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// Wait for the daemon's answer, which comes once every member it told has
+    /// confirmed or is gone: a command that reports who was told.
+    Wait,
+    /// Return once the request is written: a writer with more to do (the
+    /// `add --for device` ceremony signs the Enrol, then waits for the
+    /// device). The daemon starts the fanout on the request either way.
+    DoNotWait,
+}
+
+/// THE way a process other than the daemon tells it that the access store
+/// changed: every production `insert_signed` outside the daemon reaches this,
+/// in the same function or a direct callee (cli/tests/access_sync_guard.rs).
+/// It sends `access-sync` to the daemon serving `config_dir`'s control socket;
+/// the daemon rebuilds what it decides on and starts the members' fanout on
+/// that request. With [`Confirm::Wait`] it returns the daemon's answer.
+/// Blocking, on a thread of its own, so it may be called from inside a runtime
+/// or from a blocking signing thread. No daemon running is a no-op (`None`).
+pub fn tell_daemon_access_changed(config_dir: &Path, confirm: Confirm) -> Option<serde_json::Value> {
     let preferred = config_dir.join("control.sock");
     let sock = control_socket_path(&preferred, config_dir);
-    // On a thread of its own: this may be called from inside a runtime.
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-        rt.block_on(Client::at(sock).try_access_sync())
+        let client = Client::at(sock);
+        match confirm {
+            Confirm::Wait => rt.block_on(client.try_access_sync()),
+            Confirm::DoNotWait => rt.block_on(client.notify_access_sync()).then(|| serde_json::json!({ "ok": true })),
+        }
     })
     .join()
     .ok()
@@ -149,7 +168,8 @@ mod tests {
     fn a_writer_tells_the_daemon_serving_its_config_directory() {
         let dir = std::path::PathBuf::from("/tmp").join(format!("tdc-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(tell_daemon_access_changed(&dir).is_none(), "no daemon: a no-op");
+        assert!(tell_daemon_access_changed(&dir, Confirm::Wait).is_none(), "no daemon: a no-op");
+        assert!(tell_daemon_access_changed(&dir, Confirm::DoNotWait).is_none(), "no daemon: a no-op");
 
         let sock = control_socket_path(&dir.join("control.sock"), &dir);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
@@ -172,7 +192,7 @@ mod tests {
             })
         });
         ready_rx.recv().unwrap();
-        let got = tell_daemon_access_changed(&dir);
+        let got = tell_daemon_access_changed(&dir, Confirm::Wait);
         assert_eq!(got.unwrap()["ok"], true);
         assert_eq!(server.join().unwrap().as_deref(), Some("access-sync"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -464,7 +464,7 @@ pub(crate) fn freeze_device(dir: &Path, device_key: &str, signer: &dyn OwnerSign
     let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir).map_err(|e| CoreError::Io(e.to_string()))?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the freeze was not recorded: {e}")))?;
     // The daemon running here decides on the store: tell it what changed.
-    let _ = tunlion_client::tell_daemon_access_changed(dir);
+    let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
     Ok(lines::frozen(&who))
 }
 
