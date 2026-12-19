@@ -168,29 +168,35 @@ env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$
 # shellcheck disable=SC2086
 env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$WORK/u1Adrop" --server "$SERVER" >"$WORK/u1-upA.log" 2>&1
 dlogs() { tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null; tail -n +"$((LB + 1))" "$DB/daemon.log" 2>/dev/null; }
+# Wait for a line matching $3 in file $1 from line $2 on, up to $4 s: lines are
+# read as `tail -F` hands them over, so nothing polls.
+wait_line() {
+  local end=$((SECONDS + $4)) line left rc=1 tfd tpid
+  exec {tfd}< <(exec tail -n +"$2" -F "$1" 2>/dev/null)
+  tpid=$!
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    IFS= read -r -t "$left" -u "$tfd" line || break
+    if [[ $line =~ $3 ]]; then rc=0; break; fi
+  done
+  kill "$tpid" 2>/dev/null
+  exec {tfd}<&-
+  return $rc
+}
 # The daemons link to each other over the relay; the send then rides boxa's
 # daemon link (the warm path), the link the daemons' prober upgrades.
 U1_RELAYED=no
-for _ in $(seq 1 120); do
-  # grep reads its whole input (no -q): under pipefail an early-exiting grep
-  # fails the pipeline when tail takes SIGPIPE.
-  if tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null | grep "verdict Proving -> Up.*name=\"boxb\".*route=relay via" >/dev/null; then U1_RELAYED=yes; break; fi
-  sleep 0.25
-done
+wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb".*route=relay via' 30 && U1_RELAYED=yes
 # shellcheck disable=SC2086
 env TUNLION_CONFIG_DIR="$DA" $UENV timeout 240 "$BIN" -v send "$HUGE" --to boxb --server "$SERVER" >"$WORK/u1-send.log" 2>&1 &
 U1_SEND=$!; FIX_PIDS+=("$U1_SEND")
-for _ in $(seq 1 40); do grep -q "warm" "$WORK/u1-send.log" && break; sleep 0.25; done
+touch "$WORK/u1-send.log"
+wait_line "$WORK/u1-send.log" 1 'warm' 10 || true
 rm -f "$BLOCK"; U0=$(date +%s%N)
 U1_UP=""; U1_RUNNING=no
-for _ in $(seq 1 120); do
-  if dlogs | grep "upgraded back to a direct path" >/dev/null; then
-    U1_UP=$(( ($(date +%s%N) - U0) / 1000000 ))
-    kill -0 "$U1_SEND" 2>/dev/null && U1_RUNNING=yes
-    break
-  fi
-  sleep 0.25
-done
+if wait_line "$DA/daemon.log" "$((LA + 1))" 'upgraded back to a direct path' 30; then
+  U1_UP=$(( ($(date +%s%N) - U0) / 1000000 ))
+  kill -0 "$U1_SEND" 2>/dev/null && U1_RUNNING=yes
+fi
 wait "$U1_SEND"; U1_RC=$?
 U1_WARM=$(grep -q "no warm link" "$WORK/u1-send.log" && echo no || echo yes)
 # What the switch did to the transfer: moved with no interruption, or resumed
