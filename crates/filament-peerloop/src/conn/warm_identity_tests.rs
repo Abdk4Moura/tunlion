@@ -5951,22 +5951,26 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     );
 }
 
-/// The DoS guard: a link that is SERVING bytes is never torn down for an
-/// offer that merely claims a new peer connection; it keeps the old
-/// renegotiation path and its transport.
+/// A link that is SERVING bytes is never torn down for an offer from an
+/// EARLIER peer connection than the one it answered (a late copy of a
+/// connection the peer already replaced); it keeps the old renegotiation path
+/// and its transport. An offer from a LATER connection is the peer replacing
+/// this one, see
+/// `a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_serving`;
+/// a link whose peer answers is kept by `drop_link`'s gate either way.
 #[tokio::test]
 async fn a_serving_link_never_gets_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-serving";
-    let first = offer_from(&conn, pid, 1).await;
+    let first = offer_from(&conn, pid, 2).await;
     conn.ensure_responder(pid, &first["data"]).await.expect("responder");
     conn.apply_signal(pid, first["data"].clone()).await;
     let old = conn.links[pid].peer.clone().expect("responder");
     let serving: Arc<dyn Transport> = Rec::new("serving", &log);
     conn.links.get_mut(pid).unwrap().transport = Some(serving.clone());
 
-    let second = offer_from(&conn, pid, 2).await;
+    let second = offer_from(&conn, pid, 1).await;
     conn.apply_signal(pid, second["data"].clone()).await;
     let link = &conn.links[pid];
     assert!(
