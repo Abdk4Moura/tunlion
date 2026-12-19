@@ -16,6 +16,11 @@
 //! set each end holds at a given moment does not matter: there is one choice,
 //! and nothing is closed before both ends hold it.
 //!
+//! Edge-triggered: a keep goes out when the decision changes (a link joins or
+//! leaves, or the kept link changes) and at no other time; it rides the kept
+//! link's reliable control stream, so it is lost only with that link, which
+//! is itself a change. Nothing here reads a clock.
+//!
 //! Sans-io: the glue feeds links, verdicts and frames in and carries the
 //! actions out. Links are named by their channel binding, never a pid.
 
@@ -76,16 +81,11 @@ pub struct Arbiter {
     announced: Option<(Binding, u64)>,
     /// Keeper: the announce the follower acked.
     acked: Option<(Binding, u64)>,
-    /// Keeper: when the unacked keep last went out (ms), for the re-announce.
-    sent_at: Option<u64>,
 }
-
-/// How long the keeper waits for an ack before it sends the keep again.
-pub const REANNOUNCE_MS: u64 = 2_000;
 
 impl Arbiter {
     pub fn new(keeper: bool) -> Arbiter {
-        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None, sent_at: None }
+        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None }
     }
 
     /// The link work goes on now.
@@ -126,12 +126,12 @@ impl Arbiter {
                 if &binding != on || self.announced.as_ref().is_some_and(|(_, e)| *e > epoch) {
                     return Vec::new();
                 }
+                let again = self.announced.as_ref() == Some(&(binding.clone(), epoch));
                 self.announced = Some((binding.clone(), epoch));
                 let mut out = self.settle();
-                // Every keep held here is acked (a re-announce means the last
-                // ack was lost), once.
+                // A keep held here is acked once (the decision it names).
                 let ack = Action::Send { on: binding.clone(), frame: Frame::KeepAck { binding: binding.clone(), epoch } };
-                if self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
+                if !again && self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
                     out.push(ack);
                 }
                 out
@@ -141,28 +141,6 @@ impl Arbiter {
                     self.acked = Some((binding, epoch));
                 }
                 self.settle()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// The keeper's re-announce of an unacked keep (a lost frame), at most
-    /// once per [`REANNOUNCE_MS`] (`now_ms` is the caller's clock): the first
-    /// call after an announce only starts the wait.
-    pub fn reannounce(&mut self, now_ms: u64) -> Vec<Action> {
-        match (&self.announced, &self.acked) {
-            (Some(a), acked) if self.keeper && acked.as_ref() != Some(a) => {
-                match self.sent_at {
-                    Some(at) if now_ms.saturating_sub(at) < REANNOUNCE_MS => Vec::new(),
-                    None => {
-                        self.sent_at = Some(now_ms);
-                        Vec::new()
-                    }
-                    Some(_) => {
-                        self.sent_at = Some(now_ms);
-                        vec![Action::Send { on: a.0.clone(), frame: Frame::Keep { binding: a.0.clone(), epoch: a.1 } }]
-                    }
-                }
             }
             _ => Vec::new(),
         }
@@ -186,7 +164,6 @@ impl Arbiter {
                 self.epoch += 1;
                 self.announced = Some((k.clone(), self.epoch));
                 self.acked = None;
-                self.sent_at = None;
                 out.push(Action::Send { on: k.clone(), frame: Frame::Keep { binding: k.clone(), epoch: self.epoch } });
             }
             self.set_primary(k.clone(), &mut out);

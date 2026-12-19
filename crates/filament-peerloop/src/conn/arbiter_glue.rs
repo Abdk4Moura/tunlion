@@ -119,17 +119,6 @@ impl Conn {
         self.arbiter_closes.extend(closes);
     }
 
-    /// The keeper's periodic re-announce of every unacked keep (a lost frame).
-    pub fn arbiter_tick(&mut self) {
-        let keys: Vec<[u8; 32]> = self.arbiters.keys().copied().collect();
-        for key in keys {
-            let now = filament_transport::clock::now_ms();
-            let actions = self.arbiters.get_mut(&key).map(|a| a.reannounce(now)).unwrap_or_default();
-            let closes = self.arbiter_act(key, actions);
-            self.arbiter_closes.extend(closes);
-        }
-    }
-
     /// The link work for the device `key` goes on, when its arbiter has one.
     pub fn arbiter_primary(&self, key: &[u8; 32]) -> Option<String> {
         let b = self.arbiters.get(key)?.primary()?.clone();
