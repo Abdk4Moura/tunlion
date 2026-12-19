@@ -610,3 +610,19 @@ def enumerate_graph(n: int, limit: int = 200000):
                 seen[tk] = t
                 todo.append(t)
     return seen, edges
+
+
+def link_keep(held):
+    """Which of a device's links stays (crates/filament-peerloop/src/link_arbiter.rs::keep):
+    Up first, then the best path class (lower rank), then the lowest channel
+    binding. `held` is a list of (binding: bytes, rank: int, up: bool); None
+    when empty."""
+    if not held:
+        return None
+    return min(held, key=lambda h: (not h[2], h[1], h[0]))[0]
+
+
+def link_keeper(ours, theirs):
+    """The end that makes the keep decision: the lower device key
+    (link_arbiter.rs::is_keeper)."""
+    return ours < theirs

@@ -99,6 +99,7 @@ pub mod limits;
 pub mod lockdown_remote;
 pub mod served_procs;
 pub mod wg_exchange;
+pub mod link_arbiter;
 pub mod link_manager;
 pub mod liveness;
 pub mod local;
