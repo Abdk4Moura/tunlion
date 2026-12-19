@@ -37,6 +37,11 @@ pub(super) enum StoreDone {
     },
     /// The store read warm-link control requests wait for: read `seq`.
     CtlRead { seq: super::held_reads::ReadSeq, view: crate::conn::StoreView },
+    /// The arm gate's reads: the enrollment channel of the owner key (none on
+    /// a device that holds no owner key) and whether any invitation is armed.
+    ArmGateRead { channel: Option<String>, armed: bool },
+    /// The loop's store facts were rebuilt off the loop.
+    FactsRefreshed,
     /// The store read the held events wait for (held_reads.rs): read `seq`,
     /// the view they are handled against and the prune of the held pairs.
     HeldRead {
@@ -69,6 +74,8 @@ pub(super) enum StoreDone {
     /// Requesting side: a renewal ack was judged and, if accepted, written
     /// as this device's certificate record.
     CertAdopted,
+    /// A link's provisional identity record was cleared when the link ended.
+    ProvisionalCleared,
     /// A verified `identity-expose` was recorded (the provisional identity
     /// record). The loop marks the link proven only now,
     /// after the write, and only while the challenge it answered (`nonce`)
@@ -92,7 +99,6 @@ pub(super) enum StoreDone {
     /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
     /// was accepted; the loop sweeps revocations and re-drives the fleet
     /// hellos that waited for a roster listing them.
-    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.
@@ -109,12 +115,24 @@ pub(super) enum StoreDone {
         pid: String,
         outgoing: Vec<Value>,
         inserted: usize,
+        /// Whether any inserted object changes a decision
+        /// (`access_store::any_changes_decisions`): what a change of
+        /// decisions sets in motion on the loop follows this, not `inserted`.
+        changed_decisions: bool,
         newly_cut_devices: Vec<[u8; 32]>,
         tamper_alert: Option<(String, String, u64)>,
         propagate_to: Vec<(String, Value)>,
+        /// What the peer's message proved it holds (a waiting `access-sync`).
+        covers: crate::access_store::PeerCovers,
     },
     /// Outbound gossip fingerprint messages prepared off the loop.
     GossipOutbound {
+        messages: Vec<(String, Value)>,
+    },
+    /// A record appended of what was served (`kind`: History), and the
+    /// gossip that offers it to the owner's devices.
+    Recorded {
+        kind: tunlion_objects::Kind,
         messages: Vec<(String, Value)>,
     },
     /// The periodic access tick: gossip to send, the auth-key and mesh
@@ -135,6 +153,9 @@ pub(super) enum StoreDone {
         mesh_channel: Option<String>,
         lapsed_devices: Vec<([u8; 32], &'static str)>,
     },
+    /// A `tunlion set` change reached the daemon and the loop's facts were
+    /// rebuilt: apply the key and answer.
+    ReconfigureSynced { req: Req },
     /// Off-loop auth-key challenge/redemption result ready to send to `pid`.
     AuthKeyHandled {
         pid: String,
@@ -178,6 +199,12 @@ pub(super) enum L3AnnounceOutcome {
     RefusePromote { who: String, message: String },
     /// The takeover guard refused the provisional promotion write.
     RefuseTakeover { message: String },
+    /// The access engine does not count the announcing device a member, and
+    /// the link has no pair secret of its own: presence buys no route.
+    RefuseNotMember { message: String },
+    /// A member that joined with a group key: its announce is no refusal and
+    /// it gets no overlay route.
+    MemberNoRoute { message: String },
 }
 
 /// One checked announce, carried from the handler to its completion.
@@ -226,6 +253,68 @@ impl ReadLost {
             ReadLost::Scan(_) => "devices scan",
             ReadLost::Warm(_) => "warm-hold",
         }
+    }
+}
+
+impl StoreDone {
+    /// The variant's name, for a mark that names a slow application.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "fleet")]
+            StoreDone::FleetIndexed { .. } => "FleetIndexed",
+            StoreDone::LanLearned { .. } => "LanLearned",
+            StoreDone::LanDialPlanned { .. } => "LanDialPlanned",
+            StoreDone::CtlRead { .. } => "CtlRead",
+            StoreDone::ArmGateRead { .. } => "ArmGateRead",
+            StoreDone::FactsRefreshed { .. } => "FactsRefreshed",
+            StoreDone::HeldRead { .. } => "HeldRead",
+            StoreDone::DevicesScanned { .. } => "DevicesScanned",
+            StoreDone::WarmRead { .. } => "WarmRead",
+            StoreDone::ReadLost { .. } => "ReadLost",
+            StoreDone::Departed { .. } => "Departed",
+            StoreDone::CertRenewed { .. } => "CertRenewed",
+            StoreDone::CertAdopted { .. } => "CertAdopted",
+            StoreDone::ProvisionalCleared { .. } => "ProvisionalCleared",
+            StoreDone::IdentityExposed { .. } => "IdentityExposed",
+            StoreDone::Swept { .. } => "Swept",
+            StoreDone::RecvCompleted { .. } => "RecvCompleted",
+            StoreDone::GossipApplied { .. } => "GossipApplied",
+            StoreDone::GossipOutbound { .. } => "GossipOutbound",
+            StoreDone::Recorded { .. } => "Recorded",
+            StoreDone::AccessTick { .. } => "AccessTick",
+            StoreDone::AccessSynced { .. } => "AccessSynced",
+            StoreDone::ReconfigureSynced { .. } => "ReconfigureSynced",
+            StoreDone::AuthKeyHandled { .. } => "AuthKeyHandled",
+            StoreDone::AuthKeyDeparted { .. } => "AuthKeyDeparted",
+            #[cfg(feature = "mesh")]
+            StoreDone::L3AnnounceChecked { .. } => "L3AnnounceChecked",
+        }
+    }
+
+    /// Did the job that finished change what the loop's facts hold, so they
+    /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
+    /// change nothing.
+    pub(super) fn marks_facts_due(&self) -> bool {
+        if let StoreDone::Recorded { kind, .. } = self {
+            return crate::access_store::changes_decisions(*kind);
+        }
+        // Gossip that brought only audit records changed no decision (the
+        // same one rule): the facts catch up on their periodic rebuild.
+        if let StoreDone::GossipApplied { changed_decisions, .. } = self {
+            return *changed_decisions;
+        }
+        !matches!(
+            self,
+            StoreDone::FactsRefreshed
+                | StoreDone::ReconfigureSynced { .. }
+                | StoreDone::ArmGateRead { .. }
+                | StoreDone::HeldRead { .. }
+                | StoreDone::CtlRead { .. }
+                | StoreDone::WarmRead { .. }
+                | StoreDone::DevicesScanned { .. }
+                | StoreDone::LanDialPlanned { .. }
+                | StoreDone::ReadLost(..)
+        )
     }
 }
 

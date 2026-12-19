@@ -32,7 +32,7 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn expose_without_an_endpoint_fails_nonzero_and_says_it_is_not_bound() {
     let dir = temp_config("expose");
-    let out = run(&dir, &["expose", "9110", "--peer", "all"]);
+    let out = run(&dir, &["expose", "9110", "--peer", &"07".repeat(32)]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let both = format!("{stdout}\n{stderr}");
@@ -69,19 +69,16 @@ fn expose_without_peer_in_a_pipe_is_refused_with_a_working_command() {
     // a port saved by the old default is flagged with the narrowing command.
     std::fs::write(
         dir.join("expose.json"),
-        r#"[{"port":4096,"target":"127.0.0.1:4096"},{"port":5000,"target":"127.0.0.1:5000","peers":["all"]},{"port":6000,"target":"127.0.0.1:6000","peers":["mine","ana-phone"]}]"#,
+        r#"[{"port":4096,"target":"127.0.0.1:4096"},{"port":5000,"target":"127.0.0.1:5000","peers":["ana-phone"]},{"port":6000,"target":"127.0.0.1:6000","peers":["mine","ana-phone"]}]"#,
     )
     .unwrap();
     let list = run(&dir, &["expose", "--list"]);
     let text = String::from_utf8_lossy(&list.stdout).to_string() + &String::from_utf8_lossy(&list.stderr);
     assert!(list.status.success(), "{text}");
-    assert!(text.contains("(reachable by everyone incl. 0 runners)"), "{text}");
+    assert!(text.contains("(reachable by mine)"), "a port saved with no peers is mine: {text}");
+    assert!(text.contains("(reachable by ana-phone)"), "{text}");
     assert!(text.contains("(reachable by mine, ana-phone)"), "{text}");
-    assert!(
-        text.contains(":4096 is reachable by everyone including CI runners:  tunlion expose 4096 --peer mine"),
-        "{text}"
-    );
-    assert!(!text.contains(":5000 is reachable by everyone including"), "an explicit all is not flagged: {text}");
+    assert!(!text.contains("everyone"), "no port is said to be reachable by everyone: {text}");
     assert!(!text.contains('\u{2014}'), "no em dash: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -89,6 +86,15 @@ fn expose_without_peer_in_a_pipe_is_refused_with_a_working_command() {
 #[test]
 fn addr_json_reports_l3_down_and_identity_only() {
     let dir = temp_config("addr");
+    // A directory with no key has no address: a look says so (exit 9) and
+    // makes nothing.
+    let none = run(&dir, &["addr", "--json"]);
+    assert_eq!(none.status.code(), Some(9), "{none:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a look made something");
+    let phrase = format!("{}.phrase.txt", dir.display());
+    let setup = run(&dir, &["setup", "--posture", "files", "--primary-device", "--name", "addr-test", "--phrase-out", &phrase, "--yes"]);
+    assert!(setup.status.success(), "{setup:?}");
+    let _ = std::fs::remove_file(&phrase);
     let out = run(&dir, &["addr", "--json"]);
     assert!(
         out.status.success(),

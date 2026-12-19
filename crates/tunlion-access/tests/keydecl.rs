@@ -47,7 +47,7 @@ fn base() -> Vec<Object> {
     for d in ["mac", "pop", "dvps"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),

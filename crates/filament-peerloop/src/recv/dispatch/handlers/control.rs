@@ -44,7 +44,8 @@ impl RecvLoop<'_> {
     ) -> Result<Step> {
         let view = self.conn.store_view();
         if let Some(l) = self.conn.link_mut(&pid) {
-            if l.identity_device_pub.is_none() && l.verified_name.is_some() {
+            // claimed_key: identity is resolved while there is no claim yet; the claim itself is the state.
+            if l.claimed_key().is_none() && l.verified_name.is_some() {
                 crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
         }
@@ -185,10 +186,6 @@ impl RecvLoop<'_> {
                 self.on_depart(pid, v);
                 Step::Proceed
             }
-            Some("roster") => {
-                self.on_roster(v);
-                Step::Proceed
-            }
             Some(crate::authkey_access::AUTHKEY_HELLO_TYPE)
                 if self.conn.links.contains_key(&pid) =>
             {
@@ -275,13 +272,6 @@ impl RecvLoop<'_> {
                 self.conn.note_peer_caps(&pid, &v);
                 Step::Proceed
             }
-            // `reach` liveness: answer a peer's ping on this link, and wake
-            // our own waiting probe when its pong comes back. Not gated on
-            // L2: it opens nothing and only proves this end is here.
-            Some("reach-ping") => {
-                self.on_reach_ping(pid, v, event_source).await;
-                Step::Proceed
-            }
             // Lockdown across the owner's own devices: a challenge and an
             // approval, answered only to a proven same-owner sibling (even
             // while locked down: they open nothing), its answers handed to the
@@ -297,7 +287,7 @@ impl RecvLoop<'_> {
                     // key, not per link: a sibling with several links
                     // counts once.
                     let requester = crate::lockdown_remote::requester(
-                        self.conn.link(&pid).and_then(|l| l.identity_device_pub),
+                        self.conn.link(&pid).and_then(|l| l.proved_key()),
                         &pid,
                     );
                     crate::lockdown_remote::challenge_answer(sibling, device, &pid, &requester, &v)
@@ -339,60 +329,39 @@ impl RecvLoop<'_> {
                     return Ok(Step::Proceed);
                 };
                 // A per-link budget, and repeats and floods settled in
-                // memory, before any store work; the store work itself runs
-                // off this loop.
+                // memory, before any store work. The store work (the ask
+                // book's file lock, read and fsynced write) and the answer's
+                // send run in a task (`spawn_owner_ask_frame`): the loop
+                // neither does them nor waits for them.
                 if !link::admit_frame(&peer) {
                     return Ok(Step::Proceed);
                 }
-                let dir = self.host.config_dir();
                 let kind = v["type"].as_str().unwrap_or_default().to_string();
-                let mut ask_id = None;
-                if kind == link::ASK {
+                let work = if kind == link::ASK {
                     match link::admit_ask(&peer, &v) {
-                        link::Admit::Go(id) => ask_id = Some(id),
+                        link::Admit::Go(id) => OwnerAskWork::Frame { kind, frame: v.clone(), ask_id: Some(id) },
                         link::Admit::Drop(_) => return Ok(Step::Proceed),
                         link::Admit::Flood(n) => {
                             let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
                             self.log.say(&format!("owner asks from {who}: past the bound, counted ({n} more)"));
-                            let _ = tokio::task::spawn_blocking(move || link::note_flood(&dir, &peer, n)).await;
-                            return Ok(Step::Proceed);
+                            OwnerAskWork::Flood(n)
                         }
                     }
-                }
-                let host = self.host.clone();
-                let v = v.clone();
-                let work = tokio::task::spawn_blocking(move || -> (Option<Value>, Option<&'static str>) {
-                    match kind.as_str() {
-                        link::ASK => {
-                            let sign = |m: &[u8]| host.device_sign_bytes(m).ok();
-                            let title = |a: &tunlion_objects::Signed| {
-                                crate::owner_ask::phone_card(&dir, &me, a, 0).ok().map(|c| c.title)
-                            };
-                            let (back, outcome) = link::on_ask(&dir, &me, &peer, &v, &sign, &title);
-                            (back, Some(outcome))
-                        }
-                        link::WITHDRAW => {
-                            link::on_withdraw(&dir, &peer, &v);
-                            (None, None)
-                        }
-                        link::REPLY => (link::on_reply(&dir, &me, &peer, &v), None),
-                        _ => {
-                            link::on_ack(&dir, &peer, &v);
-                            (None, None)
-                        }
-                    }
-                });
-                let Ok((back, outcome)) = work.await else { return Ok(Step::Proceed) };
-                if let (Some(id), Some(o)) = (ask_id, outcome) {
-                    link::settle_ask(&peer, &id, o);
-                }
-                if let Some(outcome) = outcome.filter(|o| *o != "duplicate") {
-                    let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
-                    self.log.say(&format!("owner ask from {who}: {outcome}"));
-                }
-                if let (Some(frame), Some(t)) = (back, self.conn.transport_of(&pid)) {
-                    let _ = t.send_control(&frame).await;
-                }
+                } else {
+                    OwnerAskWork::Frame { kind, frame: v.clone(), ask_id: None }
+                };
+                let job = OwnerAskJob {
+                    dir: self.host.config_dir(),
+                    host: self.host.clone(),
+                    me,
+                    peer,
+                    who: self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into()),
+                    transport: self.conn.transport_of(&pid),
+                    log: self.log.clone(),
+                    work,
+                };
+                let prev = self.ticks.owner_ask_frames.take();
+                self.ticks.owner_ask_frames = Some(spawn_owner_ask_frame(prev, job));
                 Step::Proceed
             }
             Some(crate::lockdown_remote::CHALLENGE) => {
@@ -414,12 +383,15 @@ impl RecvLoop<'_> {
                 }
                 Step::Proceed
             }
-            Some("reach-pong") => {
-                self.on_reach_pong(pid, v).await;
-                Step::Proceed
-            }
             Some("l2-open-ack") => {
                 self.on_l2_open_ack(pid, v).await;
+                Step::Proceed
+            }
+            // The acceptor's answer to a stream a verb opened over this link
+            // (`l2::open_member_stream`, or a warm shell's `pty-open`):
+            // delivered to the open's waiter.
+            Some("mount-open-ack") | Some("sync-open-ack") | Some("pty-open-ack") => {
+                self.on_stream_open_ack(pid, v).await;
                 Step::Proceed
             }
             // L2 (ssh/TCP tunnel) acceptor. Opt-in (TUNLION_L2=1). The

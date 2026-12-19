@@ -85,7 +85,7 @@ enter_nogroup() {
 rig_start "A: $HA (real VM, production server)" "B: $HB (real VM, production server)"
 enter_nogroup 0 "$HA" sd-a
 enter_nogroup 1 "$HB" sd-b
-quiet_wait 0 "tunlion init --yes --name sd-a --recovery-file ~/recovery.txt >/dev/null 2>&1; tunlion up --detach >/dev/null; tunlion add --for device --name sd-b --allow shell,transfer --expires 2h --yes --out ~/sd-b.invite >/dev/null 2>&1"
+quiet_wait 0 "tunlion setup --posture files --primary-device --yes --name sd-a --phrase-out ~/recovery.txt >/dev/null 2>&1; tunlion up --detach >/dev/null; tunlion add --for device --name sd-b --allow shell,transfer --expires 2h --yes --out ~/sd-b.invite >/dev/null 2>&1"
 invite=$(on "$HA" "base64 -w0 /tmp/tl-demo/sd-a/home/sd-b.invite")
 [ -n "$invite" ] || { echo "no invitation" >&2; exit 2; }
 quiet_wait 1 "echo $invite | base64 -d > ~/sd-a.invite; chmod 600 ~/sd-a.invite; tunlion join --invite-file ~/sd-a.invite --name sd-b </dev/null >/dev/null 2>&1; tunlion up --detach >/dev/null" 180

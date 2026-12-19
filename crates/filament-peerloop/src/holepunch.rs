@@ -1,15 +1,15 @@
-// Rung-2 UDP HOLE-PUNCHING (TUNLION_HOLEPUNCH=1).
+// Rung-2 UDP HOLE-PUNCHING (on by default; TUNLION_HOLEPUNCH=0 turns it off).
 //
-// Sits BETWEEN rung-1 (direct-dial QUIC, src/direct.rs) and rung-3 (WebRTC/relay)
-// on the transport ladder. When rung-1's host-candidate race fails, both peers
-// behind NAT, no directly-reachable candidate, we open the NATs with a
-// simultaneous-open UDP punch and then run rung-1's UNCHANGED authenticated QUIC
-// handshake over the punched socket. Route label: `holepunched`.
+// A leg of rung-1's race (direct-dial QUIC, src/direct.rs), beside the host
+// candidates and the relay. For two peers behind NAT with no directly-reachable
+// candidate, we open the NATs with a simultaneous-open UDP punch and then run
+// rung-1's UNCHANGED authenticated QUIC handshake over the punched socket.
+// Route label: `holepunched`.
 //
 // REUSE, not reinvention: this module owns ONLY (a) server-reflexive discovery
 // (a hand-rolled STUN Binding), (b) the punch handshake, and (c) wrapping the
 // punched std socket in a quinn Endpoint. The QUIC handshake + pair-secret MAC +
-// drain are rung-1's `direct::race_connect_labeled`, called verbatim.
+// drain are rung-1's race (`direct::race_connect_legs`), run verbatim as a leg.
 //
 // THE LOAD-BEARING CONSTRAINT (see docs/design-rung2-holepunch.md): a srflx
 // candidate belongs to ONE specific UDP socket's NAT mapping, and quinn takes
@@ -21,16 +21,16 @@ use anyhow::{anyhow, Context, Result};
 use quinn::Endpoint;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use filament_transport::clock::Instant;
 use std::time::Duration;
 
 use crate::host::LogSink;
 use filament_transport::direct;
 
-/// Opt-in gate. Rung-2 is dead unless this is set; rung-1 + WebRTC are unaffected.
+/// On by default (design 8.10); `TUNLION_HOLEPUNCH=0` turns rung-2 off,
+/// for a gate that needs every QUIC path to fail.
 pub fn holepunch_enabled() -> bool {
-    std::env::var("TUNLION_HOLEPUNCH").map(|v| v == "1").unwrap_or(false)
+    std::env::var("TUNLION_HOLEPUNCH").map(|v| v != "0").unwrap_or(true)
 }
 
 /// Total budget for the punch handshake before giving up (and stepping down to
@@ -343,74 +343,51 @@ pub fn endpoint_from_socket(sock: UdpSocket) -> Result<Endpoint> {
     Ok(ep)
 }
 
-/// Rung-2 entry point: given a freshly-bound-and-STUN'd punch socket, the peer's
-/// advertised srflx, and the pair secret, punch the NAT then run rung-1's
-/// authenticated QUIC race over the punched socket. Returns an authenticated
-/// link (route `holepunched`) whose reader starts when the caller announces it
-/// (`UnreadTransport::announce`), or None (caller steps to WebRTC).
+/// Rung-2 as a leg of rung 1's race (design 8.10): given a freshly-bound-
+/// and-STUN'd punch socket and the peer's advertised srflx, punch the NAT,
+/// then race rung-1's authenticated QUIC handshake over the punched socket,
+/// dialing the srflx and accepting from it. It runs beside the direct
+/// candidates and the relay from the start, ranked between them
+/// (`RacePath::Punched`), so a pair that can punch rides a direct path
+/// instead of the relay that would otherwise authenticate first. Route
+/// `holepunched`.
 ///
 /// `punch_sock` ownership is moved in: on success it lives inside the quinn
-/// endpoint; on failure it is dropped (mapping released). `context` is the
-/// originating `Conn`'s instance state; this function never builds a default.
-pub async fn connect(
-    context: &filament_transport::TransportContext,
-    punch_sock: UdpSocket,
-    peer_srflx: SocketAddr,
-    secret: &str,
-    peer_id: String,
-    attempt: filament_transport::net::AttemptId,
-    my_uid: String,
-    peer_uid: String,
-    my_id: String,
-    tx: tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
-    exchange: bool,
-    peer_claimed: Option<SocketAddr>,
-    server_public_dialed: Arc<AtomicBool>,
-    log: Arc<dyn LogSink>,
-) -> Option<direct::UnreadTransport> {
-    // Punch on a blocking thread (blocking UDP I/O), reclaim the socket.
-    let punch_result = crate::sim_rt::run_blocking(move || {
-        let r = punch(&punch_sock, peer_srflx);
-        (r, punch_sock)
-    })
-    .await
-    .ok()?;
-    let (r, punch_sock) = punch_result;
-    if let Err(e) = r {
-        log.trace(&format!("tunlion: {e}"));
-        return None; // step down to WebRTC
+/// endpoint; on failure it is dropped (mapping released).
+pub fn leg(punch_sock: UdpSocket, peer_srflx: SocketAddr, log: Arc<dyn LogSink>) -> direct::RaceLeg {
+    direct::RaceLeg {
+        ready: Box::pin(async move {
+            // Punch on a blocking thread (blocking UDP I/O), reclaim the socket.
+            let (r, punch_sock) = crate::sim_rt::run_blocking(move || {
+                let r = punch(&punch_sock, peer_srflx);
+                (r, punch_sock)
+            })
+            .await
+            .ok()?;
+            if let Err(e) = r {
+                log.trace(&format!("tunlion: {e}"));
+                return None;
+            }
+            // DEBUG, direct/hole-punch internal.
+            log.debug(&format!("tunlion: HOLEPUNCH ok, NAT open toward {peer_srflx}, starting QUIC"));
+            let endpoint = match endpoint_from_socket(punch_sock) {
+                Ok(ep) => ep,
+                Err(e) => {
+                    log.trace(&format!("tunlion: holepunch endpoint build failed: {e}"));
+                    return None;
+                }
+            };
+            // The punched race dials ONLY the srflx, never the claimed
+            // server-asserted address.
+            Some(direct::LegReady {
+                relay: None,
+                endpoint: Some(endpoint),
+                dials: vec![(peer_srflx, direct::RacePath::Punched, "holepunched")],
+                accepts: 1,
+                inbound: Arc::new(|_| (direct::RacePath::Punched, "holepunched")),
+            })
+        }),
     }
-    // DEBUG, direct/hole-punch internal.
-    log.debug(&format!("tunlion: HOLEPUNCH ok, NAT open toward {peer_srflx}, starting QUIC"));
-
-    let endpoint = match endpoint_from_socket(punch_sock) {
-        Ok(ep) => ep,
-        Err(e) => {
-            log.trace(&format!("tunlion: holepunch endpoint build failed: {e}"));
-            return None;
-        }
-    };
-
-    // rung-1's race, UNCHANGED but for the route label.
-    #[cfg(feature = "sim")]
-    let endpoint = direct::BoundEndpoint::Real(endpoint);
-    direct::race_connect_labeled(
-        context,
-        endpoint,
-        vec![peer_srflx.to_string()],
-        secret,
-        peer_id,
-        attempt,
-        my_uid,
-        peer_uid,
-        my_id,
-        tx,
-        "holepunched",
-        exchange,
-        peer_claimed,
-        server_public_dialed,
-    )
-    .await
 }
 
 #[cfg(test)]

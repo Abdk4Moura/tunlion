@@ -166,6 +166,39 @@
       ]
     },
     {
+      "path": "cli/tests/idle-cpu-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/idle-cpu-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/link-latency-gates.sh",
+      "disposition": "required",
+      "entrypoint": "sudo TUNLION_BIN=target/debug/tunlion bash cli/tests/link-latency-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/echo-probe-selftest.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/tests/echo-probe-selftest.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",
@@ -643,8 +676,9 @@
         "cli/tests/net-blockers-gates.sh",
         "cli/tests/pty-resume-gates.sh",
         "cli/tests/pty-revoke-gates.sh",
+        "cli/tests/relay-quic-gates.sh",
         "cli/tests/revocation-live-gates.sh",
-        "cli/tests/roster-gates.sh",
+        "cli/tests/membership-gates.sh",
         "cli/tests/shell-exit-gates.sh",
         "cli/tests/shell-hangup-gates.sh",
         "cli/tests/sibling-shell-refusal-gates.sh",
@@ -826,6 +860,17 @@
       ]
     },
     {
+      "path": "cli/tests/enrol-pickup-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/enrol-pickup-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/lockdown-remote-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/lockdown-remote-gates.sh",
@@ -865,9 +910,9 @@
       "reference": "docs/executable-artifact-registry.md#retired-artifacts"
     },
     {
-      "path": "cli/tests/roster-gates.sh",
+      "path": "cli/tests/membership-gates.sh",
       "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/roster-gates.sh",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/membership-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -913,6 +958,17 @@
       "disposition": "retired",
       "reason": "Its only consumer was the retired nat-cone-gate.sh emulation.",
       "reference": "https://github.com/Abdk4Moura/tunlion/issues/134"
+    },
+    {
+      "path": "cli/tests/relay-quic-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/ci-test/tunlion TURN_FIXTURE=target/ci-test/turn_fixture bash cli/tests/relay-quic-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/transport-gates.sh",
@@ -1522,24 +1578,28 @@
       "invoked_by": []
     },
     {
+      "path": "cli/tests/lib/echo_probe.py",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/link-latency-gates.sh",
+        "cli/tests/echo-probe-selftest.sh"
+      ]
+    },
+    {
       "path": "cli/tests/lib/pty_steps.py",
       "disposition": "support",
       "invoked_by": [
+        "cli/tests/link-latency-gates.sh",
         "cli/tests/queue-asks-phone.sh"
       ]
     },
     {
-      "path": "cli/tests/join-key-phone-gates.sh",
-      "disposition": "operational",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_KEY_BIN=target/release/join-key TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/join-key-phone-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ],
-      "activation": "manual",
-      "invoked_by": []
+      "path": "cli/tests/lib/records.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh",
+        "cli/tests/lib/fixture.sh"
+      ]
     },
     {
       "path": "cli/tests/cross-owner-mesh-gates.sh",
@@ -1553,6 +1613,25 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "cli/tests/lib/ceremony.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh",
+        "cli/tests/lib/fixture.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/login-accounts-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/login-accounts-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     }
   ],
   "verdict_debt": [

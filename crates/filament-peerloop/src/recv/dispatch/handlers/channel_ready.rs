@@ -53,6 +53,8 @@ impl RecvLoop<'_> {
                 ref mut l3_seen,
                 #[cfg(feature = "mesh")]
                 ref mut l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 ..
             },
             reads: StoreReads {
@@ -126,23 +128,17 @@ impl RecvLoop<'_> {
             if let Some(l) = conn.link_mut(&pid) {
                 crate::identity::resolve_peer_identity(l);
             }
-            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
                 if super::control_links::check_peer_cut(access_cache, &dk) {
-                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                     return Ok(());
                 }
             }
-            let (idev_known, proven) = conn
-                .link(&pid)
-                .map(|l| {
-                    (
-                        l.identity_device_pub.is_some(),
-                        l.identity_binding
-                            == filament_cap::capability::BindingStrength::Proven,
-                    )
-                })
-                .unwrap_or((false, false));
-            if !proven && !idev_known {
+            // A key the link only claims (inferred from its record by the
+            // pair secret) is not proven: the challenge goes to every link
+            // whose key is unproven, known or not.
+            let proven = conn.link(&pid).is_some_and(|l| l.is_proven());
+            if !proven {
                 ports
                     .identity
                     .issue_proven_challenge_and_hold(
@@ -322,7 +318,7 @@ impl RecvLoop<'_> {
                 "fleet-hello decision pid={pid}: rv={} pending={} shaped={} verified={} cb={} secret={:?}",
                 ports.identity.fleet_rv().is_some(),
                 fleet_pending.contains(&pid),
-                crate::recv::fleet::shaped_link(&conn, &pid, ports.identity.fleet_rv().as_deref()),
+                crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()),
                 fleet_verified.contains(&pid),
                 t.channel_binding().is_some(),
                 conn.link(&pid)
@@ -338,11 +334,7 @@ impl RecvLoop<'_> {
             && (!fleet_verified.contains(&pid) || fleet_standing.hello_owed(&pid, installed))
             && ports.identity.fleet_rv().is_some()
             && (fleet_pending.contains(&pid)
-                || crate::recv::fleet::shaped_link(
-                    &conn,
-                    &pid,
-                    ports.identity.fleet_rv().as_deref(),
-                ))
+                || crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()))
         {
             // Mark it, so the L3 gate and the drop-cleanup track this link
             // even when it arrived via warm-hold rather than presence.
@@ -394,55 +386,42 @@ impl RecvLoop<'_> {
                         // channel binding and possession; none of those
                         // stop a genuine announce being replayed onto
                         // the SAME channel later.
-                        if fleet_bind::is_own_device(&pending.pubkey, host.overlay_pubkey().ok()) {
-                            // Our own overlay key, from a peer: never a
-                            // route to install.
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: {}",
-                                fleet_bind::OWN_DEVICE_KEY
-                            ));
-                            fleet_step(
-                                log.as_ref(),
-                                daemon,
-                                fleet_trace.as_deref(),
-                                &conn,
-                                &pid,
-                                "ignored",
-                                concat!("announce-", "own-device-key"),
-                                "none",
-                                "none",
-                            );
-                        } else if !crate::recv::fleet::route_ok(
-                            &conn,
-                            &pid,
-                            pending.relay_datagrams,
-                        ) {
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: relayed link and peer does not advertise relay datagrams"
-                            ));
-                        } else if overlay_key_refused(
-                            &ports,
-                            host.as_ref(),
-                            &pending.pubkey,
-                        ) {
-                            // The overlay key IS the device key: a
-                            // revoked or forgotten device gets no route.
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: its key is revoked here"
-                            ));
-                        } else if super::control_links::check_peer_cut(access_cache, &pending.pubkey) {
-                            log.debug(&format!(
-                                "  l3-announce replay for {pid} refused: cut in access store"
-                            ));
+                        let facts = super::super::announce_gate::AnnounceFacts {
+                            seq: pending.seq,
+                            own_device_key: fleet_bind::is_own_device(&pending.pubkey, host.overlay_pubkey().ok()),
+                            key_refused: overlay_key_refused(&ports, host.as_ref(), &pending.pubkey),
+                            cut_in_store: super::control_links::check_peer_cut(access_cache, &pending.pubkey),
+                            route_carries_datagrams: crate::recv::fleet::route_ok(&conn, &pid, pending.relay_datagrams),
+                            // The same admission as the live announce
+                            // (`announce_store_check`): a route is for an
+                            // owner's device, or a link with a pair secret.
+                            admission: if crate::recv::fleet::secret_is_pairing(&host.pairings(), conn.link(&pid).and_then(|l| l.pair_secret())) {
+                                crate::access_gate::OverlayAdmission::Route
+                            } else {
+                                access_cache.overlay_admission_now(&pending.pubkey)
+                            },
+                            seq_fresh: true,
+                        };
+                        if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                            super::super::announce_gate::judge_announce(&facts)
+                        {
+                            // Our own overlay key, from a peer: never a route
+                            // to install. A revoked or forgotten device gets
+                            // none either (the overlay key IS the device key).
+                            log.debug(&why.log_text(&pid));
+                            if let Some(step) = why.fleet_step() {
+                                fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                            }
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let l3_name = crate::mesh::l3_peer_name(
                                 conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
                                 &pending.pubkey,
                             );
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &l3_name, ip.into(), Some(v4.into()), Some(pending.pubkey), t.clone())
+                            l3.attach_peer(&pid, &l3_name, ip.into(), Some(v4.into()), Some(pending.pubkey), t.clone())
                                 .await;
                             l3_verified.insert(pid.clone(), pending.pubkey);
+                            l3_route.binding_changed();
                             conn.note_announced_key(&pid, pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`,
                             // only under a name the link proved.
@@ -458,10 +437,16 @@ impl RecvLoop<'_> {
                                 });
                             }
                         } else {
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: stale sequence {}",
-                                pending.seq
-                            ));
+                            log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(pending.seq).log_text(&pid));
+                            if super::record_binding_of_admitted_key(l3_verified, &pid, pending, &cb) {
+                                let l3_name = crate::mesh::l3_peer_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                    &pending.pubkey,
+                                );
+                                l3.attach_peer(&pid, &l3_name, ip.into(), Some(pending.addr_v4()), Some(pending.pubkey), t.clone())
+                                    .await;
+                                l3_route.binding_changed();
+                            }
                         }
                     }
                 }
@@ -530,16 +515,20 @@ impl RecvLoop<'_> {
                     }
                 });
             } else if is_direct {
+                // The words reach and doctor use (RouteKind::reach_words), so a
+                // relayed QUIC link reads "relay (tunlion)".
+                let label = crate::conn::shown_direct_route(&direct_route, &t);
                 log.debug(&format!(
                     "    {}",
                     log.paint(
                         Tone::Dim,
-                        &format!(
-                            "route: {}",
-                            crate::conn::shown_direct_route(&direct_route, &t)
-                        )
+                        &format!("route: {}", crate::route_kind::RouteKind::reach_words(&label))
                     )
                 ));
+                // Relay honesty (§3.3) holds on a relayed QUIC link too.
+                if crate::route_kind::RouteKind::is_relay(&label) {
+                    log.critical(&format!("    {}", host.relay_banner()));
+                }
             }
         }
         // Warm-reuse readiness: proactively prove our identity to a KNOWN
@@ -615,9 +604,6 @@ impl RecvLoop<'_> {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return Ok(());
             }
-        }
-        if let Some(dk) = self.gossip_peer_key(&pid) {
-            self.queue_gossip_hello(&pid, dk);
         }
         Ok(())
     }

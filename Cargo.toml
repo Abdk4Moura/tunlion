@@ -161,14 +161,20 @@ opt-level = "z"
 # webrtc-ice 0.17.1 sends on an unvalidated candidate pair while an ICE
 # restart re-converges; the failed send ends the SCTP association (see
 # https://github.com/Abdk4Moura/tunlion/pull/1016). Before nomination it sends
-# only on a pair that passed its checks. Two commits on v0.17.1, tagged
-# tunlion-webrtc-0.17.1-p1.1 in the fork.
+# only on a pair that passed its checks. And an ICE restart is make before
+# break: the old generation keeps carrying data both ways until the restart
+# selects a new pair (data follows the pair the peer sends on, which need
+# not be the pair this end selected). Dropping it at once left a relayed
+# link silent through the whole re-gathering and re-checking, and SCTP's
+# backed-off retransmission timer stretched that to 14-23 s without a byte
+# (turn-stream gates C8/C9). Four commits on v0.17.1, tagged
+# tunlion-webrtc-0.17.1-p1.3 in the fork.
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }

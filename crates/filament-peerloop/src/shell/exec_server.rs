@@ -129,7 +129,9 @@ fn build_env(
     )?;
     // Last, so an explicit `--env` cannot clear it.
     env.retain(|(k, _)| !k.eq_ignore_ascii_case(super::user_env::REMOTE_SESSION_ENV));
-    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), "1".to_string()));
+    // Its value names the serving daemon, so lockdown ends this daemon's
+    // sessions and never another's on the same host.
+    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), crate::served_procs::session_marker()));
     Ok(env)
 }
 
@@ -251,35 +253,6 @@ pub struct ExecSessionAuthz {
     /// When the grant that allowed this command ends (UTC seconds), if it does.
     pub ends: Option<u64>,
 }
-
-/// Why a live command closes: the cut's own reason (revoked certificate,
-/// expiry, forgotten) when there is one; the withdrawn grant's reason
-/// (`withdrawn`, which names an end only when the end is the cause) when the
-/// grant re-check failed; else (a narrowed ceiling, a lapsed deadline) the
-/// revoked reason, never "ended at". Pure.
-pub fn live_close_reason(cut: Option<String>, grant_gone: bool, withdrawn: impl FnOnce() -> String) -> String {
-    match cut {
-        Some(r) => r,
-        None if grant_gone => withdrawn(),
-        None => filament_cap::capability::REVOKED_REASON.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod live_close_reason_tests {
-    use super::live_close_reason;
-
-    /// #881 review: only the withdrawn-grant path may name an end; a
-    /// narrowed ceiling or a lapsed deadline never reads as one.
-    #[test]
-    fn a_ceiling_or_deadline_close_is_never_called_an_end() {
-        let ended = || crate::refusal::owner_grant_ended_reason("shell", 1000);
-        assert_eq!(live_close_reason(None, true, ended), ended());
-        assert_eq!(live_close_reason(None, false, ended), filament_cap::capability::REVOKED_REASON);
-        assert_eq!(live_close_reason(Some("device revoked".into()), true, ended), "device revoked");
-    }
-}
-
 
 /// `ends` when it falls within [`crate::consent::WARN_BEFORE_END_SECS`] of
 /// `now`; else None (no end, or later). Pure.
@@ -408,6 +381,7 @@ pub async fn serve_exec(
         cwd,
         env,
     };
+    crate::test_hooks::latmark("exec spawn");
     let mut child = match process.spawn(spec) {
         Ok(child) => child,
         Err(e) => {
@@ -517,6 +491,7 @@ pub async fn serve_exec(
     loop {
         tokio::select! {
             status = child.wait() => {
+                crate::test_hooks::latmark("exec child-exited");
                 if forwarded.is_some() && child.group_alive() {
                     // The leader's INT trap may have exited while a background
                     // child ignored INT. End that child BEFORE waiting for pipe
@@ -529,6 +504,7 @@ pub async fn serve_exec(
                 }
                 let out_bytes = out_task.await.unwrap_or(0);
                 let err_bytes = err_task.await.unwrap_or(0);
+                crate::test_hooks::latmark("exec output-drained");
                 let mut close = json!({ "type": "exec-close", "sid": sid, "out_bytes": out_bytes, "err_bytes": err_bytes });
                 if let Ok(exit) = status {
                     if let Some(code) = exit.wire_code() {
@@ -716,7 +692,6 @@ pub async fn serve_exec(
                 // reason instead of hanging or rendering a clean exit.
                 // Revocation and the delegated deadline, from the one live
                 // re-check every serving loop shares.
-                let cut = host.live_session_cut(authz.idev.as_ref());
                 // The engine no longer allows this terminal's device a shell.
                 // Asked off the async threads (the store wait is bounded,
                 // but must not hold a worker).
@@ -724,23 +699,16 @@ pub async fn serve_exec(
                     Some(scope) => scope.withdrawn_off_thread(host.clone()).await,
                     None => None,
                 };
-                let grant_gone = withdrawn.is_some();
-                // A lapsed deadline (cert expiry, absolute stop, offline
-                // budget) ends it too; unresolvable identity is no opinion.
-                let lapsed = matches!(host.peer_liveness_alive(authz.idev.as_ref()), Some(false));
-                if cut.is_some() || grant_gone || lapsed {
-                    // The close names the cause: an expiry must read as one
-                    // (the initiator exits 4 and prints the re-invite), not as
-                    // a revocation the owner never made.
-                    // Only a WITHDRAWN grant may read as one that ended on
-                    // schedule; a narrowed ceiling or a lapsed certificate
-                    // keeps the revoked reason (#881 review).
-                    let reason = live_close_reason(cut.as_ref().map(|c| c.reason.clone()), grant_gone, || {
-                        withdrawn.clone().unwrap_or_else(|| crate::refusal::REVOKED_REASON.to_string())
-                    });
+                // The record's half and the engine's half, composed once.
+                // Only a WITHDRAWN grant may read as one that ended on
+                // schedule; a narrowed ceiling or a lapsed certificate keeps
+                // the revoked reason (#881 review).
+                if let Some(end) = crate::liveness::session_end(host.as_ref(), authz.idev.as_ref(), withdrawn) {
+                    let cut = end.cut.clone();
+                    let reason = end.reason.clone();
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
-                    } else if reason.starts_with("access ended at") {
+                    } else if end.ended_at.is_some() {
                         log.critical("exec: the owner's grant for this peer ended, closing live session");
                         if let Some(line) = authz.dev_name.as_deref().and_then(|n| {
                             crate::refusal::ended_log_for(n, &reason, host.now_secs())
@@ -766,23 +734,20 @@ pub async fn serve_exec(
                     // the link BEFORE the cut message, the order a racing close
                     // produces, so the initiator's handling of that order is gated
                     // deterministically (cli/tests/expiry-race-gates.sh).
-                    if process.test_expiry_close_first()
-                        && matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired)
-                    {
+                    if process.test_expiry_close_first() && end.is_expiry() {
                         log.critical("test hook: expiry closes the link before the cut message");
                         t.force_close();
                         mux.drop_stream(sid).await;
                         mux.drop_stream(err_sid).await;
                         return;
                     }
-                    let mut close = json!({
-                        "type": "l2-close",
-                        "sid": sid,
-                        "err": reason,
-                    });
+                    // Typed, so the initiator prints the cause and its remedy
+                    // without reading the sentence: the code is the end's own.
+                    let mut close = end.close_frame(sid);
+                    if let Some(name) = authz.dev_name.as_deref() {
+                        close["as"] = json!(name);
+                    }
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
-                        // Typed, so the initiator prints "not recognized" and
-                        // its remedy without parsing the sentence.
                         let r = Refusal::new(Code::Unrecognized, authz.dev_name.clone());
                         r.annotate(&mut close);
                     }
@@ -914,16 +879,19 @@ pub async fn handle_exec_open(
         pid,
         v,
         &ShellAdmissionConfig { serving },
+        shell_user,
     )
     .await;
-    let (t, sid, device, device_pub, req) = match admission {
+    let (login, t, sid, device, device_pub, until, req) = match admission {
         ShellAdmission::Admitted {
+            login,
             transport,
             sid,
             device,
             device_pub,
+            until,
             plan,
-        } => (transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, until, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -933,10 +901,7 @@ pub async fn handle_exec_open(
             // attributable to it; otherwise the live verdict stands.
             let known = |p: &[u8; 32]| host.device_key_known(p);
             let revoked = |p: &[u8; 32]| host.cert_revoked_for(Some(p));
-            let delegated = |p: &[u8; 32]| {
-                host.delegated_access_for(p)
-                    .is_some_and(|a| a.expired(filament_id::now_secs()))
-            };
+            let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*host, p);
             if d.refusal.code != crate::refusal::Code::StaleCert
                 && park_on_deny(
                     &known,
@@ -990,6 +955,7 @@ pub async fn handle_exec_open(
         .clone();
     // H-1 (DoS): refuse over the per-link stream cap BEFORE spawning, same as
     // pty-open -- a hostile paired device must not flood exec opens.
+    crate::test_hooks::latmark("exec open-mux");
     if mux.at_stream_cap().await {
         conn.log
             .say("l2: exec refused: too many streams on this link");
@@ -1009,6 +975,7 @@ pub async fn handle_exec_open(
     };
     // Heartbeats and forwarded signals from the initiator, for this sid only.
     let exec_ctl = mux.register_exec_ctl(sid).await;
+    crate::test_hooks::latmark("exec open-registered");
     // Serve DETACHED: awaiting the session inline would park the daemon's
     // single recv loop for its whole lifetime, so no inbound data frame
     // could ever be dispatched while a session runs (stdin starves, the
@@ -1024,7 +991,7 @@ pub async fn handle_exec_open(
         terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
         dev_name,
         idev,
-        ends: crate::shell_gate::shell_gate(conn, pid).verdict.until,
+        ends: until,
     };
     let host = conn.host.clone();
     let log = conn.log.clone();
@@ -1036,7 +1003,7 @@ pub async fn handle_exec_open(
         stdin_rx,
         exec_ctl,
         authz,
-        shell_user.clone(),
+        login.drop_to(),
         process,
         host,
         log,
@@ -2359,7 +2326,7 @@ process.stdout.write('ok\n');
             },
         })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
-        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None, name: None })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
             cred: tunlion_objects::Credential {
                 kind: tunlion_objects::CredKind::Device,
@@ -2382,13 +2349,12 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
@@ -2414,6 +2380,36 @@ process.stdout.write('ok\n');
             .unwrap_or_else(|| panic!("expected explicit l2-close refusal, got {controls:?}"));
         assert!(!close["err"].as_str().unwrap_or("").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An admitted exec-open is decided once, on the loop: the end of the
+    /// grant it rides comes from that decision. It was decided a second time
+    /// for the end alone (a full engine build each), which kept the
+    /// acceptor's loop over its budget on every exec.
+    #[tokio::test]
+    async fn an_admitted_exec_open_is_decided_once() {
+        use crate::access_gate::test_store::TestMesh;
+        const ME: [u8; 32] = [0x61; 32];
+        const PEER: [u8; 32] = [0x62; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().mark_setup_complete_and_activate(&ME).unwrap();
+        let host: Arc<dyn crate::host::HostServices> =
+            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let t = Arc::new(TestTransport::new());
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(PEER), None);
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 5;
+        let open = json!({ "type": "exec-open", "sid": sid, "err_sid": crate::l2::L2_SID_BASE | 6, "argv": ["true"] });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let before = crate::access_gate::decisions_in_thread();
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, Arc::new(NoExec)).await;
+        let decided = crate::access_gate::decisions_in_thread() - before;
+        assert!(opened, "admitted: {:?}", t.controls());
+        assert_eq!(decided, 1, "an admitted exec-open was decided {decided} times");
     }
 
     #[tokio::test]
@@ -2467,7 +2463,7 @@ process.stdout.write('ok\n');
             },
         })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
-        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None, name: None })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
             cred: tunlion_objects::Credential {
                 kind: tunlion_objects::CredKind::Device,
@@ -2491,13 +2487,12 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(LegacyCertHost { dir: dir.clone(), mac_pub });

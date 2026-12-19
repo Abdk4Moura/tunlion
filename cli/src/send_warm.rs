@@ -24,6 +24,7 @@
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use filament_peerloop::link_end::End;
 use filament_transport::net::{Ev, SourceId, Transport};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -61,7 +62,7 @@ struct Health {
 }
 
 /// The two halves of the control connection. Boxed so this file holds no
-/// platform type: only the connect in `sock` is Unix-specific.
+/// transport type: the connect in `sock` is the only transport call.
 type Writer = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
@@ -71,7 +72,7 @@ pub(crate) struct WarmSendTransport {
     reader: Mutex<Option<Reader>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     dead: AtomicBool,
-    why: Mutex<Option<String>>,
+    why: Mutex<Option<End>>,
     health: Mutex<Health>,
     last_data: Mutex<Instant>,
     /// When the daemon last passed on anything the receiver sent this send:
@@ -104,13 +105,13 @@ impl WarmSendTransport {
     }
 
     /// Why the daemon ended the session, when it said.
-    pub(crate) fn end_reason(&self) -> Option<String> {
+    pub(crate) fn end_reason(&self) -> Option<End> {
         self.why.lock().ok().and_then(|g| g.clone())
     }
 
-    fn mark_dead(&self, why: &str) {
+    fn mark_dead(&self, why: End) {
         if let Ok(mut g) = self.why.lock() {
-            g.get_or_insert_with(|| why.to_string());
+            g.get_or_insert(why);
         }
         if self.dead.swap(true, Ordering::SeqCst) {
             return;
@@ -134,7 +135,7 @@ impl WarmSendTransport {
             h.silence = v["silence_ms"].as_u64().map(|ms| (ms, now));
         }
         if v["alive"].as_bool() == Some(false) {
-            self.mark_dead("the warm link died");
+            self.mark_dead(End::link_died("during the send"));
         }
     }
 
@@ -147,17 +148,17 @@ impl WarmSendTransport {
             // The daemon's link died just before this write: its control
             // connection closes and the transport reads dead (see the hook).
             w.take();
-            self.mark_dead("the warm link died");
+            self.mark_dead(End::link_died("during the send"));
             bail!("the warm link to the daemon is closed");
         }
         let Some(w) = w.as_mut() else {
             // Mark it, so the send loop sees a dead link and moves on to the
             // repaired one instead of only this write failing.
-            self.mark_dead("the daemon's control connection closed");
+            self.mark_dead(End::other("the daemon's control connection closed"));
             bail!("the warm link to the daemon is closed");
         };
         if let Err(e) = filament_peerloop::exec_frame::write_frame(w, kind, payload).await {
-            self.mark_dead("the daemon's control connection closed");
+            self.mark_dead(End::other("the daemon's control connection closed"));
             return Err(anyhow::anyhow!("the warm link to the daemon closed: {e}"));
         }
         Ok(())
@@ -182,7 +183,7 @@ impl WarmSendTransport {
                 let (kind, payload) = match frame {
                     Ok(Some(f)) => f,
                     Ok(None) | Err(_) => {
-                        t.mark_dead("the daemon's control connection closed");
+                        t.mark_dead(End::other("the daemon's control connection closed"));
                         return;
                     }
                 };
@@ -215,10 +216,9 @@ impl WarmSendTransport {
                     }
                     WS_CLOSE => {
                         let why = serde_json::from_slice::<Value>(&payload)
-                            .ok()
-                            .and_then(|v| v["err"].as_str().map(str::to_string))
-                            .unwrap_or_else(|| "the daemon ended the warm send".to_string());
-                        t.mark_dead(&why);
+                            .map(|v| End::from_frame(&v, "the daemon ended the warm send"))
+                            .unwrap_or_else(|_| End::other("the daemon ended the warm send"));
+                        t.mark_dead(why);
                         return;
                     }
                     _ => {}
@@ -265,12 +265,12 @@ impl Transport for WarmSendTransport {
         // A death after the write drops every waiter, so this never parks on
         // a link that cannot answer.
         if self.dead.load(Ordering::SeqCst) {
-            bail!("the warm link died before the flush finished");
+            bail!("{}", filament_peerloop::link_end::warm_link_died("before the flush finished", None));
         }
         match rx.await {
             Ok(true) => Ok(()),
             Ok(false) => bail!("the warm link could not flush"),
-            Err(_) => bail!("the warm link died before the flush finished"),
+            Err(_) => bail!("{}", filament_peerloop::link_end::warm_link_died("before the flush finished", None)),
         }
     }
 
@@ -332,11 +332,11 @@ impl Transport for WarmSendTransport {
     }
 
     fn sever(&self) {
-        self.mark_dead("the send loop judged the warm link unusable");
+        self.mark_dead(End::other("the send loop judged the warm link unusable"));
     }
 
     fn force_close(&self) {
-        self.mark_dead("the send loop dropped the warm link");
+        self.mark_dead(End::other("the send loop dropped the warm link"));
         if let Ok(mut g) = self.reader_task.lock() {
             if let Some(h) = g.take() {
                 h.abort();
@@ -474,10 +474,6 @@ async fn handshake(
     })
 }
 
-/// The control socket is a Unix-domain socket, so the connect is the one
-/// platform fact here. Windows has no control socket yet: a NAMED absence,
-/// and every send there builds its own link.
-#[cfg(unix)]
 mod sock {
     use super::WarmSendLink;
 
@@ -489,35 +485,20 @@ mod sock {
         ids: &[String],
         any: bool,
     ) -> Option<WarmSendLink> {
-        let s = tokio::net::UnixStream::connect(path).await.ok()?;
+        let s = tunlion_client::ControlStream::connect(path).await.ok()?;
         let (r, w) = s.into_split();
         super::handshake(Box::new(r), Box::new(w), peer, ids, any).await
     }
 }
 
-#[cfg(not(unix))]
-mod sock {
-    use super::WarmSendLink;
-
-    pub(crate) async fn try_send_link_at(
-        _path: &std::path::Path,
-        _peer: &str,
-        _ids: &[String],
-        _any: bool,
-    ) -> Option<WarmSendLink> {
-        None
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use filament_peerloop::exec_frame::{read_frame, write_frame};
     use filament_peerloop::l2::warm_send::*;
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::{UnixListener, UnixStream};
-
+    
     fn sock_dir(tag: &str) -> std::path::PathBuf {
         // Short: unix socket paths are capped near 108 bytes.
         let dir = std::path::PathBuf::from("/tmp").join(format!(
@@ -532,7 +513,7 @@ mod tests {
         dir
     }
 
-    async fn read_req(s: &mut UnixStream) -> Value {
+    async fn read_req(s: &mut tunlion_client::ControlStream) -> Value {
         serde_json::from_str(&read_line(s, 1 << 20).await.unwrap()).unwrap()
     }
 
@@ -546,10 +527,10 @@ mod tests {
         let ids = vec!["s-1-1".to_string()];
         assert!(sock::try_send_link_at(&path, "box", &ids, false).await.is_none());
 
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let server = tokio::spawn(async move {
             // A refusal.
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let v = read_req(&mut s).await;
             assert_eq!(v["op"], "send-link");
             assert_eq!(v["peer"], "box");
@@ -558,7 +539,7 @@ mod tests {
                 .await
                 .unwrap();
             // A stale daemon: reads the line, closes.
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let _ = read_req(&mut s).await;
             drop(s);
         });
@@ -586,11 +567,11 @@ mod tests {
     async fn a_live_session_carries_the_send_and_reports_link_death() {
         let dir = sock_dir("b");
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let (seen_tx, mut seen) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let _ = read_req(&mut s).await;
             s.write_all(
                 format!(
@@ -685,11 +666,11 @@ mod tests {
     async fn a_silent_receiver_on_a_warm_link_reads_as_silent() {
         let dir = sock_dir("s");
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let (dead_tx, dead_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let _ = read_req(&mut s).await;
             s.write_all(
                 format!("{}\n", json!({"ok": true, "sid_base": 0x4000_0200u32, "max_payload": 65536, "link": "q"}))
@@ -731,9 +712,9 @@ mod tests {
     async fn a_daemon_that_vanishes_mid_flush_fails_the_flush() {
         let dir = sock_dir("c");
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let _ = read_req(&mut s).await;
             s.write_all(
                 format!("{}\n", json!({"ok": true, "sid_base": 0x4000_0100u32, "max_payload": 65536, "link": "x"}))
@@ -762,9 +743,9 @@ mod tests {
     async fn a_sid_range_in_the_l2_half_is_refused() {
         let dir = sock_dir("d");
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let _ = read_req(&mut s).await;
             s.write_all(
                 format!("{}\n", json!({"ok": true, "sid_base": 0x7FFF_FFFFu32, "max_payload": 65536}))

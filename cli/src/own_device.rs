@@ -27,11 +27,10 @@ use tunlion_objects::{AskPayload, DeviceKey, Object};
 use tunlion_owner_proof::OwnerVerifier;
 
 use crate::cli_def::OwnerAuthArgs;
-use crate::freeze_cmd::{enrol_screen, EnrolFrom};
+use crate::freeze_cmd::enrol_screen;
 use crate::owner_proof::{confirm_yes_no, offered_owner_device_key, offered_touchid_key, open_initialized_store};
 use filament_peerloop::own_enrol::Inviter;
 use crate::owner_sign;
-use crate::ui;
 
 const OFFERED_FILE: &str = "own-enrol-offered.json";
 
@@ -54,7 +53,7 @@ fn mark_offered(config_dir: &Path, devs: &[DeviceKey]) -> Result<()> {
     let list: Vec<&String> = all.iter().collect();
     let path = offered_path(config_dir);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        secret_write::create_private_dir_all(dir)?;
     }
     std::fs::write(&path, serde_json::to_vec(&list)?)?;
     Ok(())
@@ -100,7 +99,7 @@ pub(crate) fn backfill_runs(json: bool, yes: bool, interactive: bool) -> bool {
 
 /// The Enrol for `c`: until its access ends, or with no end. Pure.
 pub(crate) fn enrol_for(c: &Candidate) -> Object {
-    Object::Enrol { device: c.key, until: c.access_end }
+    crate::device_names::enrol_named_among(&mut Default::default(), c.key, c.access_end, &c.name)
 }
 
 /// Whether `c` is the owner's own device, as far as the offer may trust:
@@ -156,8 +155,8 @@ fn candidates_for(ps: &PersistentAccessStore, me: &DeviceKey, owner: [u8; 32]) -
     records
         .iter()
         .filter_map(|r| {
-            let name = r["name"].as_str()?.to_string();
-            let cert = crate::device_view::device_cert_for(&name)?;
+            let name = filament_peerloop::recv::store::record_label(&r)?.to_string();
+            let cert = filament_peerloop::recv::store::record_cert(r)?;
             Some(Candidate {
                 key: cert.device_pub,
                 own_cert: cert.user_pub == owner,
@@ -208,7 +207,7 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let objects: Vec<Object> = offer.iter().map(|c| enrol_for(c)).collect();
-    owner_sign::queue(&objects, me)?;
+    crate::owner_ceremony::Ceremony::queue_only(&objects, me)?;
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
     Ok(offer.iter().map(|c| c.name.clone()).collect())
@@ -229,24 +228,18 @@ pub(crate) fn ask_question(name: &str, last_seen: u64, now: u64) -> String {
     format!("  Is {name} ({seen}) one of your own devices? [y/N]: ")
 }
 
-/// Ask this device's person whether it joins as one of `owner_name`'s
-/// devices, which gives that owner full control of it, and only on a yes
-/// record `inviter` as the one device that may hand it a mesh. Default no.
-/// Called only with a person at the prompt.
-pub(crate) fn consent_and_record(
-    owner_name: &str,
-    inviter: Inviter,
-    by: filament_peerloop::own_enrol::ClaimedBy,
-) -> Result<bool> {
-    let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
-    let name = filament_peerloop::own_enrol::claimed_name(owner_name);
-    if !confirm_yes_no(&format!("  {question} [y/N]: "), false)? {
-        crate::render::own_device_declined_consent(&name);
-        return Ok(false);
-    }
+/// This device just joined as one of `owner_name`'s devices: record `inviter`
+/// as the one device that may hand it a mesh, and say whose devices it joined
+/// (one line, with the owner key's start; not a question: the owner said yes,
+/// and typing the code or claiming the invitation was this device's consent).
+/// `say` is false under `--json`, where the line would not be a result.
+pub(crate) fn joined_as_own_device(owner_name: &str, inviter: Inviter, say: bool) -> Result<()> {
+    let line = filament_peerloop::own_enrol::joining_line(owner_name, &inviter.fleet_user);
     filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
-    crate::render::own_device_accepted_consent(&name);
-    Ok(true)
+    if say {
+        crate::render::own_device_joining(&line);
+    }
+    Ok(())
 }
 
 /// The owner's own device `name` (key `dev`) just joined with his invitation:
@@ -277,9 +270,16 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     let phone = crate::phone_ask::phone_can_receive(&config_dir)
         && crate::phone_ask::core(&config_dir).offered(&AskPayload::Object(Box::new(object.clone())));
     let signed = if proof_at_hand(touchid, owner_key, phone) {
-        enrol_screen(name, &dev, EnrolFrom::Invited);
+        enrol_screen(name, &dev);
         let auth = OwnerAuthArgs::default();
-        owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
+        match crate::owner_ceremony::Ceremony::signer_is_the_consent()
+            .finish(&mut ps, std::slice::from_ref(&object), me, &auth, false, true)
+            .await
+        {
+            Ok(crate::owner_ceremony::Outcome::Signed(s)) => Ok(s),
+            Ok(_) => Err(anyhow::anyhow!("no owner key is at hand on this device")),
+            Err(e) => Err(e),
+        }
     } else {
         Err(anyhow::anyhow!("no owner key is at hand on this device"))
     };
@@ -291,7 +291,7 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
             // is already on screen.
             AfterNoProof::Declined(_) => crate::render::indented_line(&declined_line(name)),
             AfterNoProof::Queue => {
-                owner_sign::queue(std::slice::from_ref(&object), me)?;
+                crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
                 // Nothing here could sign it: say where the owner key is.
                 match (proof_at_hand(touchid, owner_key, phone), filament_peerloop::owner_authority::owner_authority(&config_dir)) {
                     (false, filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(hs)) => {
@@ -328,7 +328,7 @@ pub(crate) fn joined_without_key_lines(name: &str, holders: &[String]) -> Vec<St
         [] => vec![format!("  {}", queued_line(&name, "no owner key is at hand on this device"))],
         hs => vec![
             format!(
-                "  {name} joined. Making it one of your devices needs your owner key, which is on {}: run this there:  tunlion enrol {name}",
+                "  {name} joined. Making it one of your devices needs your owner key, which is on {}: run this there:  tunlion add --for device, then `tunlion join <code>` on {name}",
                 crate::owner_proof::and_list(hs)
             ),
             "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.".to_string(),
@@ -390,7 +390,7 @@ pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &filament_peerloo
         }
         _ => format!("  To enrol {them}, run on a device that holds your owner key:"),
     });
-    out.extend(names.iter().map(|n| format!("    tunlion enrol {n}")));
+    out.extend(names.iter().map(|n| format!("    tunlion add --for device, then `tunlion join <code>` on {n}")));
     out
 }
 
@@ -434,7 +434,7 @@ fn why_not_signed(e: &anyhow::Error) -> String {
 
 /// The line after a phone declined an own device's enrolment. Pure.
 pub(crate) fn declined_line(name: &str) -> String {
-    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol {name}")
+    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To bring it in later:  tunlion add --for device, then `tunlion join <code>` on {name}")
 }
 
 /// The line after an add whose `Enrol` waits in the pending queue. Pure.
@@ -488,8 +488,8 @@ mod tests {
         let cands = vec![Candidate { access_end: Some(500), ..cand(1) }, Candidate { access_end: Some(50), ..cand(2) }, cand(3)];
         let got = to_offer(&cands, &me, &BTreeSet::new(), 100);
         assert_eq!(names(got.clone()), ["d1", "d3"], "the device whose access ended at 50 is not offered");
-        assert_eq!(enrol_for(got[0]), Object::Enrol { device: [1; 32], until: Some(500) });
-        assert_eq!(enrol_for(got[1]), Object::Enrol { device: [3; 32], until: None });
+        assert_eq!(enrol_for(got[0]), Object::Enrol { device: [1; 32], until: Some(500), name: Some("d1".into()) });
+        assert_eq!(enrol_for(got[1]), Object::Enrol { device: [3; 32], until: None, name: Some("d3".into()) });
     }
 
     #[test]
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(
             joined_without_key_lines("pixel", &["macs-macbook-pro".into()]),
             [
-                "  pixel joined. Making it one of your devices needs your owner key, which is on macs-macbook-pro: run this there:  tunlion enrol pixel",
+                "  pixel joined. Making it one of your devices needs your owner key, which is on macs-macbook-pro: run this there:  tunlion add --for device, then `tunlion join <code>` on pixel",
                 "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.",
             ]
         );
@@ -565,8 +565,8 @@ mod tests {
             [
                 "Nothing is queued on this device. pixel and build-1 are your devices but not in your mesh yet; a change queued where they were added waits on that device.",
                 "  To enrol them here with your owner key:",
-                "    tunlion enrol pixel",
-                "    tunlion enrol build-1",
+                "    tunlion add --for device, then `tunlion join <code>` on pixel",
+                "    tunlion add --for device, then `tunlion join <code>` on build-1",
             ]
         );
         assert_eq!(
@@ -574,7 +574,7 @@ mod tests {
             [
                 "Nothing is queued on this device. pixel is your device but not in your mesh yet; a change queued where it was added waits on that device.",
                 "  Your owner key is on macs-macbook-pro; to enrol it, run there:",
-                "    tunlion enrol pixel",
+                "    tunlion add --for device, then `tunlion join <code>` on pixel",
             ]
         );
         assert!(nothing_queued_lines(&[], &filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice).is_empty());
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(after_no_proof(&anyhow::anyhow!("no owner key is at hand on this device")), AfterNoProof::Queue);
         assert_eq!(
             declined_line("pixel"),
-            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol pixel"
+            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To bring it in later:  tunlion add --for device, then `tunlion join <code>` on pixel"
         );
     }
 
@@ -658,5 +658,94 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got.contains(&device_id(&[2u8; 32])));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One mechanism for "the certificate was stored": a joiner opens the
+    /// grant with `own_enrol::open_enrol_grant` and answers `enrol-ack` or
+    /// `enrol-nack` with the reason. A joiner that opens the sealed grant
+    /// itself drops what it cannot read without a word, and the owner then
+    /// says "did not confirm it stored the certificate" for a certificate the
+    /// device never could use. Pure scan, cut before each file's tests.
+    #[test]
+    fn a_joiner_that_cannot_use_the_certificate_says_why() {
+        fn opens_grant_itself(src: &str) -> bool {
+            src.contains("open_sealed(&sk, &na, &sb)")
+        }
+        assert!(
+            opens_grant_itself("if let Ok(pt) = identity::open_sealed(&sk, &na, &sb) { if let Ok(grant) = serde_json::from_slice(&pt) {"),
+            "the detector must see the old shape"
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for f in ["cli/src/pair_cmd.rs", "crates/tunlion-core/src/join_codes.rs"] {
+            let full = tunlion_source_scan::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            // pair_cmd.rs has an early test module, so both are read whole.
+            let src = &full;
+            assert!(!opens_grant_itself(src), "{f}: opens the sealed grant itself (use open_enrol_grant)");
+            assert!(src.contains("own_enrol::open_enrol_grant("), "{f}: does not use open_enrol_grant");
+            assert!(src.contains("own_enrol::enrol_nack("), "{f}: never says why it refused a certificate");
+        }
+    }
+
+    /// One consent per ceremony: the owner's "Add it?" is the only yes. Typing
+    /// the code (or claiming the invitation) is the joiner's consent, so no
+    /// joining side asks a second question, holds one for the app, or carries
+    /// one in a join result. Source guard over every file that could ask it;
+    /// each file is read up to its test module so this list cannot match
+    /// itself.
+    #[test]
+    fn the_joiner_is_asked_nothing_the_owner_already_asked() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = [
+            "cli/src/own_device.rs",
+            "cli/src/enrollment.rs",
+            "cli/src/pair_cmd.rs",
+            "cli/src/render.rs",
+            "crates/tunlion-core/src/enrollment.rs",
+            "crates/tunlion-core/src/ffi.rs",
+            "crates/tunlion-core/src/lib.rs",
+            "crates/tunlion-core/src/join_codes.rs",
+            "crates/tunlion-core/src/bin/join-key.rs",
+            "crates/tunlion-core/src/bin/join-invitation.rs",
+            "crates/filament-peerloop/src/own_enrol.rs",
+        ];
+        let second_questions = [
+            "consent_question",
+            "consent_and_record",
+            "hold_pending_inviter",
+            "accept_pending_inviter",
+            "held_question",
+            "owner_consent",
+            "answer_owner(",
+            "pending_owner_consent",
+            "gives that owner full control",
+        ];
+        let mut found = Vec::new();
+        for f in files {
+            let code = tunlion_source_scan::production(&tunlion_source_scan::read(root.join(f)));
+            let code = code.as_str();
+            for q in second_questions {
+                if code.contains(q) {
+                    found.push(format!("{f}: {q}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "a joiner's second question is back: {found:#?}");
+    }
+
+    /// The owner is never silent while it waits: after its yes it says it is
+    /// waiting for the device to accept, and when the device stored the
+    /// certificate it says the device is one of its own. Source guard over the
+    /// ceremony (read whole), plus the wording.
+    #[test]
+    fn the_owner_says_it_is_waiting_and_says_when_it_is_done() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = tunlion_source_scan::read_to_string(root.join("src/pair_cmd.rs")).unwrap();
+        // The whole file: its test modules sit among the code, and they never
+        // call these.
+        for call in ["render::own_device_waiting(", "render::own_device_done("] {
+            assert!(text.contains(call), "the ceremony never calls {call}");
+        }
+        assert_eq!(crate::render::wording_own_device_waiting("pop"), "  waiting for pop to accept...");
+        assert_eq!(crate::render::wording_own_device_done("pop"), "  done: pop is one of your devices");
     }
 }

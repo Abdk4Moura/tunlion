@@ -65,8 +65,12 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dev {
     pub name: String,
-    pub online: bool,
+    /// None: the daemon did not say (never coerced to offline).
+    pub online: Option<bool>,
     pub route: Option<String>,
+    /// The route in words, as the CLI says it ("local network", "direct",
+    /// "relayed"); shown, never computed here.
+    pub route_shown: Option<String>,
     pub last_seen: Option<u64>,
 }
 
@@ -135,11 +139,12 @@ fn seen(now: u64, t: Option<u64>) -> String {
     format!("last seen {ago}")
 }
 
-fn route_word(r: &Option<String>) -> &'static str {
-    match r.as_deref() {
-        Some("lan") | Some("local") => "local network",
-        Some("relay") => "online, relayed",
-        _ => "online",
+/// "online, relayed" or "online": the words the CLI said for the route
+/// (`routeShown` in `devices --json`), after the tray's "online".
+fn route_word(shown: &Option<String>) -> String {
+    match shown {
+        Some(w) => format!("online, {w}"),
+        None => "online".to_string(),
     }
 }
 
@@ -167,10 +172,17 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     let status = c.snap.status.as_ref().unwrap();
     let who = c.snap.me.clone().unwrap_or_else(|| "this device".into());
     let line = match c.snap.requests.as_ref().map(|r| &r.devices) {
-        Some(d) => match d.online {
-            Some(on) => format!("tunlion on {who} · {on} of {} online", d.total),
-            None => format!("tunlion on {who} · {} devices", d.total),
-        },
+        Some(d) => {
+            let head = match d.online {
+                _ if d.total == 0 => format!("tunlion on {who} · no devices of yours yet"),
+                Some(on) => format!("tunlion on {who} · {on} of {} online", d.total),
+                None => format!("tunlion on {who} · {} devices", d.total),
+            };
+            match d.others_words() {
+                o if o.is_empty() => head,
+                o => format!("{head} · {o}"),
+            }
+        }
         None => format!("tunlion on {who}"),
     };
     m.push(Item::Label(line));
@@ -257,7 +269,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         .devices
         .iter()
         .map(|d| Item::Action {
-            label: format!("{} · {}", d.name, if d.online { route_word(&d.route).to_string() } else { seen(c.snap.now, d.last_seen) }),
+            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route_shown), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
             cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
         })
         .collect();
@@ -376,15 +388,14 @@ mod tests {
                     Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
                     Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
                 ],
-                devices: DeviceCounts { online: Some(1), total: 2 },
+                devices: DeviceCounts::own(Some(1), 2),
                 ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
                 ok: true,
-                join_asks: vec![],
                 owner_asks: vec![],
                 phone_available: false,
                 verb: "requests".into(),
             }),
-            devices: vec![Dev { name: "phone".into(), online: true, route: Some("lan".into()), last_seen: None }],
+            devices: vec![Dev { name: "phone".into(), online: Some(true), route: Some("lan".into()), route_shown: Some("local network".into()), last_seen: None }],
             me: Some("laptop".into()),
             now: 100,
             ..Default::default()
@@ -427,10 +438,9 @@ mod tests {
             access_requests: vec![q.clone()],
             api_version: 1,
             asks: vec![],
-            devices: DeviceCounts { online: Some(1), total: 1 },
+            devices: DeviceCounts::own(Some(1), 1),
             ending_soon: vec![],
             ok: true,
-            join_asks: vec![],
             owner_asks: vec![],
             phone_available: false,
             verb: "requests".into(),
@@ -542,10 +552,9 @@ mod tests {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![],
-                devices: DeviceCounts { online: Some(1), total: 2 },
+                devices: DeviceCounts::own(Some(1), 2),
                 ending_soon: vec![soon.clone(), later],
                 ok: true,
-                join_asks: vec![],
                 owner_asks: vec![],
                 phone_available: false,
                 verb: "requests".into(),
@@ -601,10 +610,9 @@ mod tests {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
-                devices: DeviceCounts { online: Some(1), total: 1 },
+                devices: DeviceCounts::own(Some(1), 1),
                 ending_soon: vec![],
                 ok: true,
-                join_asks: vec![],
                 owner_asks: vec![],
                 phone_available: false,
                 verb: "requests".into(),

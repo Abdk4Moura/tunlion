@@ -123,3 +123,14 @@ export function createKey(keyword) {
 export function shareEarlyCreate(early, ready, keyword) {
   return !ready && !!early && early.key === createKey(keyword)
 }
+
+// A page opened on a room URL has no person acting to retry a failed setup, and
+// a failed first fetch is often a moment's network change. The page retries
+// itself: soon at first, then slower, a bounded number of times, then it stays
+// failed (an action the person starts still re-runs the setup, see current()).
+export const SETUP_RETRY_MAX = 5
+const SETUP_RETRY_WAITS_MS = [500, 1500, 4000, 8000, 15000]
+// `failures` = how many setups have failed so far on this mount, counting from 0.
+export function setupRetryDelayMs(failures) {
+  return failures < SETUP_RETRY_MAX ? SETUP_RETRY_WAITS_MS[failures] : null
+}

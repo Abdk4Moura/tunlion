@@ -54,7 +54,7 @@ struct View {
     now: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
     Port(u16),
     /// A port on localhost: one of our loopback addresses, or a port our
@@ -73,8 +73,14 @@ struct State {
     subnets: Vec<Prefix>,
     view: Option<View>,
     cache: HashMap<(String, Key), bool>,
+    /// Keyed by [`flow_owner`]: the peer DEVICE, not the link a packet used.
     ct: Conntrack<String>,
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
+    /// Per link: datagrams that arrived, and how many were written to the TUN.
+    /// What arrived and was not written is in `drops`; nothing is silent.
+    rx: HashMap<String, (u64, u64)>,
+    /// Packets read from the TUN that no route carries.
+    no_route: u64,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
     relayed_gen: Option<u64>,
     /// The `access_gate::lockdown_generation` the view was built at.
@@ -83,7 +89,34 @@ struct State {
     /// a flow we opened), with when they were last seen. Our replies put them
     /// in `ct` too, so under lockdown they are refused here first: lockdown
     /// ends a flow that was established before it.
-    admitted: HashMap<(String, Flow), u64>,
+    admitted: HashMap<(String, Flow), Admit>,
+}
+
+/// A flow a peer opened: when it was last seen and the question the engine
+/// answered when it was admitted. A flow stays admitted only while that
+/// question still has the same answer (see [`revoked`]).
+#[derive(Clone, Copy)]
+struct Admit {
+    seen: u64,
+    ask: Option<Key>,
+}
+
+/// Whose flow a packet on link `pid` is: the peer device's (its proven key)
+/// when the gate knows it, else the link's own.
+///
+/// Two devices can hold two live links at once (after a daemon restart: the
+/// local-network link and the direct one), and each side routes over the link
+/// whose announce it took, so a request can leave on one link and its reply
+/// come back on the other. Keyed by link, the reply was not the return of a
+/// flow this device opened and was refused at the port (`drops.port`), so
+/// a>b stayed dead while both links were up (mesh-matrix fleet_mixed, step 10
+/// restart a). Both links proved the same device key, so they are the same
+/// peer for the flow; a link with no proven key keeps its own flows.
+fn flow_owner(peers: &HashMap<String, Peer>, pid: &str) -> String {
+    match peers.get(pid).and_then(|p| p.device_key) {
+        Some(k) => format!("device:{}", hex::encode(k)),
+        None => pid.to_string(),
+    }
 }
 
 pub struct Gate {
@@ -94,7 +127,7 @@ pub struct Gate {
 /// What lockdown refuses before the filter: a packet of a flow the peer
 /// opened, a non-first fragment between the same two addresses as one, and an
 /// echo request (a ping the peer starts; the filter otherwise lets it through).
-fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &packet::Packet) -> bool {
+fn refused_in_lockdown(admitted: &HashMap<(String, Flow), Admit>, pid: &str, p: &packet::Packet) -> bool {
     match p.body {
         packet::Body::Echo { request: true, .. } => true,
         packet::Body::Fragment => {
@@ -104,21 +137,52 @@ fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &p
     }
 }
 
+/// What the engine says now about a flow the peer opened earlier: the
+/// question it was admitted under is asked again (`ask`, the same decision a
+/// new flow gets), and a refusal ends the flow, a later fragment of it too.
+/// Conntrack alone would carry it on, since our replies keep it tracked, so a
+/// revoked or expired rule or a removed device would not end an open flow.
+/// Returns the drop reason when the flow is refused.
+fn revoked(
+    admitted: &HashMap<(String, Flow), Admit>,
+    owner: &str,
+    p: &packet::Packet,
+    now: u64,
+    mut ask: impl FnMut(Key) -> bool,
+) -> Option<Drop> {
+    let mut refused = |a: &Admit| match a.ask {
+        Some(k) if !ask(k) => Some(match k {
+            Key::Route(_) => Drop::Route,
+            Key::Port(_) | Key::LoopbackPort(_) => Drop::Port,
+        }),
+        _ => None,
+    };
+    match p.body {
+        packet::Body::Fragment => admitted
+            .iter()
+            .filter(|((o, f), a)| {
+                o == owner && f.remote == p.src && f.local == p.dst && now.saturating_sub(a.seen) <= filter::TCP_IDLE
+            })
+            .find_map(|(_, a)| refused(a)),
+        _ => p.inbound_flow().and_then(|f| admitted.get(&(owner.to_string(), f))).and_then(|a| refused(a)),
+    }
+}
+
 /// Keep `admitted` under `cap`: drop the idle flows, then the oldest. A flow
 /// that leaves it leaves conntrack too, or our replies would keep passing it
 /// as one of ours after lockdown.
-fn make_room(admitted: &mut HashMap<(String, Flow), u64>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
+fn make_room(admitted: &mut HashMap<(String, Flow), Admit>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
     if admitted.len() < cap {
         return;
     }
     let idle: Vec<(String, Flow)> =
-        admitted.iter().filter(|(_, t)| now.saturating_sub(**t) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
+        admitted.iter().filter(|(_, t)| now.saturating_sub(t.seen) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
     for k in idle {
         admitted.remove(&k);
         ct.forget(&k.0, &k.1);
     }
     while admitted.len() >= cap {
-        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| t.seen).map(|(k, _)| k.clone()) else { break };
         admitted.remove(&oldest);
         ct.forget(&oldest.0, &oldest.1);
     }
@@ -223,6 +287,8 @@ impl Gate {
                 cache: HashMap::new(),
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
+                rx: HashMap::new(),
+                no_route: 0,
                 relayed_gen: None,
                 lockdown_gen: None,
                 admitted: HashMap::new(),
@@ -289,7 +355,24 @@ impl Gate {
     pub fn outbound(&self, pid: &str, pkt: &[u8]) {
         let Ok(p) = packet::parse(pkt) else { return };
         let now = self.secs();
-        self.lock().ct.outbound(&pid.to_string(), &p, now);
+        let mut st = self.lock();
+        let owner = flow_owner(&st.peers, pid);
+        st.ct.outbound(&owner, &p, now);
+    }
+
+    /// A datagram arrived on `pid`'s link.
+    pub fn received(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().0 += 1;
+    }
+
+    /// A datagram from `pid` was written to the TUN.
+    pub fn delivered(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().1 += 1;
+    }
+
+    /// A packet read from the TUN had no route.
+    pub fn unrouted(&self) {
+        self.lock().no_route += 1;
     }
 
     /// May this packet from `pid` be written to the TUN?
@@ -318,7 +401,7 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
-                Some(_) if locked && refused_in_lockdown(&st.admitted, pid, &p) => {
+                Some(_) if locked && refused_in_lockdown(&st.admitted, &flow_owner(&st.peers, pid), &p) => {
                     // A flow the peer opened before lockdown (our replies keep
                     // it in `ct`, which would pass it below), a later fragment
                     // of one, or a ping the peer starts.
@@ -327,6 +410,7 @@ impl Gate {
                 Some(peer) => {
                     let peer_addrs = peer.addrs.clone();
                     let peer_key = peer.device_key;
+                    let owner = flow_owner(&st.peers, pid);
                     if st.view.is_none() {
                         st.view = Some(View::build(st));
                     }
@@ -335,33 +419,45 @@ impl Gate {
                         st.cache.clear();
                     }
                     let cache = RefCell::new(std::mem::take(&mut st.cache));
+                    let asked = std::cell::Cell::new(None);
                     let ask = |k: Key| {
+                        asked.set(Some(k));
                         *cache
                             .borrow_mut()
                             .entry((pid.to_string(), k))
                             .or_insert_with(|| view.decide(peer_key, k))
                     };
-                    let v = filter::check(
-                        &pid.to_string(),
-                        &peer_addrs,
-                        &p,
-                        &st.ct,
-                        &st.own,
-                        now,
-                        |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
-                        |a| ask(Key::Route(a)),
-                    );
+                    // A flow the peer opened is asked again at every packet
+                    // (the answers are cached until the facts change), so a
+                    // revoked or expired rule or a removed device ends it.
+                    let v = match revoked(&st.admitted, &owner, &p, now, &ask) {
+                        Some(d) => Err(d),
+                        None => {
+                            asked.set(None);
+                            filter::check(
+                                &owner,
+                                &peer_addrs,
+                                &p,
+                                &st.ct,
+                                &st.own,
+                                now,
+                                |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
+                                |a| ask(Key::Route(a)),
+                            )
+                        }
+                    };
                     st.cache = cache.into_inner();
                     // Remember a flow the peer opened, and keep it fresh while
                     // it lives. Ours (the return of a flow we opened) is not one.
                     if v.is_ok() {
                         if let Some(f) = p.inbound_flow() {
-                            let key = (pid.to_string(), f);
+                            let key = (owner.clone(), f);
                             if st.admitted.contains_key(&key) || !st.ct.tracked(&key.0, &f, now) {
                                 if !st.admitted.contains_key(&key) {
                                     make_room(&mut st.admitted, &mut st.ct, now, filter::MAX_FLOWS);
                                 }
-                                st.admitted.insert(key, now);
+                                let ask = st.admitted.get(&key).and_then(|a| a.ask).or(asked.get());
+                                st.admitted.insert(key, Admit { seen: now, ask });
                             }
                         }
                     }
@@ -392,7 +488,12 @@ impl Gate {
             }
             drops.insert(name, m.into());
         }
-        serde_json::json!({ "drops": drops, "flows": st.ct.len() })
+        let mut rx = serde_json::Map::new();
+        for (pid, (got, wrote)) in &st.rx {
+            let name = st.peers.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.clone());
+            rx.insert(name, serde_json::json!({ "received": got, "delivered": wrote }));
+        }
+        serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route })
     }
 }
 
@@ -496,7 +597,7 @@ mod tests {
             };
             m.owner(OObject::Genesis { cred });
             m.owner(OObject::Mesh { window: 3600, until: None });
-            m.owner(OObject::Enrol { device: me, until: None });
+            m.owner(OObject::Enrol { device: me, until: None, name: None });
             m
         }
         fn owner(&mut self, obj: OObject) {
@@ -514,7 +615,7 @@ mod tests {
         }
         /// A connect grant made under the pair `intro`.
         fn connect(&mut self, to: OGrantee, intro: [u8; 32]) {
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: Some(intro),
                 from: to,
                 verb: OVerb::Connect,
@@ -524,7 +625,7 @@ mod tests {
         }
         fn route(&mut self, cidr: &str, len: u8) {
             let prefix = ObjPrefix::new(cidr.parse().unwrap(), len).unwrap();
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: None,
                 from: OGrantee::All,
                 verb: OVerb::Route(prefix),
@@ -570,7 +671,7 @@ mod tests {
     fn an_enrolled_device_reaches_listeners_unless_this_device_is_explicit_only() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         assert!(m.gate(Some(false), mem).inbound("pid1", &syn(22)));
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
@@ -584,7 +685,7 @@ mod tests {
     fn lockdown_refuses_the_overlay_at_the_next_packet() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.route("10.0.0.0", 8);
         let g = m.gate(Some(false), mem);
         let routed = build::tcp(a(PEER4), 40000, a("10.1.2.3"), 443);
@@ -604,7 +705,7 @@ mod tests {
     fn lockdown_ends_an_established_inbound_flow_but_not_ours() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(false), mem);
         // The peer connects to our port 22, and we answer: established.
         assert!(g.inbound("pid1", &syn(22)));
@@ -624,6 +725,98 @@ mod tests {
         assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
     }
 
+    /// Re-read the host facts of `m` into `g`, as the periodic refresh does.
+    fn refreshed(g: &Gate, m: &Mesh, explicit_only: Option<bool>, now_utc: u64) {
+        let host = HostAccess {
+            self_key: Some(m.me),
+            store: Some(Arc::new(m.store.clone())),
+            local: LocalState { last_heard: 2000, explicit_only, ..Default::default() },
+            now_utc,
+        };
+        g.refresh(host, (vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
+    }
+
+    /// Open a flow from the peer to our port 8080 and answer it, so conntrack
+    /// carries it as an established flow. Returns a later packet of the flow.
+    fn open_web_flow(g: &Gate) -> Vec<u8> {
+        assert!(g.inbound("pid1", &syn(8080)), "the grant admits the new flow");
+        g.outbound("pid1", &build::tcp(a(ME4), 8080, a(PEER4), 40000));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 8080);
+        assert!(g.inbound("pid1", &data), "the established flow passes");
+        data
+    }
+
+    /// A rule revoked while a flow is open ends the flow at its next packet;
+    /// a flow this device opened keeps its replies.
+    #[test]
+    fn revoking_a_rule_ends_a_flow_that_is_already_open() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        let grant = m.here(OObject::Grant(OGrant {
+            accounts: None,
+            intro: Some(pair),
+            from: OGrantee::Device(out),
+            verb: OVerb::Connect,
+            target: OTarget::Service(m.me, "web".into()),
+            until: None,
+        }));
+        let g = m.gate(None, out);
+        let data = open_web_flow(&g);
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 9090));
+        let reply = build::tcp(a(PEER4), 9090, a(ME4), 50000);
+        m.here(OObject::Revoke { grant });
+        refreshed(&g, &m, None, 2500);
+        assert!(!g.inbound("pid1", &data), "the revoked rule no longer carries the open flow");
+        assert!(!g.inbound("pid1", &syn(8080)), "and admits no new one");
+        assert!(g.inbound("pid1", &reply), "a flow this device opened keeps its replies");
+    }
+
+    /// A rule whose end time passes while a flow is open ends the flow.
+    #[test]
+    fn a_rule_that_expires_ends_a_flow_that_is_already_open() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.here(OObject::Grant(OGrant {
+            accounts: None,
+            intro: Some(pair),
+            from: OGrantee::Device(out),
+            verb: OVerb::Connect,
+            target: OTarget::Service(m.me, "web".into()),
+            until: Some(3000),
+        }));
+        let g = m.gate(None, out);
+        let data = open_web_flow(&g);
+        refreshed(&g, &m, None, 2900);
+        assert!(g.inbound("pid1", &data), "before its end time the flow passes");
+        refreshed(&g, &m, None, 3100);
+        assert!(!g.inbound("pid1", &data), "after its end time the flow is cut");
+    }
+
+    /// Removing the device ends its open flows, a route flow included.
+    #[test]
+    fn removing_a_device_ends_its_open_flows() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
+        m.route("10.66.0.0", 16);
+        let g = m.gate(Some(false), mem);
+        let routed = build::tcp(a(PEER4), 40001, a("10.66.0.5"), 80);
+        assert!(g.inbound("pid1", &syn(22)));
+        assert!(g.inbound("pid1", &routed));
+        g.outbound("pid1", &build::tcp(a(ME4), 22, a(PEER4), 40000));
+        g.outbound("pid1", &build::tcp(a("10.66.0.5"), 80, a(PEER4), 40001));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 22);
+        assert!(g.inbound("pid1", &data) && g.inbound("pid1", &routed));
+        m.owner(OObject::Remove { device: mem });
+        refreshed(&g, &m, Some(false), 2500);
+        assert!(!g.inbound("pid1", &data), "the removed device's port flow is cut");
+        assert!(!g.inbound("pid1", &routed), "and its route flow");
+    }
+
     /// Under lockdown a ping the peer starts is refused, and so is a later
     /// fragment between the same addresses as a flow the peer opened; a
     /// fragment of anything else is left to the filter.
@@ -631,7 +824,7 @@ mod tests {
     fn lockdown_refuses_a_peer_ping_and_fragments_of_its_flows() {
         let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
         let mut admitted = HashMap::new();
-        admitted.insert(("pid1".to_string(), flow), 0u64);
+        admitted.insert(("pid1".to_string(), flow), Admit { seen: 0, ask: None });
         let ping = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Echo { id: 1, request: true } };
         let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
         let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
@@ -639,6 +832,21 @@ mod tests {
         assert!(refused_in_lockdown(&admitted, "pid1", &frag));
         assert!(!refused_in_lockdown(&admitted, "pid1", &other));
         assert!(!refused_in_lockdown(&HashMap::new(), "pid1", &frag));
+    }
+
+    /// A later fragment of a flow whose rule is gone is refused with it; a
+    /// fragment between other addresses is left to the filter.
+    #[test]
+    fn a_fragment_of_a_flow_whose_rule_is_gone_is_refused() {
+        let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        let mut admitted = HashMap::new();
+        admitted.insert(("pid1".to_string(), flow), Admit { seen: 0, ask: Some(Key::Port(22)) });
+        let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
+        let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
+        assert_eq!(revoked(&admitted, "pid1", &frag, 1, |_| false), Some(Drop::Port));
+        assert_eq!(revoked(&admitted, "pid1", &frag, 1, |_| true), None, "while the rule stands");
+        assert_eq!(revoked(&admitted, "pid1", &other, 1, |_| false), None);
+        assert_eq!(revoked(&admitted, "pid1", &frag, 10_000, |_| false), None, "an idle flow does not hold fragments");
     }
 
     /// A flow evicted from the admitted set leaves conntrack too: lockdown
@@ -649,7 +857,7 @@ mod tests {
         let mut ct: Conntrack<String> = Conntrack::default();
         let flow = |p: u16| packet::parse(&build::tcp(a(PEER4), p, a(ME4), 22)).unwrap().inbound_flow().unwrap();
         for (i, port) in [40001u16, 40002].into_iter().enumerate() {
-            admitted.insert(("pid1".to_string(), flow(port)), i as u64);
+            admitted.insert(("pid1".to_string(), flow(port)), Admit { seen: i as u64, ask: None });
             ct.outbound(&"pid1".to_string(), &packet::parse(&build::tcp(a(ME4), 22, a(PEER4), port)).unwrap(), i as u64);
         }
         assert!(ct.tracked(&"pid1".to_string(), &flow(40001), 2));
@@ -677,7 +885,7 @@ mod tests {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
         let (_, out) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
         m.route("10.66.0.0", 24);
         let to = |d: &str| build::tcp(a(PEER4), 40000, a(d), 80);
@@ -697,7 +905,7 @@ mod tests {
     fn spoofed_sources_drop_and_our_own_flows_return() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(true), mem);
         assert!(!g.inbound("pid1", &build::tcp(a("8.8.8.8"), 443, a(ME4), 50000)));
         g.outbound("pid1", &build::tcp(a(ME4), 50000, a("8.8.8.8"), 443));
@@ -711,9 +919,60 @@ mod tests {
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
     }
 
+    /// Two live links to one device (after a restart: the local-network link
+    /// and the direct one) and each side routing over a different one: the
+    /// reply to a flow this device opened comes back on the OTHER link of the
+    /// same device, and passes. A link of another device, or one that proved
+    /// no key, does not inherit the flow (mesh-matrix fleet_mixed step 10).
+    #[test]
+    fn a_reply_on_another_link_of_the_same_device_is_the_return_of_our_flow() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let (_, stranger) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.connect(OGrantee::Device(out), pair);
+        let g = m.gate(None, out);
+        g.peer_up("pid2", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], Some(out));
+        g.peer_up("other", "desk", vec![a(PEER4)], Some(stranger));
+        g.peer_up("unproven", "lan", vec![a(PEER4)], None);
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 9001));
+        let reply = build::tcp(a(PEER4), 9001, a(ME4), 50000);
+        assert!(g.inbound("pid2", &reply), "the reply on the device's other link");
+        assert!(g.inbound("pid1", &reply), "and on the link the request left on");
+        assert!(!g.inbound("other", &reply), "another device's link is not that flow");
+        assert!(!g.inbound("unproven", &reply), "a link with no proven key is not either");
+    }
+
     /// No access store: the overlay builds no rules of its own. A peer that
     /// proved a key (a fleet member under the old rules) is dropped on 22,
     /// on a route, and anywhere else that needs a decision.
+    /// A datagram that reaches the daemon is counted when it arrives and again
+    /// when it is written to the TUN, and one that is not written is a drop
+    /// with a reason: what a device received and never delivered is visible in
+    /// `status --json`, never silent.
+    #[test]
+    fn what_arrives_is_counted_and_what_is_not_written_has_a_reason() {
+        let (_, mem) = gen_kp();
+        let (_, me) = gen_kp();
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        g.peer_up("mem", "member", vec![a(PEER4)], Some(mem));
+        let ping = build::echo(a(PEER4), a(ME4), 7, true);
+        g.received("mem");
+        assert!(g.inbound("mem", &ping));
+        g.delivered("mem");
+        g.received("mem");
+        assert!(!g.inbound("mem", &syn(22)));
+        g.unrouted();
+        let r = g.report();
+        assert_eq!(r["rx"]["member"]["received"], 2);
+        assert_eq!(r["rx"]["member"]["delivered"], 1);
+        assert_eq!(r["drops"]["member"]["port"], 1, "the one not delivered says why");
+        assert_eq!(r["no_route"], 1);
+    }
+
     #[test]
     fn no_store_drops_every_peer_even_a_proven_member() {
         let (_, mem) = gen_kp();
@@ -780,8 +1039,8 @@ mod tests {
             )
             .unwrap();
         store.insert(&sign_p(&phrase, Object::Mesh { window: 3600, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None, name: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None, name: None }), &v).unwrap();
 
         // Publish 8096 and grant connect to ci group and outsider.
         store
@@ -792,7 +1051,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::Group("ci".into()),
                         verb: GrantVerb::Connect,
@@ -810,7 +1069,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: Some(Signed::decode(&out_pair).unwrap().hash()),
                         from: Grantee::Device(out_dev),
                         verb: GrantVerb::Connect,
@@ -828,7 +1087,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Route(ObjPrefix::new("10.66.0.0".parse().unwrap(), 24).unwrap()),

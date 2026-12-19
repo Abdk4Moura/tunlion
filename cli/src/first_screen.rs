@@ -224,7 +224,7 @@ fn wait_back_or_close() -> bool {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     let Ok(_guard) = crate::codeentry::RawGuard::enable_inline() else { return false };
     loop {
-        let Ok(Event::Key(key)) = event::read() else { return false };
+        let Ok(Event::Key(key)) = crate::keys::read() else { return false };
         if key.kind == KeyEventKind::Release {
             continue;
         }
@@ -270,7 +270,7 @@ pub(crate) fn recent_from(raw: &str, known: &[String]) -> Option<(String, String
     if device.is_empty() || device.split_whitespace().count() != 1 || !known.iter().any(|k| k == device) {
         return None;
     }
-    Some((format!("Shell on {device}"), format!("shell {device}")))
+    Some((format!("Shell on {device}", device = crate::device_names::shown(&device)), format!("shell {device}", device = crate::device_names::shown(&device))))
 }
 
 #[cfg(test)]

@@ -117,21 +117,22 @@ async fn wait_open_ack(
     source: Option<crate::net::SourceId>,
     mux: &l2::Mux,
     sid: u32,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<Option<String>, filament_peerloop::refusal::Refused> {
     loop {
         match l2::recv_selected_event(rx, source).await {
             Some(Ev::Control(_, v)) if v["sid"].as_u64() == Some(sid as u64) => {
                 match v["type"].as_str() {
                     Some("sync-open-ack") => return Ok(v["dest"].as_str().map(str::to_string)),
                     Some("l2-close") => {
-                        return Err(v["err"].as_str().unwrap_or("closed").to_string())
+                        return Err(filament_peerloop::refusal::Refused::from_close(&v)
+                            .unwrap_or_else(|| filament_peerloop::refusal::Refused::plain("closed")))
                     }
                     _ => {}
                 }
             }
             Some(Ev::Chunk(_, got, _, data)) => mux.on_frame(got, data).await,
             Some(_) => {}
-            None => return Err("closed the link before answering".into()),
+            None => return Err(filament_peerloop::refusal::Refused::plain("closed the link before answering")),
         }
     }
 }
@@ -326,7 +327,7 @@ fn file_result_text(state: &str, path: &str, bytes: u64, reason: Option<&str>) -
 pub(crate) async fn run(
     server: &str,
     local: &Path,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     remote_dir: &str,
     relay: bool,
     opts: SyncOpts,
@@ -400,20 +401,19 @@ pub(crate) async fn run(
 /// The honest end of a sync without `--delete`: files that exist only on the
 /// device were left there. A first-time-user test deleted a file locally,
 /// re-ran sync, and saw nothing say that the device still had it.
-fn kept_on_peer_line(n: u64, peer: &str) -> Option<String> {
+fn kept_on_peer_line(n: u64, peer: &crate::device_names::DeviceAddr) -> Option<String> {
     (n > 0).then(|| {
         format!(
             "  {n} file{} exist{} only on '{peer}' (not deleted; use --delete to remove)",
             if n == 1 { "" } else { "s" },
-            if n == 1 { "s" } else { "" },
-        )
+            if n == 1 { "s" } else { "" }, peer = peer.shown())
     })
 }
 
 async fn sync_inner(
     server: &str,
     local: &Path,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     remote_dir: &str,
     relay: bool,
     opts: &SyncOpts,
@@ -429,77 +429,126 @@ async fn sync_inner(
             format!("{} is not a directory", local.display()),
         ));
     }
-    crate::identity_state::require_known_device(peer)
+    crate::identity_state::require_known_device(peer.address_form())
         .map_err(|e| fail(3, "unknown_device", e.to_string()))?;
     let (files, skipped) = walk_manifest(&local)?;
     let total: u64 = files.iter().map(|e| e.size).sum();
     rep.tally.files_total = (files.len() + skipped.len()) as u64;
     rep.tally.bytes_total = total;
 
-    let (t, mut rx, guard, _diag) = match tokio::time::timeout(
-        Duration::from_secs(45),
-        l2::bring_up_to_known(server, peer, relay, "sync"),
-    )
-    .await
-    {
-        Ok(Ok(x)) => x,
-        Ok(Err(e)) if e.to_string().contains("no known device") => {
-            return Err(fail(3, "unknown_device", e.to_string()));
+    let sync_open = |sid_frame: &mut Value| {
+        sid_frame["root"] = json!(remote_dir);
+        sid_frame["delete"] = json!(opts.delete);
+        sid_frame["dry_run"] = json!(opts.dry_run);
+    };
+    // A member is reached over the link its own daemon holds, by the one member
+    // stream every stream verb uses (`member_stream`); only a pairing is dialled.
+    let member = crate::device_names::is_key_member_only(peer.address_form());
+    let (t, mut rx, mux, sid, mut pipe): (
+        Arc<dyn Transport>,
+        Option<mpsc::UnboundedReceiver<Ev>>,
+        Arc<l2::Mux>,
+        u32,
+        mpsc::Receiver<Option<Bytes>>,
+    );
+    if member {
+        {
+            let mut frame = json!({ "type": "sync-open" });
+            sync_open(&mut frame);
+            match crate::platform::member_stream::open(peer.address_form(), &frame, |_| None).await {
+                crate::platform::member_stream::Opened::Stream(ms) => {
+                    rep.dest = ms.ack["dest"].as_str().map(str::to_string);
+                    mux = l2::Mux::new(ms.t.clone(), crate::host_impl::cli_host());
+                    t = ms.t;
+                    sid = ms.sid;
+                    pipe = ms.pipe;
+                    rx = None;
+                }
+                crate::platform::member_stream::Opened::Refused(reason) => {
+                    return Err(fail(
+                        4,
+                        "denied",
+                        match crate::refusal::lockdown_refusal(&peer, &reason) {
+                            Some([first, files]) => format!("{first}\n  {files}"),
+                            None => crate::refusal::head(&peer, "sync", &reason.reason),
+                        },
+                    ));
+                }
+                crate::platform::member_stream::Opened::NoPath(why) => {
+                    return Err(fail(6, "unreachable", l2::key_member_unreachable(&peer, &[], &l2::member_cause(&why))));
+                }
+            }
         }
-        Ok(Err(e)) => return Err(fail(6, "unreachable", e.to_string())),
-        Err(_) => {
-            return Err(fail(
+    } else {
+        let (ct, crx, guard, _diag) = match tokio::time::timeout(
+            Duration::from_secs(45),
+            l2::bring_up_to_known(server, &peer, relay, "sync"),
+        )
+        .await
+        {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) if e.to_string().contains("no known device") => {
+                return Err(fail(3, "unknown_device", e.to_string()));
+            }
+            Ok(Err(e)) => return Err(fail(6, "unreachable", e.to_string())),
+            Err(_) => {
+                return Err(fail(
+                    6,
+                    "unreachable",
+                    format!("couldn't reach '{peer}' in 45s", peer = peer.shown()),
+                ))
+            }
+        };
+        guard.forget();
+        let cmux = l2::Mux::new(ct.clone(), crate::host_impl::cli_host());
+        let csid = cmux.alloc_sid();
+        let cpipe = cmux
+            .register_stream(csid)
+            .await
+            .ok_or_else(|| fail(1, "error", format!("sid {csid:#x} already in use")))?;
+        let mut frame = json!({ "type": "sync-open", "sid": csid });
+        sync_open(&mut frame);
+        ct.send_control(&frame).await?;
+        let mut crx = crx;
+        // Ack wait, exec's four outcomes: ack, refusal with the receiver's reason,
+        // stream closed, silence.
+        let ack = tokio::time::timeout(
+            Duration::from_secs(15),
+            wait_open_ack(&mut crx, ct.source_id(), &cmux, csid),
+        )
+        .await
+        .map_err(|_| {
+            fail(
                 6,
                 "unreachable",
-                format!("couldn't reach '{peer}' in 45s"),
-            ))
+                format!("no answer from '{peer}' (is `tunlion up` running there?)", peer = peer.shown()),
+            )
+        })?;
+        match ack {
+            Err(reason) => {
+                return Err(fail(
+                    4,
+                    "denied",
+                    match crate::refusal::lockdown_refusal(&peer, &reason) {
+                        Some([first, files]) => format!("{first}\n  {files}"),
+                        None => crate::refusal::head(&peer, "sync", &reason.reason),
+                    },
+                ));
+            }
+            Ok(dest) => rep.dest = dest,
         }
-    };
-    guard.forget();
-    let mux = l2::Mux::new(t.clone(), crate::host_impl::cli_host());
-    let sid = mux.alloc_sid();
-    let mut pipe = mux
-        .register_stream(sid)
-        .await
-        .ok_or_else(|| fail(1, "error", format!("sid {sid:#x} already in use")))?;
-    t.send_control(&json!({
-        "type": "sync-open", "sid": sid, "root": remote_dir,
-        "delete": opts.delete, "dry_run": opts.dry_run,
-    }))
-    .await?;
-    // Ack wait, exec's four outcomes: ack, refusal with the receiver's reason,
-    // stream closed, silence.
-    let ack = tokio::time::timeout(
-        Duration::from_secs(15),
-        wait_open_ack(&mut rx, t.source_id(), &mux, sid),
-    )
-    .await
-    .map_err(|_| {
-        fail(
-            6,
-            "unreachable",
-            format!("no answer from '{peer}' (is `tunlion up` running there?)"),
-        )
-    })?;
-    match ack {
-        Err(reason) => {
-            return Err(fail(
-                4,
-                "denied",
-                match crate::refusal::lockdown_refusal(peer, &reason) {
-                    Some([first, files]) => format!("{first}\n  {files}"),
-                    None => format!("'{peer}' refused sync: {reason}"),
-                },
-            ));
-        }
-        Ok(dest) => rep.dest = dest,
+        t = ct;
+        rx = Some(crx);
+        mux = cmux;
+        sid = csid;
+        pipe = cpipe;
     }
     let mut recs = Records::default();
     send_json(&t, sid, &json!({ "type": "manifest", "files": files })).await?;
     let plan: Plan = serde_json::from_value(
         next_json(
             &mut pipe,
-            Some(&mut rx),
+            rx.as_mut(),
             &mux,
             sid,
             &mut recs,
@@ -565,7 +614,7 @@ async fn sync_inner(
         send_json(&t, sid, &json!({ "type": "file-end" })).await?;
         let ack = next_json(
             &mut pipe,
-            Some(&mut rx),
+            rx.as_mut(),
             &mux,
             sid,
             &mut recs,
@@ -595,7 +644,7 @@ async fn sync_inner(
             send_json(&t, sid, &json!({ "type": "delete", "paths": plan.extra })).await?;
             let ack = next_json(
                 &mut pipe,
-                Some(&mut rx),
+                rx.as_mut(),
                 &mux,
                 sid,
                 &mut recs,
@@ -622,10 +671,10 @@ async fn sync_inner(
 
 /// `peer:/abs/path` as the peer reported it, else the request as typed with
 /// where it is relative to (an older peer does not report the path).
-fn sync_destination(peer: &str, remote_dir: &str, dest: Option<&str>) -> String {
+fn sync_destination(peer: &crate::device_names::DeviceAddr, remote_dir: &str, dest: Option<&str>) -> String {
     match dest {
-        Some(d) => format!("{peer}:{d}"),
-        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)"),
+        Some(d) => format!("{peer}:{d}", peer = peer.shown()),
+        None => format!("{peer}:{remote_dir} (under {peer}'s drop folder)", peer = peer.shown()),
     }
 }
 
@@ -987,13 +1036,13 @@ mod tests {
 
     #[test]
     fn files_left_on_the_peer_are_reported_not_silent() {
-        assert_eq!(kept_on_peer_line(0, "box"), None);
+        assert_eq!(kept_on_peer_line(0, &crate::device_names::DeviceAddr::new("box")), None);
         assert_eq!(
-            kept_on_peer_line(1, "box").as_deref(),
+            kept_on_peer_line(1, &crate::device_names::DeviceAddr::new("box")).as_deref(),
             Some("  1 file exists only on 'box' (not deleted; use --delete to remove)")
         );
         assert_eq!(
-            kept_on_peer_line(3, "box").as_deref(),
+            kept_on_peer_line(3, &crate::device_names::DeviceAddr::new("box")).as_deref(),
             Some("  3 files exist only on 'box' (not deleted; use --delete to remove)")
         );
     }

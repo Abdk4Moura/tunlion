@@ -30,7 +30,7 @@ impl Core {
         let local=key.public_key_bytes().map_err(super::id_err)?;
         let binding=filament_peerloop::send::ceremony::TemporaryBinding::new(local,&spec,lifetime,claim_expires_at)?;
         let settings=super::host::CoreSettings::load(&self.dir).map_err(super::io_err)?;
-        let label=settings.get("name").filter(|s|!s.trim().is_empty()).unwrap_or_else(||"device".into());
+        let label=super::Core::own_device_name(&self.dir);
         Ok(AccessOfferDraft{binding,spec,lifetime,claim_expires_at,label})
     }
 
@@ -56,7 +56,7 @@ impl Core {
         let mut claim=StartClaim::acquire(self)?;
         let (parts,lease)=self.prepare_send()?;
         let key=OverlayKey::in_dir(&self.dir);
-        let names=parts.ports.host.devices_load().into_iter().map(|(name,_)|name).collect();
+        let names=parts.ports.host.secret_holders().into_iter().map(|(name,_)|name).collect();
         let (dispatch,access)=AccessDispatch::new(connection,key,parts.ports.host,draft,names)?;
         let observer=access.observer();let generation=claim.generation();
         let (handle,engine,watch)=self.spawn_engine(move|stop,ready|async move{

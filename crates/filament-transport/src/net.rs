@@ -152,6 +152,7 @@ fn is_keepalive(v: &Value) -> bool {
 /// this returned "relay", so the banner it promises on every relayed transfer
 /// never printed once.
 pub const ROUTE_RELAY: &str = "relay";
+
 /// A link whose path could not be read (its ICE pair was not available in
 /// time). Shown as is: never mapped to relay or to direct.
 pub const ROUTE_UNKNOWN: &str = "unknown";
@@ -789,6 +790,11 @@ pub trait Transport: Send + Sync {
     fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
         None
     }
+    /// The receive loop that owns this link made a pass. The carrier answers
+    /// a peer's heartbeat only while this keeps happening, so an ack from this
+    /// side means its daemon is alive, not just its transport. A carrier with
+    /// no heartbeat lane has nothing to gate.
+    fn note_loop_progress(&self) {}
     // --- L3 data plane (serve_tun): IP packets over unreliable datagrams ---
     /// Whether this transport can carry L3 datagrams. Direct-QUIC links use real
     /// QUIC datagrams; relay/DataChannel links carry them on a reserved sid (see
@@ -864,6 +870,20 @@ pub trait Transport: Send + Sync {
     async fn recv_datagram(&self) -> Result<bytes::Bytes> {
         anyhow::bail!("transport has no L3 datagram support")
     }
+    /// Where this link's datagrams went: handed over, refused, dropped inside
+    /// the QUIC stack, dropped at the pump's queue. `None` for a transport
+    /// that does not count them.
+    fn datagram_report(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Await at least one inbound IP packet and append it, with any others
+    /// already waiting, up to `max` in all, to `out`. One wake and one lock
+    /// for a burst instead of one per packet. Default: one `recv_datagram`.
+    async fn recv_datagrams(&self, out: &mut Vec<bytes::Bytes>, max: usize) -> Result<()> {
+        let _ = max;
+        out.push(self.recv_datagram().await?);
+        Ok(())
+    }
     /// Largest packet that fits in one datagram now (`None` = unsupported).
     fn max_datagram_size(&self) -> Option<usize> {
         None
@@ -890,6 +910,24 @@ pub trait Transport: Send + Sync {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
+    /// Does this transport ride a TURN relay? A relayed QUIC link says so
+    /// here (its socket is an allocation); a WebRTC link's relay is read from
+    /// its ICE pair instead (`describe_path`).
+    fn relayed(&self) -> bool {
+        false
+    }
+
+    /// Our relayed address, when this link rides an allocation of ours (the
+    /// leg won on our relay endpoint): it moves when that allocation rotates.
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// The link went quiet: check what it rides, off the caller. A link on
+    /// an allocation of ours asks the TURN server whether the allocation is
+    /// still there, and a refusal or no answer makes the link dead
+    /// (`is_dead`). Nothing for any other path.
+    fn check_path(&self) {}
     /// The underlying QUIC connection, when this transport has one.
     ///
     /// Exists so a caller can run its own authenticated exchange over the SAME
@@ -1031,6 +1069,9 @@ where
 
 pub struct DataChannelTransport {
     raw: Arc<RawDataChannel>,
+    /// The link key exchange's transcript hash: the same on both ends of this
+    /// connection, and on no other (`kex::Keys::binding`).
+    binding: [u8; 32],
     /// The peer connection, for ICE gathering state (`is_gathering`).
     pc: std::sync::Weak<RTCPeerConnection>,
     heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
@@ -1142,8 +1183,19 @@ impl DataChannelTransport {
 
 #[async_trait]
 impl Transport for DataChannelTransport {
+    /// The key exchange's transcript hash, which both ends hold alike.
+    fn channel_binding(&self) -> Option<Vec<u8>> {
+        Some(self.binding.to_vec())
+    }
+
     fn heartbeat_ready(&self) -> bool {
         self.heartbeat.as_ref().is_some_and(|lane| lane.ready())
+    }
+
+    fn note_loop_progress(&self) {
+        if let Some(lane) = self.heartbeat.as_ref() {
+            lane.note_progress();
+        }
     }
 
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
@@ -1366,6 +1418,20 @@ impl Transport for DataChannelTransport {
 
     fn sever(&self) {
         self.declare_dead();
+    }
+
+    /// End the link for real: dead here at once, and the peer connection
+    /// closed so the other end sees the link go. The trait default does
+    /// nothing, which left a data-channel link open and Up at the peer after a
+    /// caller meant to close it. The close runs in a task: it awaits, and
+    /// this is called from the daemon's loop.
+    fn force_close(&self) {
+        self.declare_dead();
+        if let Some(pc) = self.pc.upgrade() {
+            tokio::spawn(async move {
+                let _ = pc.close().await;
+            });
+        }
     }
 
     fn sid_answerer(&self) -> bool {
@@ -1627,15 +1693,31 @@ pub struct Peer {
 /// that names a different one, or none, is refused.
 fn next_remote_fingerprint(recorded: Option<&str>, offered: Option<String>) -> Result<Option<String>> {
     match (recorded, offered.as_deref()) {
-        (Some(old), Some(new)) if old != new => Err(anyhow!(
-            "remote DTLS fingerprint changed on a live connection; description refused"
-        )),
-        (Some(_), None) => Err(anyhow!(
-            "remote description names no DTLS fingerprint on a live connection; description refused"
-        )),
+        (Some(old), Some(new)) if old != new => Err(anyhow::Error::new(DescriptionRefused(
+            "remote DTLS fingerprint changed on a live connection; description refused",
+        ))),
+        (Some(_), None) => Err(anyhow::Error::new(DescriptionRefused(
+            "remote description names no DTLS fingerprint on a live connection; description refused",
+        ))),
         _ => Ok(offered),
     }
 }
+
+/// A remote description this peer connection refused by rule (the guard in
+/// `next_remote_fingerprint`), not because it failed to parse or apply. The
+/// caller can tell it apart (`downcast_ref`) and answer the sender instead of
+/// leaving it waiting: a description from another DTLS endpoint can never be
+/// taken by this connection, only by a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionRefused(pub &'static str);
+
+impl std::fmt::Display for DescriptionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DescriptionRefused {}
 
 /// Extract `a=fingerprint:...` from an SDP (normalized uppercase hex).
 fn sdp_fingerprint(sdp: &str) -> Option<String> {
@@ -1688,11 +1770,20 @@ enum PcOp {
 
 /// What the peer's negotiation task needs: shared handles only, so no
 /// operation borrows the `Peer` and none runs on its caller's task.
+///
+/// The peer connection is held weakly. The task lives as long as a sender of
+/// its queue does, and the peer connection's own callbacks hold senders (the
+/// answering side's `on_data_channel`, every wired channel). A strong
+/// reference here closed that loop: the peer connection kept the task alive
+/// and the task kept the peer connection alive, so a link's peer connection
+/// outlived its `close()`, and with it the ICE agent and every UDP socket it
+/// bound (its DTLS transport still reaches the selected candidate pair). A
+/// daemon answering a peer that reconnected all day held hundreds of them.
 #[derive(Clone)]
 struct PcWorker {
     id: String,
     polite: bool,
-    pc: Arc<RTCPeerConnection>,
+    pc: std::sync::Weak<RTCPeerConnection>,
     state: Arc<Mutex<PeerSignalState>>,
     fps: Arc<Mutex<(Option<String>, Option<String>)>>,
     sio: Client,
@@ -1875,7 +1966,11 @@ impl Peer {
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
+        // Counted for as long as the peer connection exists (`live`); its
+        // handlers go when it does.
+        let census = crate::live::AgentToken::new();
         pc.on_ice_gathering_state_change(Box::new(move |s| {
+            let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
             Box::pin(async {})
         }));
@@ -1966,7 +2061,7 @@ impl Peer {
         let worker = PcWorker {
             id: peer_id.clone(),
             polite,
-            pc: pc.clone(),
+            pc: Arc::downgrade(&pc),
             state: state.clone(),
             fps: fps.clone(),
             sio: sio.clone(),
@@ -2040,13 +2135,16 @@ impl Peer {
         // once is out of its scope: a remote ICE restart in progress at the
         // deadline reads Connecting, and dropping it killed a healthy link.
         {
-            let pc = pc.clone();
+            // Weak: a timer must not keep an ended link's peer connection (and
+            // its sockets) for the rest of its sleep.
+            let pc = Arc::downgrade(&pc);
             let tx = tx.clone();
             let pid = peer_id.clone();
             let closed = closed.clone();
             let established = established.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
+                let Some(pc) = pc.upgrade() else { return };
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
                     && !established.ever()
                     && c3_needs_handoff_grace(pc.connection_state(), pc.ice_connection_state())
@@ -2456,17 +2554,23 @@ impl Peer {
 }
 
 impl PcWorker {
-    /// Start the negotiation task. It ends when the `Peer` (the only sender)
-    /// is dropped and the queue is drained.
+    /// Start the negotiation task. It ends when its peer connection is gone,
+    /// or when every sender is dropped and the queue is drained. An operation
+    /// holds the peer connection only while it runs.
     fn spawn(self, busy: Arc<std::sync::atomic::AtomicUsize>) -> mpsc::UnboundedSender<PcOp> {
         let (tx, mut rx) = mpsc::unbounded_channel::<PcOp>();
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 #[cfg(test)]
                 drop(self.hold.lock().await);
+                let Some(pc) = self.pc.upgrade() else {
+                    // Its reply drops unanswered: the caller reads `Handled`.
+                    busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                };
                 match op {
                     PcOp::Signal(data, reply) => {
-                        let outcome = self.handle_signal(data).await;
+                        let outcome = self.handle_signal(&pc, data).await;
                         let unheard = match reply {
                             Some(reply) => reply.send(outcome).err(),
                             None => Some(outcome),
@@ -2484,10 +2588,10 @@ impl PcWorker {
                             _ => {}
                         }
                     }
-                    PcOp::RestartIce => self.restart_ice().await,
+                    PcOp::RestartIce => self.restart_ice(&pc).await,
                     PcOp::HeartbeatChannel(sidecar) => {
-                        sidecar.create(self.pc.clone()).await;
-                        self.emit_offer().await;
+                        sidecar.create(pc.clone()).await;
+                        self.emit_offer(&pc).await;
                     }
                 }
                 busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -2496,18 +2600,18 @@ impl PcWorker {
         tx
     }
 
-    async fn restart_ice(&self) {
-        let _ = self.pc.restart_ice().await;
-        self.emit_offer().await;
+    async fn restart_ice(&self, pc: &RTCPeerConnection) {
+        let _ = pc.restart_ice().await;
+        self.emit_offer(pc).await;
     }
 
     /// Drive one offer ourselves and emit it: restart_ice and a late
     /// data-channel creation both mark negotiation needed, and webrtc-rs
     /// has no negotiationneeded auto-loop in this setup.
-    async fn emit_offer(&self) {
-        if let Ok(offer) = self.pc.create_offer(None).await {
-            if self.pc.set_local_description(offer).await.is_ok() {
-                if let Some(ld) = self.pc.local_description().await {
+    async fn emit_offer(&self, pc: &RTCPeerConnection) {
+        if let Ok(offer) = pc.create_offer(None).await {
+            if pc.set_local_description(offer).await.is_ok() {
+                if let Some(ld) = pc.local_description().await {
                     let _ = self
                         .sio
                         .emit(
@@ -2520,14 +2624,14 @@ impl PcWorker {
         }
     }
 
-    async fn handle_signal(&self, data: Value) -> Result<SignalOutcome> {
+    async fn handle_signal(&self, pc: &RTCPeerConnection, data: Value) -> Result<SignalOutcome> {
         match data["type"].as_str() {
             Some("description") => {
                 let desc: RTCSessionDescription =
                     serde_json::from_value(data["description"].clone())
                         .context("parse remote description")?;
                 let is_offer = desc.sdp_type.to_string() == "offer";
-                let state = self.pc.signaling_state();
+                let state = pc.signaling_state();
                 if desc.sdp_type == RTCSdpType::Offer && state != RTCSignalingState::Stable {
                     if !self.polite {
                         return Ok(SignalOutcome::Handled); // their polite side yields
@@ -2550,10 +2654,10 @@ impl PcWorker {
                 // renegotiation offer until our gathering is done (this is the
                 // peer's negotiation task, off the event loop; bounded).
                 let renegotiation = self.state.lock().await.has_remote;
-                if hold_offer_for_gathering(desc.sdp_type, renegotiation, self.pc.ice_gathering_state()) {
+                if hold_offer_for_gathering(desc.sdp_type, renegotiation, pc.ice_gathering_state()) {
                     let t0 = std::time::Instant::now();
-                    while self.pc.ice_gathering_state() == RTCIceGatheringState::Gathering
-                        && self.pc.connection_state() != RTCPeerConnectionState::Closed
+                    while pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                        && pc.connection_state() != RTCPeerConnectionState::Closed
                         && t0.elapsed() < OFFER_GATHER_HOLD
                     {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2564,7 +2668,7 @@ impl PcWorker {
                         t0.elapsed().as_millis()
                     ));
                 }
-                self.pc.set_remote_description(desc).await?;
+                pc.set_remote_description(desc).await?;
                 // Recorded only once the description is in force.
                 self.fps.lock().await.1 = remote_fp;
                 let pending = {
@@ -2574,15 +2678,14 @@ impl PcWorker {
                     std::mem::take(&mut st.pending_candidates)
                 };
                 for c in pending {
-                    if let Err(e) = self.pc.add_ice_candidate(c).await {
+                    if let Err(e) = pc.add_ice_candidate(c).await {
                         crate::hooks::trace(&format!("tunlion: queued candidate failed: {e}"));
                     }
                 }
                 if is_offer {
-                    let answer = self.pc.create_answer(None).await?;
-                    self.pc.set_local_description(answer).await?;
-                    let ld = self
-                        .pc
+                    let answer = pc.create_answer(None).await?;
+                    pc.set_local_description(answer).await?;
+                    let ld = pc
                         .local_description()
                         .await
                         .ok_or_else(|| anyhow!("no local description"))?;
@@ -2609,7 +2712,7 @@ impl PcWorker {
                     }
                 };
                 if !buffered {
-                    if let Err(e) = self.pc.add_ice_candidate(init).await {
+                    if let Err(e) = pc.add_ice_candidate(init).await {
                         crate::hooks::trace(&format!("tunlion: addIceCandidate failed: {e}"));
                     }
                 }
@@ -2862,6 +2965,7 @@ pub async fn describe_path(t: &dyn Transport, peer: Option<&Peer>) -> PathInfo {
     } else if peer.is_some() {
         info.key_exchange = Some(WEBRTC_KEY_EXCHANGE.to_string());
     }
+    info.relay = t.relayed();
     if let Some(ra) = t.remote_addr() {
         info.remote = Some(ra.to_string());
         info.class = Some(crate::hooks::ip_class(ra.ip()));
@@ -3251,7 +3355,7 @@ async fn open_keyed(
             })
             .await
             .unwrap_or(Err(KexFailure::TimedOut));
-            let (sealer, mut opener, heartbeat) = match keyed {
+            let (sealer, mut opener, heartbeat, link_binding) = match keyed {
                 Ok(keys) => {
                     let binding = keys.binding();
                     crate::hooks::trace(&format!(
@@ -3271,7 +3375,7 @@ async fn open_keyed(
                         st.binding = Some(binding);
                         st.heartbeat = Some(heartbeat.clone());
                     }
-                    (sealer, opener, heartbeat)
+                    (sealer, opener, heartbeat, binding)
                 }
                 Err(why) => {
                     refuse_link(&peer_id, &why, &kex_state, &pc);
@@ -3544,6 +3648,7 @@ async fn open_keyed(
                 }
                 let transport: Arc<dyn Transport> =
                     Arc::new(DataChannelTransport {
+                        binding: link_binding,
                         heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data,
                         peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,

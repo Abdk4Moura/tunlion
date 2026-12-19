@@ -47,11 +47,15 @@ as_node() { # as_node NAME -- run tunlion as that node
   env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" "$BIN" --server "$SERVER" "$@"
 }
 
+# Every direct-QUIC race loses: rung 1 blocked and hole-punching off. The punch
+# is on by default and races beside rung 1, so the block alone no longer makes
+# every race lose on a host whose STUN view reaches itself.
 up_node() { # up_node NAME [extra env...]
   local n="$1"; shift
   env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" \
     TUNLION_L2=1 TUNLION_LOG=debug \
     TUNLION_DIRECT_TEST_BLOCK=1 \
+    TUNLION_HOLEPUNCH=0 \
     TUNLION_TEST_ESTABLISH_DELAY_MS="$DELAY_MS" \
     TUNLION_TEST_LOOP_BEAT=1 \
     TUNLION_LOOP_STALL_SECS=20 \

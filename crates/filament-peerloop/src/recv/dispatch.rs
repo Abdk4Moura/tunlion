@@ -84,6 +84,7 @@ pub const PROVEN_CHALLENGE_DEADLINE: Duration = Duration::from_secs(3);
 // (`use super::*`). Everything that was public here is re-exported below at
 // the same path; what was private is `pub(super)`, the same reach as before
 // (this module and its submodules).
+mod announce_gate;
 mod binding;
 mod code_stream;
 mod completion;
@@ -92,7 +93,7 @@ mod gates;
 mod handlers;
 mod offers;
 mod outcome;
-mod park;
+pub(crate) mod park;
 mod phases;
 mod recv_loop;
 mod state;
@@ -115,7 +116,7 @@ pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
     OwedArm, OwedStep,
-    fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, LinkedFleetOffer,
+    fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, redial_offer_binding, LinkedFleetOffer,
 };
 pub(crate) use gates::{consented_identity_peer, file_offer_gate};
 pub use gates::{offer_has_consent, overlay_key_refused, refuse_forgotten_dial};
@@ -126,7 +127,7 @@ pub use outcome::{
 };
 pub(crate) use park::SweepArm;
 pub use park::{
-    deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, policy_decline_msg, settle_timeout_reason,
+    deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, refused_decline_msg, settle_timeout_reason,
     sweep_arm, ParkKind, ParkedOpen,
 };
 pub use state::{
@@ -499,7 +500,7 @@ async fn recv_run(
         recv_deadlines: HashMap::new(),
         parking: Vec::new(),
     });
-    let devices = host.devices_load(); // channel -> identity lookup for proofs
+    let devices = host.secret_holders(); // channel -> identity lookup for proofs
                                            // C30: the convergent session repairs whatever the one-shot emits below
                                            // lose, room membership, channel subscriptions, the lease. The emits
                                            // stay as the fast path (and old-server compat); the session is truth.
@@ -525,7 +526,7 @@ async fn recv_run(
         sess.channels = crate::session::subscription_order(
             None,
             fleet,
-            devices.iter().map(|(_, s)| host.channel_of(s)),
+            devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)),
         );
     }
     // L1-a: the ephemeral SPAKE2 ceremony for a `recv <code>` claim. The typed
@@ -593,7 +594,6 @@ async fn recv_run(
     // the daemon and `serve` was not spawned.
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<Req>();
     let mut ctl_ready: Option<tokio::sync::oneshot::Receiver<()>> = None;
-    #[cfg(unix)]
     {
         let elected = if daemon { ports.daemon.daemon_alive() } else { None };
         if daemon && elected != Some(ports.env.pid) {
@@ -638,8 +638,6 @@ async fn recv_run(
             }));
         }
     }
-    #[cfg(not(unix))]
-    let _ = &ctl_tx;
     match &code {
         Some(c) => {
             // Split the typed code into (nameplate, words); send ONLY the
@@ -717,13 +715,13 @@ async fn recv_run(
             let mut c = crate::session::subscription_order(
                 enroll,
                 fleet,
-                devices.iter().map(|(_, s)| host.channel_of(s)),
+                devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)),
             );
             let cfg_dir = host.config_dir();
             if !cfg_dir.as_os_str().is_empty()
                 && crate::access_store::PersistentAccessStore::exists(&cfg_dir)
             {
-                if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&cfg_dir) {
+                if let Ok(ps) = crate::access_store::PersistentAccessStore::open_shared(&cfg_dir) {
                     let now = crate::access_store::now_utc_secs();
                     let self_k = host.device_pubkey_bytes();
                     if let Some(mesh_ch) = crate::authkey_access::mesh_channel(ps.store()) {
@@ -792,7 +790,7 @@ async fn recv_run(
             .await;
             // C12: announce on every known device's presence channel
             if !devices.is_empty() {
-                let chans: Vec<String> = devices.iter().map(|(_, s)| host.channel_of(s)).collect();
+                let chans: Vec<String> = devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();
                 log.say(&format!("watching for {} known device(s)", devices.len()));
                 sess.emit(&sio, "subscribe", json!({ "channels": chans }))
                     .await;
@@ -923,7 +921,7 @@ async fn recv_run(
                         let mut report = |text: &str| host.l3_state_report(text);
                         l3_start_begin(mode, &mut report)
                     };
-                    match host.l3_start(&cidr, 1280, identity, mode).await {
+                    match host.l3_start(&cidr, u32::from(filament_transport::direct::L3_MTU), identity, mode).await {
                         Ok(m) => {
                             l3_status = L3Status::ready(l3_mode_word(m.is_userspace()))
                                 .with_v4_problem(m.native_v4_problem());
@@ -1033,13 +1031,28 @@ async fn recv_run(
                                     v4
                                 ));
                             }
-                            // This machine answers to its own name too: the
-                            // tunlion device name (`tunlion set name`, else the
-                            // hostname), sanitized for DNS.
+                            // This machine answers to its own name too, from
+                            // the one maker (device_name::my_name): the name
+                            // the owner signed for it, else its own name. Read
+                            // once here, at start, before the loop runs.
                             if let Some((v6, v4_addr)) = m.identity_addrs() {
-                                let my_name = sanitize_host(
-                                    &ports.env.config_name.clone().unwrap_or_else(|| host.hostname()),
-                                );
+                                let key = host.device_pubkey_bytes();
+                                let signed = key.and_then(|k| {
+                                    let ps = crate::access_store::PersistentAccessStore::open_shared(&host.config_dir()).ok()?;
+                                    crate::access_store::owner_given_names(ps.store(), Some(&k), ps.local_state(), host.now_secs())
+                                        .remove(&k)
+                                });
+                                let my_name = sanitize_host(&crate::device_name::my_name(
+                                    signed.as_deref(),
+                                    ports.env.config_name.as_deref(),
+                                    &host.hostname(),
+                                    key.as_ref(),
+                                ));
+                                // A name the mesh cannot serve takes the key suffix.
+                                let my_name = match key {
+                                    Some(k) => crate::access_store::servable_name(&my_name, &k),
+                                    None => my_name,
+                                };
                                 log.say(&format!(
                                     "    this machine answers as {my_name} (and {my_name}.<mesh name> once `tunlion set mesh-name` is set)"
                                 ));
@@ -1195,7 +1208,7 @@ async fn recv_run(
     // session digest (which includes `sess.channels`) repairs a lost subscribe
     // on the next tick. Existing channels and live links are untouched.
     let mut known_channels: std::collections::HashSet<String> =
-        devices.iter().map(|(_, s)| host.channel_of(s)).collect();
+        devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();
     if cfg!(feature = "fleet") {
         known_channels.extend(ports.identity.fleet_channel());
     }
@@ -1265,6 +1278,7 @@ async fn recv_run(
     let cert_renewing: HashSet<[u8; 32]> = HashSet::new();
     // Links whose verified identity-expose is being recorded (StoreLane).
     let exposing: HashSet<String> = HashSet::new();
+    let provisional_held: HashSet<String> = HashSet::new();
     // The sender became unreachable (its reconnect ladder ran out) while a
     // completion of its bytes was still running: once the last completion is
     // answered with nothing stored, the receive fails as it would have then.
@@ -1318,6 +1332,7 @@ async fn recv_run(
     // or "no grant", which named fixes that cannot apply.
     let unrecognized_pids: std::collections::HashSet<String> = Default::default();
     let revocation_waiters: Vec<Req> = Vec::new();
+    let access_sync_waiters: Vec<recv_loop::AccessSyncWaiter> = Vec::new();
     // The devices scan's reads run on the StoreLane (devices_scan.rs): the
     // handle they read through, and the scan in flight (its read number,
     // whether it was a forced sweep, and the revocation-sync waiters it will
@@ -1443,25 +1458,26 @@ async fn recv_run(
     let last_sweep = Instant::now();
     // The lapsed sweep and the LAN state file run OFF the loop (see their
     // sites below); each keeps at most one job in flight.
-    let sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>> = None;
+    let sweep_job: Option<tokio::task::JoinHandle<usize>> = None;
     let lan_state_job: Option<tokio::task::JoinHandle<()>> = None;
     // Local discovery rounds being planned on the StoreLane: the periodic one
     // (at most one in flight) and one per device a beacon was heard from, by
     // when each was queued. A plan that never came back (its job panicked)
     // stops blocking the next one after LAN_PLAN_STALE.
     let lan_round_planning: Option<Instant> = None;
+    let arm_gate_read: Option<Instant> = None;
+    let facts_read: Option<Instant> = None;
     let lan_beacon_planning: HashMap<String, Instant> = HashMap::new();
     // Whether the delisted-sibling store problem was already said (once per
     // episode, not every sweep).
-    let delisted_problem_said = false;
     let last_renewal_check = Instant::now();
     let last_route_reconcile = Instant::now();
     let last_wg_check = Instant::now();
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
-    let last_roster_push = Instant::now();
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
+    let hello_sent: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
     let access_cache = crate::access_store::SharedAccessStore::new();
     let _ = access_cache.refresh_cut_snapshot(
         &host.config_dir(),
@@ -1501,6 +1517,9 @@ async fn recv_run(
     let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let gossip_owed: HashMap<String, u32> = HashMap::new();
+    let gossip_sent_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
+    let gossip_last_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
 
@@ -1548,9 +1567,20 @@ async fn recv_run(
     // name (recv::loop_budget). Empty and free in a production build.
     let loop_budget = test_hooks::LoopBudget::new(daemon);
 
+    // The store facts the loop reads: what a pass needs of the store, read
+    // here once and rebuilt on the store lane (recv/store/loop_facts.rs).
+    let loop_facts = crate::recv::store::loop_facts::LoopFacts::new();
+    loop_facts.want_files(ports.store.read_snapshot_paths());
+    if !host.config_dir().as_os_str().is_empty() {
+        loop_facts.serve_decisions(&host.config_dir());
+        loop_facts.want_files(crate::owner_authority::AUTHORITY_FILES.iter().map(|f| host.config_dir().join(f)));
+    }
+    loop_facts.refresh();
+
     let mut run = RecvLoop {
         log,
         host,
+        loop_facts: loop_facts.clone(),
         ports,
         cleanup: LoopCleanup {
             tasks: &mut cleanup.tasks,
@@ -1581,13 +1611,11 @@ async fn recv_run(
             keep_open,
             timeout,
             expect_sha256,
-            #[cfg(unix)]
             relay,
             remember,
             daemon,
             output,
             shell_user,
-            #[cfg(unix)]
             no_proxy_fallback,
             transport_context,
             report,
@@ -1639,8 +1667,10 @@ async fn recv_run(
             fleet_indexing,
             cert_renewing,
             exposing,
+            provisional_held,
             fleet_deferred_offers,
             fleet_unlisted_hellos,
+            fleet_awaiting_enrol: Default::default(),
             fleet_standing,
             brokered,
             brokered_pids,
@@ -1654,6 +1684,7 @@ async fn recv_run(
             forgotten_channels,
             unrecognized_pids,
             revocation_waiters,
+            access_sync_waiters,
             revocation_reads,
         },
         reads: StoreReads {
@@ -1668,12 +1699,16 @@ async fn recv_run(
             revocation_answers,
             held,
             ctl_reads,
+            ctl_view: None,
             read_losses,
             lane_watch,
             priority_watch,
             store_watch,
             access_cache,
             gossip_rate,
+            gossip_owed,
+            gossip_sent_fp,
+            gossip_last_fp,
             safety_probe_rate,
             denied_history_rate,
             authkey_admitter,
@@ -1709,6 +1744,10 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_bound: HashMap::new(),
             #[cfg(feature = "mesh")]
+            l3_route: Default::default(),
+            #[cfg(feature = "mesh")]
+            l3_rejudged: HashMap::new(),
+            #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
             #[cfg(feature = "mesh")]
@@ -1726,6 +1765,8 @@ async fn recv_run(
             digest_alone,
             last_state_ping,
             state_pings,
+            owner_ask_push: None,
+            owner_ask_frames: None,
             stuck_while_connecting,
             wedge_hint_shown,
             last_devices_scan,
@@ -1738,22 +1779,26 @@ async fn recv_run(
             sweep_job,
             lan_state_job,
             lan_round_planning,
+            arm_gate_read,
+            facts_read,
             lan_beacon_planning,
-            delisted_problem_said,
             last_renewal_check,
             last_route_reconcile,
             last_wg_check,
-            last_roster_push,
             last_gossip,
             gossip_cursor,
+            hello_sent,
             settle_ticks,
         },
     };
-    loop {
-        if let Step::Exit = run.pass().await? {
-            return Ok(());
+    crate::recv::store::loop_facts::scope(loop_facts, async move {
+        loop {
+            if let Step::Exit = run.pass().await? {
+                return Ok(());
+            }
         }
-    }
+    })
+    .await
 }
 
 const OVERLAY_DIAL_BOUND: Duration = Duration::from_secs(3);
@@ -1787,16 +1832,7 @@ pub fn command_arg(value: &str) -> String {
     }
 }
 
-fn regex_lite_code(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 3
-        && parts[0].chars().all(|c| c.is_ascii_lowercase())
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts[2].len() >= 2
-        && parts[2].chars().all(|c| c.is_ascii_digit())
-}
+use filament_pair::is_code_shape as regex_lite_code;
 /// Publish `starting` before the packet endpoint is created, and return the
 /// state dispatch keeps while `l3_start` runs. Split out so the ordering is
 /// testable without a TUN: the callback runs exactly once, before the caller
@@ -1995,7 +2031,7 @@ fn lan_dial_plan(
             None => Vec::new(),
         };
         crate::sim_rt::run_blocking(move || {
-            let devices = host.devices_load();
+            let devices = host.secret_holders();
             let stored: Vec<(String, Option<String>, Option<String>)> = devices
                 .iter()
                 .map(|(n, _)| {
@@ -2008,19 +2044,15 @@ fn lan_dial_plan(
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),
                 None => (None, Vec::new()),
             };
-            let revoked_records: std::collections::HashSet<String> = devices
-                .iter()
-                .filter(|(n, _)| host.device_record_revoked(n))
-                .map(|(n, _)| n.clone())
-                .collect();
+            let revoked_secrets = host.revoked_secrets();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names();
+            let siblings = store.sibling_dial_targets(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
                 &siblings,
                 fleet_rv.as_deref(),
-                &|n: &str| host.device_record_revoked(n),
+                &|k: &[u8; 32]| host.pairing_revoked(k),
                 only,
             )
             .into_iter()
@@ -2029,7 +2061,7 @@ fn lan_dial_plan(
                 crate::lan_glue::DialTarget { name, secret, fleet, addrs }
             })
             .collect();
-            crate::lan_glue::DialPlan { devices, revoked_records, targets }
+            crate::lan_glue::DialPlan { devices, revoked_secrets, targets }
         })
         .await
         .unwrap_or_default()
@@ -2106,6 +2138,10 @@ mod expiry_redrive_tests;
 mod linked_fleet_offer_tests;
 
 #[cfg(test)]
+#[path = "dispatch/tests/redial_offer_tests.rs"]
+mod redial_offer_tests;
+
+#[cfg(test)]
 #[path = "dispatch/tests/inventory.rs"]
 mod inventory;
 
@@ -2175,6 +2211,103 @@ pub(in crate::recv::dispatch) fn prune_mesh_backoff(
     map.retain(|_, (until, _)| now < *until + MESH_BACKOFF_MAX);
 }
 
+/// The presences on an access channel that hold no link and are not backing
+/// off: the ones to dial when the registry learns a new member. Pure.
+pub(in crate::recv::dispatch) fn unlinked_member_presences<'a>(
+    roster: impl Iterator<Item = &'a serde_json::Value>,
+    linked: impl Fn(&str) -> bool,
+    on_access_channel: impl Fn(&str) -> bool,
+    backing_off: impl Fn(&str) -> bool,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = roster
+        .filter(|v| {
+            let id = v["id"].as_str().unwrap_or_default();
+            !id.is_empty()
+                && !linked(id)
+                && v["channel"].as_str().is_some_and(&on_access_channel)
+                && !v["uid"].as_str().is_some_and(&backing_off)
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    out
+}
+
+/// The links whose provisional identity record (`peer-<sid>`) has outlived
+/// the link: the record bridges a link's identity proof to what follows on
+/// that same link, so it ends with it. Pure; sorted.
+pub(in crate::recv::dispatch) fn provisional_records_to_clear(
+    held: &HashSet<String>,
+    linked: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = held.iter().filter(|p| !linked(p)).cloned().collect();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod provisional_record_tests {
+    use super::provisional_records_to_clear;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_record_ends_with_its_link_and_only_then() {
+        let held: HashSet<String> = ["a", "b", "c"].map(String::from).into();
+        assert_eq!(provisional_records_to_clear(&held, |p| p == "b"), ["a", "c"]);
+        assert!(provisional_records_to_clear(&held, |_| true).is_empty());
+    }
+
+    /// The loop is the owner of the record's end: the proof marks the link as
+    /// holding one, the central link-end retire clears it. Nothing waits for a
+    /// timed sweep or a reset to find it.
+    #[test]
+    fn the_loop_marks_a_record_at_its_proof_and_clears_it_when_the_link_ends() {
+        let store_done = tunlion_source_scan::source!("dispatch/phases/store_done.rs");
+        let gates = tunlion_source_scan::source!("dispatch/phases/fleet_gates.rs");
+        assert!(store_done.contains("provisional_held.insert("), "the proof must mark the record");
+        assert!(gates.contains("provisional_records_to_clear("), "the link end must clear it");
+    }
+}
+
+/// Dial every member presence that holds no link (see
+/// [`unlinked_member_presences`]). The one way a device that the registry
+/// vouches for, and that has no pairing record, is linked to: warm-hold's
+/// periodic tick and a registry that just learned members both call it.
+pub(in crate::recv::dispatch) async fn dial_unlinked_members(
+    conn: &mut crate::conn::Conn,
+    authkey_channels: &std::collections::BTreeSet<String>,
+    mesh_root_channel: &Option<String>,
+    mesh_backoff: &HashMap<String, (Instant, u32)>,
+    log: &dyn LogSink,
+) -> Result<()> {
+    let waiting = unlinked_member_presences(
+        conn.roster.values(),
+        |pid| conn.links.contains_key(pid),
+        |ch| authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch),
+        |uid| mesh_backoff_active(mesh_backoff, Some(uid), Instant::now()),
+    );
+    for p in waiting {
+        let pid = p["id"].as_str().unwrap_or_default().to_string();
+        // A presence is not the sid making contact: `maybe_adopt` is a Contact
+        // and lifts a retirement, and this runs on every warm-hold tick, which
+        // restarted a fresh five-rung ladder ten seconds after each
+        // exhaustion, forever, toward a sid that never answers. So a member
+        // whose ladder gave up waits for the one member-redial decision: its
+        // window, capped at the heal-detection bound, or a local network
+        // change. Contact from the sid itself (`note_sid_contact`) or a new
+        // sid still dials at once.
+        if !conn.member_redial_due(&pid) {
+            log.debug(&format!(
+                "member {pid} not dialled: its retry ladder gave up; it is dialled again within the heal bound or on a network change"
+            ));
+            continue;
+        }
+        let r = conn.maybe_adopt(&p, true).await;
+        peer_step(true, &pid, "member adoption", r, log)?;
+    }
+    Ok(())
+}
+
 /// Whether adopting the presence `uid` from an access channel waits for now.
 pub(in crate::recv::dispatch) fn mesh_backoff_active(
     map: &HashMap<String, (Instant, u32)>,
@@ -2184,6 +2317,155 @@ pub(in crate::recv::dispatch) fn mesh_backoff_active(
     uid.and_then(|u| map.get(u)).is_some_and(|(until, _)| now < *until)
 }
 
+
+#[cfg(test)]
+mod member_presence_tests {
+    use super::unlinked_member_presences;
+    use serde_json::json;
+
+    /// dovm, 2026-12-19: a member presence whose retry ladder was exhausted
+    /// (`STALL-LADDER-EXHAUSTED`, the sid retired) was dialled again by the
+    /// warm-hold tick ten seconds later through `dial_unlinked_members`, whose
+    /// `maybe_adopt` is a Contact and lifted the retirement it never checked:
+    /// a fresh five-rung ladder toward a sid that never answers, forever
+    /// (one peer-connection build every ~17 s on the owner daemon). A retired
+    /// member stays retired for its window; the presence is not contact.
+    #[tokio::test]
+    async fn a_member_presence_whose_ladder_gave_up_is_not_dialled_again_in_its_window() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut conn = crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        );
+        let pid = "sid-never-answers";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_for_test(pid);
+        assert!(conn.sid_retired(pid));
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(conn.sid_retired(pid), "the member dial lifted the retirement of a sid its ladder gave up on");
+        assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "a retired member was dialled again");
+    }
+
+    fn member_conn(sio: filament_signal::Client) -> crate::conn::Conn {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        )
+    }
+
+    /// The rule book's heal (setup b, owned_join c, owned_join a, partition b,
+    /// remove a, heal): a partition that heals elsewhere makes no event on
+    /// this device, so a member whose ladders gave up during it is found again
+    /// only by a dial. A member retired four times (a 30 minute window) is
+    /// still dialled once the heal-detection bound has passed since its last
+    /// retirement: the bound on finding a healed path, whatever the ladders
+    /// earned.
+    #[tokio::test]
+    async fn a_member_retired_longer_than_the_heal_bound_is_dialled_again() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-healed";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 4, crate::conn::RETIRED_SID_TTL + std::time::Duration::from_secs(1));
+        assert!(conn.sid_retired(pid), "within its 30 minute window");
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a member past the heal bound was left retired: a healed path is never found");
+    }
+
+    /// A local network change (an interface back, a new address) is the one
+    /// local event that a lost path may exist again: a member whose ladder
+    /// gave up a moment ago is dialled at once, not after its window.
+    #[tokio::test]
+    async fn a_local_network_change_dials_a_retired_member_at_once() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-path-back";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 0, std::time::Duration::from_secs(1));
+        conn.network_changed_for_test();
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a network change after the retirement did not dial the member");
+    }
+
+    /// The member-redial decision, every branch. Pure.
+    #[test]
+    fn the_member_redial_decision() {
+        use crate::conn::{member_redial_due, MEMBER_HEAL_BOUND};
+        use std::time::Duration;
+        let at = filament_transport::clock::now();
+        let s = Duration::from_secs(1);
+        assert!(member_redial_due(false, None, None, at), "not retired: dialled");
+        assert!(!member_redial_due(true, None, None, at + MEMBER_HEAL_BOUND), "a digest suppression alone is not redialled here");
+        assert!(!member_redial_due(true, Some((at, 0)), None, at + s), "within its window");
+        assert!(member_redial_due(true, Some((at, 0)), None, at + MEMBER_HEAL_BOUND), "its window passed");
+        assert!(member_redial_due(true, Some((at, 4)), None, at + MEMBER_HEAL_BOUND), "a long window is capped at the heal bound");
+        assert!(member_redial_due(true, Some((at, 4)), Some(at + s), at + s + s), "a network change after the retirement");
+        assert!(!member_redial_due(true, Some((at + s, 4)), Some(at), at + s + s), "a network change before it is not one");
+    }
+
+    /// One way to link a member the registry vouches for: the warm tick and a
+    /// registry that learned members both call `dial_unlinked_members`, and
+    /// neither adopts access-channel presences by its own loop.
+    #[test]
+    fn the_warm_tick_and_registry_growth_dial_members_through_one_function() {
+        for (name, src) in [
+            ("phases/upkeep.rs", tunlion_source_scan::source!("dispatch/phases/upkeep.rs")),
+            ("phases/store_done.rs", tunlion_source_scan::source!("dispatch/phases/store_done.rs")),
+            ("recv_loop.rs", tunlion_source_scan::source!("dispatch/recv_loop.rs")),
+        ] {
+            assert!(src.contains("dial_unlinked_members("), "{name} must dial members through the one function");
+            assert!(!src.contains("unlinked_member_presences("), "{name} must not select members itself");
+        }
+    }
+
+    #[test]
+    fn only_unlinked_access_channel_presences_not_backing_off_are_dialled_when_membership_grows() {
+        let roster = vec![
+            json!({"id": "b", "uid": "ub", "channel": "mesh"}),
+            json!({"id": "a", "uid": "ua", "channel": "mesh"}),
+            json!({"id": "linked", "uid": "ul", "channel": "mesh"}),
+            json!({"id": "room", "uid": "ur", "channel": "other"}),
+            json!({"id": "wait", "uid": "uw", "channel": "mesh"}),
+        ];
+        let got = unlinked_member_presences(
+            roster.iter(),
+            |id| id == "linked",
+            |ch| ch == "mesh",
+            |uid| uid == "uw",
+        );
+        let ids: Vec<&str> = got.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+}
 
 #[cfg(test)]
 mod mesh_backoff_tests {

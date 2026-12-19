@@ -10,6 +10,7 @@
 //   complete     -> done; a receive transfer also carries { url, blob }
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
+import { routeOfCandidateTypes } from './routeKind.js'
 import { log } from './log.js'
 import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
@@ -48,6 +49,7 @@ import {
   decideOnEnd,
   decideAckFallback,
   sendsToResume,
+  CompletedReceives,
 } from '../net/protocol/transfer.js'
 export { decideAckFallback }
 // RESILIENCE layer: the timer-owning idle-shell (PTY) liveness controller.
@@ -447,6 +449,7 @@ export class PeerLink {
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
     this._outgoingFiles = new Map() // id -> { file, sid } streaming on THIS link
     this._incomingBySid = new Map() // sid -> transferId (chunk routing, #4)
+    this._completed = new CompletedReceives() // finalized receives, so a re-probe's file-end can be re-acked
     this._nextSid = 1 // channel-local stream id assigned per transfer
     this._drainWaiters = [] // backpressure waiters fed by one shared onbufferedamountlow
     this._closed = false // guards late callbacks after teardown (#3)
@@ -717,9 +720,7 @@ export class PeerLink {
       if (!selected) return null
       const lt = cands[selected.localCandidateId]?.candidateType
       const rt = cands[selected.remoteCandidateId]?.candidateType
-      if (lt === 'relay' || rt === 'relay') return 'relayed'
-      if (lt === 'host' && rt === 'host') return 'local'
-      return 'direct'
+      return routeOfCandidateTypes(lt, rt)
     } catch {
       return null // getStats unsupported
     }
@@ -865,6 +866,9 @@ export class PeerLink {
         }
         const redial = state.advance(!!this._verified, now)
         const verdict = state.verdict()
+        // Read everything the state holds before any callback runs: a status
+        // callback may close this link, and close() releases the state.
+        const rtt = state.rttMs()
         if (verdict !== this._linkLiveness) {
           rlog.debug('heartbeat state', this.id.slice(-6), verdict)
           // The verdict is the status: up is ready, suspect is away
@@ -879,8 +883,9 @@ export class PeerLink {
             : this._verified ? 'connecting' : 'ready',
           )
         }
+        if (this._closed) return
         this._linkLiveness = verdict
-        this._heartbeatRtt = state.rttMs()
+        this._heartbeatRtt = rtt
         if (redial) this.onHeartbeatSuspect?.()
       }, 250)
       this._heartbeatState = state
@@ -1194,7 +1199,13 @@ export class PeerLink {
       case CTRL.END: {
         const id = this._incomingBySid.get(msg.sid)
         const entry = id && this.stores.partials.get(id)
-        if (!entry) return
+        if (!entry) {
+          // Already finalized: this is the sender's re-probe after a lost
+          // delivery-ack. Say "delivered" again; nothing else changes.
+          const done = this._completed.idFor(msg.sid)
+          if (done) this._control(deliveryAckMsg(done, msg.sid))
+          return
+        }
         // A file-end is a verdict only when the bytes say so (decideOnEnd): a
         // stale one from a re-requested stream is ignored, and a short one asks
         // for the rest without spending a verify attempt.
@@ -1283,6 +1294,7 @@ export class PeerLink {
   async _finishReceive(id, entry, sid) {
     const t = this.transfers.get(id)
     const finalize = (blob) => {
+      this._completed.record(sid, id)
       this._incomingBySid.delete(sid)
       this.stores.partials.delete(id)
       this._update(t, { status: 'complete', progress: 1, blob, url: URL.createObjectURL(blob) })
@@ -1613,14 +1625,17 @@ export class PeerLink {
   // teardown (this._liveness.reset()), and flags the ?test=freezepty seam via
   // this._liveness.markFrozenForTest() from sendPtyInput.
 
-  close() {
-    linkdiag.record('action', { what: 'close', route: this.route || null }, this._diagMeta())
+  close(reason = 'unspecified') {
+    linkdiag.record('action', { what: 'close', reason, route: this.route || null }, this._diagMeta())
     this._diag?.stop() // P5/diag: stop the getStats poll
     clearInterval(this._stateTimer)
     clearInterval(this._stallTimer) // P0: disarm the in-flight stall watchdog
     this._upgrade.disarm() // P5: disarm the relay→direct upgrade prober
     if (this._closed) return
     this._closed = true
+    // Who closed this link: the one question a duplicate or vanished link
+    // raises. Debug level, so it costs nothing unless the log is turned up.
+    log.debug('rtc: link closed', String(this.id).slice(-6), 'reason=' + reason)
     try { this.onClose(this.fingerprints()) } catch {}
     clearTimeout(this._dcTimer)
     clearTimeout(this._watchdog)
@@ -1634,7 +1649,9 @@ export class PeerLink {
     clearTimeout(this._kexDeadline)
     this._heartbeat?.close()
     clearInterval(this._heartbeatTimer)
-    this._heartbeatState?.free()
+    const heartbeatState = this._heartbeatState
+    this._heartbeatState = null // a late handler sees no state, not a released one
+    heartbeatState?.free()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

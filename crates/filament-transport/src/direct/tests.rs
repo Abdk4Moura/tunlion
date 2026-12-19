@@ -139,6 +139,35 @@ async fn primary_datagram_reader_echoes_heartbeat_without_consuming_ip() {
     assert_eq!(packet.as_ref(), ip);
 }
 
+/// A heartbeat ack means the daemon behind the transport is alive. The
+/// datagram reader runs on a task of its own, so before the loop's pass was
+/// tied to it a daemon whose receive loop was wedged kept acking and read Up
+/// for as long as its process lived.
+#[tokio::test]
+async fn a_wedged_receive_loop_stops_its_transport_acking_heartbeats() {
+    let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
+    // b's loop makes a pass: it answers.
+    b.note_loop_progress();
+    a.send_heartbeat(1).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a live loop's transport did not ack");
+    // b's loop wedges: its transport stays connected and silent.
+    tokio::time::sleep(std::time::Duration::from_millis(crate::heartbeat::LOOP_ANSWER_BOUND_MS + 300)).await;
+    a.send_heartbeat(2).expect("send probe");
+    assert!(
+        !within(|| a.take_heartbeat_ack().is_some(), 1_000).await,
+        "a transport whose loop made no pass for the bound still acked"
+    );
+    // The loop recovers: the next probe is answered again.
+    b.note_loop_progress();
+    a.send_heartbeat(3).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a recovered loop's transport did not ack");
+}
+
 /// A peer that stays connected but stops reading must not freeze every
 /// other write on the link. Before the bound, the data writer parked on flow
 /// control holding the send lock, and a control send (what the daemon's event
@@ -581,38 +610,38 @@ async fn a_slow_handshake_still_wins_the_race() {
     let bound = std::time::Duration::from_secs(5);
     // One connection, arriving well past the grace: it is the winner.
     let mut set: FuturesUnordered<Fut> = vec![after(200, 1, false)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "a slow sole connection was dropped");
     // A preferred one inside the grace after a non-preferred one beats it.
     let mut set: FuturesUnordered<Fut> =
         vec![after(10, 1, false), after(40, 2, true)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2));
     // Past the grace, the non-preferred one held is taken; the race does
     // not wait for a preferred one that is still far off.
     let mut set: FuturesUnordered<Fut> =
         vec![after(10, 1, false), after(3_000, 2, true)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "waited past the grace");
     // Nothing at all within the budget: no direct path.
     let mut set: FuturesUnordered<Fut> = vec![after(3_000, 1, true)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_millis(100), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(100))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_millis(100), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_millis(100))).await;
     assert!(got.expect("race bounded").is_none() && t0.elapsed() < std::time::Duration::from_millis(1_500));
     // A connection held when the budget runs out is kept, not dropped.
     let mut set: FuturesUnordered<Fut> =
         vec![after(80, 1, false), after(3_000, 2, true)].into_iter().collect();
     let long = |_: &(u32, bool)| std::time::Duration::from_secs(2);
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, long, std::time::Duration::from_millis(300), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(300))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), long, std::time::Duration::from_millis(300), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_millis(300))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "the grace ran past the budget");
     // Only errors: nothing, once the set is exhausted.
     let mut set: FuturesUnordered<Fut> =
         vec![Box::pin(async { Err(anyhow!("unreachable")) }) as Fut].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert!(got.expect("race bounded").is_none());
 }
 
@@ -640,7 +669,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     let answered = Arc::new(AtomicBool::new(false));
     let mut set: FuturesUnordered<Fut> =
         vec![auth_after(answered.clone(), 100, 400)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "an answered path was given up");
     // Never answered: ends at the base budget, not the answered one.
     let answered = Arc::new(AtomicBool::new(false));
@@ -650,7 +679,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     });
     let mut set: FuturesUnordered<Fut> = vec![never].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert!(got.expect("race bounded").is_none());
     assert!(t0.elapsed() < ms(1_000), "a path that never answered waited for the answered budget");
     // Answered but the authentication never completes: still bounded.
@@ -658,7 +687,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     let mut set: FuturesUnordered<Fut> =
         vec![auth_after(answered.clone(), 50, 60_000)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(800))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(800))).await;
     assert!(got.expect("race bounded").is_none());
     assert!(t0.elapsed() < ms(1_500), "the answered budget did not bound the race");
 }
@@ -680,17 +709,17 @@ async fn a_preferred_connection_that_answered_is_waited_for() {
         tokio::time::sleep(ms(10)).await;
         Ok((1, false))
     });
-    let pref = Arc::new(AtomicBool::new(false));
+    let pref = Arc::new(AtomicU8::new(u8::MAX));
     let p = pref.clone();
     let preferred: Fut = Box::pin(async move {
         tokio::time::sleep(ms(30)).await;
-        p.store(true, Ordering::Relaxed); // its handshake completed
+        p.store(0, Ordering::Relaxed); // its handshake completed
         tokio::time::sleep(ms(400)).await; // the authentication is slow
         Ok((2, true))
     });
     let any = AtomicBool::new(true);
     let mut set: FuturesUnordered<Fut> = vec![held, preferred].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &pref, ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &any, &pref, ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2), "the answered preferred connection was dropped");
     // The preferred one never answered: the held one at its grace.
     let held: Fut = Box::pin(async move {
@@ -703,7 +732,7 @@ async fn a_preferred_connection_that_answered_is_waited_for() {
     });
     let mut set: FuturesUnordered<Fut> = vec![held, silent].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &any, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < ms(250), "waited for a preferred connection that never answered");
 }
@@ -714,6 +743,82 @@ fn the_preferred_grace_covers_a_slow_path() {
     assert_eq!(preferred_grace(ms(1)), DIRECT_BUDGET / 4);
     assert_eq!(preferred_grace(ms(800)), ms(3_200));
     assert!(preferred_grace(ms(800)) < DIRECT_BUDGET);
+}
+
+/// The relay races beside rung 1 (design 4.4): a direct connection beats a
+/// relayed one held inside its grace, in either direction; a relayed one is
+/// taken at its grace when no direct one came; and a direct one whose
+/// handshake completed is waited for past that grace, so both ends take it.
+#[tokio::test]
+async fn a_relayed_connection_yields_to_a_direct_one() {
+    use futures_util::stream::FuturesUnordered;
+    // (id, path, preferred direction)
+    type W = (u32, RacePath, bool);
+    type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<W>> + Send>>;
+    let ms = std::time::Duration::from_millis;
+    let after = |t: u64, w: W| -> Fut {
+        Box::pin(async move {
+            tokio::time::sleep(ms(t)).await;
+            Ok(w)
+        })
+    };
+    let rank = |w: &W| race_rank(w.1, w.2);
+    let grace = |w: &W| if w.1.relayed() { ms(200) } else { ms(50) };
+    let bound = std::time::Duration::from_secs(5);
+    let pick = |set: FuturesUnordered<Fut>, best: Arc<AtomicU8>| async move {
+        let mut set = set;
+        tokio::time::timeout(bound, pick_preferred(&mut set, rank, grace, ms(1_000), &AtomicBool::new(true), &best, ms(3_000)))
+            .await
+            .expect("race bounded")
+            .map(|w| w.0)
+    };
+    // A non-preferred direct connection inside the relay's grace wins over
+    // the preferred relayed one held first.
+    let set = vec![after(10, (1, RacePath::Relay, true)), after(60, (2, RacePath::Direct, false))].into_iter().collect();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
+    // No direct connection: the relayed one at its grace, not the budget.
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(60_000, (2, RacePath::Direct, true))].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(1));
+    assert!(t0.elapsed() < ms(800), "the relayed connection waited for the budget");
+    // Of two relayed connections the preferred direction wins.
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(40, (2, RacePath::Relay, true))].into_iter().collect();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
+    // A direct connection whose handshake completed is waited for past the
+    // relay's grace (its authentication is slow).
+    let best = Arc::new(AtomicU8::new(u8::MAX));
+    let b = best.clone();
+    let direct: Fut = Box::pin(async move {
+        tokio::time::sleep(ms(30)).await;
+        b.fetch_min(race_rank(RacePath::Direct, false), Ordering::Relaxed);
+        tokio::time::sleep(ms(600)).await;
+        Ok((2, RacePath::Direct, false))
+    });
+    let set = vec![after(10, (1, RacePath::Relay, true)), direct].into_iter().collect();
+    assert_eq!(pick(set, best).await, Some(2), "an answered direct connection was dropped for a relayed one");
+}
+
+/// Both ends rank every connection the same, and every direct connection
+/// above every relayed one.
+#[test]
+fn race_rank_puts_every_direct_connection_above_every_relayed_one() {
+    for d in [true, false] {
+        for r in [true, false] {
+            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Relay, r));
+        }
+        assert!(race_rank(RacePath::Direct, true) < race_rank(RacePath::Direct, false));
+    }
+    for d in [true, false] {
+        for r in [true, false] {
+            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Punched, r));
+            assert!(race_rank(RacePath::Punched, d) < race_rank(RacePath::Relay, r), "a punched path is direct");
+        }
+    }
+    assert_eq!(race_rank(RacePath::Direct, true), 0, "the one connection taken at once");
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(hold_grace(RacePath::Relay, ms(1)), RELAY_GRACE);
+    assert_eq!(hold_grace(RacePath::Relay, ms(400)), ms(1_600));
+    assert_eq!(hold_grace(RacePath::Direct, ms(1)), preferred_grace(ms(1)));
 }
 
 #[test]
@@ -878,4 +983,44 @@ fn kx_refusal_is_only_the_handshake_failure() {
     };
     assert!(kx_refusal(&closed(40)));
     assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+}
+
+/// A direct link carries a full-size overlay packet (1280 bytes, the TUN MTU)
+/// from the moment its handshake completes, not only once path MTU discovery
+/// has raised it: until then every full-size packet was dropped. Read at
+/// handshake completion, before any further round trip lets discovery run.
+#[tokio::test]
+async fn a_direct_link_carries_a_full_size_overlay_packet_from_the_start() {
+    let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+    let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+    let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+    let ((dialer, dial_max), (acceptor, acc_max)) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(
+            async {
+                let c = dialing.await.expect("dial handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+            async {
+                let c = acc_ep.accept().await.expect("accept").await.expect("handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+        )
+    })
+    .await
+    .expect("handshake within 20 s");
+    for (end, max) in [("dialer", dial_max), ("acceptor", acc_max)] {
+        let max = max.expect("datagrams negotiated");
+        assert!(max >= 1280, "{end}: the link starts at {max}-byte datagrams, under the 1280-byte TUN MTU");
+    }
+    let mut packet = vec![0u8; 1280];
+    packet[0] = 0x60;
+    dialer.send_datagram(packet.clone().into()).expect("a full-size packet is accepted");
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), acceptor.read_datagram())
+        .await
+        .expect("the full-size packet did not arrive")
+        .expect("receive lane closed");
+    assert_eq!(&got[..], &packet[..]);
 }

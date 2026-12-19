@@ -33,7 +33,7 @@ struct Snapshot {
     /// This device's overlay key, `None` when it has none.
     me: OnceLock<Option<[u8; 32]>>,
     /// The opened access store, `None` when there is none or it did not open.
-    access: OnceLock<Option<PersistentAccessStore>>,
+    access: OnceLock<Option<std::sync::Arc<PersistentAccessStore>>>,
     /// Whether the access store is active (`PersistentAccessStore::exists`).
     active: OnceLock<bool>,
     /// The engine's answers for every recorded device and verb at one `now`.
@@ -71,7 +71,9 @@ impl Listing {
         }
         SNAPSHOT.with(|s| *s.borrow_mut() = Some(self.0.clone()));
         let _clear = Clear;
-        f()
+        // One translation of the store for the whole listing, not one per
+        // answer (`access_store::with_bridge_memo`).
+        filament_peerloop::access_store::with_bridge_memo(f)
     }
 }
 
@@ -82,10 +84,10 @@ fn current() -> Option<Arc<Snapshot>> {
 impl Snapshot {
     fn records(&self) -> &(Vec<Value>, HashMap<String, usize>) {
         self.records.get_or_init(|| {
-            let records = crate::devices_store::store().devices_records();
+            let records = crate::access_book::records();
             let mut index = HashMap::new();
             for (i, r) in records.iter().enumerate() {
-                if let Some(name) = r["name"].as_str() {
+                if let Some(name) = filament_peerloop::recv::store::record_label(&r) {
                     index.entry(name.to_string()).or_insert(i);
                 }
             }
@@ -98,8 +100,13 @@ impl Snapshot {
         index.get(name).map(|&i| &records[i])
     }
 
+    fn record_for_key(&self, key: &[u8; 32]) -> Option<&Value> {
+        let (records, _) = self.records();
+        records.iter().find(|r| filament_peerloop::recv::store::record_key(r).as_ref() == Some(key))
+    }
+
     fn me(&self) -> Option<[u8; 32]> {
-        *self.me.get_or_init(|| crate::overlay::overlay_pubkey_bytes().ok())
+        *self.me.get_or_init(|| crate::overlay::existing_pubkey_bytes())
     }
 
     fn access(&self) -> Option<&PersistentAccessStore> {
@@ -109,9 +116,9 @@ impl Snapshot {
                 if !PersistentAccessStore::has_files(&dir) {
                     return None;
                 }
-                PersistentAccessStore::open(&dir).ok()
+                PersistentAccessStore::open_shared(&dir).ok()
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The opened store when it is active, as the readers that ask
@@ -129,12 +136,22 @@ pub(crate) fn record(name: &str) -> Option<Option<Value>> {
     Some(snap.record(name).cloned())
 }
 
+/// The record bound to `key`. `None` outside a scope: the caller reads the
+/// store.
+pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
+    let snap = current()?;
+    Some(snap.record_for_key(key).cloned())
+}
+
 /// The raw device records, tolerating a missing or malformed store: from
 /// the snapshot inside a scope, else read now.
 pub(crate) fn device_records() -> Vec<Value> {
     match current() {
         Some(snap) => snap.records().0.clone(),
-        None => crate::devices_store::store().devices_records(),
+        None => match crate::daemon_view::get() {
+            Some(view) => view.records.clone(),
+            None => crate::access_book::records(),
+        },
     }
 }
 
@@ -157,7 +174,7 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
             .records()
             .0
             .iter()
-            .filter_map(|r| identity_pub(&r["deviceCert"]))
+            .filter_map(filament_peerloop::recv::store::record_key)
             .collect();
         subjects.push(subject);
         subjects.sort_unstable();
@@ -172,10 +189,6 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
         *held = Some((now, queries.into_iter().zip(answers).collect()));
     }
     held.as_ref().and_then(|(_, table)| table.get(&(subject, verb)).copied())
-}
-
-fn identity_pub(cert: &Value) -> Option<[u8; 32]> {
-    crate::identity::DeviceCert::from_json(cert).map(|c| c.device_pub)
 }
 
 /// [`crate::device_names::key_members_here`]'s answer from the snapshot at
@@ -205,4 +218,4 @@ pub(crate) fn with_active_access<R>(f: impl FnOnce(&PersistentAccessStore) -> R)
 
 #[cfg(test)]
 #[path = "listing_snapshot_tests.rs"]
-mod tests;
+pub(crate) mod tests;

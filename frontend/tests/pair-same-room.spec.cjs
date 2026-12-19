@@ -31,6 +31,7 @@
 //   PSR_RUNS=10 PSR_ENGINES=chromium,webkit node frontend/tests/pair-same-room.spec.cjs
 
 const { spawn, spawnSync } = require('child_process');
+const { startTurn, turnEnv, stopTurn } = require('./lib/turn.cjs');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -54,7 +55,7 @@ fs.mkdirSync(path.dirname(LOG), { recursive: true });
 function fail(msg) { console.error('[same-room] FAIL:', msg); cleanup(); process.exit(1); }
 function ok(msg) { console.log('[same-room] OK:', msg); }
 function note(msg) { console.log('[same-room]', msg); }
-function cleanup() { try { backend && backend.kill('SIGKILL'); } catch {} }
+function cleanup() { try { backend && backend.kill('SIGKILL'); } catch {} stopTurn(); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function startBackend() {
@@ -66,6 +67,7 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'eventlet', FIL_SELF_MONKEYPATCH: '1',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'same-room-test-secret',
+      ...turnEnv(),
     },
     // To a file, not a pipe: the parent blocks in spawnSync while the
     // engine children run, and a full pipe would stall the relay.
@@ -212,6 +214,7 @@ async function runEngine(engine) {
   }
   // A stale relay left on this port would serve the gate instead of ours.
   if (await waitHealth(1000)) fail(`port ${PORT} already serves a relay; stop it or set PSR_PORT`);
+  startTurn(fail);
   startBackend();
   if (!(await waitHealth(30000))) fail('backend never healthy:\n' + relayLog().slice(-2000));
   ok('relay up');

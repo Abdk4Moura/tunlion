@@ -217,6 +217,8 @@ class CommandTests(unittest.TestCase):
         sim = plan.commands({"scope": "all"}, GRAPH)[-1]
         self.assertIn("sim", sim["cargo"][sim["cargo"].index("--features") + 1])
         self.assertIn("dst_sim", sim["cargo"])
+        self.assertIn("dst_rulebook", sim["cargo"])
+        self.assertIn("dst_l3", sim["cargo"])
         self.assertNotEqual(sim["target"], "main")
 
 

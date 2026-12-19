@@ -6,10 +6,10 @@
 #
 # Against a running owner daemon (approvals are answered by the daemon, as a
 # grant the primary device signs on itself in its access store) and devices
-# paired with a code (an identity, no authority), with the asks written
-# straight into requests.json, as invite-expiry-gates X9 does. An arm that
-# needs a device holding nothing pairs a fresh one (a grant cannot be withdrawn
-# between arms yet):
+# the owner made by the code ceremony (enrolled, no grant), with the asks
+# written straight into requests.json, as invite-expiry-gates X9 does. An arm
+# that needs a device holding nothing makes a fresh one (a grant cannot be
+# withdrawn between arms yet):
 #
 #   A1  shell granted with no end, then an approval for 1d: "already has shell
 #       with no end; nothing changed", and the record still has no end
@@ -47,10 +47,14 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 PEER=vouched
-# subject NAME: pair a fresh device NAME with the owner; asks below come from it.
+# subject NAME: make a fresh device NAME one of the owner's; asks below come from it.
+# The ceremony alone: pairing it first (an identity of its own) only for
+# access_allow to reset it left the owner a second, dead record under the
+# same name, and the name then answered for the dead key.
 subject() {
-  access_pair "$DA" alpha "$WORK/$1" "$1" >"$WORK/pair-$1.log" 2>&1 \
-    || fixture_die "setup: pairing $1 failed: $(tail -3 "$WORK/pair-$1.log" | tr '\n' ' ')"
+  mkdir -p "$WORK/$1"
+  env TUNLION_CONFIG_DIR="$WORK/$1" "$BIN" set name "$1" >"$WORK/pair-$1.log" 2>&1 \
+    || fixture_die "setup: naming $1 failed: $(tail -3 "$WORK/pair-$1.log" | tr '\n' ' ')"
   # Enrolled with no grant, so an approved ask counts for it.
   access_allow "$DA" "$WORK/$1" >>"$WORK/pair-$1.log" 2>&1 \
     || fixture_die "setup: enrolling $1 failed: $(tail -3 "$WORK/pair-$1.log" | tr '\n' ' ')"
@@ -67,15 +71,19 @@ p,i,c=sys.argv[1],int(sys.argv[2]),sys.argv[3]
 try: reqs=json.load(open(p))
 except Exception: reqs=[]
 reqs.append({"id":i,"peer":sys.argv[4],"capability":c,"timestamp":int(time.time()),"status":"pending","granted_at":None,"device":sys.argv[5]})
-json.dump(reqs,open(p,"w"))
+# Written as the daemon writes it, a new file renamed over the old: the
+# daemon reads the queue at any moment, and a file open("w") has just
+# truncated reads as no request at all.
+import os
+t=p+".tmp"; json.dump(reqs,open(t,"w")); os.replace(t,p)
 PY
 }
-owner_row() { # the owner's `devices --json` row for $PEER
+owner_row() { # the owner's `devices --json` row for $PEER's device key (a name is only a label)
   "${O_ENV[@]}" "$BIN" devices --json 2>/dev/null </dev/null | python3 -c "
 import json,sys
 rows=json.load(sys.stdin)['data']['devices']
-r=[d for d in rows if d.get('name')==sys.argv[1]]
-print(json.dumps(r[0] if r else {}))" "$PEER"
+r=[d for d in rows if d.get('key')==sys.argv[1]]
+print(json.dumps(r[0] if len(r)==1 else {}))" "$(access_key "$WORK/$PEER")"
 }
 cap_end() { # the end the owner holds $PEER to for CAP, or "none"
   owner_row | python3 -c "
@@ -142,7 +150,11 @@ r={"id":i,"peer":sys.argv[5],"capability":c,"timestamp":int(time.time()),"status
 if w=="never": r["wants_no_end"]=True
 elif w: r["wants_secs"]=int(w)
 reqs.append(r)
-json.dump(reqs,open(p,"w"))
+# Written as the daemon writes it, a new file renamed over the old: the
+# daemon reads the queue at any moment, and a file open("w") has just
+# truncated reads as no request at all.
+import os
+t=p+".tmp"; json.dump(reqs,open(t,"w")); os.replace(t,p)
 PY
 }
 has_cap() { # has_cap CAP -> yes/no

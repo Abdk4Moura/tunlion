@@ -197,18 +197,16 @@ pub fn domain_taken<'a>(label: &str, domains: &'a [String]) -> Option<&'a str> {
         })
 }
 
-/// Every link's domains from `resolvectl domain` output, except link `skip`'s
-/// (ours). Routing-only domains keep no `~`. Pure.
-pub fn resolvectl_domains(text: &str, skip: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Some((head, doms)) = line.split_once(':') else { continue };
-        if !skip.is_empty() && head.contains(&format!("({skip})")) {
-            continue;
-        }
-        out.extend(doms.split_whitespace().map(|d| canonical(d.trim_start_matches('~'))).filter(|d| !d.is_empty()));
-    }
-    out
+/// Every domain systemd-resolved holds, from its Manager `Domains` property
+/// (`(ifindex, domain, routing_only)`; index 0 is global), except those of
+/// link `skip` (ours; 0 skips nothing). Routing-only domains keep no `~`.
+/// The root route `.` is no domain. Pure.
+pub fn resolved_domains(rows: &[(i32, String, bool)], skip: i32) -> Vec<String> {
+    rows.iter()
+        .filter(|(i, _, _)| skip == 0 || *i != skip)
+        .map(|(_, d, _)| canonical(d.trim_start_matches('~')))
+        .filter(|d| !d.is_empty())
+        .collect()
 }
 
 /// Fold verdicts about one name's forms: any form resolving means it
@@ -1066,8 +1064,11 @@ mod tests {
         assert_eq!(domain_taken("net", &doms), Some("eu.internal.cloudapp.net"));
         assert_eq!(domain_taken("meshlab", &doms), None);
         assert_eq!(domain_taken("ple", &doms), None, "a suffix that is not a whole label is not taken");
-        let rc = "Global: corp.example\nLink 2 (eth0): lan ~office.lan\nLink 6 (tunlion0): meshlab\n";
-        assert_eq!(resolvectl_domains(rc, "tunlion0"), vec!["corp.example", "lan", "office.lan"]);
+        let rows: Vec<(i32, String, bool)> = [(0, "corp.example", false), (2, "lan", false), (2, "office.lan", true), (2, ".", true), (6, "meshlab", true)]
+            .iter()
+            .map(|(i, d, r)| (*i, d.to_string(), *r))
+            .collect();
+        assert_eq!(resolved_domains(&rows, 6), vec!["corp.example", "lan", "office.lan"]);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Resolves]), Upstream::Resolves);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Absent]), Upstream::Absent);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Unknown]), Upstream::Unknown);

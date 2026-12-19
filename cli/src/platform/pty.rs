@@ -89,9 +89,11 @@ pub struct ShellControl {
 }
 
 impl ShellControl {
-    /// Resize the pseudoterminal (zero is clamped to one).
+    /// Resize the pseudoterminal (a zero is an unknown dimension:
+    /// `served_size`).
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        (self.resize)(cols.max(1), rows.max(1))
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+        (self.resize)(cols, rows)
     }
 
     /// Kill the shell and reap it.
@@ -116,7 +118,8 @@ pub type ShellPty = (Box<dyn std::io::Read + Send>, Box<dyn std::io::Write + Sen
 pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<ShellPty, String> {
     #[cfg(not(windows))]
     {
-        let size = PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 };
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| format!("pty: {e}"))?;
         // A raised open-file limit is the daemon's, not the shell's:
         // portable-pty takes no pre-exec hook, so /bin/sh puts the original
@@ -167,7 +170,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         // truecolor fine, so set this to get full-color output (verified: opencode
         // emits 38;2;R;G;B with this set, 38;5;N without).
         cmd.env("COLORTERM", "truecolor");
-        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, "1");
+        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, filament_peerloop::served_procs::session_marker());
         cmd.cwd(crate::platform::Paths::home_dir());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
         // Lockdown ends this shell's whole tree from its recorded ids, for as
@@ -196,6 +199,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         let _ = term;
         // Refuse the session exactly like the portable-pty spawn failure; never
         // fall back to the daemon's own token.
+        let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
         let pty = crate::platform::win_pty::spawn(argv, cols, rows).map_err(|e| format!("spawn: {e}"))?;
         // The resize pipe is a *synchronous* Windows pipe: `write_all` blocks once
         // its buffer fills (a relay that stopped draining it, or a wedged shell),
@@ -242,7 +246,46 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
 fn write_pty_resize(resize: &mut std::fs::File, cols: u16, rows: u16) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut buf = [0u8; 4];
-    buf[..2].copy_from_slice(&cols.max(1).to_le_bytes());
-    buf[2..].copy_from_slice(&rows.max(1).to_le_bytes());
+    let (cols, rows) = filament_peerloop::shell::served_size(cols, rows);
+    buf[..2].copy_from_slice(&cols.to_le_bytes());
+    buf[2..].copy_from_slice(&rows.to_le_bytes());
     resize.write_all(&buf)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The size the shell's terminal reports for a requested size (`stty
+    /// size` prints "rows cols").
+    fn remote_size(cols: u16, rows: u16) -> String {
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "stty size".to_string()];
+        let (mut out, _input, mut control) = spawn_shell(&argv, cols, rows, "xterm").unwrap();
+        let mut text = Vec::new();
+        let mut buf = [0u8; 256];
+        // The shell prints one line and exits; the pty then reads EOF (or EIO).
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            text.extend_from_slice(&buf[..n]);
+            if text.contains(&b'\n') {
+                break;
+            }
+        }
+        control.end();
+        String::from_utf8_lossy(&text).trim().to_string()
+    }
+
+    /// A client that cannot tell its terminal's size sends 0x0. That is an
+    /// unknown size, served as 80x24: it was clamped to one column and one
+    /// row, where line editing echoes nothing usable.
+    #[test]
+    fn an_unknown_size_is_served_as_80_by_24_never_one_column() {
+        assert_eq!(remote_size(0, 0), "24 80");
+        assert_eq!(remote_size(0, 40), "40 80");
+        assert_eq!(remote_size(120, 0), "24 120");
+        assert_eq!(remote_size(100, 30), "30 100");
+    }
 }

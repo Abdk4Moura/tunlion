@@ -33,7 +33,7 @@ const WATCH_DEFAULT_REPEAT: u32 = 5;
 /// probe. `watch`/`repeat`/`json` shape the probe mode.
 pub async fn doctor_cmd(
     server: &str,
-    device: Option<String>,
+    device: Option<crate::device_names::DeviceAddr>,
     watch: bool,
     repeat: Option<u32>,
     json_out: bool,
@@ -50,7 +50,7 @@ pub async fn doctor_cmd(
 
 async fn probe_mode(
     server: &str,
-    device: &str,
+    device: &crate::device_names::DeviceAddr,
     watch: bool,
     repeat: Option<u32>,
     json_out: bool,
@@ -60,18 +60,51 @@ async fn probe_mode(
     // Resolve the run count: --repeat wins; else --watch => WATCH_DEFAULT_REPEAT;
     // else a single probe.
     let runs = repeat.filter(|n| *n > 0).unwrap_or(if watch { WATCH_DEFAULT_REPEAT } else { 1 });
+    let shown = device.shown();
+
+    // How this device is reached is ONE decision, the one `reach` makes
+    // (`ping::how_reached`): the daemon's link when it holds one that answers,
+    // a fresh dial only where a cold path exists (a pairing). A member has
+    // none: a cold probe of it could only fail, while reach and shell rode
+    // the daemon's link to it at the same moment.
+    match crate::ping::how_reached(device, relay).await {
+        crate::ping::Reached::Daemon(v) => return daemon_link_mode(device, &shown, v, runs, json_out).await,
+        crate::ping::Reached::MemberNoLink => {
+            let (kind, why) = crate::l2::key_member_error_now(&device).await;
+            let why = crate::ping::shown_text(&why);
+            if json_out {
+                ui::json_out(&json!({
+                    "ok": false,
+                    "kind": "tunlion-doctor-probe",
+                    "device": shown,
+                    "established": false,
+                    "via": "none",
+                    "error": verb_error(kind, Some(&why)),
+                    "verdict": { "healthy": false, "culprit": Value::Null, "text": why },
+                }));
+            } else {
+                crate::outln!();
+                crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: '{shown}'")));
+                crate::outln!();
+                crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(Tone::Err, &format!("unreachable: {why}")));
+                crate::outln!();
+            }
+            return Err(exit_codes::reported(kind));
+        }
+        crate::ping::Reached::Cold => {}
+    }
 
     if runs == 1 {
         // Say what is happening before the wait: a probe to an offline or reset
         // device sat silent for its whole 30 s bound, then printed FAILED.
         if !json_out {
-            ui::say(&probe_progress_line(device, crate::l2::doctor_probe_secs(timeout)));
+            ui::say(&probe_progress_line(&shown, crate::l2::doctor_probe_secs(timeout)));
         }
-        let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, &device, relay, timeout).await?;
         if json_out {
-            ui::json_out(&single_json(device, &outcome));
+            ui::json_out(&single_json(&shown, &outcome));
         } else {
-            print_ladder(device, &outcome);
+            print_ladder(&shown, &outcome);
             // Ask the daemon about our own link only when the probe failed.
             let own = if outcome.established { None } else { crate::ping::own_link_state(&outcome).await };
             print_reset_hint(device, &outcome, own);
@@ -83,9 +116,9 @@ async fn probe_mode(
     let mut outcomes = Vec::with_capacity(runs as usize);
     for i in 0..runs {
         if !json_out {
-            ui::say(&format!("tunlion doctor: probe {}/{} to '{device}'...", i + 1, runs));
+            ui::say(&format!("tunlion doctor: probe {}/{} to '{shown}'...", i + 1, runs));
         }
-        let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
+        let outcome = crate::l2::establish_probe_within(server, &device, relay, timeout).await?;
         if !json_out {
             // A compact per-run line so the user sees progress, with its verdict.
             let v = verdict(&outcome);
@@ -100,9 +133,9 @@ async fn probe_mode(
     }
 
     if json_out {
-        ui::json_out(&repeat_json(device, &outcomes));
+        ui::json_out(&repeat_json(&shown, &outcomes));
     } else {
-        print_distribution(device, &outcomes);
+        print_distribution(&shown, &outcomes);
         if let Some(failed) = outcomes.iter().find(|o| !o.established) {
             print_reset_hint(device, failed, crate::ping::own_link_state(failed).await);
         }
@@ -110,38 +143,131 @@ async fn probe_mode(
     probe_result(&outcomes)
 }
 
+/// `doctor <device>` when the daemon holds a link to it that answers: the
+/// report is that link (the same `ping` answer `reach` prints, through the
+/// same line), its route, and its verdict. No cold probe: the verbs ride this
+/// link, so it is what there is to diagnose. With `--repeat`/`--watch`, one
+/// sample of the link per run; a run that finds no link fails like reach.
+async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
+    let mut samples = vec![Some(first)];
+    for _ in 1..runs {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        samples.push(crate::ctl::try_ping(device.address_form()).await);
+    }
+    let lost = samples.iter().filter(|s| s.is_none()).count();
+    if json_out {
+        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.as_ref())).collect();
+        if detail.len() == 1 {
+            ui::json_out(&detail[0]);
+        } else {
+            ui::json_out(&json!({
+                "ok": lost == 0,
+                "kind": "tunlion-doctor-repeat",
+                "device": shown,
+                "via": "daemon-link",
+                "runs": detail.len(),
+                "established": detail.len() - lost,
+                "runs_detail": detail,
+            }));
+        }
+    } else {
+        crate::outln!();
+        crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: '{shown}' over this device's daemon link")));
+        crate::outln!();
+        for s in &samples {
+            match s {
+                Some(v) => crate::outln!("{}", crate::ping::warm_line(v)),
+                None => crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink))),
+            }
+        }
+        crate::outln!();
+        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.as_ref()), lost, samples.len());
+        let tone = if lost == 0 { Tone::Ok } else { Tone::Err };
+        crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &line));
+        crate::outln!();
+    }
+    if lost == 0 {
+        Ok(())
+    } else {
+        Err(exit_codes::reported(ExitKind::Unreachable))
+    }
+}
+
+/// The verdict line for a device reached over the daemon's link: what reach
+/// says of the same link. Pure.
+fn daemon_link_verdict(shown: &str, last: Option<&Value>, lost: usize, runs: usize) -> String {
+    if lost > 0 {
+        return format!("the daemon's link to {shown} was gone in {lost} of {runs} samples");
+    }
+    let Some(v) = last else {
+        return format!("no link to {shown}");
+    };
+    let r = filament_peerloop::daemon_ctl::warm_reach(v);
+    let route = filament_peerloop::route_kind::RouteKind::reach_words(&r.route);
+    let rtt = r.rtt_ms.map(|ms| format!(", {ms} ms")).unwrap_or_default();
+    let how = if r.relayed { "over the relay" } else { "directly" };
+    format!(
+        "healthy: {shown} answers {how} over the link this device's daemon holds ({route}{rtt}); every verb rides it"
+    )
+}
+
+/// One daemon-link sample as JSON. Pure.
+fn daemon_link_json(shown: &str, sample: Option<&Value>) -> Value {
+    match sample {
+        Some(v) => {
+            let r = filament_peerloop::daemon_ctl::warm_reach(v);
+            json!({
+                "ok": true,
+                "kind": "tunlion-doctor-probe",
+                "device": shown,
+                "established": true,
+                "via": "daemon-link",
+                "route": r.route,
+                "relayed": r.relayed,
+                "rtt_ms": r.rtt_ms,
+                "addr": r.addr,
+                "path": v["path"].clone(),
+                "verdict": { "healthy": true, "culprit": Value::Null, "text": daemon_link_verdict(shown, Some(v), 0, 1) },
+            })
+        }
+        None => json!({
+            "ok": false,
+            "kind": "tunlion-doctor-probe",
+            "device": shown,
+            "established": false,
+            "via": "daemon-link",
+            "error": verb_error(ExitKind::Unreachable, Some(&format!("no link to {shown}"))),
+        }),
+    }
+}
+
 /// Every state-file problem under `dir`, one line each: the corrupt-state
-/// error (path, parse error, `.bak` recovery) for each checked file, and for
-/// the delisted-sibling store its own report (which also covers a failed
-/// write) plus where its last good copy is.
+/// error (path, parse error, `.bak` recovery) for each checked file.
 pub(crate) fn state_problems(dir: &std::path::Path) -> Vec<String> {
-    let delisted = filament_peerloop::recv::store::DELISTED_SIBLINGS_FILE;
-    let mut out: Vec<String> = crate::state_files::FILES
+    crate::state_files::FILES
         .iter()
-        .filter(|(name, _)| *name != delisted)
         .filter_map(|(name, shape)| {
             crate::state_files::check_file(&dir.join(name), *shape)
                 .err()
                 .map(|e| e.to_string())
         })
-        .collect();
-    let store = filament_peerloop::recv::store::DeviceStore::open(dir.to_path_buf());
-    if let Some(why) = store.delisted_siblings_problem() {
-        let bak = crate::state_files::backup_path(&dir.join(delisted));
-        let copy = if bak.exists() {
-            format!(" (last good copy: {})", bak.display())
-        } else {
-            " (no backup copy exists)".to_string()
-        };
-        out.push(format!("{why}{copy}"));
-    }
-    out
+        .collect()
 }
 
 /// The line doctor prints before a probe: who, and the longest it will wait.
-fn probe_progress_line(device: &str, secs: u64) -> String {
+/// Where the daemon's log is and whether it holds anything: the one file
+/// `tunlion logs` follows, and the one a service (a launchd job's output path)
+/// writes to. Pure over the path.
+pub(crate) fn daemon_log_facts(path: &std::path::Path) -> Value {
+    match std::fs::metadata(path) {
+        Ok(m) => json!({ "path": path.display().to_string(), "exists": true, "bytes": m.len() }),
+        Err(_) => json!({ "path": path.display().to_string(), "exists": false, "bytes": 0 }),
+    }
+}
+
+fn probe_progress_line(shown: &str, secs: u64) -> String {
     format!(
-        "tunlion doctor: probing '{device}' (signaling, presence, establishing; gives up after {secs}s)..."
+        "tunlion doctor: probing '{shown}' (signaling, presence, establishing; gives up after {secs}s)..."
     )
 }
 
@@ -149,28 +275,25 @@ fn probe_progress_line(device: &str, secs: u64) -> String {
 /// `send` gives: a device that was reset runs `up` under a NEW key the old
 /// record can never find, so "presence FAILED" alone sent people to check a
 /// machine that was running fine.
-fn print_reset_hint(device: &str, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
-    let names: Vec<String> = crate::devices_store::devices_load()
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
-    if let Some(hint) = reset_hint_for(device, o, &names, own) {
-        ui::say(&format!("  {hint}"));
+fn print_reset_hint(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
+    let names: Vec<String> = crate::devices_store::paired_labels();
+    if let Some(hint) = reset_hint_for(&device, o, &names, own) {
+        ui::say(&format!("  {}", crate::ping::shown_text(&hint)));
     }
 }
 
 /// Pure half of `print_reset_hint`: the hint when the probe died before the
 /// device appeared (signaling up, presence never satisfied), else None.
-fn reset_hint_for(device: &str, o: &crate::l2::ProbeOutcome, names: &[String], own: Option<crate::ping::OwnLink>) -> Option<String> {
+fn reset_hint_for(device: &crate::device_names::DeviceAddr, o: &crate::l2::ProbeOutcome, names: &[String], own: Option<crate::ping::OwnLink>) -> Option<String> {
     if o.established || o.failed_phase != Some(Phase::Presence) {
         return None;
     }
     // Our own link to the server was over budget: the peer may be fine, and
     // the reset advice (forget, re-pair) would delete a healthy pairing.
     if let Some(own) = own.or_else(|| crate::ping::slow_own_link(o)) {
-        return Some(crate::ping::own_link_hint(device, own));
+        return Some(crate::ping::own_link_hint(&device.shown(), own));
     }
-    let successor = crate::reset_hints::successor_of(device, names.iter().map(String::as_str));
+    let successor = crate::reset_hints::successor_of(device.address_form(), names.iter().map(String::as_str));
     Some(crate::reset_hints::offline_hint(device, successor.as_deref()))
 }
 
@@ -240,9 +363,9 @@ fn verdict(o: &crate::l2::ProbeOutcome) -> Verdict {
 
 /// Render one probe's phase ladder + verdict to stdout (the house style: an
 /// aligned, colored listing like `tunlion devices`).
-fn print_ladder(device: &str, o: &crate::l2::ProbeOutcome) {
+fn print_ladder(shown: &str, o: &crate::l2::ProbeOutcome) {
     crate::outln!();
-    crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: probe to '{device}'")));
+    crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: probe to '{shown}'")));
     crate::outln!();
     // Column widths: phase label (longest is "establishing" = 12) + time.
     for t in &o.timings {
@@ -274,7 +397,7 @@ fn print_ladder(device: &str, o: &crate::l2::ProbeOutcome) {
     crate::outln!();
     let v = verdict(o);
     let tone = if v.healthy { Tone::Ok } else { Tone::Err };
-    crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &v.line));
+    crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &crate::ping::shown_text(&v.line)));
     crate::outln!();
 }
 
@@ -316,12 +439,12 @@ fn fmt_path(p: &crate::net::PathInfo) -> String {
 
 /// Render the distribution across N probes: per-phase min/median/max, the stall
 /// rate per phase, and the overall established rate.
-fn print_distribution(device: &str, outcomes: &[crate::l2::ProbeOutcome]) {
+fn print_distribution(shown: &str, outcomes: &[crate::l2::ProbeOutcome]) {
     let n = outcomes.len();
     crate::outln!();
     crate::outln!(
         "{}",
-        ui::paint(Tone::Bold, &format!("tunlion doctor: {n} probes to '{device}'"))
+        ui::paint(Tone::Bold, &format!("tunlion doctor: {n} probes to '{shown}'"))
     );
     crate::outln!();
 
@@ -389,13 +512,13 @@ const PHASES: &[Phase] = &[
     Phase::L2Open,
 ];
 
-fn single_json(device: &str, o: &crate::l2::ProbeOutcome) -> Value {
+fn single_json(shown: &str, o: &crate::l2::ProbeOutcome) -> Value {
     let v = verdict(o);
     json!({
         // `ok` is the answer: the peer was reached. Exit code agrees (6 if not).
         "ok": o.established,
         "kind": "tunlion-doctor-probe",
-        "device": device,
+        "device": shown,
         "established": o.established,
         "total_ms": o.total_ms,
         "phases": o.timings.iter().map(timing_json).collect::<Vec<_>>(),
@@ -413,7 +536,7 @@ fn single_json(device: &str, o: &crate::l2::ProbeOutcome) -> Value {
     })
 }
 
-fn repeat_json(device: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
+fn repeat_json(shown: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
     let n = outcomes.len();
     let established = outcomes.iter().filter(|o| o.established).count();
     let mut phases = Vec::new();
@@ -451,12 +574,12 @@ fn repeat_json(device: &str, outcomes: &[crate::l2::ProbeOutcome]) -> Value {
         "ok": established == n,
         "error": error,
         "kind": "tunlion-doctor-repeat",
-        "device": device,
+        "device": shown,
         "runs": n,
         "established": established,
         "unhealthy": unhealthy,
         "phases": phases,
-        "runs_detail": outcomes.iter().map(|o| single_json(device, o)).collect::<Vec<_>>(),
+        "runs_detail": outcomes.iter().map(|o| single_json(shown, o)).collect::<Vec<_>>(),
     })
 }
 
@@ -504,8 +627,9 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let daemon = crate::daemon_health::inspect().await;
     let lan = crate::lan_doctor::facts(&context);
     let state = state_problems(&crate::settings::config_dir());
-    let names = crate::names_doctor::facts();
+    let names = crate::names_doctor::facts().await;
     let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
+    let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history);
@@ -514,6 +638,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         // that has since been replaced (status --json's `daemon`).
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
+        v["daemon_log"] = log.clone();
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
         v["names"] = match &names_row {
@@ -604,6 +729,27 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ui::paint(tone, word),
         ui::paint(Tone::Dim, &detail),
     ));
+    // Where its log is (`tunlion logs -f` follows it).
+    ui::say(&format!(
+        "  {:<13} {}  {}",
+        "daemon log",
+        log["path"].as_str().unwrap_or(""),
+        ui::paint(
+            Tone::Dim,
+            &if log["exists"].as_bool() == Some(true) {
+                format!("({} bytes)", log["bytes"])
+            } else {
+                "(not written yet)".to_string()
+            }
+        ),
+    ));
+    // Kernel or userspace overlay: userspace means no other app reaches a device.
+    if crate::daemon_alive().is_some() {
+        let l3 = crate::l3_state::current().await;
+        for note in crate::l3_state::native_notes(&l3) {
+            ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(Tone::Warn, "USERSPACE"), ui::paint(Tone::Dim, &note)));
+        }
+    }
     // A daemon left running a binary that was replaced since it started.
     if let Some((info, sup)) = crate::daemon_version::current().filter(|(i, _)| i.stale_binary) {
         ui::say(&format!(
@@ -962,36 +1108,25 @@ struct Iface {
 }
 
 /// List local interface IPs, flagging tailscale/vpn interfaces (a common
-/// direct-path confounder). Uses `ip -o addr` (Linux) and falls back to parsing
-/// minimally; on no tool, returns empty (the report just says "unknown").
+/// direct-path confounder). Read from the kernel in-process (the transport's
+/// one interface enumerator), never by running a program: the daemon asks
+/// this from async workers. Empty where there is no enumerator (the report
+/// then says "unknown").
 fn list_interfaces() -> Vec<Iface> {
     let mut out = Vec::new();
-    // `ip -o addr show` is universal on the Linux hosts this runs on. One line
-    // per address: "<idx>: <ifname> <family> <addr>/<prefix> ...".
-    let Ok(o) = crate::platform::command("ip").args(["-o", "addr", "show"]).output() else {
-        return out;
-    };
-    let text = String::from_utf8_lossy(&o.stdout);
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        // f[1]=ifname, f[2]=family (inet/inet6), f[3]=addr/prefix
-        if f.len() < 4 {
+    for i in filament_transport::lan::interfaces() {
+        if i.name == "lo" {
             continue;
         }
-        let name = f[1].to_string();
-        if name == "lo" {
-            continue;
+        for a in &i.addrs {
+            // Skip link-local addresses (fe80::/10): noise that never carries a
+            // connect. We keep global IPv6 + all IPv4 (including RFC1918/CGNAT, which
+            // are exactly the direct-path signal the report wants).
+            if is_link_local(&a.ip) {
+                continue;
+            }
+            out.push(Iface { name: i.name.clone(), ip: a.ip, vpn: is_vpn_iface(&i.name) });
         }
-        let addr_part = f[3].split('/').next().unwrap_or("");
-        let Ok(ip) = addr_part.parse::<std::net::IpAddr>() else { continue };
-        // Skip link-local addresses (fe80::/10): noise that never carries a
-        // connect. We keep global IPv6 + all IPv4 (including RFC1918/CGNAT, which
-        // are exactly the direct-path signal the report wants).
-        if is_link_local(&ip) {
-            continue;
-        }
-        let vpn = is_vpn_iface(&name);
-        out.push(Iface { name, ip, vpn });
     }
     out
 }
@@ -1018,7 +1153,7 @@ fn is_vpn_iface(name: &str) -> bool {
 
 fn iface_summary(ifaces: &[Iface]) -> String {
     if ifaces.is_empty() {
-        return ui::paint(Tone::Dim, "unknown (no `ip` tool)");
+        return ui::paint(Tone::Dim, "unknown (no interface list)");
     }
     let parts: Vec<String> = ifaces
         .iter()
@@ -1117,7 +1252,43 @@ fn median(sorted: &[u64]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A device reached over the daemon's link is reported as that link: the
+    /// verdict says healthy, names the device as shown, and the route reach
+    /// shows for the same reply.
+    #[test]
+    fn a_daemon_link_verdict_is_healthy_and_names_the_route() {
+        let v = serde_json::json!({
+            "ok": true, "warm": true, "route": "direct over wlo1", "rtt_ms": 12,
+            "path": { "remote": "46.62.187.220:42894" },
+        });
+        let line = super::daemon_link_verdict("build-1", Some(&v), 0, 1);
+        assert!(line.starts_with("healthy: build-1 answers directly"), "{line}");
+        assert!(line.contains("12 ms"), "{line}");
+        let j = super::daemon_link_json("build-1", Some(&v));
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["via"], "daemon-link");
+        assert_eq!(j["device"], "build-1");
+        let lost = super::daemon_link_verdict("build-1", None, 1, 3);
+        assert!(lost.contains("gone in 1 of 3"), "{lost}");
+    }
+
     use super::*;
+
+    /// The doctor names the daemon's log: its path, and whether it holds
+    /// anything. A service whose output went nowhere had no such file at all.
+    #[test]
+    fn the_doctor_names_the_daemon_log_and_whether_it_exists() {
+        let dir = std::env::temp_dir().join(format!("doctor-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        let missing = daemon_log_facts(&log);
+        assert_eq!(missing["exists"], json!(false));
+        assert_eq!(missing["path"], json!(log.display().to_string()));
+        std::fs::write(&log, "hello\n").unwrap();
+        let present = daemon_log_facts(&log);
+        assert_eq!((present["exists"].clone(), present["bytes"].clone()), (json!(true), json!(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_key_exchange_probe_targets_the_https_endpoint() {
@@ -1138,22 +1309,6 @@ mod tests {
         assert_eq!(exit_codes::classify(&err).code(), 2);
     }
 
-    #[test]
-    fn the_preflight_reports_a_damaged_delisted_store_and_its_backup() {
-        let name = filament_peerloop::recv::store::DELISTED_SIBLINGS_FILE;
-        let d = std::env::temp_dir().join(format!("tunlion-doctor-delisted-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        assert!(state_problems(&d).is_empty(), "a clean directory has no problems");
-        std::fs::write(d.join(name), "{garbage").unwrap();
-        let p = state_problems(&d);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains(name) && p[0].contains("no backup copy exists"), "{p:?}");
-        std::fs::write(crate::state_files::backup_path(&d.join(name)), "[]").unwrap();
-        let p = state_problems(&d);
-        assert!(p[0].contains("last good copy") && p[0].contains(".bak"), "{p:?}");
-        let _ = std::fs::remove_dir_all(&d);
-    }
     use crate::diag::PhaseTiming;
     use crate::l2::ProbeOutcome;
 
@@ -1179,13 +1334,13 @@ mod tests {
     fn a_presence_failure_carries_the_reset_hint() {
         let names = vec!["p9-b".to_string(), "p9-b-2".to_string()];
         let o = offline("establishment timed out after 30s");
-        let hint = reset_hint_for("p9-b", &o, &names, None).expect("presence failure hints");
+        let hint = reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &o, &names, None).expect("presence failure hints");
         assert!(hint.contains("p9-b-2") && hint.contains("tunlion devices forget p9-b"), "{hint}");
-        let alone = reset_hint_for("p9-b", &o, &["p9-b".to_string()], None).unwrap();
+        let alone = reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &o, &["p9-b".to_string()], None).unwrap();
         assert!(alone.contains("reset"), "{alone}");
         let mut later = offline("l2 open refused");
         later.failed_phase = Some(Phase::L2Open);
-        assert_eq!(reset_hint_for("p9-b", &later, &names, None), None);
+        assert_eq!(reset_hint_for(&crate::device_names::DeviceAddr::new("p9-b"), &later, &names, None), None);
         assert!(probe_progress_line("p9-b", 30).contains("30s"));
     }
 

@@ -31,13 +31,13 @@ pub(crate) fn refusal(name: &str, upstream: Upstream) -> Option<String> {
 
 /// Every check a new mesh name passes, cheapest first: the pure rules, this
 /// host's own domains, then the upstream DNS.
-pub(crate) fn check(name: &str) -> std::result::Result<String, String> {
+pub(crate) async fn check(name: &str) -> std::result::Result<String, String> {
     let name = dns::canonical(name);
     // The pure rules first, so a bad label never costs a lookup.
     if let Some(why) = dns::mesh_name_problem(&name) {
         return Err(why);
     }
-    if let Some(d) = dns::domain_taken(&name, &filament_peerloop::l3::host_domains_now()) {
+    if let Some(d) = dns::domain_taken(&name, &filament_peerloop::l3::host_domains_now().await) {
         return Err(format!("this device already resolves {d} on its own network; '{name}' would capture those names. Choose another mesh name"));
     }
     let upstream = filament_peerloop::l3::public_domain_check(&name);
@@ -47,8 +47,8 @@ pub(crate) fn check(name: &str) -> std::result::Result<String, String> {
     }
 }
 
-pub(crate) fn set_cmd(name: &str, json: bool) -> Result<Option<String>> {
-    let name = match check(name) {
+pub(crate) async fn set_cmd(name: &str, json: bool) -> Result<Option<String>> {
+    let name = match check(name).await {
         Ok(n) => n,
         Err(why) => crate::bail_usage!("{why}"),
     };

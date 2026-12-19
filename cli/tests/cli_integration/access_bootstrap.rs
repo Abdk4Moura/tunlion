@@ -26,25 +26,21 @@ impl Drop for Store {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
+/// Silent minting is gone (a8e60322: an owner key needs its recovery phrase
+/// shown and saved, so it cannot happen as a side effect). A non-interactive
+/// `add` on a fresh store refuses with the no-identity exit code and leaves
+/// no identity, no invitation and no daemon behind.
 #[test]
-fn add_bootstraps_once_without_init_or_name_wizard() {
+fn add_on_a_fresh_store_refuses_and_mints_nothing() {
     let store = Store::new();
-    let first = store.0.join("first.invite");
-    let result = store.run(&["add", "--for", "device", "--out", first.to_str().unwrap(), "--json"]);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let identity = store.0.join("access");
-    let original = std::fs::read(&identity).unwrap();
-    assert!(first.is_file());
-    let second = store.0.join("second.invite");
-    let result = store.run(&["add", "--for", "device", "--out", second.to_str().unwrap(), "--json"]);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert_eq!(original, std::fs::read(&identity).unwrap(), "add replaced existing identity");
+    let invite = store.0.join("first.invite");
+    let result = store.run(&["add", "--for", "device", "--out", invite.to_str().unwrap(), "--json"]);
+    assert_eq!(result.status.code(), Some(9), "the no-identity exit code: {}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("tunlion setup"), "it names the way forward");
+    assert!(!store.0.join("access").exists(), "add minted an identity");
+    assert!(!invite.exists(), "add wrote an invitation");
     assert!(!store.0.join("up.pid").exists(), "noninteractive add started a daemon");
-    assert!(!store.0.join(filament_peerloop::recv::store::DEVICES_FILE).exists(), "issuing invitation remembered a device");
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(identity).unwrap().permissions().mode() & 0o777, 0o600);
-    }
+    assert!(!store.0.join(filament_peerloop::recv::store::DEVICES_FILE).exists(), "a refused add remembered a device");
 }
 
 #[test]
@@ -74,8 +70,7 @@ fn joined_identity_is_not_replaced_by_bootstrap() {
 }
 
 #[test]
-fn concurrent_first_adds_share_one_atomic_identity() {
-    use base64::Engine;
+fn concurrent_first_adds_mint_nothing() {
     let store = Store::new();
     let first = store.0.join("concurrent-first.invite");
     let second = store.0.join("concurrent-second.invite");
@@ -83,14 +78,9 @@ fn concurrent_first_adds_share_one_atomic_identity() {
         let a = scope.spawn(|| store.run(&["add", "--for", "device", "--out", first.to_str().unwrap(), "--json"]));
         let b = scope.spawn(|| store.run(&["add", "--for", "device", "--out", second.to_str().unwrap(), "--json"]));
         for result in [a.join().unwrap(), b.join().unwrap()] {
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert_eq!(result.status.code(), Some(9), "{}", String::from_utf8_lossy(&result.stderr));
         }
     });
-    let issuer = |path: &std::path::Path| {
-        let material = std::fs::read_to_string(path).unwrap();
-        let token = material.trim().strip_prefix("filament-invite:v2:").unwrap();
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).unwrap();
-        filament_cap::ephemeral::Invitation::from_token(&bytes).unwrap().issuer_fp
-    };
-    assert_eq!(issuer(&first), issuer(&second), "concurrent add minted competing owners");
+    assert!(!store.0.join("access").exists(), "concurrent adds minted an identity");
+    assert!(!first.exists() && !second.exists(), "a refused add wrote an invitation");
 }

@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
 mod stall;
@@ -75,7 +76,7 @@ pub use self::digest::{DigestSurface, DigestTracker};
 use self::digest::DIGEST_ABSENT_IDLE_GRACE;
 pub use self::promote::{PromoteRole, PromoteState, Promotion, PromotionController};
 pub use self::source_routing::{
-    AckWatch, ClosingLink, LinkEvents, PendingSource, RefusalOutcome, SourceRouting,
+    AckWatch, ClosingLink, LinkEvents, PathRefusal, PendingSource, RefusalOutcome, SourceRouting,
     deliver_refusal,
 };
 use self::source_routing::{QueueDrain, ev_weight};
@@ -85,7 +86,7 @@ use crate::identity::resolve_peer_identity;
 use crate::limits::{MAX_ATTEMPTS, REJOIN_WINDOW};
 #[cfg(test)]
 use crate::limits::{FLEET_LINK_NAME, STALL_MAX_REPAIRS};
-use crate::link_manager::{LinkObs, Placement, Work, peer_present, place};
+use crate::link_manager::{LinkObs, Placement, Work, place};
 use crate::present::{NoScreen, Presentation};
 use crate::test_hooks;
 use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
@@ -168,6 +169,16 @@ pub(super) enum DirectIntent {
 fn new_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
     matches!((answered, offered), (Some(a), Some(o)) if a != o)
 }
+/// An offer from a LATER peer connection than the one this responder
+/// answered. The tag is the sender's own generation counter, which only
+/// rises within its session, and `from` is stamped by the server, so a newer
+/// tag is that sid saying it replaced the connection this link rides (an
+/// offerer installs a rebuilt connection by closing the old one). Each peer
+/// connection has its own DTLS certificate, so the old responder can never
+/// take the newer offer: `next_remote_fingerprint` refuses it.
+fn newer_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
+    matches!((answered, offered), (Some(a), Some(o)) if o > a)
+}
 /// How long `drop_link` lets a dropped link's last frames reach the peer
 /// before it closes the QUIC connection under them.
 pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -178,6 +189,47 @@ pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Kept equal to `DROP_CLOSE_GRACE` so a peer that never answers keeps the
 /// transport no longer than an ordinary drop did.
 const REFUSAL_ACK_BUDGET: Duration = DROP_CLOSE_GRACE;
+
+/// The one notified close: write `frame` (a `link-revoked`) on `t`, wait for
+/// the peer's ack within `budget`, then close `closing` and `peer`. A revoked
+/// link (`drop_link_after_refusal`) and a refused candidate (`PathRefusal`)
+/// both end here, so a path is never closed on a peer that was not told.
+/// Runs off the event loop.
+pub(super) struct NotifiedClose {
+    pub(super) pid: String,
+    pub(super) t: Arc<dyn Transport>,
+    pub(super) frame: Value,
+    pub(super) watch: Option<AckWatch>,
+    pub(super) budget: Duration,
+    pub(super) closing: Vec<Arc<dyn Transport>>,
+    pub(super) peer: Option<Arc<Peer>>,
+}
+
+impl NotifiedClose {
+    pub(super) async fn run(self, log: Arc<dyn LogSink>) {
+        let outcome = deliver_refusal(self.t.as_ref(), &self.frame, self.watch, self.budget).await;
+        let why = self.frame["path_refusal"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
+        log.debug(&format!("link-revoked to {}{why}: {}", self.pid, outcome.describe()));
+        for t in self.closing {
+            t.force_close();
+        }
+        if let Some(p) = self.peer {
+            p.mark_closed();
+            p.close().await;
+        }
+    }
+}
+
+fn refusal_nonce() -> String {
+    let mut random = [0u8; 16];
+    match getrandom::getrandom(&mut random) {
+        Ok(()) => hex::encode(random),
+        Err(_) => {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+}
 
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
@@ -239,7 +291,7 @@ pub struct LanBinding {
 ///   case-insensitively, secret exactly) — a forgotten or re-paired device
 ///   matches nothing;
 /// * the secret must not be in the session's revoked set;
-/// * `record_revoked` must say the matching record is live. `devices_load`
+/// * `secret_revoked` must say the matching record is live. `devices_load`
 ///   deliberately KEEPS revoked rows with their secret, so this is the
 ///   authoritative check that fails closed before the next revocation sweep.
 ///
@@ -249,7 +301,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
     binding: Option<&LanBinding>,
     devices: &'a [(String, String)],
     revoked: &HashSet<String, S>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let (bound_name, secret) = binding?.device.as_ref()?;
     if secret.is_empty() || revoked.contains(secret) {
@@ -264,7 +316,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
                 // can be displayed/re-enabled. A revoked record is not a live
                 // authority: resolution and consent fail closed NOW, not at the
                 // next sweep.
-                && !record_revoked(entry.0.as_str())
+                && !secret_revoked(entry.1.as_str())
         })
         .map(|entry| entry.0.as_str())
 }
@@ -353,7 +405,7 @@ mod lan_resolution_tests {
     #[test]
     fn a_revoked_record_with_a_retained_secret_resolves_nothing() {
         let devices = store(&[("laptop", "s1")]);
-        let revoked_record = |name: &str| name.eq_ignore_ascii_case("Laptop");
+        let revoked_record = |secret: &str| secret == "s1";
         assert_eq!(
             authenticated_lan_device_name(
                 Some(&device_binding("laptop", "s1")),
@@ -517,6 +569,12 @@ pub struct Link {
     /// a pid is one signaling session, so one process.
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
+    /// Only the identity machine (conn, identity, access_gate) reads this
+    /// field; everyone else asks [`crate::access_gate::peer_device_key`] (a
+    /// decision), [`crate::access_gate::link_named_keys`] (a teardown sweep) or
+    /// [`Link::claimed_key`] (the key the identity machine holds, proven or
+    /// not, for the caller that checks the binding itself). A guard test keeps
+    /// it so.
     pub identity_device_pub: Option<[u8; 32]>,
     /// The device key this link proved by a verified overlay announce: the
     /// announce is signed by the overlay key (which is the device key) over
@@ -558,6 +616,55 @@ pub struct Link {
 }
 
 impl Link {
+    /// The device key the identity machine holds for this link, whether or not
+    /// it is proven on this link. NOT an authenticated key: a decision asks
+    /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use
+    /// this only where the caller checks the binding (`identity_binding`,
+    /// `gate_binding`) itself, and say so at the call.
+    pub fn claimed_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key this link names for a TEARDOWN SWEEP (a cut, a revocation, a
+    /// lapsed access, a superseded link): any claim, proven or not, because a
+    /// link that names a revoked key must close whatever its proof state. A
+    /// decision never reads this (`access_gate::peer_device_key`).
+    pub fn swept_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key of a link a verified fleet hello admitted (no possession proof
+    /// is recorded for it: the hello's certificate check is the proof).
+    pub fn fleet_admitted_key(&self) -> Option<[u8; 32]> {
+        self.fleet_admitted().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// Was this link's identity proven by possession of the key on this link?
+    /// The one place that compares the binding.
+    pub fn is_proven(&self) -> bool {
+        self.identity_binding == BindingStrength::Proven
+    }
+
+    /// The device key this link PROVED by possession, or `None` while the
+    /// proof is absent, inferred, or lost. Not a decision about the device
+    /// (that is `access_gate::peer_device_key`): the key a challenge, a cert
+    /// renewal or a remember may be bound to.
+    pub fn proved_key(&self) -> Option<[u8; 32]> {
+        self.is_proven().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// The pair secret this link is paired by: the one it expects (a dial, or
+    /// a verified pair proof), else the one its authenticated LAN device
+    /// binding holds. The record behind it is found by this secret, never by
+    /// the name the link shows.
+    pub fn pair_secret(&self) -> Option<&str> {
+        self.expected_secret
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .or_else(|| self.lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.as_str()))
+            .filter(|s| !s.is_empty())
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
@@ -596,9 +703,9 @@ impl Link {
         &self,
         devices: &'a [(String, String)],
         revoked: &HashSet<String, S>,
-        record_revoked: &dyn Fn(&str) -> bool,
+        secret_revoked: &dyn Fn(&str) -> bool,
     ) -> Option<&'a str> {
-        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, record_revoked)
+        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, secret_revoked)
     }
 
     /// The exact device secret this link is bound to: a pair-secret hypothesis,
@@ -640,6 +747,17 @@ impl Link {
         self.identity_state = IdentityState::Resolved;
         self.identity_cert_expires = Some(expires);
         self.principal_kind = PrincipalKind::FleetSibling;
+    }
+
+    /// A key the access store counts a member (not one of the owner's devices)
+    /// proved on this link by a hello: the link's identity is that key, found
+    /// by key like any other. No fleet standing, no owner, no end of its own:
+    /// the store ends a membership, and the cut closes the link.
+    pub fn bind_mesh_member_key(&mut self, device_pub: [u8; 32]) {
+        self.identity_device_pub = Some(device_pub);
+        self.identity_binding = BindingStrength::Proven;
+        self.identity_state = IdentityState::Resolved;
+        self.announced_device_pub = Some(device_pub);
     }
 
     /// Identity bound by a verified fleet-hello: Proven possession of a cert
@@ -730,6 +848,38 @@ impl LinkPetname for Link {
 pub const RETIRED_SID_TTL: Duration = Duration::from_secs(2 * 60);
 pub const RETIRED_SID_TTL_CAP: Duration = Duration::from_secs(30 * 60);
 
+/// The heal-detection bound: a member presence that holds no live link is
+/// dialled again at least this often, whatever its retry ladders earned. A
+/// partition that heals elsewhere makes no event here (the sid stays on
+/// signaling and nothing signals), so only a dial finds the path back, and
+/// this is the longest that takes; a local network change dials at once
+/// (`member_redial_due`). 30 s: inside the rule book's settle bound (75 s,
+/// proofs/rulebook/real.py BOUND) with a ladder and an exchange to spare,
+/// where the 2 minute first window alone would not be. A member that never
+/// answers costs one ladder per bound (the warm tick restarted one every ten
+/// seconds before any window). Strangers keep the longer windows
+/// (`retired_sid_ttl`).
+pub const MEMBER_HEAL_BOUND: Duration = Duration::from_secs(30);
+
+/// The one member-redial decision: whether a member presence with no live
+/// link is dialled now. Not retired: yes. Retired by an exhausted ladder
+/// (`retired`: when, how many times): once its window has passed, the window
+/// capped at [`MEMBER_HEAL_BOUND`], or once the local network changed after
+/// the retirement. A digest suppression with no retirement record is never
+/// redialled here. Pure.
+pub fn member_redial_due(
+    suppressed: bool,
+    retired: Option<(Instant, u32)>,
+    net_changed_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !suppressed {
+        return true;
+    }
+    let Some((at, level)) = retired else { return false };
+    now.duration_since(at) >= retired_sid_ttl(level).min(MEMBER_HEAL_BOUND) || net_changed_at.is_some_and(|c| c > at)
+}
+
 /// The retirement window for a sid retired `level` times before. Pure.
 pub fn retired_sid_ttl(level: u32) -> Duration {
     RETIRED_SID_TTL
@@ -814,12 +964,48 @@ pub fn departure_is_news<'a>(name: &str, remaining: impl IntoIterator<Item = &'a
     name.is_empty() || !remaining.into_iter().any(|n| n == name)
 }
 
-fn presence_glyph(p: Presence, log: &dyn LogSink) -> (&'static str, Tone, &'static str) {
-    match p {
-        Presence::Ready => (log.glyph_ok(), Tone::Ok, ""),
-        Presence::Away => ("●", Tone::Warn, "away"),
-        Presence::Reconnecting => ("◌", Tone::Warn, "reconnecting..."),
-        Presence::Connecting => ("◌", Tone::Dim, "connecting..."),
+/// The mark, tone and note a peer shows on the roster line. The link's verdict
+/// decides whether the peer answers: a link whose WebRTC presence reads
+/// `Ready` but whose heartbeat is not answered (Suspect) or gone (Down) is not
+/// shown as fine, so the daemon log cannot contradict `devices`. Presence only
+/// tells an answering link apart from one the peer stepped away from.
+fn presence_glyph(
+    p: Presence,
+    verdict: crate::link_manager::liveness::Liveness,
+    log: &dyn LogSink,
+) -> (&'static str, Tone, &'static str) {
+    use crate::link_manager::liveness::Liveness;
+    if verdict.answering() {
+        return match p {
+            Presence::Away => ("●", Tone::Warn, "away"),
+            _ => (log.glyph_ok(), Tone::Ok, ""),
+        };
+    }
+    match verdict {
+        Liveness::Suspect => ("●", Tone::Warn, "not answering"),
+        Liveness::Down => ("◌", Tone::Warn, "reconnecting..."),
+        _ => ("◌", Tone::Dim, "connecting..."),
+    }
+}
+
+#[cfg(test)]
+mod roster_glyph_tests {
+    use super::*;
+    use crate::link_manager::liveness::Liveness;
+
+    /// The mark follows the verdict: a link WebRTC calls ready that the
+    /// heartbeat no longer answers is not shown as fine.
+    #[test]
+    fn a_ready_link_whose_heartbeat_is_not_answered_is_not_shown_as_fine() {
+        let log = crate::host::NoLog;
+        let ok = presence_glyph(Presence::Ready, Liveness::Up { rtt_ms: 5 }, &log);
+        assert_eq!(ok.2, "", "an answering link");
+        for v in [Liveness::Suspect, Liveness::Down, Liveness::Proving, Liveness::Dialing] {
+            let g = presence_glyph(Presence::Ready, v, &log);
+            assert_ne!(g.0, ok.0, "{v:?} shown as an answering link");
+            assert!(!g.2.is_empty(), "{v:?} says nothing");
+        }
+        assert_eq!(presence_glyph(Presence::Away, Liveness::Up { rtt_ms: 5 }, &log).2, "away");
     }
 }
 
@@ -845,7 +1031,7 @@ pub struct RejoinState {
 }
 
 /// Auto-warm size guard: warm at most this many roster peers (see `warm-max`).
-/// Must stay under MAX_LINKS (16) so warm-all can never starve on-demand,
+/// Must stay under MAX_LINKS (16) so the auto tier can never starve on-demand,
 /// inbound, or upgrade-probe links of link-table slots.
 fn warm_max(host: &dyn HostServices) -> usize {
     host.settings_get_str("warm-max")
@@ -855,8 +1041,8 @@ fn warm_max(host: &dyn HostServices) -> usize {
         .min(MAX_LINKS - 2)
 }
 
-/// The settings one warm-hold tick decides on (`warm-peers`, `warm-max`,
-/// `auto-warm`), read in one go. Each is a read of the config file, so a
+/// The settings one warm-hold tick decides on (`warm-peers`, `warm-max`),
+/// read in one go. Each is a read of the config file, so a
 /// daemon loop that must not wait for the disk reads them off the loop with
 /// the tick's [`StoreView`] and hands both to [`Conn::warm_hold_tick_with`].
 #[derive(Debug, Clone, Default)]
@@ -865,8 +1051,6 @@ pub struct WarmSettings {
     pub warm_peers: Option<String>,
     /// `warm-max`, already bounded.
     pub warm_max: usize,
-    /// `auto-warm`.
-    pub auto_warm: bool,
 }
 
 impl WarmSettings {
@@ -875,7 +1059,6 @@ impl WarmSettings {
         WarmSettings {
             warm_peers: host.settings_get_str("warm-peers"),
             warm_max: warm_max(host),
-            auto_warm: host.settings_get_bool("auto-warm"),
         }
     }
 }
@@ -939,6 +1122,14 @@ pub struct Conn {
     pub to_filter: Option<String>,
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
+    pass_gap: heartbeat::PassGap,
+    /// The verdicts as the loop last said them, for sessions detached from it.
+    pub(crate) verdict_board: heartbeat::VerdictBoard,
+    /// Moves whenever a link's verdict changes or a link leaves: what the
+    /// overlay route ([`Conn::l3_route_link`]) is derived again on.
+    link_epoch: u64,
+    /// Warm exec requests held for a link still in flight (`hold_request`).
+    held_execs: std::sync::Mutex<HeldExecs>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1002,10 +1193,12 @@ pub struct Conn {
     /// ChannelReady). On deadline expiry with no DirectReady the entry is
     /// dropped and the normal WebRTC `establish` runs; the fallback is unchanged.
     pub direct_pending: SimHashMap<String, DirectPending>,
-    /// Links the link key exchange refused, by the peer's name (or uid, or
-    /// sid when it has neither): the reason and when (unix seconds). `status`
-    /// shows them until the peer links again.
-    pub refused: SimHashMap<String, (String, u64)>,
+    /// Links the peer refused, by the peer's name (or uid, or sid when it
+    /// has neither): what it said, when, its typed code and the refusing
+    /// device's key ([`HeldRefusal`]). `status` shows them until the peer
+    /// links again, and a member's verb reads its peer's here (it has no cold
+    /// path that could hear the refusal itself).
+    pub refused: SimHashMap<String, HeldRefusal>,
     pub direct: DirectRaceState,
     pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
@@ -1078,6 +1271,23 @@ impl Drop for StoreViewScope {
     }
 }
 
+/// How a kept peer is held: a pairing by the pair dial, a mesh member by the
+/// fleet dial (see [`Conn::kept_warm_peers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmDial {
+    Pair,
+    Fleet,
+}
+
+/// One peer this device keeps linked, and the dial that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPeer {
+    pub name: String,
+    pub dial: WarmDial,
+    /// The pair secret of a pairing (None for a mesh member).
+    pub secret: Option<String>,
+}
+
 /// The device store facts `Conn` asks while it binds and adopts links (the
 /// paired devices, which of them have a revoked record, whether this device
 /// holds a fleet secret), read in one go off the loop. A daemon loop that
@@ -1087,10 +1297,10 @@ impl Drop for StoreViewScope {
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: HashSet<String>,
+    pub revoked_secrets: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// What identity resolution reads, per paired device name, when the read
-    /// was made for an event that adopts a link (`read_with_identity`).
+    /// What identity resolution reads, per pair secret, when the read was made
+    /// for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
     /// The store files themselves, when the read was made for an event whose
     /// handler decides through host reads too (a file offer's transfer gate):
@@ -1113,11 +1323,11 @@ pub struct IdentityFacts {
 impl StoreView {
     /// Read the view. Blocking: a store read per fact.
     pub fn read(host: &dyn HostServices) -> Self {
-        let devices = host.devices_load();
-        let revoked_records = host.revoked_record_names(&devices);
+        let devices = host.secret_holders();
+        let revoked_secrets = host.revoked_secrets();
         StoreView {
             devices,
-            revoked_records,
+            revoked_secrets,
             fleet_rv_present: host.fleet_rv_present(),
             identity: None,
             files: None,
@@ -1128,14 +1338,15 @@ impl StoreView {
     /// event that adopts a link. Blocking.
     pub fn read_with_identity(host: &dyn HostServices) -> Self {
         let mut view = Self::read(host);
-        let identity = view
-            .devices
-            .iter()
-            .map(|(name, _)| {
-                let cert = host.device_cert_for(name);
+        let identity = host
+            .pairings()
+            .into_iter()
+            .map(|p| {
+                let key = p.key();
+                let cert = host.cert_for_key(&key);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                let proves_key = host.device_proves_key(name);
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
+                let proves_key = host.pairing_proves_key(&key);
+                (p.secret, IdentityFacts { cert, ceiling: host.principal_ceiling_for_key(&key), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);
@@ -1144,6 +1355,15 @@ impl StoreView {
 }
 
 impl Conn {
+    /// Moves whenever a link's verdict changes or a link leaves.
+    pub fn link_epoch(&self) -> u64 {
+        self.link_epoch
+    }
+
+    pub(crate) fn bump_link_epoch(&mut self) {
+        self.link_epoch += 1;
+    }
+
     /// Handle what follows against `view` until the returned scope is
     /// dropped. One scope at a time: a view is never stacked on another.
     pub fn scope_store_view(&self, view: Option<Arc<StoreView>>) -> StoreViewScope {
@@ -1164,7 +1384,7 @@ impl Conn {
     pub fn store_devices(&self) -> Vec<(String, String)> {
         match &self.store_view() {
             Some(v) => v.devices.clone(),
-            None => self.host.devices_load(),
+            None => self.host.secret_holders(),
         }
     }
 
@@ -1172,10 +1392,10 @@ impl Conn {
     /// when one is set (a name it does not hold as paired has no revoked
     /// record there, which every caller also requires of a binding), else
     /// read now.
-    pub fn store_record_revoked(&self, name: &str) -> bool {
+    pub fn store_secret_revoked(&self, secret: &str) -> bool {
         match &self.store_view() {
-            Some(v) => v.revoked_records.contains(name),
-            None => self.host.device_record_revoked(name),
+            Some(v) => v.revoked_secrets.contains(secret),
+            None => self.host.revoked_secrets().contains(secret),
         }
     }
 
@@ -1207,11 +1427,65 @@ impl Conn {
 /// past this is not about to prove anything.
 pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// The miss a warm request gets while a live daemon link is still proving
-/// which device it is: the target may be behind it. A client may ask again
-/// for a short while (`exec`: up to 3 s) before falling back. It starts with
-/// `no warm path` so an older client takes it as a plain miss.
-pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving its key";
+/// How long the daemon holds a warm exec request for a link still in flight
+/// before it answers "no warm path" (the client's reply wait is 15 s).
+pub const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The requests held, and the link epoch they were last checked at.
+#[derive(Default)]
+struct HeldExecs {
+    held: Vec<crate::control::Req>,
+    checked_at: u64,
+}
+
+impl Conn {
+    /// Hold a warm request (an exec or a send) for a link that is still in flight. It is
+    /// served again (`take_ready_held`) when a warm path exists or the
+    /// in-flight link is gone, and given up on at `WARM_HOLD`.
+    pub fn hold_request(&self, mut req: crate::control::Req) {
+        if let Some((_, hold_until)) = req.kind.holdable() {
+            hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
+        }
+        let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
+        held.held.push(req);
+        // Checked at the epoch the caller saw it in flight at.
+        held.checked_at = self.link_epoch;
+    }
+
+    /// How many requests are held for a link in flight.
+    pub fn held_count(&self) -> usize {
+        self.held_execs.lock().unwrap_or_else(|e| e.into_inner()).held.len()
+    }
+
+    /// The held requests that can be served again now: a warm path to their
+    /// peer exists, nothing is in flight any more, or the hold ran out.
+    pub fn take_ready_held(&self, now: Instant) -> Vec<crate::control::Req> {
+        let mut guard = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.held.is_empty() {
+            return Vec::new();
+        }
+        // Looked at again when a link's own state moved (its verdict changed,
+        // a link left, its key or caps arrived: the link epoch) or a hold's
+        // deadline came, and not otherwise.
+        let deadline = guard.held.iter_mut().any(|req| req.kind.holdable().is_some_and(|(_, u)| u.is_some_and(|u| now >= u)));
+        if guard.checked_at == self.link_epoch && !deadline {
+            return Vec::new();
+        }
+        guard.checked_at = self.link_epoch;
+        let in_flight = proof_in_flight(self, now);
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for mut req in std::mem::take(&mut guard.held) {
+            let serve = match req.kind.holdable() {
+                Some((peer, hold_until)) => !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some(),
+                None => true,
+            };
+            if serve { ready.push(req) } else { waiting.push(req) }
+        }
+        guard.held = waiting;
+        ready
+    }
+}
 
 /// Is a live link to a device's daemon still proving which device it is? A
 /// link re-made after a network change is live seconds before its identity
@@ -1220,17 +1494,21 @@ pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving 
 /// the links.
 pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
     conn.links.values().any(|l| {
-        l.peer_daemon
-            && l.transport.as_ref().is_some_and(|t| t.is_alive())
-            && l.identity_state != filament_cap::capability::IdentityState::Resolved
-            && crate::access_gate::peer_device_key(l).is_none()
-            && l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT)
+        let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
+        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
+        let key_known = crate::access_gate::peer_device_key(l).is_some();
+        // Either its key is still being proven, or its key is proven and the
+        // `caps` that says it is the device's daemon has not arrived (the
+        // verdict is Up before it does).
+        let proving = l.peer_daemon && l.identity_state != filament_cap::capability::IdentityState::Resolved && !key_known;
+        let caps_pending = !l.peer_daemon && key_known;
+        (proving || caps_pending) && alive && fresh
     })
 }
 
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
-    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
+    warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))
 }
 
 impl Conn {
@@ -1270,7 +1548,7 @@ impl Conn {
         // A record whose pair secret its own page can read (a browser,
         // `provesKey`) is proved only by the key-possession gate; a pair-secret
         // proof says nothing about the device there.
-        if self.host.device_proves_key(name.as_str()) {
+        if self.host.proves_key_for_secret(secret.as_str()) {
             return false;
         }
         if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
@@ -1280,7 +1558,7 @@ impl Conn {
         // When the store holds the target's key, the proved key must BE that
         // key. Hosts that expose no certificate fall back to "an authenticated
         // key over the target's secret", which is the binding the proof made.
-        match self.host.device_cert_for(name.as_str()) {
+        match self.host.pairing_by_secret(secret.as_str()).and_then(|p| self.host.cert_for_key(&p.key())) {
             Some(cert) => proven == Some(cert.device_pub),
             None => proven.is_some(),
         }
@@ -1294,6 +1572,14 @@ impl Conn {
         Some((l.generation, l.transport_id))
     }
 
+    /// A key the access store counts a member proved on `pid` by a hello: the
+    /// link's identity is that key (`Link::bind_mesh_member_key`).
+    pub fn bind_mesh_member(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.bind_mesh_member_key(key);
+        }
+    }
+
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
     /// the device key). Recorded on the link so the access engine can decide
     /// on it and a warm request can be placed by it; a link that already
@@ -1301,6 +1587,19 @@ impl Conn {
     pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
         if let Some(l) = self.links.get_mut(pid) {
             l.announced_device_pub = Some(key);
+            self.bump_link_epoch();
+        }
+    }
+
+    /// A verified `l3-announce` proves possession of its key on this link's
+    /// channel: when the link has proved no key yet, that is its key. A key the
+    /// link already proved is never replaced.
+    pub fn prove_key_from_announce(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            if l.identity_device_pub.is_none() {
+                l.bind_mesh_member_key(key);
+                self.bump_link_epoch();
+            }
         }
     }
 
@@ -1311,25 +1610,29 @@ impl Conn {
         if caps["daemon"].as_bool() == Some(true) {
             if let Some(l) = self.links.get_mut(pid) {
                 l.peer_daemon = true;
+                self.bump_link_epoch();
             }
         }
     }
 }
 
-/// Whether `link` may carry what is meant for the device recorded as `name`:
-/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// Whether `link` may carry what is meant for the device its pair secret
+/// names: always, unless that record's key proves itself (`provesKey`, a browser),
 /// in which case only a link that proved exactly that key by possession, on
 /// the DTLS fingerprints it has now (`current`: ours, theirs).
 pub fn link_proves_recorded_key(
     host: &dyn HostServices,
     link: &Link,
-    name: &str,
     current: Option<(&str, &str)>,
 ) -> bool {
-    if !host.device_proves_key(name) {
+    let Some(secret) = link.pair_secret() else { return true };
+    if !host.proves_key_for_secret(secret) {
         return true;
     }
-    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    // Fail closed: a provesKey record with no bound key gates every link shut.
+    let Some(key) = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub) else {
+        return false;
+    };
     let same_link = match (&link.identity_proven_fps, current) {
         (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
         _ => false,
@@ -1347,16 +1650,16 @@ pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
-/// `devices_load` returned it and `record_revoked` answering from the same
+/// `devices_load` returned it and `secret_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot
 /// off the loop can ask it inline.
 pub fn warm_link_for_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
                 let t = conn.links.get(&pid)?.transport.clone()?;
@@ -1376,11 +1679,18 @@ pub fn link_reaches_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> bool {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         links.iter().any(|l| crate::link_manager::eligible(l, peer))
     })
+}
+
+/// The link that carries device `key`'s overlay host route now
+/// ([`crate::link_manager::route_link`] over every link as placement observes
+/// it); `bound` is each link's verified announce binding.
+pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    with_link_observations(conn, &[], &|_| false, |links| crate::link_manager::route_link(key, links, bound))
 }
 
 /// Observe every link once, as placement sees it, and hand the observations
@@ -1388,7 +1698,7 @@ pub fn link_reaches_in(
 fn with_link_observations<R>(
     conn: &Conn,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
     f: impl FnOnce(&[LinkObs<'_>]) -> R,
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
@@ -1413,7 +1723,7 @@ fn with_link_observations<R>(
             (
                 pid.as_str(),
                 l,
-                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, record_revoked)
+                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, secret_revoked)
                     .map(str::to_string),
             )
         })
@@ -1426,18 +1736,17 @@ fn with_link_observations<R>(
             identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
             lan_device_name: lan_device_name.as_deref(),
             has_transport: l.transport.is_some(),
-            // Placement reads the manager verdict: Up only. An Up link's
+            // Placement reads the manager verdict: Up, or Suspect (a missed
+            // heartbeat means keep going; only Down is lost). An Up link's
             // last ACK is younger than the suspect bound, inside the
             // relay stale window, so its observed idle is 0.
-            alive: matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ),
+            alive: {
+                let v = conn.link_liveness(pid);
+                v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
+            },
             direct: l.direct,
-            idle_ms: if matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ) {
+            route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
+            idle_ms: if conn.link_liveness(pid).answering() {
                 0
             } else {
                 l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
@@ -1487,6 +1796,10 @@ impl Conn {
             to_filter,
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
+            pass_gap: heartbeat::PassGap::default(),
+            verdict_board: VerdictBoard::default(),
+            link_epoch: 0,
+            held_execs: std::sync::Mutex::new(HeldExecs::default()),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -1512,17 +1825,21 @@ impl Conn {
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
+                rescue_hold: SimHashMap::default(),
+                rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
+                draining: SimHashMap::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
                 upgrade_probe: SimHashMap::default(),
                 iface_snapshot: Vec::new(),
+                net_changed_at: None,
                 in_flight_since: SimHashMap::default(),
                 direct_flap: SimHashMap::default(),
                 flap_params: stall::direct_flap_params(),
                 flap_committed: SimHashSet::default(),
                 departed: SimHashSet::default(),
-                proven_uids: SimHashMap::default(),
+                name_devices: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -1589,7 +1906,12 @@ impl Conn {
         self.links
             .get(pid)
             .and_then(|l| named(l.label()))
-            .or_else(|| self.roster.get(pid).and_then(|r| r["name"].as_str()).and_then(named))
+            .or_else(|| self.roster_name(pid).and_then(named))
+    }
+    /// The presence name `pid` announced in its roster entry (a signaling
+    /// frame, not a device record): the one reader of it.
+    pub(crate) fn roster_name(&self, pid: &str) -> Option<&str> {
+        self.roster.get(pid).and_then(|r| r["name"].as_str())
     }
     pub fn link_mut(&mut self, pid: &str) -> Option<&mut Link> {
         self.links.get_mut(pid)
@@ -1653,11 +1975,21 @@ impl Conn {
     /// (TUNLION_ADOPT_ACTIVE_MS); the 3 s default sits well above a healthy
     /// sub-100 ms inter-frame gap so a transient ICE blip can't masquerade as
     /// idle and let a spurious supersede through.
-    fn link_flowing(&self, pid: &str) -> bool {
-        let threshold = std::env::var("TUNLION_ADOPT_ACTIVE_MS")
+    /// A link whose data last moved within this bound is flowing. One rule
+    /// with the stall watchdog: the bound is the configured stall threshold,
+    /// so a link the watchdog has fired on is never also read as flowing.
+    /// (A fixed 3 s sat above `TUNLION_STALL_MS` values under it, and an end
+    /// whose ladder had fired discarded its own relay rescue as "the incumbent
+    /// is up".) `TUNLION_ADOPT_ACTIVE_MS` still overrides, for gates.
+    pub(super) fn flowing_bound_ms() -> u64 {
+        std::env::var("TUNLION_ADOPT_ACTIVE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(3000);
+            .unwrap_or_else(net::stall_ms)
+    }
+
+    fn link_flowing(&self, pid: &str) -> bool {
+        let threshold = Self::flowing_bound_ms();
         self.transport_of(pid)
             .map(|t| t.idle_ms() < threshold)
             .unwrap_or(false)
@@ -1674,35 +2006,30 @@ impl Conn {
     ///
     /// Two constraints keep the old behaviour where it was earning its keep:
     ///
-    /// * A dead, absent or half-closed transport is never kept. `peer_present`
-    ///   additionally rejects a relay link that stopped hearing the peer: relay
-    ///   has no QUIC keepalive, only the 5 s application keepalive, so 8 s of
-    ///   silence is a dead path (the relay stale window is owned by the link
-    ///   manager, not repeated here).
+    /// * Only a link at the registry's Up verdict is kept: a dead, closed,
+    ///   half-closed or silent transport is never Up, so none is kept.
     /// * A transfer that is IN FLIGHT is protected only while it is moving. If
     ///   it has gone quiet, the reconnect is the recovery path: that is the
     ///   frozen-receiver supersede gate 11 asserts. Without this clause an idle
     ///   shell and a SIGSTOPped receiver would look identical here.
     ///
-    /// The deferral is bounded by the transport, not by a timer we invent.
-    /// Direct QUIC closes a departed peer at its 21 s idle timeout (7 s
-    /// keepalive); a relay path stops passing `peer_present` after 8 s without
-    /// the peer's keepalive. The daemon's 8 s dead-link sweep then drops the
-    /// link and the next KnownPeer/warm-hold tick rebuilds it under the new sid.
-    /// A fixed grace shorter than the idle lifetime would recreate this bug; a
-    /// longer one would be an arbitrary number of minutes.
+    /// The deferral is bounded by the verdict: a peer that stops answering
+    /// heartbeats reads Suspect after 6 s and Down after 9 s, and the next
+    /// KnownPeer/warm-hold tick rebuilds the link under the new sid.
     fn old_link_survives_reconnect(&self, pid: &str) -> bool {
         let Some(l) = self.links.get(pid) else {
             return false;
         };
-        let Some(t) = l.transport.as_ref() else {
+        if l.transport.is_none() {
             return false;
-        };
-        // `is_alive` and `is_dead` answer different questions on a direct link:
-        // a primary whose peer ended its send half is still "alive" for writes
-        // but can never receive again, so it must not survive a reconnect.
-        let alive = t.is_alive() && !t.is_dead();
-        let usable = alive && peer_present(alive, l.direct, t.heard_ms(), t.idle_ms());
+        }
+        // The registry's verdict, and nothing read off the transport here: Up
+        // means the peer's daemon answered a heartbeat within the window, and
+        // a transport that is closed, dead or half-closed is never Up.
+        // Answering, not merely usable: a fresh link replacing a Suspect one
+        // is an "is the peer answering now" decision, so a link that missed
+        // its heartbeat is replaced.
+        let usable = self.link_liveness(pid).answering();
         if !usable {
             return false;
         }
@@ -1824,6 +2151,31 @@ impl Conn {
             .filter(|pending| pending.ephemeral)
             .map(|pending| pending.attempt);
         self.code_session = Some(CodeSession::new(sid, fingerprints, secret, promote_attempt));
+    }
+
+    /// Bind the confirmed ceremony as the code session of the link held under
+    /// `pid`, whichever transport it is on: a WebRTC link by the DTLS
+    /// fingerprints its confirmation bound, a direct QUIC link by the attempt
+    /// and secret (`CodeTransport::Direct` judges those; it has no
+    /// fingerprints, so none are recorded). Once; `false` while the link or
+    /// its fingerprints are not there yet.
+    pub async fn bind_ceremony_session(&mut self, pid: &str, secret: &str) -> bool {
+        if self.code_session.is_some() {
+            return true;
+        }
+        let fps = match self.links.get(pid) {
+            None => return false,
+            Some(l) if l.direct => (String::new(), String::new()),
+            Some(l) => match &l.peer {
+                Some(p) => match p.fingerprints().await {
+                    Some(fps) => fps,
+                    None => return false,
+                },
+                None => return false,
+            },
+        };
+        self.bind_code_session(pid, (&fps.0, &fps.1), secret);
+        true
     }
 
     /// Code authority for `pid` on its CURRENT link (`code_authority_check`):
@@ -2190,6 +2542,17 @@ impl Conn {
                 .is_none_or(|(at, level)| at.elapsed() < retired_sid_ttl(*level))
     }
 
+    /// Whether the member presence `pid`, holding no live link, is dialled now
+    /// ([`member_redial_due`]).
+    pub fn member_redial_due(&self, pid: &str) -> bool {
+        member_redial_due(
+            self.digest.suppressed_digest_adoptions.contains(pid),
+            self.digest.retired_at.get(pid).copied(),
+            self.resil.net_changed_at,
+            Instant::now(),
+        )
+    }
+
     /// The retry ladder (or the link cap) gave up on `pid`: retire it, for
     /// longer each time the same sid is given up on again. The level survives
     /// the re-adoption a lapsed window allows (that is a re-announce, not the
@@ -2218,6 +2581,45 @@ impl Conn {
         self.roster.insert(pid.to_string(), v.clone());
     }
 
+    /// Has a link of this sid ended before while its device was not a member?
+    pub fn ended_unadmitted(&self, pid: &str) -> bool {
+        self.digest.unadmitted_ends.contains_key(pid)
+    }
+
+    /// Retire the sid of a device the access store does not know: its link
+    /// ended while its fleet-hello was held as "not a member". That is no
+    /// transient fault a retry might clear, so the window grows four times
+    /// per return where [`Conn::retire_sid`] doubles it (2, 8, 32 minutes,
+    /// capped), and a stranger's redials thin out instead of repeating at the
+    /// sync tick for as long as it stays on signaling.
+    pub(super) fn retire_sid_unadmitted(&mut self, pid: &str) {
+        let ends = self.digest.unadmitted_ends.entry(pid.to_string()).or_insert(0);
+        let level = ends.saturating_mul(2);
+        *ends = ends.saturating_add(1);
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
+    /// Test entry for a local network change now (`note_network_change`).
+    #[cfg(test)]
+    pub(crate) fn network_changed_for_test(&mut self) {
+        self.resil.net_changed_at = Some(Instant::now());
+    }
+
+    /// Test entry for a sid retired `level` times before, the last time `ago`.
+    #[cfg(test)]
+    pub(crate) fn retire_sid_ago_for_test(&mut self, pid: &str, level: u32, ago: Duration) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let at = Instant::now().checked_sub(ago).expect("a past instant");
+        self.digest.retired_at.insert(pid.to_string(), (at, level));
+    }
+
+    /// Test entry for a ladder giving up on `pid` (`retire_sid`).
+    #[cfg(test)]
+    pub(crate) fn retire_sid_for_test(&mut self, pid: &str) {
+        self.retire_sid(pid);
+    }
+
     /// `retire_sid` without raising the level: the retirement window stays
     /// what the sid's history earned. For a ladder stop that says nothing
     /// about the path (the sid left, or never offered).
@@ -2225,6 +2627,28 @@ impl Conn {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         let level = self.digest.retired_at.get(pid).map_or(0, |(_, level)| *level);
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
+    /// The sid `pid` sent us the signal payload `data`. It is there either way,
+    /// so a departure noted for it is void. Only a signal that STARTS
+    /// something from the peer (an offer, a transport-offer or hint, a PAKE
+    /// or any other control) is contact that lifts a retirement: an answer or
+    /// a candidate only continues one of our own attempts, and a peer that
+    /// answers after the attempt was abandoned (a tunlion-core client ~20 s
+    /// late, 2026-12-19) otherwise lifted the retirement its exhausted ladder
+    /// earned after every rung, so the ladder never ended.
+    pub fn note_sid_signal(&mut self, pid: &str, data: &Value) {
+        let continues_ours = data["type"].as_str() == Some("candidate")
+            || (data["type"].as_str() == Some("description")
+                && data["description"]["type"].as_str() == Some("answer"));
+        if continues_ours && self.sid_retired(pid) {
+            self.builds.departed.remove(pid);
+            self.log.debug(&format!(
+                "tunlion: retired sid {pid} sent a late answer or candidate; still retired (only a new attempt from it lifts that)"
+            ));
+            return;
+        }
+        self.note_sid_contact(pid);
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
@@ -2323,11 +2747,10 @@ impl Conn {
         // refusals, impostors, identity-mismatch drops), OwnerCut and
         // ReplacementProven, plus the test-only repro; everything else needs
         // the verdict below Up.
+        // Answering: a drop of a link whose peer answers now is refused; one
+        // that stopped answering (Suspect) may be dropped for its repair.
         if !reason.immediate()
-            && matches!(
-                self.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            )
+            && self.link_liveness(pid).answering()
         {
             self.log.debug(&format!(
                 "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
@@ -2335,7 +2758,7 @@ impl Conn {
             return;
         }
         // The link's queued events are discarded with its stream.
-        let (old, _events) = self.unlink(pid);
+        let (old, _events) = self.unlink(pid, &format!("{reason:?}"));
         if let Some(old) = old {
             close_dropped_link(old);
         }
@@ -2374,7 +2797,7 @@ impl Conn {
     /// transport to carry it, in which case this is a plain `drop_link`).
     #[track_caller]
     pub fn drop_link_after_refusal(&mut self, pid: &str, mut frame: Value) -> bool {
-        let (old, events) = self.unlink(pid);
+        let (old, events) = self.unlink(pid, "refused: the link was told it is revoked");
         let Some(mut old) = old else {
             return false;
         };
@@ -2387,15 +2810,7 @@ impl Conn {
             close_dropped_link(old);
             return false;
         };
-        let mut random = [0u8; 16];
-        let nonce = match getrandom::getrandom(&mut random) {
-            Ok(()) => hex::encode(random),
-            // No randomness: still unique per process and never reused.
-            Err(_) => {
-                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
-            }
-        };
+        let nonce = refusal_nonce();
         frame["nonce"] = Value::String(nonce.clone());
         // Bind the ack to this cut's nonce and pid. A
         // link whose source is unassigned emits no source-tagged events, so
@@ -2432,19 +2847,16 @@ impl Conn {
         let closing: Vec<Arc<dyn Transport>> =
             old.transport.take().into_iter().chain(std::mem::take(&mut old.workers)).collect();
         drop(old);
-        let log = self.log.clone();
-        let pid = pid.to_string();
-        tokio::spawn(async move {
-            let outcome = deliver_refusal(t.as_ref(), &frame, watch, REFUSAL_ACK_BUDGET).await;
-            log.debug(&format!("link-revoked to {pid}: {}", outcome.describe()));
-            for t in closing {
-                t.force_close();
-            }
-            if let Some(p) = peer {
-                p.mark_closed();
-                p.close().await;
-            }
-        });
+        let close = NotifiedClose {
+            pid: pid.to_string(),
+            t,
+            frame,
+            watch,
+            budget: REFUSAL_ACK_BUDGET,
+            closing,
+            peer,
+        };
+        tokio::spawn(close.run(self.log.clone()));
         true
     }
 
@@ -2454,8 +2866,34 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     #[track_caller]
-    fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
-        self.unlink_inner(pid, true)
+    fn unlink(&mut self, pid: &str, why: &str) -> (Option<Link>, Option<LinkEvents>) {
+        self.unlink_inner(pid, true, why)
+    }
+
+    /// What the daemon says of a link, in one place: who it is (the name it
+    /// was filed under, the name it proved, the key it authenticated), what
+    /// it rides, and which generation. The identity part of every link line.
+    pub(crate) fn link_facts(&self, pid: &str, link: &Link) -> String {
+        let key = crate::access_gate::peer_device_key(link)
+            .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
+        format!(
+            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            link.name,
+            link.verified_name,
+            key.as_deref().unwrap_or("none"),
+            link.direct_route,
+            link.direct,
+            link.generation,
+            link.established_at.map_or(0, |t| t.elapsed().as_secs()),
+        )
+    }
+
+    /// A link was filed. Noted once, at info in the log (`LogSink::note`), by
+    /// every path that files one.
+    pub(crate) fn note_link_open(&self, pid: &str, how: &str) {
+        if let Some(link) = self.links.get(pid) {
+            self.log.note(&format!("link opened ({how}): {}", self.link_facts(pid, link)));
+        }
     }
 
     /// `cancel_builds=false` is the install path: the completing build is
@@ -2466,6 +2904,7 @@ impl Conn {
         &mut self,
         pid: &str,
         cancel_builds: bool,
+        why: &str,
     ) -> (Option<Link>, Option<LinkEvents>) {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
@@ -2476,6 +2915,15 @@ impl Conn {
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
         if cancel_builds {
+            // A real teardown ends any relay-rescue hold or standby for this
+            // pid: the displaced direct link closes with it (an install
+            // replaces through `cancel_builds = false` and sets its own).
+            if let Some(held) = self.resil.rescue_hold.remove(pid) {
+                close_dropped_link(held.link);
+            }
+            if let Some((parked, _, _)) = self.resil.rescue_parked.remove(pid) {
+                builds::discard_built(parked);
+            }
             let link_gen = self.links.get(pid).map(|l| l.generation);
             let newer_in_flight = link_gen.is_some_and(|g| {
                 self.builds
@@ -2514,7 +2962,9 @@ impl Conn {
         self.digest.clear_peer(pid);
         self.direct.buffered_offers.remove(pid);
         self.direct.held_signals.remove(pid);
-        self.builds.stuck_retry.remove(pid);
+        if self.builds.stuck_retry.remove(pid).is_some() {
+            self.log.debug(&format!("tunlion: ladder ended sid={pid} reason=link-dropped"));
+        }
         // A promotion dies with its link: nothing will adopt the standby, and a
         // barrier still waiting on the peer must release onto the old path. One
         // already handed over is the exception: its adoption is queued and needs
@@ -2532,6 +2982,14 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if old.is_some() {
+            self.link_epoch += 1;
+        }
+        if let Some(l) = old.as_ref() {
+            // Every link leaves through here, so this is the one place a
+            // close says why.
+            self.log.note(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
+        }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown
             // goes with it.
@@ -2566,6 +3024,16 @@ impl Conn {
             for t in l.transport.iter().chain(l.workers.iter()) {
                 t.force_close();
                 n += 1;
+            }
+            // Every WebRTC peer connection too, the one place a stop releases
+            // them: a link still connecting has a peer connection and no
+            // transport. Left open, it outlived an engine whose process lives
+            // on (tunlion-core restarts its engine on every network change)
+            // and kept refreshing its TURN allocations, hours past their
+            // credentials. Never awaited here (F8): mark, then close on a task.
+            if let Some(p) = l.peer.clone() {
+                p.mark_closed();
+                tokio::spawn(async move { p.close().await });
             }
         }
         // A promotion's direct standby is a live QUIC connection too.
@@ -2623,13 +3091,43 @@ impl Conn {
         }
     }
 
+    /// The peers this device keeps linked, as ONE fact: its pairings plus the
+    /// members of its mesh it has a live admitted link to, each with the dial
+    /// that holds it. A pairing is held by the pair dial (warm-hold's own); a
+    /// member has no pair secret and is held by the fleet dial, which redials
+    /// on presence (`fleet_arm_allowed`). Warm-hold and the fleet redial both
+    /// read membership from here, so neither decides it alone. Sorted by name.
+    ///
+    /// A member with no live link yet is not listed: nothing here can know it
+    /// exists until the fleet channel shows it, and the fleet dial is what
+    /// brings it up.
+    pub fn kept_warm_peers(&self, devices: &[(String, String)]) -> Vec<KeptPeer> {
+        let mut kept: Vec<KeptPeer> = devices
+            .iter()
+            .map(|(n, sec)| KeptPeer { name: n.clone(), dial: WarmDial::Pair, secret: Some(sec.clone()) })
+            .collect();
+        for (pid, l) in &self.links {
+            if !l.fleet_admitted()
+                || !self.link_liveness(pid).answering()
+            {
+                continue;
+            }
+            let name = l.verified_name.clone().unwrap_or_else(|| l.name.clone());
+            if kept.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            kept.push(KeptPeer { name, dial: WarmDial::Fleet, secret: None });
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        kept
+    }
+
     /// Check for warm peers that need connections and establish them.
     /// Called periodically from the daemon event loop. Returns the list of
     /// peers we attempted to connect to.
     ///
-    /// `auto_warm`: sync the auto tier (ALL online paired devices). Default ON
-    /// (`auto-warm` setting); forced on while L3 is up. When off, the auto tier
-    /// is cleared and only configured + recent peers stay warm.
+    /// Syncs the auto tier (ALL online paired devices, capped by `warm-max`)
+    /// along with the configured and recent peers.
     ///
     /// KEYED BY DEVICE, not by display name. Every tier is a devices.json
     /// PETNAME (the known-peer arrival, `note_warm_use` and `warm-peers` all
@@ -2645,59 +3143,56 @@ impl Conn {
     /// This reads its settings and the device store inline. The daemon loop
     /// never calls it: it reads both off the loop and calls
     /// [`Conn::warm_hold_tick_with`] under the read's [`StoreView`].
-    pub async fn warm_hold_tick(&mut self, auto_warm: bool) -> Vec<String> {
+    pub async fn warm_hold_tick(&mut self) -> Vec<String> {
         let settings = WarmSettings::read(&*self.host);
-        self.warm_hold_tick_with(&settings, auto_warm).await
+        self.warm_hold_tick_with(&settings).await
     }
 
     /// [`Conn::warm_hold_tick`] on settings already read. Every store fact
     /// it, and the dials it starts, decides on comes from the [`StoreView`]
     /// in scope (`Conn::scope_store_view`) when one is set, else is read now.
-    pub async fn warm_hold_tick_with(&mut self, settings: &WarmSettings, auto_warm: bool) -> Vec<String> {
+    pub async fn warm_hold_tick_with(&mut self, settings: &WarmSettings) -> Vec<String> {
         // Reload configured peers from settings to stay in sync
         self.apply_warm_peers(settings.warm_peers.as_deref());
         let devices = self.store_devices();
-        if auto_warm {
-            let mut online: Vec<(String, Option<Instant>)> = devices
-                .iter()
-                .filter(|(name, secret)| {
-                    let channel = self.host.channel_of(secret);
-                    self.roster.iter().any(|(pid, v)| {
-                        v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
-                    })
-                        || self.links.iter().any(|(pid, l)| {
-                            matches!(
-                                self.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Up { .. }
-                            ) && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
-                        })
+        let mut online: Vec<(String, Option<Instant>)> = devices
+            .iter()
+            .filter(|(name, secret)| {
+                let channel = self.host.channel_of(secret);
+                self.roster.iter().any(|(pid, v)| {
+                    v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
                 })
-                .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
-                .collect();
-            // Change 4 size guard: over warm-max, keep the most recently USED peers
-            // warm (never-used peers rank last; name tie-break keeps it deterministic).
-            let cap = settings.warm_max;
-            if online.len() > cap {
-                online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                online.truncate(cap);
+                    || self.links.iter().any(|(pid, l)| {
+                        self.link_liveness(pid).answering() && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
+                    })
+            })
+            .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
+            .collect();
+        // Change 4 size guard: over warm-max, keep the most recently USED peers
+        // warm (never-used peers rank last; name tie-break keeps it deterministic).
+        let cap = settings.warm_max;
+        if online.len() > cap {
+            online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            online.truncate(cap);
+        }
+        let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
+        // By name, so the log (and the sim's trace) never follows a
+        // hasher's order.
+        current.sort();
+        current.dedup();
+        for name in &current {
+            if !self.warm_hold.auto.contains(name) {
+                self.warm_hold.auto.insert(name.clone());
+                self.log.debug(&format!("warm-hold: auto-warming peer '{name}'"));
             }
-            let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
-            // By name, so the log (and the sim's trace) never follows a
-            // hasher's order.
-            current.sort();
-            current.dedup();
-            for name in &current {
-                if !self.warm_hold.auto.contains(name) {
-                    self.warm_hold.auto.insert(name.clone());
-                    self.log.debug(&format!("warm-hold: auto-warming peer '{name}'"));
-                }
-            }
-            // Drop peers that went offline (or fell over the warm-max recency cut)
-            self.warm_hold.auto.retain(|name| current.contains(name));
-        } else {
-            if !self.warm_hold.auto.is_empty() {
-                self.log.debug("warm-hold: auto-warm off, clearing auto tier");
-                self.warm_hold.auto.clear();
+        }
+        // Drop peers that went offline (or fell over the warm-max recency cut)
+        self.warm_hold.auto.retain(|name| current.contains(name));
+        // Members of the mesh are kept by the fleet dial, not this one: say so,
+        // so the log shows every peer this device keeps and how.
+        for k in self.kept_warm_peers(&devices) {
+            if k.dial == WarmDial::Fleet {
+                self.log.debug(&format!("warm-hold: member '{}' of the mesh, held by the fleet dial", k.name));
             }
         }
         let mut connected = Vec::new();
@@ -2721,10 +3216,7 @@ impl Conn {
                     .links
                     .iter()
                     .map(|(pid, l)| {
-                        let up = matches!(
-                            self.link_liveness(pid),
-                            crate::link_manager::liveness::Liveness::Up { .. }
-                        );
+                        let up = self.link_liveness(pid).answering();
                         WarmLinkView {
                             pid: pid.as_str(),
                             petname: link_petname(l),
@@ -2759,10 +3251,7 @@ impl Conn {
                 WarmDecision::Skip { pid } => {
                     // A link still mid-attempt is not a result yet; one that
                     // carries traffic settles a started warm build as a success.
-                    if matches!(
-                        self.link_liveness(&pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    ) {
+                    if self.link_liveness(&pid).answering() {
                         self.warm_hold.settle_pending(&peer, true);
                     }
                     // The live link's principal rides along, so a gate can see
@@ -2818,7 +3307,7 @@ impl Conn {
                 // Candidate gathering (public_ip probe + srflx) runs off the
                 // loop (`gather_and_offer`), so arming the warm dial returns at
                 // once and is never cut short half-way.
-                self.start_direct(&pid, petname, secret).await;
+                self.start_direct(&pid, secret).await;
                 self.note_binding(&pid, (petname.clone(), secret.clone()));
             }
             let result = self.establish_as(info, None).await;
@@ -2832,10 +3321,7 @@ impl Conn {
                     // The backoff is settled on what the link CARRIES: an
                     // attempt still in flight is only started, and the next
                     // look decides whether it came up.
-                    let up = matches!(
-                        self.link_liveness(&pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    );
+                    let up = self.link_liveness(&pid).answering();
                     if up {
                         self.warm_hold.note_success(&peer);
                     } else {
@@ -2882,10 +3368,7 @@ impl Conn {
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
         // warm-hold re-dial a departed visitor from that entry forever.
-        if matches!(
-            self.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ) {
+        if self.link_liveness(pid).answering() {
             return false;
         }
         // An attempt toward it is still standing: its retry ladder ends at the
@@ -2943,7 +3426,8 @@ impl Conn {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                record_refusal(&mut self.refused, name, why, now);
+                let key = crate::access_gate::peer_device_key(l).map(hex::encode);
+                record_refusal(&mut self.refused, name, HeldRefusal { why, at: now, code: None, key });
             }
         }
         // C26: collect the announcement, print after the borrow ends so the
@@ -3035,6 +3519,8 @@ impl Conn {
         // #892: a direct link to a sid that left ends by the departure, not
         // by its path (a restarted daemon sends no QUIC close).
         self.note_sid_departed(pid_val);
+        // A device that returns does so on a new sid: its refusals are not this one's.
+        self.digest.unadmitted_ends.remove(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
         // be swallowed by a hand-over already in flight: clear BOTH once-only
         // markers first, so the queued barrier and the controls it carried can
@@ -3327,7 +3813,7 @@ impl Conn {
             } else if unnamed && !show_raw {
                 continue;
             } else {
-                let (m, t, n) = presence_glyph(l.presence, &*self.log);
+                let (m, t, n) = presence_glyph(l.presence, self.link_liveness(id), &*self.log);
                 parts.push(peer_entry(&*self.log, l.label(), m, t, n));
             }
         }
@@ -3351,28 +3837,39 @@ impl Conn {
     pub async fn apply_signal(&mut self, from: &str, data: Value) {
         let peer = match self.link(from).and_then(|l| l.peer.clone()) {
             Some(p) => p,
-            None => return,
+            None => {
+                self.log.debug(&format!("tunlion: SIGNAL-DROPPED peer={from}: no WebRTC peer on the link (offer={})", is_offer_data(&data)));
+                return;
+            }
         };
         // The initiator rebuilt its peer connection on the same sid (a
         // rotation): its offer carries a new `pc` tag. Applying it to the
         // responder that answered the OLD connection is a renegotiation across
-        // two different DTLS endpoints, which never connects. Rebuild a fresh
-        // responder for it instead, unless the link is already serving bytes.
+        // two different DTLS endpoints, which the fingerprint guard refuses:
+        // the offer is never answered. Rebuild a fresh responder for it
+        // instead. A link that reads as serving keeps its responder only for
+        // an offer that is not from a LATER connection: "serving" is this
+        // end's belief (a data channel is latched dead only by a read or a
+        // stalled write), and a newer tag says the peer already closed it.
+        // Refusing that offer left the owner's Mac unanswerable to dovm and
+        // build-1 for hours (2026-12-19). The teardown still goes through
+        // `drop_link`'s gate, which never drops a link whose peer answers.
         let serving = self
             .links
             .get(from)
             .and_then(|l| l.transport.as_ref())
             .is_some_and(|t| !t.is_dead());
-        if !serving
-            && peer.polite
-            && is_offer_data(&data)
-            && new_peer_connection(peer.remote_pc().await, data["pc"].as_u64())
-        {
+        let fresh = if peer.polite && is_offer_data(&data) {
+            let (answered, offered) = (peer.remote_pc().await, data["pc"].as_u64());
+            new_peer_connection(answered, offered) && (!serving || newer_peer_connection(answered, offered))
+        } else {
+            false
+        };
+        if fresh {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
-            self.drop_link(from, DropReason::Replaced);
-            if let Err(e) = self.ensure_responder(from, &data).await {
+            if let Err(e) = self.replace_responder(from, &data).await {
                 self.log.trace(&format!("signal: fresh responder failed: {e} (recovering)"));
                 return;
             }
@@ -3388,11 +3885,49 @@ impl Conn {
             }
             return;
         }
+        let offer = is_offer_data(&data).then(|| data.clone());
         match peer.handle_signal(data).await {
+            Err(e) if offer.is_some() && e.downcast_ref::<net::DescriptionRefused>().is_some() => {
+                // Refusal is not silence: the old responder can never take an
+                // offer from another DTLS endpoint, and a trace line left the
+                // sender waiting out its watchdog, then retrying into the same
+                // refusal. Say so, and answer it from a fresh responder
+                // (`drop_link`'s gate keeps a link whose peer still answers).
+                let offer = offer.unwrap_or_default();
+                self.log.note(&format!(
+                    "link {from}: offer refused by the current connection ({e}); answering it from a fresh responder"
+                ));
+                if let Err(e) = self.replace_responder(from, &offer).await {
+                    self.log.note(&format!("link {from}: fresh responder for a refused offer failed: {e}"));
+                    return;
+                }
+                let envelope = json!({ "from": from, "data": offer.clone() });
+                if self.build_pending(from) {
+                    self.stage_signal(&envelope);
+                    return;
+                }
+                if self.hold_for_direct(&envelope) {
+                    return;
+                }
+                let replaced = self
+                    .link(from)
+                    .and_then(|l| l.peer.clone())
+                    .filter(|p| !Arc::ptr_eq(p, &peer));
+                let Some(fresh) = replaced else {
+                    self.log.note(&format!(
+                        "link {from}: kept the current connection, its peer still answers; the refused offer stays unanswered"
+                    ));
+                    return;
+                };
+                {
+                    if let Err(e) = fresh.handle_signal(offer).await {
+                        self.log.note(&format!("link {from}: fresh responder could not take the offer: {e}"));
+                    }
+                }
+            }
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
-                self.drop_link(from, DropReason::Replaced);
-                if let Err(e) = self.ensure_responder(from, &offer).await {
+                if let Err(e) = self.replace_responder(from, &offer).await {
                     self.log.trace(&format!("signal: glare rebuild failed: {e} (recovering)"));
                     return;
                 }
@@ -3404,6 +3939,24 @@ impl Conn {
             }
             Err(e) => self.log.trace(&format!("signal failed to apply: {e} (recovering)")),
         }
+    }
+
+    /// Drop `from`'s link and build a responder for `offer` in its place. The
+    /// replacement stands for the link it replaces: what that one was bound to
+    /// (the pair secret a dial for a known device gave it) is carried over, or
+    /// the new link would never prove the device and whatever waited on the
+    /// device would wait for ever. Trust is never carried: the new link proves
+    /// itself.
+    async fn replace_responder(&mut self, from: &str, offer: &Value) -> Result<()> {
+        let bound = self.links.get(from).and_then(|l| l.expected_secret.clone());
+        self.drop_link(from, DropReason::Replaced);
+        self.ensure_responder(from, offer).await?;
+        if let (Some(bound), Some(link)) = (bound, self.links.get_mut(from)) {
+            if link.expected_secret.is_none() {
+                link.expected_secret = Some(bound);
+            }
+        }
+        Ok(())
     }
 
     /// The SDP tail every driver loop runs after `ensure_responder`: stage the
@@ -3448,7 +4001,31 @@ impl Conn {
                     .insert(from.to_string(), json!({ "id": from, "uid": uid }));
             }
         }
-        if self.links.contains_key(from) {
+        let is_offer = data["type"].as_str() == Some("description")
+            && data["description"]["type"].as_str() == Some("offer");
+        if let Some(link) = self.links.get(from) {
+            // The peer is building the relay beside a direct link of ours that
+            // has no WebRTC peer to answer with (its stall ladder fired before
+            // ours). Dropping the offer strands its relay: the offer is sent
+            // once per connection. Build the answering side beside the
+            // incumbent, the same make-before-break the escalating end runs;
+            // `deliver_sdp_signal` stages the offer into that build.
+            if is_offer && link.direct && link.peer.is_none() && !self.build_pending(from) {
+                let info = self
+                    .roster
+                    .get(from)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "id": from }));
+                self.log.debug(&format!(
+                    "tunlion: RELAY-OFFER-BESIDE-DIRECT peer={from}: building the answering relay link beside the direct link"
+                ));
+                // The peer committed to the relay for this pair: this end is
+                // committed too, so the install arms its upgrade prober and the
+                // pair can return to direct together (the escalating end does
+                // the same in `escalate_to_relay`).
+                self.resil.relay_committed.insert(from.to_string());
+                self.establish_relay_rescue(info, Some(true)).await?;
+            }
             return Ok(());
         }
         if data["type"].as_str() == Some("description")
@@ -3629,7 +4206,7 @@ mod relay_privacy_tests {
                 Arc::new(crate::host::NoHost),
             );
             assert!(!conn.direct_ok, "relay mode must not keep direct_ok");
-            conn.start_direct("peer-sid", "peer", "00").await;
+            conn.start_direct("peer-sid", "00").await;
             conn.start_direct_fleet("peer-sid", "00").await;
             let _ = conn
                 .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead, true)
@@ -3690,7 +4267,7 @@ mod relay_privacy_tests {
             conn.roster
                 .insert(pid.to_string(), json!({ "id": pid, "direct": false }));
             conn.direct.webrtc_only.insert(pid.to_string());
-            conn.start_direct(pid, "web", "00").await;
+            conn.start_direct(pid, "00").await;
             assert!(
                 conn.direct_pending.is_empty(),
                 "a browser peer armed the direct-QUIC ladder"
@@ -3845,12 +4422,24 @@ pub fn refused_name(l: &Link, pid: &str) -> String {
 /// How many refused links `status` keeps: the most recent ones.
 pub const REFUSED_KEEP: usize = 16;
 
+/// A refusal a peer gave this device: its words, when (unix seconds), the
+/// typed code its frame carried (a link-revoked frame carries one; a refused
+/// key exchange does not), and the refusing device's key when its link had
+/// proved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRefusal {
+    pub why: String,
+    pub at: u64,
+    pub code: Option<crate::refusal::Code>,
+    pub key: Option<String>,
+}
+
 /// Record a refusal, keeping only the [`REFUSED_KEEP`] most recent, so a peer
 /// that re-dials under fresh session ids cannot grow the list. Pure.
-pub fn record_refusal(map: &mut SimHashMap<String, (String, u64)>, name: String, why: String, at: u64) {
-    map.insert(name, (why, at));
+pub fn record_refusal(map: &mut SimHashMap<String, HeldRefusal>, name: String, held: HeldRefusal) {
+    map.insert(name, held);
     while map.len() > REFUSED_KEEP {
-        let oldest = map.iter().min_by(|a, b| a.1 .1.cmp(&b.1 .1).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
+        let oldest = map.iter().min_by(|a, b| a.1.at.cmp(&b.1.at).then(a.0.cmp(b.0))).map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
                 map.remove(&k);
@@ -3868,7 +4457,7 @@ mod refused_record_tests {
     fn the_refused_list_keeps_only_the_most_recent() {
         let mut m = SimHashMap::default();
         for i in 0..(REFUSED_KEEP as u64 + 10) {
-            record_refusal(&mut m, format!("sid-{i} (unverified)"), "why".into(), i);
+            record_refusal(&mut m, format!("sid-{i} (unverified)"), HeldRefusal { why: "why".into(), at: i, code: None, key: None });
         }
         assert_eq!(m.len(), REFUSED_KEEP);
         assert!(!m.contains_key("sid-0 (unverified)"), "the oldest went first");

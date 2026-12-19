@@ -46,7 +46,6 @@ fn budget() -> BTreeMap<&'static str, usize> {
         // cfg(not(windows))).
         ("exec_recv.rs", 7),
         ("file_io.rs", 5),
-        ("install_service.rs", 5),
         // 5 -> 4: the reload answer is portable (ctl's Windows stub says
         // None) and the daemon's argv and launchd job moved into platform/.
         ("update_cmd.rs", 4),
@@ -145,7 +144,7 @@ fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
             if rel.starts_with("platform/") {
                 continue; // the designated home
             }
-            let n = count(&std::fs::read_to_string(&path).unwrap_or_default());
+            let n = count(&tunlion_source_scan::read_to_string(&path).unwrap_or_default());
             if n > 0 {
                 out.insert(rel, n);
             }

@@ -260,8 +260,8 @@ impl IdentityService {
             .store
             .persisted_principal_for_cert(cert, own_user_pub.as_ref());
         // Is the proven key a recognized sibling (recorded, or on a joined
-        // device listed by the owner's roster)?
-        let recognized = self.store.sibling_recognized(&cert.device_pub);
+        // device the access store holds as a member)?
+        let recognized = self.store.sibling_recognized(&cert.device_pub, now_secs());
         let (deadline, _clock) =
             effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
         ExposeRecord {
@@ -423,14 +423,10 @@ impl IdentityService {
         let Some(record) = self.store.devices_find_by_device_pub(device_pub) else {
             return renewal::Standing::default();
         };
-        let stored = record["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let stored = crate::recv::store::record_key(&record);
         renewal::Standing {
             known: true,
-            revoked: record["certRevoked"].as_bool() == Some(true)
-                || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED),
+            revoked: crate::recv::store::record_is_revoked(&record),
             lapsed: record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED),
             stored_device_pub: stored,
             access_until: (record["principalKind"].as_str() == Some("delegated"))
@@ -466,7 +462,7 @@ impl IdentityService {
                     .store
                     .devices_find_by_device_pub(&device_pub)
                     .as_ref()
-                    .and_then(|r| DeviceCert::from_json(&r["deviceCert"]))
+                    .and_then(|r| crate::recv::store::record_cert(&r))
                 else {
                     self.log
                         .debug("  cert renewal refused: no stored certificate to extend");
@@ -486,7 +482,7 @@ impl IdentityService {
                     return CertRenewal::Unsigned;
                 };
                 if let Some(record) = self.store.devices_find_by_device_pub(&device_pub) {
-                    if let Some(name) = record["name"].as_str() {
+                    if let Some(name) = crate::recv::store::record_label(&record) {
                         let _ = self.store.devices_upsert_atomic(
                             name,
                             None,
@@ -536,7 +532,7 @@ impl IdentityService {
             .store
             .local_device_cert_record()
             .as_ref()
-            .and_then(|r| r["name"].as_str().map(str::to_string))
+            .and_then(|local| local["name"].as_str().map(str::to_string))
             .unwrap_or_default();
         let body = json!({ "name": name, "cert": fresh.to_json() });
         match self.store.write_local_device_cert_record(&body) {
@@ -579,11 +575,7 @@ impl IdentityService {
     }
 
     pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.device_cert_revoked(device_pub)
-    }
-
-    pub fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.delisted_sibling_tombstoned(device_pub)
+        self.store.device_cert_revoked(device_pub, now_secs())
     }
 
     pub fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
@@ -623,6 +615,14 @@ pub fn local_device_cert(
     if let Some(cert) = store.local_device_cert(overlay_pub.as_ref(), display_name) {
         return Some(cert);
     }
+    if let (Some(overlay_pub), Ok(owner_kp)) = (
+        overlay_pub,
+        crate::owner_authority::load_owner_device_signer(store.root()),
+    ) {
+        if let Ok(cert) = DeviceCert::certify_with(&owner_kp, overlay_pub, now_secs(), CERT_TTL_SECS) {
+            return Some(cert);
+        }
+    }
     if let Ok(kp) = overlay.keypair() {
         if let Ok(cert) = DeviceCert::self_certify(&kp, now_secs(), CERT_TTL_SECS) {
             return Some(cert);
@@ -641,7 +641,7 @@ pub struct ExposeRecord {
     /// Its composed deadline (`effective_principal_deadline`).
     pub deadline: u64,
     /// The proven key is a recognized sibling (recorded, or on a joined
-    /// device listed by the owner's roster).
+    /// device the access store holds as a member).
     pub recognized: bool,
 }
 
@@ -791,12 +791,115 @@ pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Optio
     if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
         return None;
     }
-    let name = l.verified_name.as_deref()?;
+    l.verified_name.as_deref()?;
+    let secret = l.pair_secret()?;
     let view = conn.store_view();
-    match crate::identity::record_device_key(l, name, view.as_deref()) {
+    match crate::identity::record_device_key(l, secret, view.as_deref()) {
         Some(k) if k == cert.device_pub => None,
         Some(_) => Some("the certificate names a different device than the record this link is paired as"),
         None => Some("this link's paired record holds no certificate; pair again to give it one"),
+    }
+}
+
+/// The links a device's new daemon incarnation replaces. A device runs one
+/// daemon, so when a daemon link proves device key `key` on sid `proven`, any
+/// other daemon link holding that key belongs to an earlier incarnation of it
+/// (a restart, a new signaling socket): it cannot carry bytes again, yet its
+/// transport reads as alive until its heartbeat times out, and the device
+/// shows as down for that long. A command process is not a daemon and is left
+/// alone. Pure over `(sid, device key, is daemon)`.
+pub fn superseded_daemon_links(
+    links: &[(String, Option<[u8; 32]>, bool)],
+    proven: &str,
+    key: &[u8; 32],
+) -> Vec<String> {
+    let proven_is_daemon = links.iter().any(|(sid, _, daemon)| sid == proven && *daemon);
+    if !proven_is_daemon {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = links
+        .iter()
+        .filter(|(sid, k, daemon)| sid != proven && *daemon && k.as_ref() == Some(key))
+        .map(|(sid, _, _)| sid.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// [`superseded_daemon_links`] with each link's route: (sid, key, daemon,
+/// lan). A proof never retires a LAN link of that key, whatever route proved
+/// it. Each end proves its links in its own order, so "the earlier one" names
+/// a different connection on each end: two daemons that discovered each other
+/// dial at once and hold two local links, and a direct link may prove the key
+/// a moment after the LAN one. Retiring by that order left the two ends with
+/// no link in common, and both died. Which LAN link stays is the LAN duplicate
+/// rule's alone (`lan_glue::lan_duplicates_for`, the link the lower key
+/// dialed), the one answer both ends compute; a LAN link otherwise ends only
+/// with its own liveness. Pure.
+pub fn superseded_daemon_links_lan(
+    links: &[(String, Option<[u8; 32]>, bool, bool)],
+    proven: &str,
+    key: &[u8; 32],
+) -> Vec<String> {
+    let plain: Vec<(String, Option<[u8; 32]>, bool)> = links.iter().map(|(s, k, d, _)| (s.clone(), *k, *d)).collect();
+    superseded_daemon_links(&plain, proven, key)
+        .into_iter()
+        .filter(|old| !links.iter().any(|(sid, _, _, lan)| sid == old && *lan))
+        .collect()
+}
+
+#[cfg(test)]
+mod superseded_daemon_links_tests {
+    use super::{superseded_daemon_links, superseded_daemon_links_lan};
+
+    #[test]
+    fn a_daemon_proving_a_key_replaces_the_earlier_daemon_links_of_that_key_only() {
+        let k = [7u8; 32];
+        let other = [8u8; 32];
+        let links = vec![
+            ("new".to_string(), Some(k), true),
+            ("old-daemon".to_string(), Some(k), true),
+            ("old-command".to_string(), Some(k), false),
+            ("another-device".to_string(), Some(other), true),
+            ("unproven".to_string(), None, true),
+        ];
+        assert_eq!(superseded_daemon_links(&links, "new", &k), ["old-daemon"]);
+        // A command process proving the key replaces nothing.
+        let cmd = vec![("cmd".to_string(), Some(k), false), ("old".to_string(), Some(k), true)];
+        assert!(superseded_daemon_links(&cmd, "cmd", &k).is_empty());
+    }
+
+    /// Two local-discovery links that the two daemons dialed at each other
+    /// prove the same key in either order on either end. Which one stays is
+    /// the LAN duplicate rule's (`lan_duplicates_for`: the one the lower key
+    /// dialed, the same answer on both ends); retiring "the earlier one" here
+    /// kept a different connection on each end, and both died (the pty-resume
+    /// V1 setup after a stopped daemon re-linked).
+    #[test]
+    fn a_lan_link_never_supersedes_another_lan_link_of_the_same_key() {
+        let k = [7u8; 32];
+        let links = vec![
+            ("lan-new".to_string(), Some(k), true, true),
+            ("lan-old".to_string(), Some(k), true, true),
+            ("wan-old".to_string(), Some(k), true, false),
+        ];
+        assert_eq!(superseded_daemon_links_lan(&links, "lan-new", &k), ["wan-old"]);
+    }
+
+    /// A link of any other route proving the key does not retire a LAN link
+    /// either: the far end keeps that LAN link (its duplicate rule chose it),
+    /// so retiring it here left the two ends holding no link in common. Seen
+    /// in exec gate R: boxb retired its LAN link when a direct link proved
+    /// boxa's key a moment later, boxa kept it, and the exec placed on it died.
+    #[test]
+    fn a_link_of_another_route_never_supersedes_a_lan_link() {
+        let k = [7u8; 32];
+        let links = vec![
+            ("wan-new".to_string(), Some(k), true, false),
+            ("lan-old".to_string(), Some(k), true, true),
+            ("wan-old".to_string(), Some(k), true, false),
+        ];
+        assert_eq!(superseded_daemon_links_lan(&links, "wan-new", &k), ["wan-old"]);
     }
 }
 
@@ -1195,7 +1298,7 @@ mod tests {
         let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None, name: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
@@ -1368,18 +1471,18 @@ mod tests {
 
         impl HostServices for RecordHost {
             fn settings_get_str(&self, key: &str) -> Option<String> { NoHost.settings_get_str(key) }
-            fn devices_load(&self) -> Vec<(String, String)> { NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { self.records.pairings() }
+            fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> { self.records.cert_for_key(key) }
+            fn pairing_proves_key(&self, key: &[u8; 32]) -> bool { self.records.pairing_proves_key(key) }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { NoHost.relay_forbidden() }
             fn channel_of(&self, secret: &str) -> String { NoHost.channel_of(secret) }
-            fn roster_snapshot_json(&self) -> Option<String> { NoHost.roster_snapshot_json() }
             fn fleet_rv_present(&self) -> bool { false }
             fn config_dir(&self) -> std::path::PathBuf { self.access.clone() }
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
             fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
-            fn device_cert_for(&self, name: &str) -> Option<DeviceCert> { self.records.device_cert_for(name) }
         }
 
         /// One instance on its own store: the identity service, and the store
@@ -1624,7 +1727,7 @@ mod tests {
             assert!(!shell(&conn).allowed(), "a proof alone opened the shell");
 
             // Allowed: the owner enrols the key and grants it.
-            rig.mesh.owner(tunlion_objects::Object::Enrol { device: peer.1.device_pub, until: None });
+            rig.mesh.owner(tunlion_objects::Object::Enrol { device: peer.1.device_pub, until: None, name: None });
             rig.mesh.grant(peer.1.device_pub, tunlion_objects::Verb::Files);
             assert!(files(&conn).allowed, "an enrolled, granted key on a proven link");
             let _ = std::fs::remove_dir_all(&root);

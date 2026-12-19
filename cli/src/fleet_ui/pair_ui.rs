@@ -15,11 +15,11 @@ use filament_pair::words::SpokenSas;
 /// read-only mount of the share root; shell, writes and routes stay deliberate).
 /// It is a statement, not a dialog: the pairing continues on its own, so no
 /// button-shaped text that pressing would do nothing about.
-pub fn render_same_person_banner(device_name: &str) -> String {
+pub fn render_same_person_banner(device_name: &crate::device_names::DeviceAddr) -> String {
     let ok = ui::paint(Tone::Ok, ui::glyph_ok());
     format!(
         "\n  {head}\n\n  {you}\n    {ok} Send each other files\n    {ok} Read your shared folder\n    {ok} Reach ports you choose to expose\n\n  {later}",
-        head = ui::paint(Tone::Bold, &format!("{device_name} is one of your devices")),
+        head = ui::paint(Tone::Bold, &format!("{device_name} is one of your devices", device_name = device_name.shown())),
         you = "Your devices can",
         later = ui::paint(
             Tone::Dim,
@@ -29,13 +29,13 @@ pub fn render_same_person_banner(device_name: &str) -> String {
 }
 
 /// The receipt once one of your own devices is connected.
-pub fn render_same_person_success(device_name: &str) -> String {
+pub fn render_same_person_success(device_name: &crate::device_names::DeviceAddr) -> String {
     format!(
         "  {ok} {name} connected \u{b7} your devices\n\n  {next}\n    tunlion send <file> --to {word}\n    tunlion devices",
         ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-        name = ui::paint(Tone::Bold, device_name),
+        name = ui::paint(Tone::Bold, &device_name.shown()),
         next = ui::paint(Tone::Dim, "Next time, from here:"),
-        word = crate::refusal::word(device_name),
+        word = crate::refusal::word(&device_name.shown()),
     )
 }
 
@@ -80,7 +80,7 @@ pub fn render_pake_mismatch() -> String {
 }
 
 /// Render the inter-user per-cap + direction + expiry form (after "Yes, they match").
-pub fn render_inter_user_form(peer_name: &str) -> String {
+pub fn render_inter_user_form(peer_name: &crate::device_names::DeviceAddr) -> String {
     format!(
         "{ok} Words matched. What may \"{peer_name}\" do, and for how long?\n\n\
          {send} {port}\n\
@@ -96,25 +96,24 @@ pub fn render_inter_user_form(peer_name: &str) -> String {
         send = "   [ ] send me files",
         port = "[ ] reach my port [ 8080 ]",
         read = "   [ ] read-only ~/share",
-         shell = format!("[ ] OWNER-EQUIVALENT shell (can act as you) {}", ui::paint(Tone::Warn, ui::glyph_warn())),
+         shell = format!("[ ] {} {}", filament_peerloop::owner_words::capability_name("shell"), ui::paint(Tone::Warn, ui::glyph_warn())),
         dir_out = ui::paint(Tone::Dim, "(o)"),
         dir_both = format!("{} both ways", ui::paint(Tone::Dim, "( )")),
         rule = super::rule(),
-        can = format!("  {} {}: send files", ui::paint(Tone::Ok, ui::glyph_ok()), peer_name),
+        can = format!("  {} {}: send files", ui::paint(Tone::Ok, ui::glyph_ok()), peer_name.shown()),
         cannot = format!(
             "  {} you -> {}: nothing / {} cannot shell, mount, or reach other ports",
             ui::paint(Tone::Err, ui::glyph_err()),
-            peer_name,
-            peer_name
+            peer_name.shown(),
+            peer_name.shown()
         ),
         meta = meta(&format!("{} external / one-way / expires 14:41 (in 1h) / no auto-renew", ui::glyph_extern())),
         grant = ui::paint(Tone::Bold, "[ Grant ]"),
-        cancel = ui::paint(Tone::Dim, "[ Cancel ]"),
-    )
+        cancel = ui::paint(Tone::Dim, "[ Cancel ]"), peer_name = peer_name.shown())
 }
 
 /// Render the inter-user success message.
-pub fn render_inter_user_success(peer_name: &str, cap: &str, expiry: &str) -> String {
+pub fn render_inter_user_success(peer_name: &crate::device_names::DeviceAddr, cap: &str, expiry: &str) -> String {
     // This used to echo `tunlion grant <peer> <cap> --for <expiry>`. `grant`
     // has no --for (or any expiry) flag, so the echoed "equivalent command"
     // was a usage error, and no grant invocation reproduces a bounded grant.
@@ -124,8 +123,7 @@ pub fn render_inter_user_success(peer_name: &str, cap: &str, expiry: &str) -> St
         "{ok} {peer_name} can {cap_label} until {expiry}. It ends on its own; no cleanup needed.\n{echo}",
         ok = ui::paint(Tone::Ok, ui::glyph_ok()),
         cap_label = if cap == "shell" { "act as you through a shell (OWNER-EQUIVALENT)" } else { cap },
-        echo = echo,
-    )
+        echo = echo, peer_name = peer_name.shown())
 }
 
 /// Non-TTY refusal: add is interactive.
@@ -223,7 +221,7 @@ mod tests {
 
     #[test]
     fn same_person_banner_is_plain_and_truthful() {
-        let s = ui::strip_ansi(&render_same_person_banner("pixel-7"));
+        let s = ui::strip_ansi(&render_same_person_banner(&crate::device_names::DeviceAddr::new("pixel-7")));
         assert!(s.contains("pixel-7 is one of your devices"), "{s}");
         assert!(s.contains("Send each other files"), "{s}");
         // Shell and writes are deliberate-tier: never promised by the banner.
@@ -236,7 +234,7 @@ mod tests {
 
     #[test]
     fn same_person_receipt_names_the_next_commands() {
-        let s = ui::strip_ansi(&render_same_person_success("desk"));
+        let s = ui::strip_ansi(&render_same_person_success(&crate::device_names::DeviceAddr::new("desk")));
         assert!(s.contains("desk connected"), "{s}");
         assert!(s.contains("tunlion send <file> --to desk"), "{s}");
         assert!(!s.contains("fleet"), "{s}");
@@ -272,7 +270,7 @@ mod tests {
 
     #[test]
     fn inter_user_form_deliberate_glyph() {
-        let s = render_inter_user_form("carol");
+        let s = render_inter_user_form(&crate::device_names::DeviceAddr::new("carol"));
         assert!(s.contains("carol"), "must show peer name");
         assert!(s.contains("shell") || s.contains("SHELL"), "must mention shell");
         // The shell row must carry a deliberate glyph
@@ -281,7 +279,7 @@ mod tests {
 
     #[test]
     fn inter_user_success() {
-        let s = render_inter_user_success("carol", "send files", "14:41 (1h)");
+        let s = render_inter_user_success(&crate::device_names::DeviceAddr::new("carol"), "send files", "14:41 (1h)");
         assert!(s.contains("carol"), "must show peer name");
         assert!(s.contains("send files"), "must show capability");
         assert!(s.contains("14:41"), "must show expiry");
@@ -347,7 +345,7 @@ mod tests {
 
     #[test]
     fn same_person_success() {
-        let s = render_same_person_success("pixel-7");
+        let s = render_same_person_success(&crate::device_names::DeviceAddr::new("pixel-7"));
         assert!(s.contains("pixel-7"), "must show device name");
         assert!(ui::strip_ansi(&s).contains("pixel-7 connected \u{b7} your devices"), "must confirm it is now one of your devices: {s}");
     }

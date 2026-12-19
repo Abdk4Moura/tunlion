@@ -49,9 +49,7 @@ pub(crate) fn grant_until(raw: Option<&str>, now: u64) -> Result<Option<u64>> {
 
 fn verb_text(v: &GrantVerb) -> String {
     match v {
-        GrantVerb::Use(Verb::Files) => "send files".into(),
-        GrantVerb::Use(Verb::Folders) => "open folders".into(),
-        GrantVerb::Use(Verb::Shell) => "open a shell".into(),
+        GrantVerb::Use(v) => filament_peerloop::owner_words::verb_action(v).into(),
         GrantVerb::Connect => "connect".into(),
         GrantVerb::Route(p) => format!("route {}/{}", p.addr(), p.len()),
     }
@@ -67,25 +65,16 @@ pub(crate) fn never_off_elsewhere(label: &str, dev: &DeviceKey, verb: &str) -> S
     )
 }
 
-/// How a refusal names the `enrol` for a device: by the name this device
-/// gave it, which `enrol` resolves as typed; with no name, in words, pointing
-/// at the full key the refusal shows first (a key fragment would not resolve
-/// without a person at the prompt). Pure.
+/// How a refusal says to bring a device into the mesh: the one way in, which
+/// is the same for every device (`add --for device` there, `join` on it). Pure.
 pub(crate) fn enrol_hint(name: Option<&str>) -> String {
     match name {
-        Some(n) => format!("`tunlion enrol {}`", crate::refusal::word(n)),
-        None => "`tunlion enrol` with the full key above".to_string(),
+        Some(n) => format!("`tunlion add --for device`, then `tunlion join <code>` on {}", crate::refusal::word(n)),
+        None => "`tunlion add --for device`, then `tunlion join <code>` on the device with the full key above".to_string(),
     }
 }
 
-/// A grant's verb as `grant` takes it on the command line. Pure.
-fn grant_verb_word(v: &GrantVerb) -> String {
-    match v {
-        GrantVerb::Use(v) => verb_name(*v).to_string(),
-        GrantVerb::Connect => "connect".into(),
-        GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
-    }
-}
+use filament_peerloop::owner_words::grant_verb_name as grant_verb_word;
 
 fn grantee_text(g: &Grantee) -> String {
     match g {
@@ -119,9 +108,18 @@ pub(crate) fn grant_text(g: &Grant) -> String {
         "from {} may {} on {} {}",
         grantee_text(&g.from),
         verb_text(&g.verb),
-        target_text(&g.target),
+        format!("{}{}", target_text(&g.target), filament_peerloop::owner_words::accounts_words(&g.accounts)),
         until_text(g.until)
     ))
+}
+
+/// `--on builder,root@device`: the accounts before the last `@`, the target
+/// after it. No `@` names no accounts (the device's default account). Pure.
+fn split_on(on: Option<&str>) -> (Option<&str>, Option<&str>) {
+    match on.and_then(|o| o.rsplit_once('@')) {
+        Some((accounts, target)) => (Some(accounts), Some(target)),
+        None => (None, on),
+    }
 }
 
 /// What a shell grant on this device prints when it is an owner device.
@@ -163,6 +161,13 @@ pub(crate) fn owner_shell_warning(
     // group name plus a long petname can still reach the 120-character display
     // bound, which cuts the tail.
     Some(crate::access_target::shown(&format!("{who} may open a shell on {on} as {account}.")))
+}
+
+/// Is `d` one of the owner's own devices, as the engine sees it now?
+fn owner_enrolled_here(ps: &PersistentAccessStore, me: &DeviceKey, d: &DeviceKey) -> bool {
+    let now = now_utc_secs();
+    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    b.engine(now).owner_enrolled(&device_id(d))
 }
 
 /// Whether the grant target covers an owner device, as the engine sees it now.
@@ -207,13 +212,34 @@ pub(crate) async fn grant_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mut grant = Grant {
-        intro: None,
-        from: parse_grantee(&from, ps.store())?,
-        verb,
-        target: parse_target(on.as_deref(), me, ps.store())?,
-        until,
+    let (accounts_spec, on_target) = split_on(on.as_deref());
+    let from_g = parse_grantee(&from, ps.store())?;
+    let accounts = match accounts_spec {
+        None => None,
+        Some(spec) => {
+            let accounts = match filament_peerloop::owner_plan::parse_accounts(spec) {
+                Ok(a) => a,
+                Err(e) => bail_usage!("{e}"),
+            };
+            let owner_device = match &from_g {
+                Grantee::Device(d) => owner_enrolled_here(&ps, &me, d),
+                Grantee::All => true,
+                _ => false,
+            };
+            if let Some(why) = filament_peerloop::owner_plan::accounts_refusal(&verb, &accounts, owner_device) {
+                bail_usage!("{why}");
+            }
+            Some(accounts)
+        }
     };
+    let mut grant = filament_peerloop::owner_plan::grant_object(
+        from_g,
+        verb,
+        parse_target(on_target, me, ps.store())?,
+        until,
+        None,
+        accounts,
+    );
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");
     }
@@ -229,24 +255,24 @@ pub(crate) async fn grant_cmd(
         say_warning(warning, json_out);
         return Ok(());
     }
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("grant", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Grant {text}?"));
-            ui::say("  This is not this device's own access, so it needs owner proof.");
-            if !confirm_yes_no("  Sign it now? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
-            say_warning(warning, json_out);
-            Ok(())
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "grant",
+        &text,
+        vec![format!("Grant {text}?"), "  This is not this device's own access, so it needs owner proof.".into()],
+        "  Sign it now?",
+    )
+    .await?
+    {
+        report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
+        say_warning(warning, json_out);
     }
+    Ok(())
 }
 
 /// The devices whose enrolment waits in `pending` (a grant queued with it
@@ -320,6 +346,35 @@ pub(crate) fn attach_intro(
     Ok(())
 }
 
+/// The owner-proof path every fleet-layer grant, revoke and never takes: ONE
+/// consent (the screen's question), then the ceremony signs, queues or prints
+/// the challenge. `Ok(None)`: the challenge was printed and nothing signed.
+#[allow(clippy::too_many_arguments)]
+async fn through_the_ceremony(
+    ps: &mut filament_peerloop::access_store::PersistentAccessStore,
+    object: Object,
+    me: DeviceKey,
+    auth: &OwnerAuthArgs,
+    json_out: bool,
+    yes: bool,
+    action: &str,
+    text: &str,
+    say: Vec<String>,
+    question: &str,
+) -> Result<Option<tunlion_objects::Signed>> {
+    use crate::owner_ceremony::{Ceremony, Entry, Outcome, Screen};
+    let c = Ceremony::begin(json_out, yes, auth)?;
+    c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: true })?;
+    match c.finish(ps, std::slice::from_ref(&object), me, auth, json_out, true).await? {
+        Outcome::Challenged => Ok(None),
+        Outcome::Queued { added, count, review } => {
+            report_queued(action, text, added, count, review, json_out)?;
+            unreachable!("a queued report always returns the queued exit")
+        }
+        Outcome::Signed(signed) => Ok(Some(signed)),
+    }
+}
+
 fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool) -> Result<()> {
     if json_out {
         ui::json_out(&json!({ "ok": true, "action": action, "summary": text, "hash": hash_id(&hash), "signed_by": by }));
@@ -342,19 +397,7 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
     Err(owner_sign::queued_exit())
 }
 
-fn row_state(r: &GrantRow) -> &'static str {
-    if !r.signer_live {
-        "signer cut"
-    } else if r.subject_cut {
-        "device cut"
-    } else if r.revoked {
-        "revoked"
-    } else if r.ended {
-        "ended"
-    } else {
-        "counts"
-    }
-}
+use filament_peerloop::owner_plan::grant_state as row_state;
 
 fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     json!({
@@ -428,29 +471,10 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
 
 /// Find a grant by its name or a unique prefix (at least 6 characters). Pure.
 pub(crate) fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow> {
-    let t = input.trim().to_ascii_lowercase();
-    if t.len() < 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail_usage!("name the grant by its name from `tunlion grants` (at least 6 hex characters)");
-    }
-    let hits: Vec<&GrantRow> = rows.iter().filter(|r| hash_id(&r.name).starts_with(&t)).collect();
-    match hits.as_slice() {
-        [one] => Ok(one),
-        [] => bail_usage!("no grant {t} here (see `tunlion grants`)"),
-        _ => bail_usage!("{t} matches {} grants; give more of the name", hits.len()),
-    }
+    filament_peerloop::owner_plan::find_grant(rows, input).map_err(|m| err(ExitKind::Usage, m))
 }
 
-/// Why this revoke must not be signed, in prose. A grant that a counting
-/// revoke already names is done: a second revoke would change nothing and
-/// leave a redundant record. Pure.
-pub(crate) fn revoke_refusal(r: &GrantRow) -> Option<String> {
-    r.revoked.then(|| {
-        format!(
-            "grant {} is already revoked; nothing was signed",
-            owner_sign::short(&r.name)
-        )
-    })
-}
+pub(crate) use filament_peerloop::owner_plan::revoke_refusal;
 
 /// Whether this device may sign the revoke itself: the grant is on this
 /// device (or one of its services), or this device signed it. Pure.
@@ -474,21 +498,23 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
         return report_signed("revoke", &text, signed.hash(), "this device", json_out);
     }
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("revoke", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Revoke: {text}?"));
-            if !confirm_yes_no("  Sign the revoke with owner proof? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("revoke", &text, signed.hash(), "owner proof", json_out)
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "revoke",
+        &text,
+        vec![format!("Revoke: {text}?")],
+        "  Sign the revoke with owner proof?",
+    )
+    .await?
+    {
+        report_signed("revoke", &text, signed.hash(), "owner proof", json_out)?;
     }
+    Ok(())
 }
 
 fn verb_name(v: Verb) -> &'static str {
@@ -541,22 +567,23 @@ pub(crate) async fn never_cmd(
     }
     let object = Object::Never { device: dev, verb: v };
     let text = format!("never {name} on {} ({})", label(&dev), device_id(&dev));
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("never", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Switch {text} on?"));
-            ui::say("  It wins over every rule. Only that device can switch it off again.");
-            if !confirm_yes_no("  Sign it with owner proof? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "never",
+        &text,
+        vec![format!("Switch {text} on?"), "  It wins over every rule. Only that device can switch it off again.".into()],
+        "  Sign it with owner proof?",
+    )
+    .await?
+    {
+        report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -636,7 +663,7 @@ mod tests {
     fn row(target: Target, signer: PublicKey) -> GrantRow {
         GrantRow {
             name: [0xab; 32],
-            grant: Grant { intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
+            grant: Grant { accounts: None, intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
             signer,
             signer_live: true,
             revoked: false,
@@ -683,8 +710,8 @@ mod tests {
         for o in [
             Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } },
             Object::Mesh { window: 86_400, until: None },
-            Object::Enrol { device: me, until: None },
-            Object::Enrol { device: member, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+            Object::Enrol { device: member, until: None, name: None },
         ] {
             ps.insert_signed(&by_phrase(o)).unwrap();
         }
@@ -705,7 +732,7 @@ mod tests {
             else {
                 panic!("not a grant: {line}")
             };
-            let mut g = Grant {
+            let mut g = Grant { accounts: None,
                 intro: None,
                 from: parse_grantee(&from, ps.store()).unwrap(),
                 verb: parse_grant_verb(&verb).unwrap(),
@@ -720,7 +747,7 @@ mod tests {
         }
 
         // Neither a member nor paired: refused, nothing signed.
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(stranger),
             verb: GrantVerb::Use(Verb::Shell),
@@ -781,7 +808,7 @@ mod tests {
             .expect("the runner is a key member");
         let runner_name = filament_peerloop::device_ref::DeviceRef::for_key(&runner, None).key_name;
         let facts = crate::refusal::PeerFacts { in_mesh: true, key_groups: Some(m.groups.clone()) };
-        let text = crate::refusal::owner_grant_shell_text(&runner_name, &facts);
+        let text = crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(runner_name.as_str()), &facts);
         let printed = &text[text.find("tunlion grant ").expect("a grant command")..];
         let printed = printed.split("  (").next().unwrap();
         // The printed subject is this device's own name. Resolved as printed,
@@ -801,7 +828,7 @@ mod tests {
         else {
             panic!("not a grant: {printed}")
         };
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: parse_grantee(&from, ps.store()).unwrap(),
             verb: parse_grant_verb(&verb).unwrap(),
@@ -823,7 +850,7 @@ mod tests {
         // the command parses and resolves as typed, with no prompt. Unnamed
         // (this test's store has no record for it): words that point at the
         // full key the refusal shows first, which resolves as printed.
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(paired),
             verb: GrantVerb::Use(Verb::Shell),
@@ -831,24 +858,15 @@ mod tests {
             until: None,
         };
         let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap_err().to_string();
-        assert!(e.contains("`tunlion enrol` with the full key above"), "{e}");
+        assert!(e.contains("`tunlion add --for device`, then `tunlion join <code>` on the device with the full key above"), "{e}");
         let shown = &e[e.find('(').unwrap() + 1..e.find(')').unwrap()];
         assert_eq!(crate::access_target::resolve_device_as(shown, ps.store(), false).unwrap(), paired, "{e}");
         let named = enrol_hint(Some("old-laptop"));
-        assert_eq!(named, "`tunlion enrol old-laptop`");
-        let argv: Vec<&str> = named.trim_matches('`').split_whitespace().collect();
-        let Some(crate::Cmd::Enrol { device, .. }) =
-            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the enrol parses").cmd
-        else {
-            panic!("not an enrol: {named}")
-        };
-        let pet = |n: &str| (n == "old-laptop").then_some(paired);
-        let known = crate::access_target::store_devices(ps.store());
-        assert_eq!(
-            crate::access_target::resolve_device_in(&device, &known, pet, crate::access_target::label, false).unwrap(),
-            paired,
-            "a name resolves as typed, with no prompt"
-        );
+        assert_eq!(named, "`tunlion add --for device`, then `tunlion join <code>` on old-laptop");
+        // The one way in parses as typed: the first command of the hint.
+        let first = named.split('`').nth(1).unwrap();
+        let argv: Vec<&str> = first.split_whitespace().collect();
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(&argv).is_ok(), "{first}");
         assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -860,7 +878,7 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("a_shell_grant_on_an_owner_device_warns_o");
         let me = [1; 32];
         let other = [2; 32];
-        let g = |from, verb, target| Grant { intro: None, from, verb, target, until: None };
+        let g = |from, verb, target| Grant { accounts: None, intro: None, from, verb, target, until: None };
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),

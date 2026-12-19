@@ -197,6 +197,7 @@ impl RecvLoop<'_> {
                 ref mut fleet_indexing,
                 ref mut fleet_deferred_offers,
                 ref mut fleet_unlisted_hellos,
+                ref mut fleet_awaiting_enrol,
                 ref mut fleet_standing,
                 ..
             },
@@ -260,17 +261,13 @@ impl RecvLoop<'_> {
             .unwrap_or_else(|| "none".into());
         drop(hello_t);
         // A sibling link (met on the fleet channel, no pair secret):
-        // the only kind the owner's roster governs. A paired link
+        // the only kind the access store's membership governs. A paired link
         // carries its own, pairwise, authorization and is unchanged.
         // The hello's certificate names an owner other than this one.
         let cross_owner = identity::DeviceCert::from_json(&v["cert"])
             .zip(ports.identity.fleet_owner_pub())
             .is_some_and(|(c, owner)| c.user_pub != owner);
-        let sibling_link = crate::recv::fleet::shaped_link(
-            &conn,
-            &pid,
-            ports.identity.fleet_rv().as_deref(),
-        );
+        let sibling_link = crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings());
         // Asked only for another owner's hello on a fleet-shaped link: the key
         // that hello proved on THIS link, when its certificate VERIFIES as
         // another owner's (signed by the user key it names, which is not
@@ -278,7 +275,12 @@ impl RecvLoop<'_> {
         // snapshot published off the loop: never the store or its file lock
         // here. A hello of this owner never reaches this; an unverifiable
         // certificate is not "another owner" and is handled as before.
-        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner {
+        // The access store's answer for the key this hello proves on THIS
+        // link: one of the owner's own devices. It decides admission whoever
+        // issued (or never issued) a certificate; a device that joined through
+        // the store has none, and is no stranger to its own mesh for that.
+        let store_owned = sibling_link && crate::recv::fleet::hello_store_owned(&v, &hello_cbs, access_cache);
+        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner && !store_owned {
             owner.as_ref().and_then(|mine| {
                 let now_s = identity::now_secs();
                 hello_cbs
@@ -290,15 +292,43 @@ impl RecvLoop<'_> {
             None
         };
         let mesh_vouched = vouched_key.is_some();
+        // A key this store does not know, proved on this fleet-shaped link,
+        // with what its hello proved (recv::fleet::hello_refusal decides the
+        // refusal from it, if the hello is refused): another owner's
+        // certificate, and whether the store holds that owner key, or no
+        // certificate at all.
+        let refused_key: Option<([u8; 32], crate::recv::fleet::HelloProof)> =
+            if sibling_link && !store_owned && !mesh_vouched {
+                let hello_cert = identity::DeviceCert::from_json(&v["cert"]);
+                match (&hello_cert, owner.as_ref()) {
+                    (Some(c), Some(mine)) if cross_owner => {
+                        let now_s = identity::now_secs();
+                        hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok()).map(|k| {
+                            (k, crate::recv::fleet::HelloProof::OtherOwner { owner_known: access_cache.owner_key_known_now(&c.user_pub) })
+                        })
+                    }
+                    (None, _) => hello_cbs
+                        .iter()
+                        .find_map(|cb| fleet::proved_key(&v, cb).ok())
+                        .map(|k| (k, crate::recv::fleet::HelloProof::NoCertificate)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let refusal = crate::recv::fleet::hello_refusal(
+            refused_key.map(|(_, p)| p).unwrap_or(crate::recv::fleet::HelloProof::Unproved),
+        );
         match (cb, owner) {
-            (Some(cb), Some(owner)) => {
+            (Some(cb), owner) if store_owned || owner.is_some() => {
                 let now_s = identity::now_secs();
-                let mut verdict = fleet::verify_hello(&v, &cb, &owner, now_s);
+                let check = |cb: &[u8]| crate::recv::fleet::check_hello(&v, cb, owner, store_owned, now_s);
+                let mut verdict = check(&cb);
                 for (i, alt) in hello_cbs.iter().enumerate().skip(1) {
                     if verdict.is_ok() {
                         break;
                     }
-                    verdict = fleet::verify_hello(&v, alt, &owner, now_s);
+                    verdict = check(alt);
                     if verdict.is_ok() {
                         log.debug(&format!(
                             "fleet-hello from {pid} verified with retired nonce #{i}"
@@ -349,19 +379,20 @@ impl RecvLoop<'_> {
                     Ok(ok)
                         if sibling_link
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub) =>
+                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
                     {
-                        // Certificate fine, owner roster silent on
-                        // it: not admitted. Re-tried on the next
-                        // accepted roster (see fleet_unlisted_hellos).
+                        // Certificate fine, the access store does not
+                        // hold the key as a member yet: not admitted.
+                        // Re-tried when membership arrives over gossip
+                        // (see fleet_unlisted_hellos).
                         log.debug(&format!(
-                            "fleet-hello from {pid} held: not listed in the owner's roster"
+                            "fleet-hello from {pid} held: not a member in the access store yet"
                         ));
                         fleet_hello_note(
                             log.as_ref(),
                             fleet_trace.as_deref(),
                             &format!(
-                                "fhello-verdict {fhello_ctx} outcome=held why=not-in-owner-roster dev={}",
+                                "fhello-verdict {fhello_ctx} outcome=held why=not-a-member dev={}",
                                 hex::encode(ok.device_pub)
                             ),
                         );
@@ -372,7 +403,7 @@ impl RecvLoop<'_> {
                             &conn,
                             &pid,
                             "held",
-                            "not-in-owner-roster",
+                            "not-a-member",
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
@@ -386,6 +417,12 @@ impl RecvLoop<'_> {
                     }
                     Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        // A removed key that also claims another record's name
+                        // is a squat too, and is named one: the transplant
+                        // refusal applies before the removal refuses it.
+                        if let Some(shown) = claimed_name_taken(ports.store.as_ref(), &ok.claimed_name) {
+                            log.critical(&name_taken_line(&shown));
+                        }
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
                             hex::encode(ok.device_pub)
@@ -419,12 +456,7 @@ impl RecvLoop<'_> {
                     // admission, so nothing records or announces the device.
                     Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
-                        let refusal = crate::refusal::Refusal::new(
-                            crate::refusal::Code::CertRevoked,
-                            None,
-                        );
-                        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                        refusal.annotate(&mut f);
+                        let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
                         conn.drop_link_after_refusal(&pid, f);
                         fleet_pending.remove(&pid);
                         fleet_verified.remove(&pid);
@@ -442,8 +474,21 @@ impl RecvLoop<'_> {
                         // from the name the peer sent. A peer that could
                         // name itself could name itself after a device
                         // that holds grants.
-                        let proven_name =
-                            ports.identity.device_name_for_pub(&ok.device_pub);
+                        // An enrolled key goes by the name the owner signed
+                        // for it, read from the daemon's published decision
+                        // snapshot (no store or file lock on the loop); a
+                        // stale snapshot names nothing this hello.
+                        let given = access_cache.decision_snapshot(&host.config_dir()).map(|snap| {
+                            crate::access_store::owner_given_names(
+                                &snap.store,
+                                host.device_pubkey_bytes().as_ref(),
+                                &snap.local,
+                                host.now_secs(),
+                            )
+                        });
+                        let record_name = ports.identity.device_name_for_pub(&ok.device_pub);
+                        let unrecorded = record_name.is_none();
+                        let (proven_name, may_claim) = sibling_name(given.as_ref(), &ok.device_pub, record_name);
                         // The verdict, stamped with the binding epoch it
                         // was earned on, and the link's sibling standing.
                         // Admission carries no capability: what the
@@ -617,7 +662,10 @@ impl RecvLoop<'_> {
                                 "outcome=admitted why=proven-name name={:?}",
                                 shown
                             );
-                            if proven_name.is_none() {
+                            // No record for this key yet: index it, under the
+                            // name the owner signed when there is one, else (a
+                            // key the snapshot shows not enrolled) the claimed one.
+                            if unrecorded && (proven_name.is_some() || may_claim) {
                                 // Transplant refusal: compare the SANITIZED
                                 // name -- the store keys on the sanitized
                                 // form, so "laptop " or control-char variants
@@ -626,22 +674,9 @@ impl RecvLoop<'_> {
                                 // the same length the other network-supplied
                                 // strings get: the name is peer-controlled, and
                                 // an unbounded one would be a log/record flood.
-                                let shown: String = ports
-                                    .store
-                                    .sanitize_device_name(&shown)
-                                    .chars()
-                                    .take(64)
-                                    .collect();
-                                // A claimed name matching an EXISTING record
-                                // is never indexed under. The store pin
-                                // below would refuse the write anyway; this
-                                // refuses before attempting it and never
-                                // binds the link to the name.
-                                let name_taken = ports
-                                    .store
-                                    .devices_records()
-                                    .iter()
-                                    .any(|d| d["name"].as_str() == Some(shown.as_str()));
+                                let taken = claimed_name_taken(ports.store.as_ref(), &shown);
+                                let name_taken = taken.is_some();
+                                let shown: String = taken.unwrap_or_else(|| bounded_claim(ports.store.as_ref(), &shown));
                                 fhello_outcome = format!(
                                     "outcome=admitted why=unindexed-no-cert name={:?}",
                                     shown
@@ -660,9 +695,7 @@ impl RecvLoop<'_> {
                                     // STABLE TOKEN first so gates and log
                                     // pipelines match on structure rather than on
                                     // prose that a later edit may reword.
-                                    log.critical(&format!(
-                                        "l2: refuse reason=name-taken claimed='{shown}' existing='{shown}' (this is not the device paired under that name)"
-                                    ));
+                                    log.critical(&name_taken_line(&shown));
                                 } else if let Some(cert) =
                                     identity::DeviceCert::from_json(&v["cert"])
                                 {
@@ -776,13 +809,13 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
-                        super::control_links::queue_gossip_hello_with(
-                            host,
-                            store_lane,
-                            access_cache,
-                            &pid,
-                            ok.device_pub,
-                        );
+                        // The access-store sync hello is not sent here: the
+                        // key this hello proved is now on the link, and
+                        // link_sync (phases/upkeep.rs::links_due_hello) sends
+                        // the one hello the link instance gets. A hello sent
+                        // on every verified fleet hello (a repeat hello on a
+                        // verified link too) started a second and third full
+                        // reconciliation of the same difference.
                     }
                     // Another owner's device that this device's access mesh
                     // counts (a key member, or the mesh's own devices seen
@@ -794,12 +827,11 @@ impl RecvLoop<'_> {
                         // The key the hello proved on this link goes on the
                         // link (no fleet standing), so the cut and lapse
                         // sweeps end the link when its membership ends.
+                        // A member of the mesh is not met as a stranger: the
+                        // link stays and says nothing (the verdict line below
+                        // records it for the trace).
                         if let Some(proved) = vouched_key {
-                            conn.note_announced_key(&pid, proved);
-                            log.say_folded(&format!(
-                                "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
-                                &hex::encode(proved)[..16]
-                            ));
+                            conn.bind_mesh_member(&pid, proved);
                         }
                         fleet_hello_note(
                             log.as_ref(),
@@ -837,7 +869,21 @@ impl RecvLoop<'_> {
                         fleet_standing.forget(&pid);
                     }
                     Err(e) => {
-                        log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
+                        match (refused_key, refusal.said()) {
+                            // Not silence: the refusal names its reason, and a
+                            // device that may still be enrolled here is
+                            // remembered to be greeted again.
+                            (Some((k, _)), Some(said)) => {
+                                log.say(&format!(
+                                    "fleet-hello from {pid} refused: {said} (device {})",
+                                    &hex::encode(k)[..16]
+                                ));
+                                if refusal.regreet() {
+                                    fleet_awaiting_enrol.insert(pid.clone(), k);
+                                }
+                            }
+                            _ => log.debug(&format!("fleet-hello from {pid} rejected: {e}")),
+                        }
                         fleet_hello_note(
                             log.as_ref(),
                             fleet_trace.as_deref(),
@@ -846,6 +892,40 @@ impl RecvLoop<'_> {
                                 e.to_string()
                             ),
                         );
+                        // Refusal is not silence: before the link goes, the
+                        // peer gets our own hello on it when this link epoch
+                        // has not had one yet, so it judges us as we judged
+                        // it. Without it, the side that read the other's
+                        // hello first dropped the link before greeting, and
+                        // the other side never evaluated anything.
+                        if fleet_standing.hello_owed(&pid, link_epoch(&conn, &pid)) {
+                            if let Some(t) = conn.transport_of(&pid) {
+                                if let Some(sign_cb) =
+                                    signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref())
+                                {
+                                    if let Ok(hello) = ports
+                                        .identity
+                                        .make_fleet_hello(&sign_cb, &ports.env.display_name)
+                                    {
+                                        let sent = t.send_control(&hello).await.is_ok();
+                                        if let (true, Some(e)) = (sent, link_epoch(&conn, &pid)) {
+                                            fleet_standing.greeted(&pid, e);
+                                        }
+                                        fleet_step(
+                                            log.as_ref(),
+                                            daemon,
+                                            fleet_trace.as_deref(),
+                                            &conn,
+                                            &pid,
+                                            "sent-hello",
+                                            if sent { "before-refusal" } else { "send-failed" },
+                                            cb_kind(&t),
+                                            "none",
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         fleet_step(
                             log.as_ref(),
                             daemon,
@@ -853,14 +933,24 @@ impl RecvLoop<'_> {
                             &conn,
                             &pid,
                             "dropped",
-                            "verify-failed",
+                            refusal.step_reason(),
                             hello_cb,
                             &claimed_dev,
                         );
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                        // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        // A device the owner cut redials until it is told why. Say so
+                        // (the same refusal the cut itself sends) instead of dropping
+                        // it unexplained, which it can only read as a dead link.
+                        let cut_claimant = identity::DeviceCert::from_json(&v["cert"])
+                            .map(|c| c.device_pub)
+                            .is_some_and(|k| access_cache.is_peer_cut(&k));
+                        if cut_claimant {
+                            super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
+                        } else {
+                            // Drop first: its close releases a sync task parked in a write.
+                            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        }
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                 }
@@ -935,7 +1025,8 @@ impl RecvLoop<'_> {
                 // these is not one to accept a meeting place from.
                 let broker = conn.link(&pid).and_then(|l| {
                     Some(crate::recv::revocation::BrokeredBy {
-                        device_pub: l.identity_device_pub?,
+                        // claimed_key: a verified fleet hello admits the key with no possession proof recorded; the hello check, not the binding, is the proof here.
+                        device_pub: l.claimed_key()?,
                         owner_pub: l.identity_user_pub?,
                         expires: l.identity_cert_expires?,
                         name: l.verified_name.clone(),
@@ -996,14 +1087,16 @@ impl RecvLoop<'_> {
             },
             fleet: FleetLinks {
                 ref mut bind_ours,
-                ref mut fleet_pending,
-                ref mut fleet_verified,
                 ..
             },
             mesh: MeshState {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_route,
                 ..
             },
             reads: StoreReads {
@@ -1014,22 +1107,6 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        // A fleet link that has not proven its certificate gets NO
-        // overlay route, and its announce is not even cached for
-        // replay. Otherwise mere presence on the meeting point would
-        // buy an IP route, which is the one thing the design says
-        // presence must never buy.
-        if crate::recv::fleet::identity_pending(
-            &conn,
-            &pid,
-            fleet_pending.contains(&pid),
-            fleet_verified.contains(&pid),
-        ) {
-            log.debug(&format!(
-                "l3-announce from unverified fleet link {pid} ignored"
-            ));
-            return Ok(Step::NextPass);
-        }
         match Announce::from_json(&v) {
             Ok(ann) => {
                 l3_seen.insert(pid.clone(), ann.clone());
@@ -1042,44 +1119,6 @@ impl RecvLoop<'_> {
                     }) {
                         Some((t, cb)) => match ann.verify(&cb) {
                             Ok(ip) => {
-                                // Our own overlay key, from a peer: never
-                                // a route to install.
-                                if fleet_bind::is_own_device(
-                                    &ann.pubkey,
-                                    host.overlay_pubkey().ok(),
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: {}",
-                                        fleet_bind::OWN_DEVICE_KEY
-                                    ));
-                                    fleet_step(
-                                        log.as_ref(),
-                                        daemon,
-                                        fleet_trace.as_deref(),
-                                        &conn,
-                                        &pid,
-                                        "ignored",
-                                        concat!("announce-", "own-device-key"),
-                                        "none",
-                                        "none",
-                                    );
-                                    return Ok(Step::NextPass);
-                                }
-                                // The overlay key IS the device key: a
-                                // revoked or forgotten device gets no route.
-                                if overlay_key_refused(
-                                    &ports,
-                                    host.as_ref(),
-                                    &ann.pubkey,
-                                ) || super::control_links::check_peer_cut(
-                                    access_cache,
-                                    &ann.pubkey,
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: its key is revoked here"
-                                    ));
-                                    return Ok(Step::NextPass);
-                                }
                                 // Seq check AFTER verify, never before, so an
                                 // unauthenticated message cannot poison the
                                 // last-seen map. verify() proves address-is-key,
@@ -1087,11 +1126,41 @@ impl RecvLoop<'_> {
                                 // stop a GENUINE announce captured on this
                                 // channel from being replayed onto it later,
                                 // which is an address rollback (see accept_seq).
-                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: stale sequence {}",
-                                        ann.seq
-                                    ));
+                                // Looked at here, RECORDED when the route installs
+                                // (store_done): a check that is refused or
+                                // superseded must not spend the sequence.
+                                // Our own overlay key, from a peer, and a key
+                                // revoked or cut here (the overlay key IS the
+                                // device key) get no route either. The relay
+                                // and admission checks are made where the route
+                                // installs (store_done) and on the store lane.
+                                let facts = super::super::announce_gate::AnnounceFacts {
+                                    seq: ann.seq,
+                                    own_device_key: fleet_bind::is_own_device(&ann.pubkey, host.overlay_pubkey().ok()),
+                                    key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
+                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
+                                    route_carries_datagrams: true,
+                                    admission: crate::access_gate::OverlayAdmission::Route,
+                                    seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,
+                                };
+                                if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                                    super::super::announce_gate::judge_announce(&facts)
+                                {
+                                    log.debug(&why.log_text(&pid));
+                                    if let Some(step) = why.fleet_step() {
+                                        fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                                    }
+                                    // Refused only for its sequence: this link's
+                                    // binding of a key admitted on another link is
+                                    // still recorded; the route is route_link's.
+                                    if matches!(why, super::super::announce_gate::AnnounceRefusal::StaleSequence(_))
+                                        && record_binding_of_admitted_key(l3_verified, &pid, &ann, &cb)
+                                    {
+                                        let name = crate::mesh::l3_peer_name(anchor_name(conn.link(&pid)).as_deref(), &ann.pubkey);
+                                        l3.attach_peer(&pid, &name, ip.into(), Some(ann.addr_v4()), Some(ann.pubkey), t.clone())
+                                            .await;
+                                        l3_route.binding_changed();
+                                    }
                                     return Ok(Step::NextPass);
                                 }
                                 // The name the link PROVED, if any. A presence
@@ -1131,10 +1200,22 @@ impl RecvLoop<'_> {
                                 // the check back, for the same transport
                                 // generation and sequence (store_done.rs).
                                 let advertised = ann.verify_routes(&cb);
+                                // The verified announce is a possession proof of
+                                // its key on this channel (the overlay key IS the
+                                // device key), and it is the first control message
+                                // of a link, ahead of the hello: the identity
+                                // machine takes the key as proved NOW, so the
+                                // admission below asks the one question it always
+                                // asks (`authenticated_device_key`) and a member
+                                // is not refused for the moment the hello takes.
+                                conn.prove_key_from_announce(&pid, ann.pubkey);
                                 let idev = conn.authenticated_device_key(&pid);
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
+                                // The secret this link proved, if any. Whether it is a pairing's
+                                // is read from the store on the lane, below.
+                                let link_secret = link.pair_secret().map(str::to_string);
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1150,6 +1231,7 @@ impl RecvLoop<'_> {
                                     anchor.clone(),
                                 );
                                 priority_lane.write("l3-announce check", move || {
+                                    let paired = crate::recv::fleet::secret_is_pairing(&host.pairings(), link_secret.as_deref());
                                     let outcome = announce_store_check(AnnounceCheck {
                                         store: &store,
                                         identity: &identity,
@@ -1159,6 +1241,7 @@ impl RecvLoop<'_> {
                                         who: &who2,
                                         pubkey: &ann2.pubkey,
                                         idev,
+                                        paired,
                                         advertised: &advertised,
                                     });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
@@ -1256,40 +1339,6 @@ impl RecvLoop<'_> {
             }
         }
     }
-
-
-    /// `Some("roster")`.
-    pub(in crate::recv::dispatch) fn on_roster(
-        &mut self,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            reads: StoreReads {
-                ref priority_lane,
-                ..
-            },
-            ..
-        } = *self;
-        // A newer roster is stored (a tmp write, an fsync and a
-        // rename) before it counts: off the loop, in order, on the
-        // priority lane (a roster that drops a device revokes it, so it
-        // never waits behind gossip or LAN work on the store lane). What it means for the loop is applied when
-        // the write is done. The certificate it is checked
-        // against is read there too.
-        let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        priority_lane.write("roster", move || StoreDone::RosterStored {
-            epoch: v["epoch"].as_u64().unwrap_or(0),
-            // No certificate here: nothing to check it against,
-            // and nothing is stored (as before).
-            result: match identity.local_device_cert() {
-                Some(cert) => identity
-                    .verify_and_store_roster(&v, &cert.user_pub, now)
-                    .map_err(|e| e.to_string()),
-                None => Ok(false),
-            },
-        });
-    }
 }
 
 /// The store side of one verified `l3-announce`, run on the priority store
@@ -1309,12 +1358,38 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
     pub(in crate::recv::dispatch) who: &'a str,
     pub(in crate::recv::dispatch) pubkey: &'a [u8; 32],
     pub(in crate::recv::dispatch) idev: Option<[u8; 32]>,
+    /// The link carries a pair secret of its own: it is authenticated by
+    /// that pairing, not by the access store.
+    pub(in crate::recv::dispatch) paired: bool,
     pub(in crate::recv::dispatch) advertised: &'a [String],
 }
 
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
-    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, advertised } = check;
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
+    // ONE notion of "one of ours", of its kind: an owner's device may have an
+    // overlay route; a member that joined with a group key is a member (no
+    // refusal) and has none; a link that proves nothing else (no pair secret)
+    // and is no member buys none. The fleet certificate is not a second
+    // source: a device whose fleet-hello never verified is still a member if
+    // the registry says so.
+    if !paired {
+        use crate::access_gate::OverlayAdmission;
+        match crate::access_gate::peer_overlay(host.as_ref(), access_cache, idev) {
+            Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
+            Ok(OverlayAdmission::NotMember) => {
+                return L3AnnounceOutcome::RefuseNotMember {
+                    message: super::super::announce_gate::AnnounceRefusal::NotMember.message(who),
+                };
+            }
+            Ok(OverlayAdmission::MemberNoRoute) => {
+                return L3AnnounceOutcome::MemberNoRoute {
+                    message: super::super::announce_gate::AnnounceRefusal::MemberNoRoute.message(who),
+                };
+            }
+            Ok(OverlayAdmission::Route) => {}
+        }
+    }
     // Pinned-certificate and provisional-identity steps exist only for a
     // link that proved a petname; an unproved link's announce key is
     // self-certifying and selects no record.
@@ -1390,6 +1465,24 @@ pub(crate) fn anchor_name(link: Option<&crate::conn::Link>) -> Option<String> {
     link.and_then(|l| l.verified_name.clone())
 }
 
+/// An announce that verified on link `pid`'s own channel binding and was
+/// refused ONLY for its sequence (another link of the same device carried a
+/// newer one first) is still this link's proof of the key. When the key is
+/// admitted on another link, the binding is recorded: which link carries the
+/// device's route is `link_manager::route_link`'s answer, not which announce
+/// won (mesh-matrix fleet_mixed, step 10). The sequence is not moved, so no
+/// route content (subnets) rolls back.
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn record_binding_of_admitted_key(
+    l3_verified: &mut HashMap<String, [u8; 32]>,
+    pid: &str,
+    ann: &Announce,
+    cb: &[u8],
+) -> bool {
+    let admitted = l3_verified.iter().any(|(p, k)| p != pid && *k == ann.pubkey);
+    record_verified_announce_if(l3_verified, pid, ann, cb, admitted)
+}
+
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn record_verified_announce_if(
     l3_verified: &mut HashMap<String, [u8; 32]>,
@@ -1432,7 +1525,7 @@ mod tests {
     /// provisional-identity steps only under a proved name.
     #[test]
     fn record_steps_on_the_announce_path_run_only_under_a_proved_name() {
-        let src = include_str!("control_fleet.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("control_fleet.rs");
         let src = &src[..src.find("#[cfg(all(test, feature = \"mesh\"))]\nmod tests").unwrap()];
         let helper = src.find("fn announce_store_check(").expect("the off-loop check");
         let gate = src[helper..].find("if let Some(who) = anchor {").expect("the gate") + helper;
@@ -1489,4 +1582,69 @@ mod nonce_tests {
         assert_eq!(nonce_from_b64(padded.trim_end_matches('=')).unwrap(), n[..31].to_vec());
         assert!(nonce_from_b64("not base64!").is_err());
     }
+}
+
+/// The name a verified fleet sibling is filed and listed under, and whether
+/// its claimed display name may stand in. An enrolled key goes by the name the
+/// owner signed for it, never a name the peer claims; a key the snapshot shows
+/// not enrolled keeps its record name, or its claimed one; with no current
+/// snapshot nothing is claimed this hello (the next hello names it). Pure.
+pub(crate) fn sibling_name(
+    given: Option<&std::collections::BTreeMap<[u8; 32], String>>,
+    key: &[u8; 32],
+    record: Option<String>,
+) -> (Option<String>, bool) {
+    match given {
+        Some(names) => match names.get(key) {
+            Some(signed) => (Some(signed.clone()), false),
+            None => (record, true),
+        },
+        None => (record, false),
+    }
+}
+
+#[cfg(test)]
+mod sibling_name_tests {
+    use super::sibling_name;
+
+    /// warm-hold-idle: a re-keyed device the owner enrolled as boxb was filed
+    /// and listed under the name it claimed (user@boxb-host). The signed name
+    /// wins over a record name and over any claim; a stale snapshot claims
+    /// nothing.
+    #[test]
+    fn an_enrolled_key_goes_by_its_signed_name_never_its_claimed_one() {
+        let (k, other) = ([1u8; 32], [2u8; 32]);
+        let names: std::collections::BTreeMap<[u8; 32], String> = [(k, "boxb".to_string())].into();
+        assert_eq!(sibling_name(Some(&names), &k, None), (Some("boxb".into()), false));
+        assert_eq!(sibling_name(Some(&names), &k, Some("user@boxb-host".into())), (Some("boxb".into()), false));
+        assert_eq!(sibling_name(Some(&names), &other, Some("laptop".into())), (Some("laptop".into()), true));
+        assert_eq!(sibling_name(Some(&names), &other, None), (None, true));
+        assert_eq!(sibling_name(None, &k, None), (None, false), "no snapshot: claim nothing");
+    }
+}
+
+/// A peer-claimed name as the store keys it: sanitized, and bounded to the
+/// same length the other network-supplied strings get (the name is
+/// peer-controlled, and an unbounded one would be a log/record flood).
+fn bounded_claim(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> String {
+    store.sanitize_device_name(claimed).chars().take(64).collect()
+}
+
+/// The claimed name, as the store keys it, when an EXISTING record holds it:
+/// a hello is never indexed under it (the transplant refusal). The one rule,
+/// for an admitted hello and for a removed key's.
+fn claimed_name_taken(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> Option<String> {
+    let shown = bounded_claim(store, claimed);
+    store
+        .devices_records()
+        .iter()
+        .any(|d| crate::recv::store::record_label(d) == Some(shown.as_str()))
+        .then_some(shown)
+}
+
+/// The transplant refusal: a REFUSAL, not chatter (a peer tried to take over
+/// another device's identity), with a STABLE TOKEN first so gates and log
+/// pipelines match on structure rather than on prose.
+fn name_taken_line(shown: &str) -> String {
+    format!("l2: refuse reason=name-taken claimed='{shown}' existing='{shown}' (this is not the device paired under that name)")
 }

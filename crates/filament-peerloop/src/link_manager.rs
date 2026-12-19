@@ -72,8 +72,14 @@ pub struct LinkObs<'a> {
     pub has_transport: bool,
     /// The transport's own liveness verdict.
     pub alive: bool,
-    /// An authenticated direct (QUIC) link rather than WebRTC/relay.
+    /// An authenticated direct (QUIC) link rather than WebRTC/relay. A
+    /// relayed QUIC link is direct here: it is the same QUIC link, with its
+    /// own keepalive and heartbeat lane. Where it goes is [`Self::route`].
     pub direct: bool,
+    /// The kind of path a direct link's route label names (`Link::direct_route`
+    /// read by `RouteKind::parse`): lan, direct, or relay for a relayed QUIC
+    /// link. `None` for a WebRTC link or an unknown label.
+    pub route: Option<crate::route_kind::RouteKind>,
     /// Milliseconds since the transport last moved bytes either way.
     pub idle_ms: u64,
     /// Milliseconds since the link was established (`Link::established_at`).
@@ -163,13 +169,7 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     let decision = links
         .iter()
         .filter(|l| serves_requests(l, peer))
-        .max_by(|a, b| {
-            a.direct
-                .cmp(&b.direct)
-                .then_with(|| age_rank(a).cmp(&age_rank(b)))
-                // Reversed so `max_by` picks the SMALLEST pid on a full tie.
-                .then_with(|| b.pid.cmp(a.pid))
-        })
+        .max_by(|a, b| link_order(a, b))
         .map(|l| Placement::Reuse { pid: l.pid.to_string() })
         .unwrap_or(Placement::Establish);
 
@@ -184,10 +184,10 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
                         serves_requests(chosen, peer),
                         || format!("link_manager chose ineligible link pid={pid} for peer={peer}"),
                     );
-                    let any_direct = links.iter().any(|l| serves_requests(l, peer) && l.direct);
+                    let best = links.iter().filter(|l| serves_requests(l, peer)).map(path_rank).max();
                     crate::sim::assertions::record_always(
                         "lm_p6_prefer_direct",
-                        !any_direct || chosen.direct,
+                        best.is_none_or(|b| path_rank(chosen) == b),
                         || format!("link_manager picked relay pid={pid} while direct existed"),
                     );
                 }
@@ -209,9 +209,9 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 /// Does this link reach `peer`: by the name it proved, by an exact
 /// authenticated LAN reservation, or by a key name of the key it
 /// authenticated? Routing only. Pure.
-fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
-    (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+pub fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
+    (l.identity_known && l.verified_name.is_some_and(|n| crate::device_name::name_matches(n, peer)))
+        || l.lan_device_name.is_some_and(|n| crate::device_name::name_matches(n, peer))
         || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
@@ -227,6 +227,57 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
         Some(first) => ids.any(|k| k != first),
         None => false,
     }
+}
+
+/// THE rank of a link's path, higher is preferred: a QUIC link over a direct
+/// or local path (2), a QUIC link over a TURN relay (1), a WebRTC link (0).
+/// The one place paths are ranked (docs/design/quic-over-turn.md 4.4). Pure.
+pub fn path_rank(l: &LinkObs<'_>) -> u8 {
+    use crate::route_kind::RouteKind;
+    match (l.direct, l.route) {
+        (false, _) => 0,
+        (true, Some(RouteKind::Relay)) => 1,
+        (true, _) => 2,
+    }
+}
+
+/// THE order between two links to one device, for everything that picks one
+/// of them ([`place`], [`route_link`]): the better path ([`path_rank`]: a
+/// direct QUIC link over a relayed QUIC one over a WebRTC one), then the
+/// longest-lived, then the smallest pid, so the same link set always yields
+/// the same choice. `max_by` with this picks the preferred link. Pure.
+pub fn link_order(a: &LinkObs<'_>, b: &LinkObs<'_>) -> std::cmp::Ordering {
+    path_rank(a)
+        .cmp(&path_rank(b))
+        .then_with(|| age_rank(a).cmp(&age_rank(b)))
+        // Reversed so `max_by` picks the SMALLEST pid on a full tie.
+        .then_with(|| b.pid.cmp(a.pid))
+}
+
+/// THE link that carries device `key`'s overlay host route: among the links
+/// that recorded a verified announce binding for `key` on their own channel
+/// (`bound`) and that serve now (alive, and a relayed one not gone quiet), the
+/// one [`link_order`] prefers. `None`: no link may carry it.
+///
+/// Which link carries the route used to be a side effect of which announce was
+/// accepted last. After a daemon restart two devices hold two links at once
+/// (the local-network one and the direct one); the second link's announce
+/// could be refused as a stale sequence, and when the link the route rode
+/// died nothing moved it (mesh-matrix fleet_mixed, step 10). Announce
+/// acceptance only records a link's binding now; the route is this function's
+/// answer, derived again whenever a link's verdict or a binding changes. Pure.
+pub fn route_link(key: &[u8; 32], links: &[LinkObs<'_>], bound: impl Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    links
+        .iter()
+        .filter(|l| {
+            bound(l.pid) == Some(*key)
+                && l.device_key.is_none_or(|k| k == *key)
+                && l.has_transport
+                && l.alive
+                && (l.direct || l.idle_ms < WARM_RELAY_STALE_MS)
+        })
+        .max_by(|a, b| link_order(a, b))
+        .map(|l| l.pid.to_string())
 }
 
 /// A link's lifetime for placement. Unknown ranks as youngest (0 ms), so it
@@ -345,7 +396,7 @@ pub fn warm_decide(
     roster: &[WarmRosterView<'_>],
     rotation: usize,
 ) -> WarmDecision {
-    let is_peer = |s: &str| s.eq_ignore_ascii_case(peer);
+    let is_peer = |s: &str| crate::device_name::name_matches(s, peer);
     let mut sids: Vec<&str> = roster
         .iter()
         .filter(|r| match channel {
@@ -555,21 +606,12 @@ pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
     state.cooled_until_ms.is_some_and(|until| now_ms < until)
 }
 
-/// The key a device's flap record is kept under: its petname when one is
-/// known (what a paired dial in `start_direct_inner` carries, or the name a
-/// link proved), else the peer's install uid. Never both: the uid is the
-/// peer's own presence claim and no authority (CONTRACT.md "Generation-safe
-/// reload": a uid alone is never authority), so a peer announcing another
-/// device's uid cannot cool dials to that device. The uid key only ever cools
-/// a dial that has no petname either (a fleet sibling's dial before
-/// fleet-hello). Empty when neither is known.
-pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
-    if let Some(n) = petname.filter(|n| !n.is_empty()) {
-        return vec![format!("name:{}", n.to_ascii_lowercase())];
-    }
-    uid.filter(|u| !u.is_empty())
-        .map(|u| vec![format!("uid:{u}")])
-        .unwrap_or_default()
+/// The key a device's flap record is kept under: the device key its link
+/// proved (`identity_device_pub`), nothing else. A name is a label and a uid is
+/// the peer's own presence claim, neither is authority over a device (CONTRACT.md
+/// "Generation-safe reload"). Empty when no key is known.
+pub fn flap_keys(device: Option<&[u8; 32]>) -> Vec<String> {
+    device.map(|d| vec![format!("key:{}", hex::encode(d))]).unwrap_or_default()
 }
 
 // ============================================================================
@@ -584,6 +626,21 @@ pub use crate::resilience::{StallAction, decide_stall_action};
 mod tests {
     use super::*;
 
+    /// Placement and the listing name a device by one rule: whatever
+    /// `key_named` takes for a device's name, a link that proved that name is
+    /// placed for it (and the reverse), whatever the case or stray escape
+    /// codes in either.
+    #[test]
+    fn placement_names_a_device_as_the_resolver_does() {
+        use crate::device_name::{key_named, Known};
+        for (proved, typed) in [("homebox", "HomeBox"), ("HomeBox", "homebox"), ("home\u{1b}[0mbox", "homebox"), ("homebox", "home-box")] {
+            let l = obs("p1", Some(proved));
+            let known = [Known { name: proved.into(), key: Some([9; 32]), addr: None, is_self: false }];
+            let by_key = key_named(&known, &std::collections::HashMap::new(), typed).is_some();
+            assert_eq!(reaches_peer(&l, typed), by_key, "proved {proved:?}, typed {typed:?}");
+        }
+    }
+
     fn obs<'a>(pid: &'a str, name: Option<&'a str>) -> LinkObs<'a> {
         LinkObs {
             pid,
@@ -593,11 +650,56 @@ mod tests {
             has_transport: true,
             alive: true,
             direct: false,
+            route: None,
             idle_ms: 0,
             age_ms: Some(0),
             peer_daemon: true,
             device_key: None,
         }
+    }
+
+    /// The route to a device is ONE answer over its bound links, in the
+    /// placement order: two Up links whose bindings were both recorded (one
+    /// link's announce was refused as a stale sequence, its binding still
+    /// verified on its own channel) carry the route on the preferred one
+    /// whichever announce was accepted; when that link stops serving the
+    /// answer is the other; a link bound to another key, or bound to none,
+    /// never carries it.
+    #[test]
+    fn the_route_rides_the_preferred_bound_link_and_follows_it_down() {
+        let k = [7u8; 32];
+        let other = [8u8; 32];
+        let mut lan = keyed("lan-1", k);
+        lan.direct = true;
+        lan.age_ms = Some(2_000);
+        let mut quic = keyed("q-1", k);
+        quic.direct = true;
+        quic.age_ms = Some(9_000);
+        let relay = keyed("r-1", k);
+        let stranger = keyed("s-1", other);
+        let bound = |p: &str| match p {
+            "lan-1" | "q-1" | "r-1" => Some(k),
+            "s-1" => Some(other),
+            _ => None,
+        };
+        let links = [lan.clone(), quic.clone(), relay.clone(), stranger.clone()];
+        assert_eq!(route_link(&k, &links, bound).as_deref(), Some("q-1"), "direct, longest-lived");
+        // The same answer in any order of the links.
+        let rev = [stranger.clone(), relay.clone(), quic.clone(), lan.clone()];
+        assert_eq!(route_link(&k, &rev, bound).as_deref(), Some("q-1"));
+        // The preferred link goes Down: the route follows to the next.
+        let down = LinkObs { alive: false, ..quic.clone() };
+        assert_eq!(route_link(&k, &[lan.clone(), down.clone(), relay.clone()], bound).as_deref(), Some("lan-1"));
+        // Only a relayed link left: it carries the route while it is heard.
+        let lan_down = LinkObs { alive: false, ..lan.clone() };
+        assert_eq!(route_link(&k, &[lan_down.clone(), down.clone(), relay.clone()], bound).as_deref(), Some("r-1"));
+        let quiet = LinkObs { idle_ms: WARM_RELAY_STALE_MS, ..relay.clone() };
+        assert_eq!(route_link(&k, &[lan_down, down, quiet], bound), None);
+        // No binding for the key on a link: it never carries the route.
+        assert_eq!(route_link(&k, &[lan.clone()], |_| None), None);
+        // A link that proved another device's key is never this device's route.
+        let crossed = LinkObs { device_key: Some(other), ..lan };
+        assert_eq!(route_link(&k, &[crossed], bound), None);
     }
 
     /// A key-joined runner's link: no name proved, no pair trust, only the
@@ -1016,12 +1118,9 @@ mod tests {
     }
 
     #[test]
-    fn a_petname_always_wins_over_the_claimed_uid() {
-        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string()]);
-        assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
-        assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
-        assert!(flap_keys(Some(""), Some("")).is_empty());
-        assert!(flap_keys(None, None).is_empty());
+    fn a_flap_record_is_keyed_by_the_proved_device_key_only() {
+        assert_eq!(flap_keys(Some(&[0xab; 32])), vec![format!("key:{}", "ab".repeat(32))]);
+        assert!(flap_keys(None).is_empty());
     }
 
     /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
@@ -1162,24 +1261,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            // Cut at the LAST cfg(test) module: earlier ones may be submodule
-            // declarations with production code below them.
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         let root = std::path::PathBuf::from("src");
         assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
         let mut files = Vec::new();
@@ -1191,8 +1272,8 @@ mod tests {
             if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
                     continue;
@@ -1257,22 +1338,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         fn is_test_file(path: &std::path::Path) -> bool {
             let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
@@ -1299,8 +1364,8 @@ mod tests {
             if is_test_file(path) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") {
                     continue;
@@ -1321,7 +1386,7 @@ mod tests {
             "drop_link called outside the link manager (use retire_link):\n{}",
             offenders.join("\n")
         );
-        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        let conn_text = tunlion_source_scan::read("src/conn.rs");
         assert!(
             conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
             "TestRepro must be cfg(test/test-hooks) only, absent from release builds"
@@ -1348,5 +1413,80 @@ mod tests {
         assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
         assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
         assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Wait);
+    }
+}
+
+#[cfg(test)]
+mod path_rank_tests {
+    use super::*;
+    use crate::route_kind::RouteKind;
+
+    fn link<'a>(pid: &'a str, direct: bool, label: &str, age: u64) -> LinkObs<'a> {
+        LinkObs {
+            pid,
+            verified_name: Some("dvps"),
+            lan_device_name: None,
+            identity_known: true,
+            has_transport: true,
+            alive: true,
+            direct,
+            route: if direct { RouteKind::parse(label) } else { None },
+            idle_ms: 0,
+            age_ms: Some(age),
+            peer_daemon: true,
+            device_key: None,
+        }
+    }
+
+    /// The race (`direct::race_rank`) and link placement rank paths the same
+    /// way: what the race prefers is what `link_order` keeps.
+    #[test]
+    fn the_race_and_link_order_rank_paths_alike() {
+        use filament_transport::direct::{race_rank, RacePath};
+        let cases = [
+            ("direct-quic", RacePath::Direct),
+            ("holepunched", RacePath::Punched),
+            ("relay via cloudflare", RacePath::Relay),
+            ("relay via tunlion", RacePath::Relay),
+        ];
+        for (la, pa) in cases {
+            for (lb, pb) in cases {
+                let (a, b) = (link("a", true, la, 1), link("b", true, lb, 1));
+                if path_rank(&a) <= path_rank(&b) {
+                    continue;
+                }
+                // `a` is the better link: every race connection over its path
+                // ranks above every one over `b`'s (lower race_rank is better).
+                for da in [true, false] {
+                    for db in [true, false] {
+                        assert!(race_rank(pa, da) < race_rank(pb, db), "{la} against {lb}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A relayed QUIC link ranks below any direct path and above a WebRTC
+    /// link, whatever their ages; among equals the older one wins as before.
+    #[test]
+    fn a_relayed_quic_link_ranks_between_direct_and_webrtc() {
+        let direct = link("d", true, "direct over eth0", 1);
+        let lan = link("l", true, "lan (direct over wlan0)", 1);
+        let relayed = link("r", true, "relay via tunlion over tls", 1_000_000);
+        let webrtc = link("w", false, "relay", 9_000_000);
+        assert_eq!(path_rank(&direct), 2);
+        assert_eq!(path_rank(&lan), 2);
+        assert_eq!(path_rank(&relayed), 1);
+        assert_eq!(path_rank(&webrtc), 0);
+        let all = [webrtc.clone(), relayed.clone(), direct.clone()];
+        assert_eq!(place(Work::Interactive, "dvps", &all), Placement::Reuse { pid: "d".into() });
+        let no_direct = [webrtc.clone(), relayed.clone()];
+        assert_eq!(place(Work::Interactive, "dvps", &no_direct), Placement::Reuse { pid: "r".into() });
+        let older_relay = link("r2", true, "relay via tunlion", 2_000_000);
+        assert_eq!(
+            place(Work::Interactive, "dvps", &[relayed, older_relay]),
+            Placement::Reuse { pid: "r2".into() },
+            "two relayed links: the longest-lived"
+        );
     }
 }

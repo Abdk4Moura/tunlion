@@ -32,15 +32,8 @@ fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
             .into_iter()
             .filter(|d| d["principalExpires"].as_u64() == Some(ttl_abs))
             .filter_map(|d| {
-                let name = d["name"].as_str()?.to_string();
-                let caps = d["principalCeiling"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let name = filament_peerloop::recv::store::record_label(&d)?.to_string();
+                let caps = filament_peerloop::recv::store::delegated_ceiling(&d).unwrap_or_default();
                 Some((name, caps))
             })
             .collect();
@@ -101,7 +94,13 @@ pub(crate) async fn add_for_cmd(
     // device came back as a second record beside its stale self. Say so now,
     // while forgetting the old record first is still one command.
     if let Some(name) = _invitee_name.as_deref() {
-        if crate::device_view::device_record_exists(name) {
+        let warm = crate::ctl::try_list_warm().await;
+        if let Some(why) = crate::device_names::member_named_refusal(name, warm.as_ref()) {
+            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
+        }
+    }
+    if let Some(name) = _invitee_name.as_deref() {
+        if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_some() {
             let now = crate::identity::now_secs();
             let seen = crate::device_view::devices_info(name)
                 .map(|(t, _, _)| t)
@@ -408,7 +407,7 @@ pub(crate) async fn add_for_cmd(
         // or the pending queue (own_device).
         if kind == "device" && caps.interactive && !caps.json {
             for name in joined {
-                let Some(cert) = crate::device_view::device_cert_for(&name) else { continue };
+                let Some(cert) = crate::device_names::cert_named(&name) else { continue };
                 if let Err(e) = crate::own_device::enrol_joined(&name, cert.device_pub).await {
                     ui::say(&format!("  {name} is not enrolled in your mesh: {e:#}"));
                 }
@@ -428,7 +427,7 @@ pub(crate) async fn add_for_cmd(
         });
         // Absent --reuse keeps the envelope byte-identical to earlier releases.
         if !matches!(mint_reuse, crate::ephemeral::Reuse::Once) {
-            envelope["reuse"] = reuse_json(&mint_reuse);
+            envelope["reuse"] = crate::armed::reuse_to_json(&mint_reuse);
         }
         crate::outln!(
             "{}",
@@ -490,7 +489,7 @@ pub(crate) fn joined_with(expires: u64) -> Vec<String> {
         .devices_records()
         .into_iter()
         .filter(|d| d["principalExpires"].as_u64() == Some(expires))
-        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .filter_map(|d| filament_peerloop::recv::store::record_label(&d).map(str::to_string))
         .collect()
 }
 
@@ -872,15 +871,6 @@ pub(crate) fn reuse_phrase(reuse: &crate::ephemeral::Reuse) -> String {
     }
 }
 
-fn reuse_json(reuse: &crate::ephemeral::Reuse) -> serde_json::Value {
-    use crate::ephemeral::Reuse;
-    match reuse {
-        Reuse::Once => json!("once"),
-        Reuse::N(n) => json!(n),
-        Reuse::Reusable => json!("forever"),
-    }
-}
-
 /// The invitee's name from `--for <name>` (or `add <name>`) and `--name`.
 /// Either alone names them; both naming the same is fine; two different
 /// names is a contradiction, refused rather than silently resolved. Pure.
@@ -910,6 +900,15 @@ mod invitee_name_tests {
         let e = invitee_name(Some("a".into()), Some("b".into())).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&e).code(), 2);
     }
+
+    #[test]
+    fn own_device_next_step_names_the_code_flow_not_an_empty_queue() {
+        // An invitation-file join queues nothing (the one code flow), so the
+        // step must not send the owner to `pending confirm`.
+        let line = super::own_device_next_step();
+        assert!(!line.contains("pending confirm"), "{line}");
+        assert!(line.contains("tunlion add --for device, then `tunlion join <code>`"), "{line}");
+    }
 }
 
 /// The step printed after `add --out`: copy the file, then join with it. When
@@ -917,10 +916,13 @@ mod invitee_name_tests {
 /// device what the owner chose (the joiner otherwise names itself after its
 /// hostname, and that is the name the owner's list showed). The owner's store
 /// uses the chosen name either way (`armed::invitee_name`). Pure.
-/// After an invitation file for your own device: its enrolment in your mesh
-/// needs owner proof once it has joined. Pure.
+/// After an invitation file for your own device: joining with it makes it a
+/// paired device of yours, not a member of your mesh. Nothing is queued for it
+/// (`tunlion pending` says the same and names the same flow): a device enters
+/// the mesh by the code flow, where a person at the owner device says yes.
+/// Pure.
 pub(crate) fn own_device_next_step() -> String {
-    "  Once it has joined, make it one of your devices with your owner proof:  tunlion pending confirm".to_string()
+    "  Once it has joined, it is your device but not in your mesh. To enrol it:  tunlion add --for device, then `tunlion join <code>` on it".to_string()
 }
 
 pub(crate) fn join_next_step(file_name: &str, invitee: Option<&str>) -> String {

@@ -3,7 +3,6 @@ use super::{
     Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
 };
 use crate::handoff::{self, HandoffTransport};
-use crate::holepunch;
 use crate::sim_rt::SimHashMap;
 use filament_transport::clock::Instant;
 use filament_transport::direct;
@@ -409,12 +408,9 @@ impl Conn {
         let log = self.log.clone();
         let who = pid.to_string();
         // Longer than the follower's own race can run, so it has always answered
-        // (moved or declined) before this gives up and withdraws the ask.
-        let backstop = if holepunch::holepunch_enabled() {
-            direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(5)
-        } else {
-            direct::DIRECT_BUDGET + Duration::from_secs(2)
-        };
+        // (moved or declined) before this gives up and withdraws the ask. The
+        // hole-punch races inside that budget (`direct_ladder_budget`).
+        let backstop = super::direct::direct_ladder_budget() + Duration::from_secs(2);
         tokio::spawn(async move {
             let ask = handoff::message(handoff::PATH_PROMOTE);
             let stay = handoff::message(handoff::PATH_STAY);
@@ -591,6 +587,10 @@ impl Conn {
                         // (moved on a win, declined at its deadline).
                         st.asked = true;
                     }
+                } else if role.is_none() {
+                    // No promotion on this link: a send moving onto a
+                    // relayed link's upgraded path (`on_upgrade_path_promote`).
+                    self.on_upgrade_path_promote(pid).await;
                 } else if let Some(t) = self.transport_of(pid) {
                     // No direct link is coming at this end.
                     let msg = handoff::message(handoff::PATH_DECLINED);
@@ -600,9 +600,16 @@ impl Conn {
             handoff::PATH_PROMOTED => {
                 if role == Some(PromoteRole::Lead) {
                     self.lead_moves(pid);
+                } else if role.is_none() {
+                    // A send this end moves at a relayed link's upgrade: it
+                    // continues on the link's path now.
+                    crate::l2::warm_send::answer_handoff(pid, self.transport_of(pid));
                 }
             }
             handoff::PATH_DECLINED => {
+                if role.is_none() {
+                    crate::l2::warm_send::answer_handoff(pid, None);
+                }
                 if role == Some(PromoteRole::Lead)
                     && !self.promote.entries.get(pid).is_some_and(|s| s.handed)
                 {

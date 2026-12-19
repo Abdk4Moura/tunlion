@@ -204,8 +204,7 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     ui.invoke_have_code();
     assert_eq!(ui.get_sheet().as_str(), "join");
     ui.invoke_join_code("laptop.invite".into());
-    ui.invoke_join_code("tljoin1-abc-123".into());
-    assert!(fake.argv().is_empty(), "a path or a mesh code ran: {:?}", fake.argv());
+    assert!(fake.argv().is_empty(), "a path ran: {:?}", fake.argv());
     ui.invoke_join_code("Brave-Otter-1234".into());
     until("the join", || ui.get_status() == 1);
     assert_eq!(fake.argv(), ["join -y --json -- brave-otter-1234"]);

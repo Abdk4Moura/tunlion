@@ -25,7 +25,7 @@ use serde_json::Value;
 // old path through this re-export; the remedy/explain text below stays here,
 // because it names commands only the CLI accepts.
 pub(crate) use filament_peerloop::refusal::{
-    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, code_from_reason, expires_text, from_frame,
+    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, expires_text, from_frame,
     name_from_reason, reinvite_from_frame, reinvite_from_reason, reinvite_suffix,
 };
 
@@ -45,11 +45,11 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 pub(crate) use filament_peerloop::consent::word;
 
 /// The device that joined this mesh with a join key and is named `peer`
-/// here (its key name, as `devices` lists it), if `peer` is one.
+/// here, if `peer` is one: the one resolver turns the name into a key, and
+/// the key finds the member.
 fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
-    crate::device_names::key_members_here()
-        .into_iter()
-        .find(|m| filament_peerloop::device_ref::DeviceRef::matches_key(peer, &m.device))
+    let key = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), peer)?;
+    crate::device_names::key_members_here().into_iter().find(|m| m.device == key)
 }
 
 /// What a remedy needs to know about `peer` beyond its name, as data: the
@@ -69,31 +69,30 @@ pub(crate) struct PeerFacts {
 
 /// [`PeerFacts`] for `peer`, read from this device's stores.
 pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
-    use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
+    use filament_peerloop::access_store::member_keys;
     let member = key_member(peer);
     let key_groups = member.as_ref().map(|m| m.groups.clone());
-    let dir = crate::settings::config_dir();
-    let theirs = crate::device_view::device_cert_for(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
+    let theirs = crate::device_names::cert_named(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
     let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
         return PeerFacts { in_mesh: false, key_groups };
     };
-    let in_mesh = PersistentAccessStore::has_files(&dir)
-        && PersistentAccessStore::open(&dir).is_ok_and(|ps| {
-            let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
-            members.contains(&mine) && members.contains(&theirs)
-        });
+    let in_mesh = crate::access_book::read(|ps| {
+        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+        members.contains(&mine) && members.contains(&theirs)
+    })
+    .unwrap_or(false);
     PeerFacts { in_mesh, key_groups }
 }
 
 /// What lets THIS device open a shell on `peer`: for a device of the same
 /// mesh, the owner-proof grant; for one it is only paired with, the ask its
 /// owner approves there (which is made under the pairing).
-pub(crate) fn shell_remedy_command(peer: &str) -> String {
-    let f = peer_facts(peer);
+pub(crate) fn shell_remedy_command(peer: &crate::device_names::DeviceAddr) -> String {
+    let f = peer_facts(peer.address_form());
     if f.in_mesh {
         owner_grant_shell_text(peer, &f)
     } else {
-        format!("tunlion shell {} --request", word(peer))
+        format!("tunlion shell {} --request", word(&peer.shown()))
     }
 }
 
@@ -103,10 +102,10 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
 /// including a key-joined one in several groups, where picking one would be
 /// a guess. Both are names `grant` resolves; never a key, never a
 /// placeholder. Pure.
-pub(crate) fn grant_target_for(peer: &str, key_groups: Option<&[String]>) -> String {
+pub(crate) fn grant_target_for(peer: &crate::device_names::DeviceAddr, key_groups: Option<&[String]>) -> String {
     match key_groups {
         Some([g]) => word(&format!("group:{g}")),
-        _ => word(peer),
+        _ => word(&peer.shown()),
     }
 }
 
@@ -118,12 +117,13 @@ pub(crate) fn grant_target_for(peer: &str, key_groups: Option<&[String]>) -> Str
 /// a tag puts there and every device any key joins into it, now and later.
 /// No trailing punctuation after the command, so it pastes as printed. Pure
 /// but for this device's name.
-pub(crate) fn owner_grant_shell_text(peer: &str, f: &PeerFacts) -> String {
+pub(crate) fn owner_grant_shell_text(peer: &crate::device_names::DeviceAddr, f: &PeerFacts) -> String {
     let target = grant_target_for(peer, f.key_groups.as_deref());
     let cmd = grant_shell_cmd(&word(&crate::display_name()), &target);
     match target.strip_prefix("group:") {
         Some(g) => format!(
-            "run here (it asks for owner proof): {cmd}  (this covers every device in group {g}, now and later, not only '{peer}')"
+            "run here (it asks for owner proof): {cmd}  (this covers every device in group {g}, now and later, not only '{peer}')",
+            peer = peer.shown()
         ),
         None => format!("run here (it asks for owner proof): {cmd}"),
     }
@@ -164,12 +164,55 @@ pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
 /// which one was refused is not known here). Always the device, never its
 /// group: a group target does not cover a device's services (only a
 /// `svcgroup:` does), so `--on group:ci` would grant nothing here.
-pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
+pub(crate) fn owner_grant_connect_on(peer: &crate::device_names::DeviceAddr) -> String {
     format!(
         "run here (it asks for owner proof): tunlion grant {} connect --on {}",
         word(&crate::display_name()),
-        word(peer)
+        word(&peer.shown())
     )
+}
+
+/// The peer's refusal as the daemon relayed it, as a typed [`Refused`]: its
+/// words and the code and name its frame carried.
+pub(crate) fn from_client(said: tunlion_client::PeerRefusal) -> filament_peerloop::refusal::Refused {
+    filament_peerloop::refusal::Refused {
+        reason: said.reason,
+        code: said.code.as_deref().and_then(Code::from_wire),
+        as_name: said.as_name,
+    }
+}
+
+/// [`explain`] for a refusal the peer sent: its own code and name.
+pub(crate) fn explain_refused(verb: &str, peer: &crate::device_names::DeviceAddr, refused: &filament_peerloop::refusal::Refused) -> String {
+    explain(verb, peer, &refused.reason, refused.code, refused.as_name.as_deref().or(name_from_reason(&refused.reason).as_deref()))
+}
+
+/// The refusal heads: the only place the words "refused" and "denied by" are
+/// put in front of a reason. `'peer' refused verb: why`, as printed when a
+/// peer said no; `verb refused by 'peer'`, the title of a problem block; and
+/// `verb refused: why`, for a path that has no peer name in hand.
+pub(crate) fn head(peer: &crate::device_names::DeviceAddr, verb: &str, why: &str) -> String {
+    format!("'{peer}' refused {verb}: {why}", peer = peer.shown())
+}
+
+/// `'peer' refused: why`, for a refusal before any verb was asked.
+pub(crate) fn refused_before_any_verb(peer: &crate::device_names::DeviceAddr, why: &str) -> String {
+    format!("'{peer}' refused: {why}", peer = peer.shown())
+}
+
+/// `'peer' refused what`: a sentence with its reason on the next line.
+pub(crate) fn refused_what(peer: &crate::device_names::DeviceAddr, what: &str) -> String {
+    format!("'{peer}' refused {what}", peer = peer.shown())
+}
+
+/// `verb refused by 'peer'`: the title over a refusal's remedy.
+pub(crate) fn refused_by(verb: &str, peer: &crate::device_names::DeviceAddr) -> String {
+    format!("{verb} refused by '{peer}'", peer = peer.shown())
+}
+
+/// `verb refused: why`, with no peer to name.
+pub(crate) fn bare(verb: &str, why: &str) -> String {
+    format!("{verb} refused: {why}")
 }
 
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
@@ -177,36 +220,20 @@ pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
 /// `me` is the name `peer` knows this device by (the acceptor's `as`), else
 /// this device's own display name, which is what a pairing files it under.
 #[cfg(test)]
-pub(crate) fn remedy(code: Code, peer: &str, me: &str) -> (String, Option<String>) {
+pub(crate) fn remedy(code: Code, peer: &crate::device_names::DeviceAddr, me: &str) -> (String, Option<String>) {
     remedy_with(code, peer, me, None)
 }
 
 /// [`remedy`], with the re-invite read from the refusal's reason string: the
 /// one form every path has, so every path gives the same remedy.
-pub(crate) fn remedy_from_reason(code: Code, peer: &str, me: &str, reason: &str) -> (String, Option<String>) {
-    if let Some(text) = owner_device_shell_text(reason, peer, me) {
-        return (text, None);
-    }
+pub(crate) fn remedy_from_reason(code: Code, peer: &crate::device_names::DeviceAddr, me: &str, reason: &str) -> (String, Option<String>) {
     remedy_with(code, peer, me, reinvite_from_reason(reason).as_ref())
-}
-
-/// The remedy for a shell an owner device refused for want of a grant: in
-/// prose, naming both devices, with no command (the grant is made on that
-/// device, by its owner). `None` for any other reason. Pure.
-pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Option<String> {
-    let text = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell).text("x");
-    let why = text.strip_prefix("x refused: ")?;
-    reason.trim().ends_with(why).then(|| {
-        format!(
-            "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
-        )
-    })
 }
 
 /// [`remedy`], with what the acceptor said about an ended invitation.
 pub(crate) fn remedy_with(
     code: Code,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     me: &str,
     reinvite: Option<&Reinvite>,
 ) -> (String, Option<String>) {
@@ -242,19 +269,19 @@ pub(crate) fn remedy_code(code: Code, ever_a_member: bool) -> Code {
 /// [`remedy_with`] for a device whose mesh membership history is given.
 pub(crate) fn remedy_for_device(
     code: Code,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     me: &str,
     reinvite: Option<&Reinvite>,
     ever_a_member: bool,
 ) -> (String, Option<String>) {
-    remedy_for(code, peer, me, reinvite, ever_a_member, &peer_facts(peer))
+    remedy_for(code, peer, me, reinvite, ever_a_member, &peer_facts(peer.address_form()))
 }
 
 /// [`remedy_for_device`] with what is known about `peer` given. Pure but for
 /// this device's name.
 pub(crate) fn remedy_for(
     code: Code,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     me: &str,
     reinvite: Option<&Reinvite>,
     ever_a_member: bool,
@@ -274,7 +301,8 @@ pub(crate) fn remedy_for(
         Code::Expired => (
             format!(
                 "the invitation or pairing that admitted this device has ended, so '{peer}' refuses everything from it. Only its owner can admit it again:\n    {}",
-                reinvite_steps(peer, &me_w, reinvite).join("\n    ")
+                reinvite_steps(peer, &me_w, reinvite).join("\n    "),
+                peer = peer.shown()
             ),
             None,
         ),
@@ -285,7 +313,8 @@ pub(crate) fn remedy_for(
         // would wipe it. The owner restores access, or a new runner joins.
         Code::MembershipEnded => (
             format!(
-                "what this access rested on has ended on '{peer}': a membership through a join key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof."
+                "what this access rested on has ended on '{peer}': a membership through a join key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof.",
+                peer = peer.shown()
             ),
             None,
         ),
@@ -294,7 +323,8 @@ pub(crate) fn remedy_for(
         Code::ShellOff | Code::NotGranted if facts.in_mesh => (
             format!(
                 "this device holds no shell grant on '{peer}'. Its owner can grant one: {}",
-                owner_grant_shell_text(peer, facts)
+                owner_grant_shell_text(peer, facts),
+                peer = peer.shown()
             ),
             None,
         ),
@@ -304,33 +334,38 @@ pub(crate) fn remedy_for(
         Code::ShellOff | Code::NotGranted => (
             format!(
                 "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or its owner runs on '{peer}': {}  (or pairs this device again there with `tunlion add --for person --allow transfer,shell`)",
-                word(peer),
-                grant_there_cmd(me)
+                word(&peer.shown()),
+                grant_there_cmd(me),
+                peer = peer.shown()
             ),
             None,
         ),
         Code::TunnelOff if facts.in_mesh => (
             format!(
                 "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes: {}",
-                owner_grant_connect_on(peer)
+                owner_grant_connect_on(peer),
+                peer = peer.shown()
             ),
             None,
         ),
         Code::TunnelOff => (
             format!(
-                "this device holds no grant to open that port on '{peer}'. Its owner can share that port with this device there; a pairing grants only what it allowed."
+                "this device holds no grant to open that port on '{peer}'. Its owner can share that port with this device there; a pairing grants only what it allowed.",
+                peer = peer.shown()
             ),
             None,
         ),
         Code::Revoked => (
             format!(
-                "shell for this device was revoked on '{peer}', or switched off there. Only its owner can restore it."
+                "shell for this device was revoked on '{peer}', or switched off there. Only its owner can restore it.",
+                peer = peer.shown()
             ),
             None,
         ),
         Code::CertRevoked => (
             format!(
-                "'{peer}' froze or revoked this device. Only its owner can lift a freeze, with owner proof."
+                "'{peer}' froze or revoked this device. Only its owner can lift a freeze, with owner proof.",
+                peer = peer.shown()
             ),
             None,
         ),
@@ -339,6 +374,13 @@ pub(crate) fn remedy_for(
         // `add --for <me> --allow shell` alone dead-ended on this device. The
         // steps that work are the full re-enrolment, each on the machine that
         // runs it (cli/tests/reenrol-advice-gates.sh follows them).
+        Code::OwnerShell => (
+            format!(
+                "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change.",
+                peer = peer.shown()
+            ),
+            None,
+        ),
         Code::Ceiling => (
             format!(
                 "shell is outside this device's invitation ceiling, and a grant cannot widen one. \
@@ -348,9 +390,12 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        // The reason names the lock that refused; no command here changes it.
+        Code::Account => (String::new(), None),
         Code::UserDropUnavailable => (
             format!(
-                "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user."
+                "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user.",
+                peer = peer.shown()
             ),
             None,
         ),
@@ -359,7 +404,8 @@ pub(crate) fn remedy_for(
         // it back in, by pairing or enrolling it again.
         Code::Unrecognized => (
             format!(
-                "'{peer}' holds no record of this device (it was forgotten there), so no grant applies. Only the owner of '{peer}' can let it back in, by pairing or enrolling it again."
+                "'{peer}' holds no record of this device (it was forgotten there), so no grant applies. Only the owner of '{peer}' can let it back in, by pairing or enrolling it again.",
+                peer = peer.shown()
             ),
             None,
         ),
@@ -368,60 +414,64 @@ pub(crate) fn remedy_for(
                 "'{peer}' rejected this device's certificate because it is not signed by the current owner authority.\n  \
                  To re-enrol this device (keeping its key):\n    \
                  1. On '{peer}': tunlion add {me_w}\n    \
-                 2. Here: tunlion join <code>"
+                 2. Here: tunlion join <code>",
+                 peer = peer.shown()
             ),
             None,
         ),
         // Nothing granted anywhere lifts a lockdown, and no request reaches a
         // card: only someone at that device turns it off. Files still work.
         Code::Lockdown => (lockdown_text(peer), None),
+        // Nothing is wrong with this device or its access: the peer could
+        // not decide while another program there held its store.
+        Code::Busy => (
+            format!("'{peer}' could not decide just now: another program there holds its access store. Try again in a moment.", peer = peer.shown()),
+            None,
+        ),
     }
 }
 
 /// The lockdown refusal (requests spec 2.6): what the target refuses, who can
 /// turn it off and the command they run there, then the files line. It does
 /// not say what kind of device the target is. Pure.
-pub(crate) fn lockdown_text(peer: &str) -> String {
+pub(crate) fn lockdown_text(peer: &crate::device_names::DeviceAddr) -> String {
     lockdown_lines(peer).join("\n")
 }
 
 /// [`lockdown_text`] as its two lines, for a caller that indents them.
-pub(crate) fn lockdown_lines(peer: &str) -> [String; 2] {
+pub(crate) fn lockdown_lines(peer: &crate::device_names::DeviceAddr) -> [String; 2] {
     let text = lockdown_text_raw(peer);
     let (a, b) = text.split_once('\n').unwrap_or((&text, ""));
     [a.to_string(), b.to_string()]
 }
 
 /// The lockdown text when `reason` is a lockdown refusal, else `None`.
-pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> {
-    (code_from_reason(reason) == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
+pub(crate) fn lockdown_refusal(peer: &crate::device_names::DeviceAddr, refused: &filament_peerloop::refusal::Refused) -> Option<[String; 2]> {
+    (refused.code == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
 }
 
-fn lockdown_text_raw(peer: &str) -> String {
-    lockdown_text_for(peer, is_own_device(peer))
+fn lockdown_text_raw(peer: &crate::device_names::DeviceAddr) -> String {
+    lockdown_text_for(peer, is_own_device(peer.address_form()))
 }
 
 /// The lockdown refusal for `peer`: the command that turns it off from here
 /// only when `peer` is one of this device's owner's own devices (C4); anyone
 /// else reads that only its owner can. Pure.
-pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
-    let w = word(peer);
+pub(crate) fn lockdown_text_for(peer: &crate::device_names::DeviceAddr, own: bool) -> String {
+    let w = word(&peer.shown());
     let way = if own {
         format!("To turn it off from your own device:  {LOCKDOWN_OFF_CMD} --device {w}")
     } else {
         "Only its owner can turn lockdown off.".to_string()
     };
-    format!("{peer} is in lockdown, so it refuses shells and folders. {way}\nSending files still works:  tunlion send <file> --to {w}")
+    format!("{peer} is in lockdown, so it refuses shells and folders. {way}\nSending files still works:  tunlion send <file> --to {w}", peer = peer.shown())
 }
 
-/// Whether `peer` is one of the devices of this device's own owner: its
-/// certificate names the owner this device belongs to.
+/// Whether `peer` is one of the devices of this device's own owner: the
+/// access store says the owner enrolled it.
 #[cfg(not(test))]
 fn is_own_device(peer: &str) -> bool {
-    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
-        (Some(cert), Some(owner)) => cert.user_pub == owner,
-        _ => false,
-    }
+    crate::device_names::owner_device_named(peer)
 }
 #[cfg(test)]
 fn is_own_device(_peer: &str) -> bool {
@@ -442,10 +492,10 @@ pub(crate) const LOCKDOWN_OFF_CMD: &str = "tunlion set lockdown off";
 /// again, without which the next `exec` waited 45 s for a device that was
 /// not listening. The one line that is not a command (moving the invitation)
 /// is in parentheses. cli/tests/reenrol-advice-gates.sh runs these lines.
-pub(crate) fn ceiling_steps(peer: &str, me: &str) -> Vec<String> {
+pub(crate) fn ceiling_steps(peer: &crate::device_names::DeviceAddr, me: &str) -> Vec<String> {
     let invite = format!("{me}-invite.txt");
     let (mw, iw) = (word(me), word(&invite));
-    let owner = format!("on '{peer}':");
+    let owner = format!("on '{peer}':", peer = peer.shown());
     let here = "on this device:".to_string();
     let w = owner.len().max(here.len());
     let pad = " ".repeat(w);
@@ -468,10 +518,10 @@ pub(crate) fn ceiling_steps(peer: &str, me: &str) -> Vec<String> {
 /// certificate (identity_flow::join_cmd), and an expired guest still holds
 /// its old one. Without the acceptor's record of the invitation (`r` None)
 /// the add line keeps its defaults rather than guessing the capabilities.
-pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<String> {
+pub(crate) fn reinvite_steps(peer: &crate::device_names::DeviceAddr, me: &str, r: Option<&Reinvite>) -> Vec<String> {
     let invite = format!("{me}-invite.txt");
     let (mw, iw) = (word(me), word(&invite));
-    let owner = format!("on '{peer}':");
+    let owner = format!("on '{peer}':", peer = peer.shown());
     let here = "on this device:".to_string();
     let w = owner.len().max(here.len());
     let pad = " ".repeat(w);
@@ -495,22 +545,31 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
 /// The refusal for access that reached its end on schedule: "'mac' refused
 /// exec: your shell access on 'mac' ended at 16:05 UTC", then how to ask
 /// again. Never the revoked-certificate text, which is for a revoke. Pure.
-pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
+pub(crate) fn ended_text(verb: &str, peer: &crate::device_names::DeviceAddr, action: &str, at: u64, now: u64) -> String {
     let when = filament_peerloop::consent::clock_text(at, now);
-    let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
+    let head = head(peer, verb, &format!("your {action} access on '{peer}' ended at {when}", peer = peer.shown()));
+    let (text, ask) = ended_remedy(verb, peer, action);
+    format!("{head}\n  {text}\n    {ask}")
+}
+
+/// The remedy for access that reached its end: one sentence, then how to ask
+/// again for the grant that ended (`action`), whichever verb met the end. A
+/// forward to a port that rode the shell grant asks for the shell, as exec
+/// does. Pure.
+pub(crate) fn ended_remedy(verb: &str, peer: &crate::device_names::DeviceAddr, action: &str) -> (String, String) {
     let ask = if action == "shell" && verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
+        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(&peer))
     } else if action == "shell" {
-        crate::access_ask::ask_cmd(peer)
+        crate::access_ask::ask_cmd(&peer)
     } else {
-        format!("ask its owner to grant {action} again, on '{peer}'")
+        format!("ask its owner to grant {action} again, on '{peer}'", peer = peer.shown())
     };
-    format!("{head}\n  It reached the end it was given; nothing was revoked. To ask for it again:\n    {ask}")
+    ("It reached the end it was given; nothing was revoked. To ask for it again:".to_string(), ask)
 }
 
 /// [`explain`] from a whole refusal frame: the code, the acceptor's name for
 /// us, and (for an expiry) the re-invite it sent.
-pub(crate) fn explain_frame(verb: &str, peer: &str, v: &Value, reason_key: &str) -> String {
+pub(crate) fn explain_frame(verb: &str, peer: &crate::device_names::DeviceAddr, v: &Value, reason_key: &str) -> String {
     let reason = v[reason_key].as_str().unwrap_or("closed");
     let (code, as_name) = from_frame(v, reason_key);
     explain_with(verb, peer, reason, code, as_name.as_deref(), reinvite_from_frame(v).as_ref())
@@ -518,25 +577,32 @@ pub(crate) fn explain_frame(verb: &str, peer: &str, v: &Value, reason_key: &str)
 
 /// One user-facing explanation: "<verb> refused by 'peer': reason" plus the
 /// matching remedy. `as_name` falls back to this device's display name.
-pub(crate) fn explain(verb: &str, peer: &str, reason: &str, code: Option<Code>, as_name: Option<&str>) -> String {
+pub(crate) fn explain(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code: Option<Code>, as_name: Option<&str>) -> String {
     explain_with(verb, peer, reason, code, as_name, None)
 }
 
 pub(crate) fn explain_with(
     verb: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     reason: &str,
     code: Option<Code>,
     as_name: Option<&str>,
     reinvite: Option<&Reinvite>,
 ) -> String {
-    let Some(code) = code.or_else(|| code_from_reason(reason)) else {
-        return format!("'{peer}' refused {verb}: {reason}");
+    // Requests go by key; the sentence names the device.
+    let shown = peer.shown();
+    let peer = shown.as_str();
+    let Some(code) = code else {
+        return head(&crate::device_names::DeviceAddr::new(peer), verb, &reason);
     };
     // Lockdown: the spec's sentence replaces the wire's "this device is in
     // lockdown" (here the target is, not this device), with no remedy list.
     if code == Code::Lockdown {
-        return lockdown_text(peer);
+        return lockdown_text(&crate::device_names::DeviceAddr::new(peer));
+    }
+    // One sentence: the lock that refused, from the acceptor's own words.
+    if code == Code::Account {
+        return head(&crate::device_names::DeviceAddr::new(peer), verb, &reason);
     }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
@@ -547,9 +613,9 @@ pub(crate) fn explain_with(
     // Access that reached its end on schedule says so, with when: it is not
     // a revoke, and the remedy is asking again (#881).
     if let Some((action, at)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
-        return ended_text(verb, peer, &action, at, crate::capability::now_secs());
+        return ended_text(verb, &crate::device_names::DeviceAddr::new(peer), &action, at, crate::capability::now_secs());
     }
-    let head = format!("'{peer}' refused {verb}: {reason}");
+    let head = head(&crate::device_names::DeviceAddr::new(peer), verb, &reason);
     let fallback = crate::display_name();
     let me = as_name
         .map(str::to_string)
@@ -558,10 +624,7 @@ pub(crate) fn explain_with(
     // The frame's fields when it had them, else what the reason carries:
     // the same acceptor record either way.
     let reinvite = reinvite.cloned().or_else(|| reinvite_from_reason(&reason));
-    if let Some(text) = owner_device_shell_text(&reason, peer, &me) {
-        return format!("{head}\n  {text}");
-    }
-    match remedy_with(code, peer, &me, reinvite.as_ref()) {
+    match remedy_with(code, &crate::device_names::DeviceAddr::new(peer), &me, reinvite.as_ref()) {
         (text, Some(cmd)) => format!("{head}\n  {text}\n    {cmd}"),
         (text, None) => format!("{head}\n  {text}"),
     }
@@ -571,19 +634,22 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 12] = [
+    const ALL: [Code; 15] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
         Code::Revoked,
         Code::CertRevoked,
+        Code::OwnerShell,
         Code::Ceiling,
         Code::UserDropUnavailable,
+        Code::Account,
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
         Code::StaleCert,
+        Code::Busy,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an
@@ -595,7 +661,7 @@ mod tests {
     /// it says nothing of what kind of device the target is.
     #[test]
     fn a_lockdown_refusal_names_the_way_off_and_files() {
-        let (text, cmd) = remedy_for(Code::Lockdown, "desk", "laptop", None, true, &PeerFacts::default());
+        let (text, cmd) = remedy_for(Code::Lockdown, &crate::device_names::DeviceAddr::new("desk"), "laptop", None, true, &PeerFacts::default());
         assert_eq!(cmd, None);
         assert_eq!(
             text,
@@ -606,7 +672,7 @@ mod tests {
         let remote = format!("{LOCKDOWN_OFF_CMD} --device desk");
         assert!(<crate::Cli as clap::Parser>::try_parse_from(remote.split_whitespace()).is_ok());
         // Anyone but the owner's own devices reads prose, no command.
-        let other = lockdown_text_for("desk", false);
+        let other = lockdown_text_for(&crate::device_names::DeviceAddr::new("desk"), false);
         assert!(other.contains("Only its owner can turn lockdown off.") && !other.contains("--device"), "{other}");
         let wire = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
@@ -614,7 +680,6 @@ mod tests {
             None,
         );
         assert_eq!(wire.code, Code::Lockdown);
-        assert_eq!(code_from_reason(&wire.reason), Some(Code::Lockdown), "{}", wire.reason);
     }
 
     #[test]
@@ -626,9 +691,8 @@ mod tests {
             Some("dvps".into()),
         );
         assert_eq!(r.code, Code::Expired);
-        assert_eq!(code_from_reason(&r.reason), Some(Code::Expired));
         let (text, cmd) =
-            remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dvps", reinvite_from_reason(&r.reason).as_ref(), true);
+            remedy_for_device(r.code, &crate::device_names::DeviceAddr::new("e6d8ea7639d488fdb004"), "dvps", reinvite_from_reason(&r.reason).as_ref(), true);
         assert!(cmd.is_none());
         for bad in ["reset", "join --invite-file", "invitation", "tunlion down"] {
             assert!(!text.contains(bad), "{bad}: {text}");
@@ -647,14 +711,14 @@ mod tests {
         assert_eq!(remedy_code(Code::Expired, true), Code::MembershipEnded);
         assert_eq!(remedy_code(Code::MembershipEnded, true), Code::MembershipEnded);
         assert_eq!(remedy_code(Code::NotGranted, false), Code::NotGranted);
-        let expired = remedy_for_device(Code::Expired, "alpha", "guest", None, false);
+        let expired = remedy_for_device(Code::Expired, &crate::device_names::DeviceAddr::new("alpha"), "guest", None, false);
         for what in ["shell", "forward"] {
             let r = Refusal::from_verdict(
                 filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
                 what,
                 Some("guest".into()),
             );
-            let got = remedy_for_device(r.code, "alpha", "guest", reinvite_from_reason(&r.reason).as_ref(), false);
+            let got = remedy_for_device(r.code, &crate::device_names::DeviceAddr::new("alpha"), "guest", reinvite_from_reason(&r.reason).as_ref(), false);
             assert_eq!(got, expired, "{what}");
             for step in ["tunlion devices forget ", "tunlion add --for ", "tunlion reset -y", "tunlion join --invite-file ", "tunlion up --detach"] {
                 assert!(got.0.contains(step), "{what} lacks {step}: {}", got.0);
@@ -670,20 +734,21 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_owner_device_refusal_names_devices_an");
         let v = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell);
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
-        assert_eq!(r.code, Code::NotGranted);
-        let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
+        assert_eq!(r.code, Code::OwnerShell);
+        let text = explain("exec", &crate::device_names::DeviceAddr::new("desk"), &r.reason, Some(r.code), Some("laptop"));
         let want = "'desk' is a primary device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
         assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
         assert_eq!(text.lines().count(), 2, "one head and one line of prose: {text}");
         assert!(!text.contains("tunlion "), "no command to copy: {text}");
-        assert_eq!(remedy_from_reason(r.code, "desk", "laptop", &r.reason), (want.to_string(), None));
+        assert_eq!(remedy_from_reason(r.code, &crate::device_names::DeviceAddr::new("desk"), "laptop", &r.reason), (want.to_string(), None));
         // Any other missing grant keeps its own remedy.
         let none = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::NoGrant),
             "shell",
             Some("laptop".into()),
         );
-        assert_eq!(owner_device_shell_text(&none.reason, "desk", "laptop"), None);
+        assert_eq!(none.code, Code::NotGranted);
+        assert_ne!(remedy_from_reason(none.code, &crate::device_names::DeviceAddr::new("desk"), "laptop", &none.reason).0, want);
     }
 
     #[test]
@@ -697,7 +762,7 @@ mod tests {
         assert_eq!(r.code, Code::NotGranted);
         assert!(!r.reason.contains("serving is off"), "{}", r.reason);
         assert!(r.reason.contains("not granted"), "{}", r.reason);
-        let msg = explain("exec", "p1-a", &r.reason, Some(r.code), r.as_name.as_deref());
+        let msg = explain("exec", &crate::device_names::DeviceAddr::new("p1-a"), &r.reason, Some(r.code), r.as_name.as_deref());
         // p1-a is not in this (empty) mesh: only paired, so the remedy is the
         // ask its owner approves, or pairing again, never an owner-proof grant
         // that would rest on no introduction there.
@@ -721,26 +786,26 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("a_lapse_reads_as_an_end_and_only_a_cert_");
         let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
-        let lapse = explain("exec", "work-macbook-pro", &reason, Some(Code::NotGranted), Some("dvps"));
+        let lapse = explain("exec", &crate::device_names::DeviceAddr::new("work-macbook-pro"), &reason, Some(Code::NotGranted), Some("dvps"));
         assert!(lapse.starts_with("'work-macbook-pro' refused exec: your shell access on 'work-macbook-pro' ended at "), "{lapse}");
         assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell work-macbook-pro --request"), "{lapse}");
         assert!(!lapse.contains("froze"), "{lapse}");
         assert_eq!(
-            ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
+            ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", now - 300, now).lines().next().unwrap(),
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
         );
         // The live close for a withdrawn grant: a revoke of the grant.
-        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dvps"));
+        let withdrawn = explain("exec", &crate::device_names::DeviceAddr::new("mac"), crate::capability::REVOKED_REASON, Some(Code::Revoked), Some("dvps"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
         assert!(!withdrawn.contains("froze"), "{withdrawn}");
         // A freeze or revoked certificate, and only that, says so.
-        let cert = explain("exec", "mac", "device revoked", None, Some("dvps"));
+        let cert = explain("exec", &crate::device_names::DeviceAddr::new("mac"), "device revoked", Some(Code::CertRevoked), Some("dvps"));
         assert!(cert.contains("froze or revoked this device") && cert.contains("owner proof"), "{cert}");
         // Never granted: the plain missing grant.
-        let never = explain("exec", "mac", "shell not granted to 'dvps' here", None, None);
+        let never = explain("exec", &crate::device_names::DeviceAddr::new("mac"), "shell not granted to 'dvps' here", Some(Code::NotGranted), None);
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
-        let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
+        let note = crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), now + 8 * 60, now);
         assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: the same exec with --request after the device name, or tunlion shell mac --request");
     }
 
@@ -760,7 +825,7 @@ mod tests {
         ] {
             assert!(!reason.contains("up --shell"), "{reason}");
             assert!(!reason.contains("TUNLION_L2"), "{reason}");
-            let msg = explain("exec", "beta", reason, Some(code), Some("alpha"));
+            let msg = explain("exec", &crate::device_names::DeviceAddr::new("beta"), reason, Some(code), Some("alpha"));
             assert!(!msg.contains("up --shell"), "{msg}");
             // beta is only paired here (no mesh): the ask and pairing again,
             // or (a port) its owner sharing it; no owner-proof grant.
@@ -771,16 +836,6 @@ mod tests {
                 assert!(msg.contains("share that port"), "{msg}");
             }
         }
-        // What older peers send is still the same cause.
-        for legacy in [
-            "shell serving is off there; run `tunlion up --shell` on that device",
-            "tunnelling is off there; run `tunlion up --shell` (or set TUNLION_L2=1) on that device",
-        ] {
-            assert!(code_from_reason(legacy).is_some(), "{legacy}");
-            let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
-            assert!(!msg.contains("up --shell"), "{msg}");
-        }
     }
 
     /// The ceiling remedy is a sequence, and every step in it is a command the
@@ -790,7 +845,7 @@ mod tests {
     fn the_ceiling_remedy_is_the_full_reenrolment_and_every_step_parses() {
         let _cfg = crate::tests::scratch_config_dir("the_ceiling_remedy_is_the_full_reenrolme");
         use clap::Parser;
-        let steps = ceiling_steps("p1-a", "p1-b");
+        let steps = ceiling_steps(&crate::device_names::DeviceAddr::new("p1-a"), "p1-b");
         let cmds: Vec<String> = steps
             .iter()
             .filter_map(|l| l.find("tunlion ").map(|i| l[i..].to_string()))
@@ -816,7 +871,7 @@ mod tests {
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "step does not parse: {cmd}");
         }
         assert!(steps[0].contains("on 'p1-a':") && steps[3].contains("on this device:"));
-        let msg = explain("exec", "p1-a", crate::capability::CEILING_REASON, Some(Code::Ceiling), Some("p1-b"));
+        let msg = explain("exec", &crate::device_names::DeviceAddr::new("p1-a"), crate::capability::CEILING_REASON, Some(Code::Ceiling), Some("p1-b"));
         for cmd in &cmds {
             assert!(msg.contains(cmd.as_str()), "{msg}");
         }
@@ -839,7 +894,7 @@ mod tests {
         let mut f = Refusal { reinvite: Some(inv.clone()), ..r }.close_frame(9);
         assert_eq!(f["code"], "expired");
         assert_eq!(reinvite_from_frame(&f), Some(inv));
-        let msg = explain_frame("exec", "owner-a", &f, "err");
+        let msg = explain_frame("exec", &crate::device_names::DeviceAddr::new("owner-a"), &f, "err");
         assert!(msg.contains("expired at"), "{msg}");
         assert!(msg.contains("--allow transfer,shell --expires 4m"), "{msg}");
         assert!(!msg.contains("mount"), "the re-invite must not add mount: {msg}");
@@ -860,9 +915,9 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_expiry_has_one_remedy_with_or_without");
         use clap::Parser;
         let reason = crate::capability::expired_reason(1_760_384_363);
-        let with = explain_with("exec", "owner-a", &reason, None, Some("guest-b"),
+        let with = explain_with("exec", &crate::device_names::DeviceAddr::new("owner-a"), &reason, Some(Code::Expired), Some("guest-b"),
             Some(&Reinvite { ceiling: vec!["transfer".into()], lifetime: 240 }));
-        let without = explain("forward", "owner-a", &reason, None, Some("guest-b"));
+        let without = explain("forward", &crate::device_names::DeviceAddr::new("owner-a"), &reason, Some(Code::Expired), Some("guest-b"));
         let cmds = |m: &str| -> Vec<String> {
             m.lines().filter_map(|l| l.find("tunlion ").map(|i| l[i..].to_string())).collect()
         };
@@ -893,17 +948,16 @@ mod tests {
         let inv = Reinvite { ceiling: vec!["transfer".into(), "shell".into()], lifetime: 120 };
         let reason = format!("{}{}", crate::capability::expired_reason(1_760_384_363), reinvite_suffix(&inv));
         assert_eq!(reinvite_from_reason(&reason), Some(inv.clone()));
-        assert_eq!(code_from_reason(&reason), Some(Code::Expired));
         assert_eq!(crate::capability::expired_at_from_reason(&reason), Some(1_760_384_363));
         // exec: the frame's fields. send/forward/mount: the reason alone.
         let mut f = Refusal::expired(1_760_384_363, Some("guest".into()), Some(inv.clone())).close_frame(3);
         f["err"] = serde_json::json!(reason.clone());
-        let by_frame = explain_frame("exec", "owner", &f, "err");
-        let by_reason = explain("send", "owner", &reason, None, Some("guest"));
+        let by_frame = explain_frame("exec", &crate::device_names::DeviceAddr::new("owner"), &f, "err");
+        let by_reason = explain("send", &crate::device_names::DeviceAddr::new("owner"), &reason, Some(Code::Expired), Some("guest"));
         let adds = |m: &str| m.lines().find(|l| l.contains("tunlion add ")).map(|l| l.trim().to_string());
         assert_eq!(adds(&by_frame), adds(&by_reason), "{by_frame}\n---\n{by_reason}");
         assert!(adds(&by_reason).unwrap().contains("--allow transfer,shell --expires 2m"), "{by_reason}");
-        let (text, _) = remedy_from_reason(Code::Expired, "owner", "guest", &reason);
+        let (text, _) = remedy_from_reason(Code::Expired, &crate::device_names::DeviceAddr::new("owner"), "guest", &reason);
         assert!(text.contains("--allow transfer,shell --expires 2m"), "{text}");
         // Hostile or malformed suffixes are no re-invite, never a fragment.
         assert_eq!(reinvite_from_reason("access expired at x (it allowed shell; rm -rf / for 2m)"), None);
@@ -919,7 +973,7 @@ mod tests {
         use clap::Parser;
         for c in ALL {
             for me in ["p1-b", "user@p1-b"] {
-                if let (_, Some(cmd)) = remedy(c, "p1-a", me) {
+                if let (_, Some(cmd)) = remedy(c, &crate::device_names::DeviceAddr::new("p1-a"), me) {
                     let argv: Vec<&str> = cmd.split_whitespace().collect();
                     assert!(
                         crate::Cli::try_parse_from(&argv).is_ok(),

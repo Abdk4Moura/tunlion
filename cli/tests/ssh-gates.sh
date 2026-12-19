@@ -112,6 +112,13 @@ start_acceptor() {
 }
 start_acceptor
 sleep 3
+# boxa and boxc reach boxb over the link their own daemon holds (no cold dial to a member).
+access_daemon_up "$DA" boxa "$WORK/upA.log" || { echo "setup: boxa daemon failed"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_daemon_up "$DC" boxc "$WORK/upC.log" || { echo "setup: boxc daemon failed"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_link_up "$DA" "$DB" || echo "## boxa holds no link to boxb"
+access_link_up "$DC" "$DB" || echo "## boxc holds no link to boxb"
 
 # Initiator envs: the user's agent carries the key.
 AHOME="$WORK/Ahome"; mkdir -p "$AHOME"
@@ -171,7 +178,8 @@ fi
 # against that known_hosts succeeds, with the user's own key.
 say D
 KH="$DA/ssh/known_hosts"
-HOST="tunlion-boxb"
+# A member known only by its key is pinned under its key name (the one name this device has for it).
+HOST="tunlion-$(access_key "$DB" | cut -c1-20)"
 WANT_HK=$(awk '{print $1" "$2}' "$SSHD/hostkey.pub")
 if [ -f "$KH" ] && grep "^$HOST " "$KH" | awk '{print $2" "$3}' | grep -qxF "$WANT_HK"; then
   cp "$AK" "$WORK/ak.before-d"

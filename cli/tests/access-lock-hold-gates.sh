@@ -63,11 +63,16 @@ fs_cli 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for runner --name worker
 env TUNLION_CONFIG_DIR="$W1" TUNLION_JOIN_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE=900s \
   "$BIN" --server "$SERVER" up --dir "$W1-drop" --no-interactive >"$WORK/runner.log" 2>&1 &
 FIX_PIDS+=($!)
-for _ in $(seq 1 30); do [ -f "$W1/overlay.ed25519" ] && break; sleep 1; done
-access_allow "$W1" "$DA" shell >"$WORK/grant.log" 2>&1 \
-  || fixture_die "setup: granting the owner shell on the box failed: $(tail -3 "$WORK/grant.log" | tr '\n' ' ')"
+# The runner invitation is the grant: the box adopts the owner's mesh objects
+# and signs, as itself, the invitation's verbs (files, shell) to the owner's
+# devices (own_enrol::adopt_runner). It is not a member, so its store is not
+# activated, and an inactive store with files still decides every admission
+# (access_gate::decide_for) under the same lock. It says so once adopted.
+# The read blocks on the box's log until the line is written (lib/ceremony.sh).
+_ceremony_wait "$WORK/runner.log" "devices may use this box for: files, shell" 30 \
+  || fixture_die "setup: the box never adopted the owner's grants: $(tail -3 "$WORK/runner.log" | tr '\n' ' ')"
 LOCK="$W1/access/access.lock"
-[ -e "$W1/access/active" ] || fixture_die "setup: the box holds no active access store"
+[ -s "$W1/access/objects.log" ] && [ -e "$LOCK" ] || fixture_die "setup: the box holds no access store to decide from"
 
 # ==================================================================== GATE H0 ==
 say "H0: the owner reaches the box before the hold"

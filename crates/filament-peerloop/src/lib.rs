@@ -62,15 +62,19 @@ pub mod access;
 #[cfg(feature = "dispatch")]
 pub mod access_session;
 pub mod access_gate;
+pub mod device_verdict;
 pub mod access_store;
 pub mod authkey_access;
 pub mod own_enrol;
-pub mod join_mine;
 pub mod owner_ask;
 pub mod conn;
 pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
+pub mod link_end;
+pub mod route_kind;
+pub mod warm_view;
+pub mod device_name;
 pub mod device_ref;
 pub mod driver;
 pub mod download_output;
@@ -95,6 +99,7 @@ pub mod limits;
 pub mod lockdown_remote;
 pub mod served_procs;
 pub mod wg_exchange;
+pub mod link_arbiter;
 pub mod link_manager;
 pub mod liveness;
 pub mod local;
@@ -105,6 +110,10 @@ pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod owner_authority;
+pub mod owner_actions;
+pub mod owner_plan;
+pub mod pair_host;
+pub mod owner_words;
 pub mod petname;
 pub mod present;
 pub mod process;
@@ -119,6 +128,7 @@ pub mod self_guard;
 pub mod send;
 pub mod session;
 pub mod shell;
+pub mod login_account;
 pub mod shell_gate;
 #[cfg(feature = "sim")]
 pub mod sim;
@@ -127,6 +137,12 @@ pub mod sync;
 #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub(crate) mod test_hooks;
 mod warm;
+
+/// A latency mark for the gates (`TUNLION_TEST_LATMARK`); nothing without
+/// the `test-hooks` feature.
+pub fn test_latmark(what: &str) {
+    test_hooks::latmark(what);
+}
 
 pub use adoption::{
     AdoptSource, CodeAuthorityRefusal, CodeSession, CodeTransport, active_binding_matches,

@@ -14,6 +14,7 @@
 //   node frontend/tests/known-devices-dedupe.spec.cjs
 
 const { spawn, spawnSync } = require('child_process');
+const { startTurn, turnEnv, stopTurn } = require('./lib/turn.cjs');
 const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -38,6 +39,7 @@ function fail(msg) { console.error('[known-dedupe] FAIL:', msg); cleanup(); proc
 function ok(msg) { console.log('[known-dedupe] OK:', msg); }
 function cleanup() {
   try { backend && backend.kill('SIGKILL'); } catch {}
+  stopTurn();
   try { ice && ice.stop(); } catch {}
   ice = null;
 }
@@ -50,6 +52,7 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'known-dedupe-test-secret',
+      ...turnEnv(),
       // Production's ICE shape on this machine, not the internet STUN
       // default: WebKit's data channel otherwise depends on the runner's NAT
       // hairpinning (local-ice.cjs, #895).
@@ -282,6 +285,7 @@ async function runOne(engine) {
     process.exit(3);
   }
   console.log(`[known-dedupe] local STUN+TURN on ${ice.ip}:3478 (${ice.how})`);
+  startTurn(fail);
   startBackend();
   if (!await waitHealth(30000)) fail('backend did not come up at ' + BASE);
 

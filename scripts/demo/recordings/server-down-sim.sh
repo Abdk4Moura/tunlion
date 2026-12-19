@@ -96,7 +96,7 @@ sim_setup() {
   local i
   for i in $(seq 1 40); do curl -fsS "http://127.0.0.1:$SIM_PORT/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -fsS "http://127.0.0.1:$SIM_PORT/api/health" >/dev/null || { echo "no server; log:" >&2; tail -20 "$SIM/backend.log" >&2; return 2; }
-  A tunlion init --yes --name sim-a --recovery-file "$SIM/A/recovery.txt" </dev/null >"$SIM/init.log" 2>&1 || { echo "init failed:" >&2; tail -5 "$SIM/init.log" >&2; return 2; }
+  A tunlion setup --posture files --primary-device --yes --name sim-a --phrase-out "$SIM/A/recovery.txt" </dev/null >"$SIM/init.log" 2>&1 || { echo "init failed:" >&2; tail -5 "$SIM/init.log" >&2; return 2; }
   A tunlion up --detach >/dev/null
   A tunlion add --for device --name sim-b --allow shell,transfer --expires 2h --yes --out "$SIM/b.invite" >/dev/null 2>&1 \
     || { echo "add failed" >&2; return 2; }

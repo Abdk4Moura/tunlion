@@ -371,7 +371,7 @@ pub(crate) fn agreement_veto(
     peer: &[u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) -> Option<tunlion_access::Reason> {
-    agreement_veto_inner(host, access, peer, verb, true).unwrap_or(Some(tunlion_access::Reason::NoChain))
+    agreement_veto_inner(host, access, peer, verb, true).unwrap_or(Some(tunlion_access::Reason::Busy))
 }
 
 /// [`agreement_veto`], with a store not free within `DECISION_WAIT` told apart
@@ -402,7 +402,7 @@ fn agreement_veto_inner(
     // Lockdown refuses temporary access too, with or without a store: every
     // verb but files, and a port (`None`). The revoke watch re-asks, so
     // turning it on ends a live temporary session.
-    if crate::access_gate::lockdown() && verb != Some(Verb::Files) {
+    if crate::access_gate::lockdown_refuses(verb) {
         return Ok(Some(Reason::Lockdown));
     }
     let dir = host.config_dir();
@@ -457,6 +457,28 @@ fn agreement_veto_inner(
     }
 }
 
+/// May this peer's next mount request run: the request-time form of a session
+/// recheck. The record half (revoked, expired, forgotten, lapsed) and the
+/// engine half (a freeze, this device's `never`, lockdown) compose through
+/// [`crate::liveness::session_end`], the same answer the serving loops take.
+/// A delegated principal never gets a folder.
+pub(crate) fn request_admission(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: &[u8; 32],
+    verb: Option<tunlion_access::Verb>,
+) -> Result<(), AccessError> {
+    if host.delegated_access_for(peer).is_some() {
+        return Err(AccessError::Unsupported);
+    }
+    let withdrawn = agreement_veto(host, access, peer, verb)
+        .map(|_| crate::refusal::Refusal::new(crate::refusal::Code::Revoked, None));
+    match crate::liveness::session_end(host, Some(peer), withdrawn) {
+        Some(_) => Err(AccessError::Ended),
+        None => Ok(()),
+    }
+}
+
 /// Resolves when [`agreement_veto`] refuses, re-asked on the host's revoke
 /// recheck cadence. Never resolves while the engine has nothing against it.
 async fn vetoed_later(
@@ -493,14 +515,14 @@ pub struct ProvenPeer([u8; 32], Option<[u8; 32]>);
 impl ProvenPeer {
     pub fn from_conn(conn: &crate::conn::Conn, pid: &str) -> Result<Self, AccessError> {
         let link = conn.link(pid).ok_or(AccessError::WrongPeer)?;
-        if !link.trusted || link.identity_binding != filament_cap::capability::BindingStrength::Proven {
+        if !link.trusted || !link.is_proven() {
             return Err(AccessError::InvalidProof);
         }
         // This adapter does not replace the authoritative signed delegated ceiling.
         if matches!(link.principal_kind, filament_cap::capability::PrincipalKind::Delegated { .. }) {
             return Err(AccessError::Unsupported);
         }
-        link.identity_device_pub.map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
+        link.proved_key().map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
     }
     pub fn public_key(self) -> [u8; 32] { self.0 }
     #[cfg(feature = "dispatch")]
@@ -510,7 +532,7 @@ impl ProvenPeer {
 impl AgreementEngine {
     pub fn new(local_peer: [u8; 32], remembered_names: impl IntoIterator<Item = String>) -> Self {
         let mut state = State::default();
-        state.names = remembered_names.into_iter().map(|s| dns_label(&s)).collect();
+        state.names = remembered_names.into_iter().map(|s| agreement_label(&s)).collect();
         Self {
             state: Arc::new(Mutex::new(state)),
             local_peer,
@@ -1040,15 +1062,14 @@ impl AgreementEngine {
             let (rx,generation)=mux.register_access_stream(sid).await.ok_or(AccessError::Capacity)?;
             let mut cleanup=StreamCleanup { mux:mux.clone(),sid,generation,armed:true };
             let weak=Arc::downgrade(&self.state); let agreement_id=id.to_string();
-            let gate_host=host.clone(); let gate_cancel=cancel.clone();
+            let gate_host=host.clone(); let gate_cancel=cancel.clone(); let gate_access=self.access.clone();
             let selected=ResourceAccess::Folder(folder.clone());
             let gate: crate::mount_proto::MountRequestAdmission=Arc::new(move || {
                 // Retain the root descriptor until the server itself exits,
                 // including when its owner's future is externally aborted.
                 let _pin=&root_pin;
                 let now=gate_host.now_secs();
-                if gate_host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported.to_string());}
-                if gate_host.live_session_cut(Some(&peer.0)).is_some(){return Err(AccessError::Ended.to_string());}
+                request_admission(gate_host.as_ref(),&gate_access,&peer.0,Some(tunlion_access::Verb::Folders)).map_err(|e|e.to_string())?;
                 if gate_cancel.is_cancelled() { return Err(AccessError::Ended.to_string()); }
                 let state=weak.upgrade().ok_or_else(||AccessError::Ended.to_string())?;
                 let mut state=state.lock().map_err(|_|AccessError::Poisoned.to_string())?;
@@ -1134,15 +1155,14 @@ impl AgreementEngine {
             let (rx,generation)=mux.register_access_stream(sid).await.ok_or(AccessError::Capacity)?;
             let mut cleanup=StreamCleanup { mux:mux.clone(),sid,generation,armed:true };
             let weak=Arc::downgrade(&self.state); let agreement_id=id.to_string();
-            let gate_host=host.clone(); let gate_cancel=cancel.clone();
+            let gate_host=host.clone(); let gate_cancel=cancel.clone(); let gate_access=self.access.clone();
             let selected=ResourceAccess::Folder(folder.clone());
             let gate: crate::mount_proto::MountRequestAdmission=Arc::new(move || {
                 // The retained root Arc keeps the pinned tree alive for the
                 // server's whole life; aborting this owner drops the task and
                 // with it the pin.
                 let now=gate_host.now_secs();
-                if gate_host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported.to_string());}
-                if gate_host.live_session_cut(Some(&peer.0)).is_some(){return Err(AccessError::Ended.to_string());}
+                request_admission(gate_host.as_ref(),&gate_access,&peer.0,Some(tunlion_access::Verb::Folders)).map_err(|e|e.to_string())?;
                 if gate_cancel.is_cancelled() { return Err(AccessError::Ended.to_string()); }
                 let state=weak.upgrade().ok_or_else(||AccessError::Ended.to_string())?;
                 let mut state=state.lock().map_err(|_|AccessError::Poisoned.to_string())?;
@@ -1316,19 +1336,13 @@ fn check_revision(s: &AgreementSnapshot, revision: u64) -> Result<(), AccessErro
     Ok(())
 }
 
-/// ASCII DNS label only. This is a label, not a name-resolution readiness claim.
-pub fn dns_label(raw: &str) -> String {
-    let mut label = String::new();
-    for b in raw.bytes() {
-        if label.len() == 63 { break; }
-        if b.is_ascii_alphanumeric() { label.push((b as char).to_ascii_lowercase()); }
-        else if !label.is_empty() && !label.ends_with('-') { label.push('-'); }
-    }
-    let label = label.trim_end_matches('-');
-    if label.is_empty() { "device".to_string() } else { label.to_string() }
+/// A name inside an agreement: the one label rule, `device` when nothing usable is left.
+fn agreement_label(raw: &str) -> String {
+    crate::device_name::label(raw).unwrap_or_else(|| crate::device_name::NO_NAME.to_string())
 }
+
 fn allocate_name(names: &BTreeSet<String>, raw: &str) -> String {
-    let base = dns_label(raw);
+    let base = agreement_label(raw);
     if !names.contains(&base) { return base; }
     for n in 1u64.. {
         let suffix = format!("-{n}");
@@ -1531,13 +1545,12 @@ mod tests {
         impl HostServices for Host {
             fn now_secs(&self) -> u64 { 10 }
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
 
@@ -1709,8 +1722,8 @@ mod tests {
             accept(&e, &s, &k, 10);
             assert_eq!(e.snapshot(&s.id, 1000).unwrap().name, s.name);
         }
-        assert_eq!(dns_label("  A_B..C!  "), "a-b-c");
-        assert_eq!(dns_label("💻"), "device");
+        assert_eq!(agreement_label("  A_B..C!  "), "a-b-c");
+        assert_eq!(agreement_label("💻"), "device");
         let long = "a".repeat(80);
         let first = e.offer(peer(&k), &long, spec(), Lifetime::UntilEnded, 50, 10).unwrap();
         let second = e.offer(peer(&k), &long, spec(), Lifetime::UntilEnded, 50, 10).unwrap();
@@ -1931,7 +1944,7 @@ mod tests {
                     let _=self.controls.send(v.clone());
                     if v["type"]=="l2-close" {
                         let peer=self.peer.lock().unwrap().upgrade();
-                        if let (Some(peer),Some(sid))=(peer,crate::l2::wire_sid(v)) { peer.on_close(sid,v["err"].as_str()).await; }
+                        if let (Some(peer),Some(sid))=(peer,crate::l2::wire_sid(v)) { peer.on_close(sid,crate::refusal::Refused::from_close(v)).await; }
                     }Ok(())
                 }
                 async fn send_frame(&self,sid:u32,_:u64,payload:&[u8])->anyhow::Result<()> {
@@ -2170,13 +2183,12 @@ mod tests {
         impl HostServices for TcpHost {
             fn now_secs(&self) -> u64 { 10 }
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String,String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
             async fn connect_local_stream(&self, host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
                 tokio::net::TcpStream::connect((host, port)).await
@@ -2270,13 +2282,12 @@ mod tests {
     impl HostServices for StoreHost {
         fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
         fn settings_get_str(&self, _: &str) -> Option<String> { None }
-        fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
         fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
         fn relay_banner(&self) -> String { String::new() }
         fn relay_forbidden(&self) -> bool { false }
         fn channel_of(&self, _: &str) -> String { String::new() }
-        fn roster_snapshot_json(&self) -> Option<String> { None }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { self.dir.clone() }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
@@ -2301,13 +2312,12 @@ mod tests {
         #[async_trait::async_trait]
         impl HostServices for Keyless {
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
             fn config_dir(&self) -> PathBuf { self.0.dir.clone() }
         }
@@ -2340,6 +2350,24 @@ mod tests {
         assert_eq!(no_store, want, "no store");
         assert_eq!(with_store, want, "with a store");
         assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), None, "lockdown off");
+    }
+
+    /// A new mount request is refused by the engine half too: the record is
+    /// fine (no cut, no lapse) and the grant is withdrawn (this device's never,
+    /// a freeze), and the request is refused, not only a cut session.
+    #[test]
+    fn a_new_request_is_refused_when_the_record_is_fine_and_the_grant_is_withdrawn() {
+        use tunlion_access::Verb;
+        use tunlion_objects::{Object, Verb as ObjVerb};
+        let me = [1; 32];
+        let them = [2; 32];
+        let (mesh, host) = store_host(me, &[them]);
+        let access = crate::access_store::SharedAccessStore::new();
+        assert!(request_admission(&host, &access, &them, Some(Verb::Folders)).is_ok(), "both fine");
+        mesh.owner(Object::Never { device: me, verb: ObjVerb::Folders });
+        assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "never folders");
+        mesh.owner(Object::Freeze { device: them });
+        assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "frozen");
     }
 
     #[test]

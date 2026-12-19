@@ -120,7 +120,7 @@ pub(crate) fn remember_not_stored_msg(name: &str, sending: bool, has_identity: b
     let first = if has_identity {
         ""
     } else {
-        "tunlion init  (this device has no identity yet), then  "
+        "tunlion setup  (this device has no identity yet), then  "
     };
     format!(
         "--remember {name}: nothing was remembered. Both sides must pass --remember on the same code transfer, \
@@ -304,16 +304,16 @@ mod tests {
     fn the_remember_warning_names_init_first_without_an_identity() {
         let without = super::remember_not_stored_msg("x", true, false);
         assert!(
-            without.contains("tunlion init") && without.contains("tunlion add x"),
+            without.contains("tunlion setup") && without.contains("tunlion add x"),
             "{without}"
         );
         assert!(
-            without.find("tunlion init") < without.find("tunlion add x"),
+            without.find("tunlion setup") < without.find("tunlion add x"),
             "{without}"
         );
         let with = super::remember_not_stored_msg("x", true, true);
         assert!(
-            !with.contains("tunlion init") && with.contains("tunlion add x"),
+            !with.contains("tunlion setup") && with.contains("tunlion add x"),
             "{with}"
         );
     }

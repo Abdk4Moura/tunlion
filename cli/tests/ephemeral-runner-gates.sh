@@ -73,8 +73,10 @@ wait_gone() {
 }
 
 # $1 = config dir, $2 = lease, $3 = log name. A box that joins and serves in
-# one command, exactly as the CI workflow does it. The shell it serves the
-# owner is an owner-proof grant in the box's own access store (runner_grant).
+# one command, exactly as the CI workflow does it. What it serves the owner
+# is exactly what the runner invitation lists (files, shell): redeeming it
+# roots the box's store in the owner's mesh and the box grants the owner's
+# devices those capabilities itself (runner_grant waits for that).
 start_runner() {
   env TUNLION_CONFIG_DIR="$1" TUNLION_JOIN_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
     "$BIN" --server "$SERVER" up --dir "$1-drop" --no-interactive \
@@ -82,12 +84,18 @@ start_runner() {
   FIX_PIDS+=($!)
 }
 
-# $1 = box config dir: grant the owner shell on the box, once it has joined.
+# $1 = box config dir, $2 = its log: wait until the box has joined and says
+# what it gives the owner's devices (the one line the join prints).
 runner_grant() {
-  local i
-  for i in $(seq 1 30); do [ -f "$1/overlay.ed25519" ] && break; sleep 1; done
-  access_allow "$1" "$DA" shell >"$1-grant.log" 2>&1 \
-    || bad "setup: granting the owner shell on $(basename "$1") failed: $(tail -3 "$1-grant.log" | tr '\n' ' ')"
+  local fd tailpid
+  # The log from its first line, followed as it grows, under one deadline.
+  exec {fd}< <(exec timeout 30 tail -n +1 -F "$2" 2>/dev/null)
+  tailpid=$!
+  if grep -qm1 -F "devices may use this box for: files, shell" <&"$fd"; then
+    kill "$tailpid" 2>/dev/null; exec {fd}<&-; return 0
+  fi
+  exec {fd}<&-
+  bad "setup: $(basename "$1") never said it serves the owner's devices: $(tail -3 "$2" | tr '\n' ' ')"
 }
 
 start_backend
@@ -107,7 +115,7 @@ fs_cli 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for runner --name worker
 T1=$(now)
 start_runner "$W1" "${LEASE1}s" runner1
 for _ in $(seq 1 40); do [ -n "$(owner_record worker)" ] && break; sleep 1; done
-runner_grant "$W1"
+runner_grant "$W1" "$WORK/runner1.log"
 sleep 3
 
 # ==================================================================== GATE E0 ==
@@ -206,7 +214,7 @@ say "E6: a second box from the same invitation is reachable, under the freed nam
 T2=$(now)
 start_runner "$W2" "${LEASE2}s" runner2
 for _ in $(seq 1 30); do [ -n "$(owner_record worker)" ] && break; sleep 1; done
-runner_grant "$W2"
+runner_grant "$W2" "$WORK/runner2.log"
 sleep 2
 OUT6=$(timeout 30 "${O_ENV[@]}" "$BIN" --server "$SERVER" exec worker -- /bin/echo EPH-EXEC-2 2>"$WORK/E6.err" </dev/null)
 rc6=$?

@@ -150,8 +150,7 @@ Invariants:
   FIRST-SIGHT use counts are settled in the order this device first held
               the redemptions: one held later never displaces a device already
               admitted here
-  ADOPT       a rootless device adopts a root only when its person consented to
-              join as one of the owner's devices, after a code pairing or an
+  ADOPT       a rootless device adopts a root only after a code pairing or an
               invitation whose signed kind is the owner's own device, from that
               inviter, under its own fleet key, in reply to its own ask, and
               only a mesh that owner-enrols it and that inviter
@@ -234,7 +233,11 @@ Invariants:
               subject that may open a shell there (rule 6: LAN-like reach
               covers the overlay address and all interfaces, never localhost)
   ENDED       ended_at names a time exactly when decide refuses for want of a
-              grant and an unrevoked grant matching the ask reached its own end
+              grant (NO-GRANT, or OWNERSHELL: an owner device with no shell
+              grant is refused for want of one) and an unrevoked grant matching
+              the ask (its basis: a loopback port nothing published rests on
+              the shell grant that reached it, so its refusal once that grant
+              lapsed is that end, never EXPOSE) reached its own end
               at or before now; the time is the latest such end (a refusal says
               the access ended, not that there never was any). It never changes
               a decision.
@@ -384,6 +387,8 @@ def in_prefix(addr, prefix):
 #   ("revoke", grant_obj, s)   ("never", T, verb, s)
 #   ("exception", T, S, verb, until, s)        an allowance: rank 2 or more; until None stands until revoked
 #   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
+#   ("ownedkey", kid, name, expires, pub, s)   a key that admits ONE device as an
+#                                              owner device under `name` (OWNEDKEY)
 #   ("redeem", kid, dev, nonce, at, proof, recorder)   proof = "sig:"+pub
 #   ("keyrevoke", kid, at, s)
 #   ("batch", items, digest, s)
@@ -754,17 +759,68 @@ class Engine:
     def mesh_until(self):
         return max([o[1] for o in self.of("mesh") if self.cred_ok(o[-1])], default=0)
 
-    def owner_enrolled_until(self, d):
-        """When d's enrolment with owner proof (not by key) ends; 0 if it has
-        none or is cut."""
+    def direct_enrolled_until(self, d):
+        """When d's Enrol signed with owner proof ends; 0 if it has none or is
+        cut. The only enrolment that lets a device witness a redemption
+        (WITNESS): a device admitted by an owned key counts as an owner device
+        everywhere else, but is not itself a witness until an owner device
+        has signed its Enrol, which breaks the cycle key -> witness -> key."""
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        return min(max(e), self.mesh_until()) if e else 0
+
+    def owned_key_admits(self):
+        memo = getattr(self, "_owned_memo", None)
+        if memo is None:
+            memo = self._owned_memo = self._owned_key_admits()
+        return memo
+
+    def _owned_key_admits(self):
+        """{device: name} admitted by owned keys: the earliest valid redemption
+        of each key (by first sight, then recorder time, then device: exactly one
+        device per key), proved by the key's secret, witnessed by a directly
+        enrolled device, before the key's expiry and revocation. The name is the
+        one the owner signed in the key."""
+        out = {}
+        for k in self.of("ownedkey"):
+            _, kid, name, expires, pub, ks = k
+            if not self.cred_ok(ks):
+                continue
+            revoked_at = min([x[2] for x in self.of("keyrevoke") if x[1] == kid and self.cred_ok(x[-1])],
+                             default=FOREVER * 10)
+            valid = []
+            for r in self.of("redeem"):
+                _, rkid, dev, nonce, at, proof, rec = r
+                if rkid != kid:
+                    continue
+                if proof != "sig:" + pub and MUTANT != "owned-unvalidated":
+                    continue
+                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "owned-any-recorder":
+                    continue
+                if (at >= expires or at >= revoked_at) and MUTANT != "owned-no-expiry":
+                    continue
+                valid.append((self.sight.get((kid, dev), FOREVER * 10), at, dev))
+            if not valid:
+                continue
+            for _, _, dev in (sorted(valid) if MUTANT == "owned-many" else sorted(valid)[:1]):
+                out[dev] = name if MUTANT != "owned-own-name" else dev
+        return out
+
+    def owned_name(self, d):
+        """The name the owner signed for the key that admitted d, or None."""
+        return self.owned_key_admits().get(d) if self.device_ok(d) else None
+
+    def owner_enrolled_until(self, d):
+        """When d's enrolment with owner proof (or an owned key) ends; 0 if it
+        has none or is cut."""
+        if not self.device_ok(d):
+            return 0
+        e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if d in self.owned_key_admits():
+            e.append(FOREVER)
         if MUTANT == "fleet-counts":
             e += [o[2] for o in self.of("fleetcert") if o[1] == d]
-        if MUTANT == "key-ask-enrols":
-            # a join key plus the device's own ask to be one of the owner's devices
-            e += [FOREVER for o in self.of("join_ask") if o[1] == d and o[3] == d]
         return min(max(e), self.mesh_until()) if e else 0
 
     def owner_enrolled(self, d):
@@ -787,7 +843,7 @@ class Engine:
                     continue
                 if proof != "sig:" + pub and MUTANT != "unvalidated-key":
                     continue
-                if not self.owner_enrolled(rec) and MUTANT != "any-recorder":
+                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "any-recorder":
                     continue
                 if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
                     continue
@@ -814,7 +870,7 @@ class Engine:
             # d's first redemption later, never admit it longer).
             until = FOREVER
             if MUTANT != "any-recorder":
-                until = min(self.owner_enrolled_until(rec) for _, dev, rec in valid if dev == d)
+                until = min(self.direct_enrolled_until(rec) for _, dev, rec in valid if dev == d)
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or when a member's departure record
                 # counts in this view (DEPARTURE)
@@ -873,6 +929,8 @@ class Engine:
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if d in self.owned_key_admits():
+            e.append(FOREVER)
         kj = self.key_join(d)
         if kj:
             e.append(kj[0])
@@ -1024,6 +1082,11 @@ class Engine:
             return (True, "GRANT"), ("connect", arg)
         if sh[1] == "CASCADE":
             # the shell it rested on ended: say so, not "not shared"
+            return sh, ("shell", None)
+        if (svc is None and sh[1] in ("NO-GRANT", "OWNERSHELL") and self.lapsed_end(t, s, "shell", None) is not None
+                and MUTANT != "lapsed-shell-not-shared"):
+            # nothing published there, and the shell grant it was reached
+            # through reached its own end: the refusal is that end (ENDED)
             return sh, ("shell", None)
         if svc is None:
             return (False, "EXPOSE"), ("connect", arg)
@@ -1221,9 +1284,14 @@ class Engine:
         or no such grant exists. A reason-level answer for the person refused;
         it changes no decision."""
         allow, reason = self.decide(t, s, verb, arg)
-        if allow or (reason != "NO-GRANT" and MUTANT != "ended-any-refusal"):
+        if allow or (reason not in ("NO-GRANT", "OWNERSHELL") and MUTANT != "ended-any-refusal"):
             return None
         verb, arg = self.basis(t, s, verb, arg)
+        return self.lapsed_end(t, s, verb, arg)
+
+    def lapsed_end(self, t, s, verb, arg=None):
+        """The latest own end among the unrevoked grants matching (verb, arg)
+        as asked (not its basis) whose end has passed, or None."""
         ends = [g[4] for g in self.matching(t, s, verb, arg)
                 if (g not in self.revoked or MUTANT == "ended-revoked") and g[4] <= self.now]
         return max(ends, default=None)
@@ -1697,12 +1765,15 @@ def check_ended(e, q, got):
     """ENDED for one query, from the grants the engine holds."""
     t, s, verb, arg = q
     ea = e.ended_at(*q)
-    lapsed = [g[4] for g in e.matching(t, s, verb, arg) if g not in e.revoked and g[4] <= e.now]
-    if ea is not None and (got[0] or got[1] != "NO-GRANT"):
+    # the grants the decision rests on: a loopback connect rests on shell
+    # when that is what reached it
+    bverb, barg = e.basis(t, s, verb, arg)
+    lapsed = [g[4] for g in e.matching(t, s, bverb, barg) if g not in e.revoked and g[4] <= e.now]
+    if ea is not None and (got[0] or got[1] not in ("NO-GRANT", "OWNERSHELL")):
         return f"ENDED violated: {t} {s} {verb} {arg or ''} decides {got} but ended_at says {ea}"
     if ea is not None and ea not in lapsed:
         return f"ENDED violated: {t} {s} {verb} {arg or ''} names end {ea}, which no unrevoked lapsed grant has"
-    if not got[0] and got[1] == "NO-GRANT" and ea != max(lapsed, default=None):
+    if not got[0] and got[1] in ("NO-GRANT", "OWNERSHELL") and ea != max(lapsed, default=None):
         return f"ENDED violated: {t} {s} {verb} {arg or ''} ended_at {ea}, but the lapsed grants end {lapsed}"
     return None
 
@@ -2805,178 +2876,96 @@ def authkey_check():
     return n, None
 
 
-# --- KEYMINE: a join key, and "one of my devices" (option B) ---------------------
-# A join key alone makes a temporary member (a recorded redemption). When the
-# person at the joining device chooses "one of my devices", the device joins
-# as a temporary member and signs an ask ("join_ask", subject, at, signer)
-# carrying exactly the Enrol of itself. One of the owner's devices answers:
-# a decline is its signed ("ask_answer", ask, device); an approval is the
-# asked Enrol signed with owner proof, after a person said yes, only while the
-# ask is open (bound to its own signer, undeclined, within its lifetime) and
-# its device is still a temporary member. Silence is neither.
+# --- OWNEDKEY: a key that admits one device as an owner device ----------------
+# ("ownedkey", kid, name, expires, pub, signer) is signed by an owner credential
+# when the key is made: the owner chose, at creation, that whoever redeems it
+# becomes one of the owner's devices under `name`. Membership needs no owner
+# online: it is derived from that signed object plus the redemption proof,
+# exactly like a key-joined member, but into the owner's devices.
 #
-# KEYMINE  x1 is one of the owner's devices exactly when an owner credential
-#          signed its Enrol, and that happens only by a person's approval of
-#          x1's own open ask; a decline or silence leaves it a temporary member.
+# OWNEDKEY  A key admits exactly ONE device (the earliest valid redemption), as
+#           an owner device (enrolled, in the mesh, in everyone), under exactly
+#           the name the key's signer wrote, and only for a redemption proved by
+#           the key's secret, witnessed by a directly enrolled device, strictly
+#           before the key's expiry and before it was revoked. A key revoked
+#           before any redemption admits nobody. A device cut after admission
+#           stays cut and does not free the key's one use.
+# WITNESS   A device admitted by an owned key is a member and an owner device
+#           in every view, but is not itself a witness of a redemption until an
+#           owner-signed Enrol names it (which owner devices sign on their own
+#           when they next see it, with no prompt: the key already carried the
+#           owner's authority); so no admission chain rests on key-admitted
+#           witnesses alone.
 
-KEYMINE_TTL = 2
-
-
-def keymine_join(objs, dev, mine, at, cred, mutant=None):
-    """A key join recorded by pop; with `mine`, the device files its ask."""
-    out = list(objs) + [("redeem", "k1", dev, 1, at, "sig:pub-k1", "pop")]
-    if mine:
-        if mutant == "recorder-enrols":
-            out.append(("enrol", dev, FOREVER, cred))
-        out.append(("join_ask", dev, at, dev))
-    return out
-
-
-def keymine_answer(objs, local, ask, answer, cred, approver, now, mutant=None):
-    """An owner device's answer to `ask`: "yes" (a person said yes and gave
-    owner proof with `cred`), "no", or None (nobody answered)."""
-    _, subject, at, signer = ask
-    if answer == "no":
-        return objs + [("ask_answer", ask, approver)]
-    if answer is None and mutant != "silence-approves":
-        return objs
-    e = Engine(objs, local, now)
-    if signer != subject and mutant != "approve-unbound":
-        return objs
-    if not e.key_join(subject) or not e.in_mesh(subject) or e.owner_enrolled(subject):
-        return objs
-    if any(o[0] == "ask_answer" and o[1] == ask and e.owner_enrolled(o[2]) for o in objs) \
-            and mutant != "approve-after-decline":
-        return objs
-    # a decline sticks to the device for its membership: a re-ask is refused
-    if any(o[0] == "ask_answer" and o[1][1] == subject and o[1][2] >= keymine_joined_at(objs, subject)
-           and e.owner_enrolled(o[2]) for o in objs) and mutant not in ("reask-after-decline", "approve-after-decline"):
-        return objs
-    if now > at + KEYMINE_TTL and mutant != "approve-expired":
-        return objs
-    return objs + [("enrol", subject, FOREVER, cred)]
+OWNED_NAME = "build-2"
 
 
-def keymine_joined_at(objs, dev):
-    return max([o[4] for o in objs if o[0] == "redeem" and o[2] == dev], default=0)
-
-
-def keymine_number(ask):
-    """The two-digit number both screens derive from an ask (a stand-in hash)."""
-    return 10 + sum(map(ord, repr(ask))) % 90
-
-
-def keymine_typed(objs, local, typed, cred, now, mutant=None):
-    """The owner types the number the device he is setting up shows: only
-    the open ask with that number is approved."""
-    asks = [o for o in objs if o[0] == "join_ask"]
-    for ask in asks:
-        if keymine_number(ask) == typed or mutant == "number-unbound":
-            return keymine_answer(objs, local, ask, "yes", cred, "mac", now, mutant)
-    return objs
-
-
-def keymine_extra(objs, local, cred, owner, mutant=None):
-    """Two joiners at once (number binding), a decline published elsewhere
-    while the approver's view is stale (checked again at sign time), and a
-    re-ask after a decline."""
+def ownedkey_check(mutant=None):
+    """Exhaustive over small sets of redemptions, revocation times, a cut
+    winner and a later owner Enrol of the first admitted device."""
+    objs, local = genesis()
+    key = ("ownedkey", "o1", OWNED_NAME, 10, "pub-o1", "pk1")
+    key2 = ("ownedkey", "o2", "build-3", 10, "pub-o2", "pk1")
+    recs = [("redeem", "o1", "x1", 3, 2, "sig:pub-o1", "pop"),            # earliest valid
+            ("redeem", "o1", "ci1", 4, 3, "sig:pub-o1", "dvps"),          # second device: no second use
+            ("redeem", "o1", "ci1", 5, 3, "forged", "dvps"),
+            ("redeem", "o1", "ci1", 6, 3, "sig:pub-o1", "ci1"),           # recorded by itself
+            ("redeem", "o1", "ci1", 7, 11, "sig:pub-o1", "pop"),          # after expiry
+            ("redeem", "o2", "ci1", 8, 4, "sig:pub-o2", "x1")]            # witnessed by a key-admitted device
     n = 0
-    base = objs + [("authkey", "k1", ("ci",), None, 10, False, "pub-k1", "phrase")]
-    # ci1 (a holder of a leaked key) asks first; the owner sets up x1.
-    o = keymine_join(keymine_join(base, "ci1", True, 1, cred), "x1", True, 1, cred)
-    asks = [x for x in o if x[0] == "join_ask"]
-    assert len({keymine_number(a) for a in asks}) == 2
-    real = [a for a in asks if a[1] == "x1"][0]
-    n += 1
-    o = keymine_typed(o, local, keymine_number(real), cred, 2, mutant)
-    e = Engine(o, local, 2)
-    if e.owner_enrolled("ci1"):
-        return n, "KEYMINE violated: ci1 became one of the owner's devices though the person typed x1's number"
-    if not e.owner_enrolled("x1"):
-        return n, "KEYMINE violated: the device whose number was typed was not approved"
-    # Stale view: the phone declined x1's ask; the Mac's screen still shows it
-    # open. The Mac checks a fresh read after the person's answer and the
-    # owner proof, before publishing.
-    n += 1
-    o = keymine_join(base, "x1", True, 1, cred)
-    ask = [x for x in o if x[0] == "join_ask"][0]
-    stale = list(o)
-    fresh = o + [("ask_answer", ask, "phone")]
-    signed = keymine_answer(stale, local, ask, "yes", cred, "mac", 2, mutant)[len(stale):]
-    seen = stale if mutant == "stale-view-approve" else fresh
-    if keymine_answer(seen, local, ask, "yes", cred, "mac", 2, mutant) == seen:
-        signed = []
-    if Engine(fresh + signed, local, 2).owner_enrolled("x1"):
-        return n, "KEYMINE violated: an approval was published after a decline held before publishing"
-    # Re-ask after a decline: the decline sticks to the device.
-    n += 1
-    o = keymine_join(base, "x1", True, 1, cred)
-    first = [x for x in o if x[0] == "join_ask"][0]
-    o = keymine_answer(o, local, first, "no", cred, "mac", 2, mutant)
-    second = ("join_ask", "x1", 2, "x1")
-    o = keymine_answer(o + [second], local, second, "yes", cred, "mac", 2, mutant)
-    if Engine(o, local, 2).owner_enrolled("x1"):
-        return n, "KEYMINE violated: a re-ask after a decline made x1 one of the owner's devices"
+    for k in range(len(recs) + 1):
+        for subset in itertools.combinations(recs, k):
+            for revoke_at in (None, 1, 3):
+                for freeze in (None, "pop", "x1"):
+                    for enrol_x1 in (False, True):
+                        n += 1
+                        o = objs + [key, key2] + list(subset)
+                        if revoke_at is not None:
+                            o.append(("keyrevoke", "o1", revoke_at, "pk1"))
+                        if freeze:
+                            o.append(("freeze", freeze, "pk1"))
+                        if enrol_x1:
+                            o.append(("enrol", "x1", FOREVER, "pk1"))
+                        e = Engine(o, local, 5)
+                        err = _ownedkey_verdict(e, subset, revoke_at, freeze, enrol_x1)
+                        if err:
+                            return n, "OWNEDKEY violated: " + err
     return n, None
 
 
-def keymine_check(mutant=None):
-    """KEYMINE, exhaustive over credential variants, the joiner's choice, a
-    forged ask (another device asking for x1), two rounds of answers (none,
-    a decline, a person's yes) and answering before or after the ask's end."""
-    n = 0
-    for variant in VARIANTS:
-        objs, local = genesis(variant)
-        owner = set(owner_creds(variant))
-        cred = [c for c in owner_creds(variant) if c != "phrase"][0]
-        base = objs + [("authkey", "k1", ("ci",), None, 10, False, "pub-k1", "phrase")]
-        for mine in (False, True):
-            for forged in (False, True):
-                for first in (None, "no", "yes"):
-                    for second in (None, "yes"):
-                        for late in (False, True):
-                            n += 1
-                            o = keymine_join(base, "x1", mine, 1, cred, mutant)
-                            if forged:
-                                o = o + [("join_ask", "x1", 1, "x2")]
-                            asks = [x for x in o if x[0] == "join_ask"]
-                            now = 1 + (KEYMINE_TTL + 1 if late else 1)
-                            for ans in (first, second):
-                                for ask in asks:
-                                    o = keymine_answer(o, local, ask, ans, cred, "mac", now, mutant)
-                            e = Engine(o, local, now)
-                            enrolled = e.owner_enrolled("x1")
-                            proved = any(x[0] == "enrol" and x[1] == "x1" and x[-1] in owner for x in o)
-                            if enrolled != proved:
-                                return n, ("KEYMINE violated: x1 is " + ("" if enrolled else "not ")
-                                           + "one of the owner's devices with" + ("out" if enrolled else "")
-                                           + " an owner-signed Enrol (a key and an ask alone)")
-                            legit = mine and not late and first != "no" and "yes" in (first, second)
-                            if enrolled and not legit:
-                                return n, (f"KEYMINE violated: x1 became one of the owner's devices without a "
-                                           f"person's approval of its own open ask (mine={mine}, forged={forged}, "
-                                           f"answers={first},{second}, late={late})")
-                            if legit and not enrolled:
-                                return n, "KEYMINE violated: an approved ask did not make x1 one of the owner's devices"
-                            if not enrolled and not e.key_join("x1"):
-                                return n, "KEYMINE violated: an unanswered or declined ask cost x1 its temporary membership"
-        k, err = keymine_extra(objs, local, cred, owner, mutant)
-        n += k
-        if err:
-            return n, err
-    return n, None
+def _ownedkey_verdict(e, subset, revoke_at, freeze, enrol_x1):
+    def witness(r):
+        if r == freeze:
+            return False
+        return r in ("pop", "dvps") or (r == "x1" and enrol_x1)
+    expect = {}
+    for kid, name, exp, pub, rev in (("o1", OWNED_NAME, 10, "pub-o1", revoke_at), ("o2", "build-3", 10, "pub-o2", None)):
+        good = sorted((r[4], r[2]) for r in subset
+                      if r[1] == kid and r[5] == "sig:" + pub and r[4] < exp
+                      and (rev is None or r[4] < rev) and witness(r[6]))
+        if good and good[0][1] != freeze:
+            expect[good[0][1]] = name
+    got = {d: e.owned_name(d) for d in OWN if e.owned_name(d)}
+    if got != expect:
+        return f"admitted {got}, expected {expect} for {subset} revoke={revoke_at} freeze={freeze} enrol_x1={enrol_x1}"
+    for d in got:
+        if not (e.owner_enrolled(d) and e.in_mesh(d) and e.everyone(d)):
+            return f"{d} admitted but not an owner device in the mesh"
+    for d in OWN:
+        if d not in got and d != freeze and not any(o[0] == "enrol" and o[1] == d for o in e.objs) \
+                and e.owner_enrolled(d) and d not in ("mac", "pop", "dvps", "phone"):
+            return f"{d} is an owner device with no admission"
+    if freeze in got:
+        return f"cut device {freeze} admitted"
+    return None
 
 
-KEYMINE_MUTANTS = [
-    ("key-ask-enrols", "a join key plus the device's own ask makes an own device"),
-    ("recorder-enrols", "the admitting member enrols a device that chose mine, with no approval"),
-    ("silence-approves", "an unanswered ask counts as approved"),
-    ("approve-unbound", "an ask signed by another device is approved for x1"),
-    ("approve-after-decline", "a declined ask is approved later"),
-    ("approve-expired", "an ask is approved after its end"),
-    ("number-unbound", "the owner's typed number does not pick the ask: another joiner's is approved"),
-    ("stale-view-approve", "the approver publishes from the view it showed, not a fresh read"),
-    ("reask-after-decline", "a declined device's next ask is approvable"),
+OWNEDKEY_MUTANTS = [
+    ("owned-many", "a key admits every valid redeemer, not one device"),
+    ("owned-no-expiry", "a redemption after the key's expiry or revocation counts"),
+    ("owned-unvalidated", "a redemption without the key's secret counts"),
+    ("owned-any-recorder", "a redemption recorded by a device that is not directly enrolled counts"),
+    ("owned-own-name", "the device takes a name other than the one the owner signed"),
 ]
 
 
@@ -3097,8 +3086,6 @@ OWNADD_MUTANTS = [
     ("adopt-from-other-fleet", "a rootless device adopts a root from a device of another fleet"),
     ("adopt-on-person-join", "a device that joined as a person adopts its inviter's root"),
     ("kind-from-ack", "the joiner takes its kind from the inviter's unsigned acknowledgement"),
-    ("adopt-without-consent", "a rootless device adopts a root its person never agreed to"),
-    ("adopt-after-code-pairing", "a code pairing records its inviter without consent"),
 ]
 
 
@@ -3107,20 +3094,20 @@ OWNADD_MUTANTS = [
 # The adversary chooses every label it can: the kind its acknowledgement
 # claims, the pairing it runs, the sender, the fleet key it shows, and when it
 # sends. The joiner records an inviter only for an invitation whose SIGNED kind
-# is the owner's own device, or a code pairing that certified it, and only
-# after its person consents at a prompt; it then adopts a bundle only from that
+# is the owner's own device, or a code pairing that certified it (typing the
+# code or claiming the invitation is the joiner's consent; the owner's "Add it?"
+# is the one yes); it then adopts a bundle only from that
 # inviter, on a link verified under the same fleet key, in reply to its own
 # ask, when the bundle's mesh owner-enrols both.
 
-def adopt_ok(via, signed_kind, ack_kind, consent, owner_here, sender, sender_fleet, paired, asked, enrols,
+def adopt_ok(via, signed_kind, ack_kind, owner_here, sender, sender_fleet, paired, asked, enrols,
              mutant=None):
     """The joiner's decision (Rust: own_enrol::inviter_of_join or grant_inviter,
-    own_device::consent_and_record, own_enrol::may_adopt, then adopt). The
+    own_device::joined_as_own_device, own_enrol::may_adopt, then adopt). The
     joiner's fleet is "F"; the device it joined under is "mac"."""
     kind = ack_kind if mutant == "kind-from-ack" else signed_kind
     eligible = via == "code" or kind == "device" or (mutant == "adopt-on-person-join" and kind == "person")
-    agreed = consent or mutant == "adopt-without-consent" or (via == "code" and mutant == "adopt-after-code-pairing")
-    inviter = "mac" if eligible and agreed else None
+    inviter = "mac" if eligible else None
     if owner_here or inviter is None:
         return False
     if not (sender == inviter or (mutant == "adopt-from-any-paired" and sender in paired)):
@@ -3134,8 +3121,7 @@ def adopt_ok(via, signed_kind, ack_kind, consent, owner_here, sender, sender_fle
 
 def adopt_check(mutant=None):
     """ADOPT, exhaustive over every label the adversary picks: a rootless
-    device adopts a root only when its person consented to join as one of
-    the owner's devices, after a code pairing that certified it or an
+    device adopts a root only after a code pairing that certified it or an
     invitation whose signed kind is the owner's own device (never the kind an
     acknowledgement claims), from that inviter, under its own fleet key, in
     reply to its own ask, and only a mesh that owner-enrols it and the
@@ -3146,22 +3132,21 @@ def adopt_check(mutant=None):
     n = 0
     for via, signed in joins:
         for ack_kind in ("device", "person"):
-            for consent in (True, False):
+            for _ in (0,):
                 for owner_here in (False, True):
                     for sender in senders:
                         for sender_fleet in ("F", "X", None):
                             for asked in (True, False):
                                 for enrols in ("both", "joiner", "none"):
                                     n += 1
-                                    got = adopt_ok(via, signed, ack_kind, consent, owner_here, sender, sender_fleet,
+                                    got = adopt_ok(via, signed, ack_kind, owner_here, sender, sender_fleet,
                                                    paired, asked, enrols, mutant)
-                                    want = (consent and (via == "code" or signed == "device") and not owner_here
+                                    want = ((via == "code" or signed == "device") and not owner_here
                                             and sender == "mac" and sender_fleet == "F" and asked and enrols == "both")
                                     if got != want:
                                         what = "a code pairing" if via == "code" else f"a signed {signed} invitation"
                                         return (f"ADOPT violated: {what} (ack says {ack_kind}, "
-                                                f"{'consented' if consent else 'no consent'}"
-                                                f"{', on an owner device' if owner_here else ''}) "
+                                                f"{'on an owner device' if owner_here else 'not on an owner device'}) "
                                                 f"{'adopted' if got else 'refused'} a mesh from {sender} (fleet {sender_fleet}, "
                                                 f"{'asked' if asked else 'unasked'}, enrolling {enrols})")
     return None
@@ -5005,6 +4990,23 @@ def owner_shell_grant_check():
         got = Engine(objects, local, 5).decide("mac", "pop", "shell", None)
         if got != expected:
             return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
+    # A shell grant that reached its own end: the owner device is refused for
+    # want of one, and the refusal names when it ended (ENDED), as for any
+    # device; revoked, it names nothing.
+    lapsed = ("grant", ("dev", "pop"), "shell", ("dev", "mac"), 3, "mac")
+    e = Engine(objs + [lapsed], local, 5)
+    if e.decide("mac", "pop", "shell", None) != (False, "OWNERSHELL") or e.ended_at("mac", "pop", "shell") != 3:
+        return 2, f"ENDED violated: a lapsed shell grant on an owner device reads {e.decide('mac', 'pop', 'shell', None)} ended {e.ended_at('mac', 'pop', 'shell')}"
+    # A forward to a loopback port nothing published rode that shell grant: once
+    # it lapsed, the refusal is its end, not "not shared".
+    lo = ("lo", 9171)
+    if e.decide("mac", "pop", "connect", lo) != (False, "OWNERSHELL") or e.ended_at("mac", "pop", "connect", lo) != 3:
+        return 2, f"ENDED violated: a loopback connect after its shell grant lapsed reads {e.decide('mac', 'pop', 'connect', lo)} ended {e.ended_at('mac', 'pop', 'connect', lo)}"
+    e = Engine(objs + [lapsed, ("revoke", lapsed, "mac")], local, 5)
+    if e.ended_at("mac", "pop", "shell") is not None:
+        return 2, "ENDED violated: a revoked shell grant on an owner device reads as one that ended"
+    if e.decide("mac", "pop", "connect", lo) != (False, "EXPOSE"):
+        return 2, f"ENDED violated: a loopback connect whose shell grant was revoked reads {e.decide('mac', 'pop', 'connect', lo)}"
     return 2, None
 
 
@@ -5483,7 +5485,7 @@ def main(argv):
               ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
-              ("keymine", keymine_check)]
+              ("ownedkey", ownedkey_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -5534,6 +5536,9 @@ def main(argv):
         for m in ("owner-shell-open", "owner-shell-closed"):
             _, err = with_mutant(m, owner_shell_grant_check)
             ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        _, err = with_mutant("lapsed-shell-not-shared", owner_shell_grant_check)
+        ok &= report("lapsed-shell-not-shared", "ENDED",
+                     "a loopback forward whose shell grant lapsed is refused as not shared", err)
         for m, what in LOCKDOWN_MUTANTS:
             ok &= report(m, "LOCKDOWN", what, with_mutant(m, lockdown_check)[1])
         _, err = with_mutant("no-fail-closed", fail_closed_check)
@@ -5584,8 +5589,8 @@ def main(argv):
             ok &= report(m, "FILTER", what, filter_check(m)[1])
         for m, what in OWNADD_MUTANTS:
             ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
-        for m, what in KEYMINE_MUTANTS:
-            ok &= report(m, "KEYMINE", what, with_mutant(m, lambda: keymine_check(m))[1])
+        for m, what in OWNEDKEY_MUTANTS:
+            ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 

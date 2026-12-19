@@ -41,7 +41,10 @@
 #            Then B's inbound is closed too, so both sides are behind NAT, and
 #            nothing reconnects (both-nat): that case needs a rendezvous.
 #   natrtc   the nat topology, but the first link is WebRTC (the direct-QUIC
-#            race forced to fail, TUNLION_DIRECT_TEST_BLOCK=1; a daemon takes
+#            race forced to fail, TUNLION_DIRECT_TEST_BLOCK=1 with
+#            hole-punching off, TUNLION_HOLEPUNCH=0: the punch now races
+#            beside rung 1 by default and the local STUN server would let it
+#            win, where before the block alone left only WebRTC; a daemon takes
 #            direct QUIC whatever TUNLION_DIRECT says, to avoid glare) over
 #            ICE with a local STUN server that sees B
 #            at its public address: B's server-reflexive candidate is the
@@ -358,11 +361,17 @@ while time.time() < end:
 }
 
 stranger_blind() {
-  "$PYV" -I - "$WORK/captured.txt" "$DA/lan.key" "$DB/lan.key" "$SECRET" <<'PY'
+  # shellcheck disable=SC2086 # one argument per secret
+  "$PYV" -I - "$WORK/captured.txt" "$DA/lan.key" "$DB/lan.key" $SECRETS <<'PY'
 import sys
 lines = [l.split() for l in open(sys.argv[1]) if l.strip()]
 beacons = [bytes.fromhex(h) for _, h in lines]
-secrets = [bytes.fromhex(open(sys.argv[2]).read().strip()), bytes.fromhex(open(sys.argv[3]).read().strip()), bytes.fromhex(sys.argv[4])]
+secrets = [bytes.fromhex(open(sys.argv[2]).read().strip()), bytes.fromhex(open(sys.argv[3]).read().strip())] + [bytes.fromhex(s) for s in sys.argv[4:]]
+# Every 4-byte window of a 32-byte key or secret is searched for; a shorter
+# input would search an empty window, which every beacon "carries".
+short = [len(k) for k in secrets if len(k) != 32]
+if short:
+    print("an input key or secret is not 32 bytes (%s): nothing was checked" % short); sys.exit(1)
 names = [b"boxa", b"boxb"]
 presence = [b for b in beacons if len(b) == 34 and b[3] == 1]
 if len(presence) < 2:
@@ -398,16 +407,16 @@ run_scenario() {
   # The pair made once in the host namespace (identities, the pairing, and
   # boxb's access store with boxa's files grant), fresh per scenario.
   cp -a "$WORK/tplA/." "$DA/"; cp -a "$WORK/tplB/." "$DB/"
-  # The pair secret the code pairing stored (stranger-blind checks no beacon
-  # carries it).
-  SECRET=$("$PYV" -I -c 'import json,sys; print(next(r["secret"] for r in json.load(open(sys.argv[1])) if r.get("name")=="boxb"))' "$DA/devices.json")
+  # The code pairing's secrets and every pair secret either device stores
+  # now (stranger-blind checks no beacon carries any of them).
+  SECRETS="$PAIR_SECRETS $(store_secrets "$DA"; store_secrets "$DB")"
   : > "$WORK/upA.log"; : > "$WORK/upB.log"
 
   say "$name: learn (server up)"
   unblock_server
   # natrtc: the direct-QUIC race fails in the learn phase, so the link is
   # WebRTC (on-webrtc checks it).
-  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT_TEST_BLOCK=1; else start_daemons; fi
+  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0; else start_daemons; fi
   if learned; then ok "$name/learn: both sides remembered the other (key + addresses)"; else bad "$name/learn: no lan hello was exchanged"; fi
   if [ "$name" = nat ] || [ "$name" = natrtc ]; then
     if path_kept; then
@@ -506,7 +515,10 @@ start_backend
 # Pair boxa and boxb once, in the host namespace (the backend answers on
 # 127.0.0.1 there), and grant boxa files on boxb with owner proof.
 mkdir -p "$WORK/tplA" "$WORK/tplB"
+# The secrets the code pairing stored are kept for stranger-blind: the
+# enrolment below retires that pairing (the reset device takes a new key).
 access_pair "$WORK/tplA" boxa "$WORK/tplB" boxb >"$WORK/tpl.log" 2>&1 \
+  && PAIR_SECRETS=$(store_secrets "$WORK/tplA"; store_secrets "$WORK/tplB") && [ -n "$PAIR_SECRETS" ] \
   && access_allow "$WORK/tplB" "$WORK/tplA" files >>"$WORK/tpl.log" 2>&1 \
   || fixture_die "setup: pairing and granting the scenario devices failed: $(tail -3 "$WORK/tpl.log" | tr '\n' ' ')"
 for s in "${SCENARIOS[@]}"; do run_scenario "$s"; done

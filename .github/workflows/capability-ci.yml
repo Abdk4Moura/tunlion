@@ -560,9 +560,12 @@ jobs:
               # needs (a live `up` holding the image), and it touches no network.
               $cfg = Join-Path $tempRoot 'running-config'
               New-Item -ItemType Directory -Force -Path $cfg | Out-Null
-              ('[{"name":"boxB","secret":"' + ('ab' * 32) + '"}]') |
-                Set-Content -LiteralPath (Join-Path $cfg 'devices.json') -Encoding Ascii
+              # The daemon's config comes from the product's own first-device
+              # flow (`setup`), not from a hand-written record: the store's
+              # record shape is spelled in one place, the store.
               $env:TUNLION_CONFIG_DIR = $cfg
+              & $runExe setup --yes --phrase-out (Join-Path $tempRoot 'running-phrase.txt') --server=http://127.0.0.1:9 | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "test setup: setup failed ($LASTEXITCODE)" }
               # Not `& ... | Write-Host`: the detached daemon would inherit
               # that pipe and the step would wait on it forever.
               $up = Start-Process -FilePath $runExe -ArgumentList 'up --detach --server=http://127.0.0.1:9' -NoNewWindow -PassThru
@@ -940,8 +943,9 @@ jobs:
         run: |
           # A failing cargo must show its output: with the default `bash -e` the
           # assignment alone ends the step and the reason is never printed.
-          out=$(cargo test --profile ci-test --locked -p tunlion-peerloop --lib -- --exact \
-            daemon_ctl::warm_pty_end_tests::a_closed_client_is_a_hangup_and_a_half_close_is_not 2>&1) \
+          # The probe lives with the control transport (tunlion-client).
+          out=$(cargo test --profile ci-test --locked -p tunlion-client --lib -- --exact \
+            transport::tests::a_closed_peer_is_a_hangup_and_a_half_close_is_not 2>&1) \
             || { echo "$out" | tail -60; echo "ERROR: the hangup probe test failed"; exit 1; }
           echo "$out" | tail -20
           echo "$out" | grep -q "test result: ok. 1 passed" \

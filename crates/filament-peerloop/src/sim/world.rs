@@ -10,7 +10,7 @@ use filament_transport::clock;
 use filament_transport::net::Transport;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use crate::control::ControlStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::conn::Conn;
@@ -89,10 +89,32 @@ pub struct SimOutcome {
     pub cap_status_results: Vec<CapStatusResult>,
     pub exec_results: Vec<CapStatusResult>,
     pub list_warm_results: Vec<CapStatusResult>,
+    /// `(node, at_ms, holds the owner's rename)` for each `store_probes` entry.
+    pub store_probe_results: Vec<(String, u64, bool)>,
+    /// `(node, at_ms, node holds a removal naming itself)` for each `removal_probes` entry.
+    pub removal_probe_results: Vec<(String, u64, bool)>,
+    /// Per `l3_queries` entry: the peers this node holds an admitted overlay
+    /// route for (the control-plane decision, no packets).
+    pub l3_routes: Vec<L3Routes>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
     pub state_transitions: Vec<StateTransition>,
+}
+
+/// The overlay routes one node holds at one moment: the names of the peers the
+/// receive loop admitted (`add_peer`), sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3Routes {
+    pub at_ms: u64,
+    pub node: String,
+    pub peers: Vec<String>,
+    /// `Signed::hash` calls the whole world has made up to this moment.
+    pub hashes: u64,
+    /// Transport resources held at this moment (`SimNetwork::live_transports`).
+    pub transports: usize,
+    /// The transports this node alone holds open.
+    pub node_transports: usize,
 }
 
 #[derive(Clone, Default)]
@@ -137,6 +159,48 @@ pub struct SimConfig {
     pub exec_queries: Vec<(String, String, u64)>,
     /// `list-warm` status queries `(node, at_ms)` routed via `handle_list_warm`.
     pub list_warm_queries: Vec<(String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: the owner signs a rename of the OTHER
+    /// members into `node`'s access store and `node`'s daemon is told, as the
+    /// CLI does after any owner action (`access-sync`).
+    pub owner_signs: Vec<(String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold the
+    /// owner's rename yet? Answered in `SimOutcome::store_probe_results`.
+    pub store_probes: Vec<(String, u64)>,
+    /// With `fleet`: `(signer, victim, at_ms)`: the owner signs a removal of
+    /// `victim` into `signer`'s access store and `signer`'s daemon is told.
+    pub owner_removes: Vec<(String, String, u64)>,
+    /// With `fleet`: `(signer, device, at_ms)`: the owner signs an enrolment of
+    /// `device` into `signer`'s access store and `signer`'s daemon is told, so
+    /// a device that announced before its membership arrived is judged again.
+    pub owner_enrols: Vec<(String, String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold a
+    /// removal naming `node`? Answered in `SimOutcome::removal_probe_results`.
+    pub removal_probes: Vec<(String, u64)>,
+    /// With `fleet`: every daemon runs the overlay control plane (it signs and
+    /// verifies `l3-announce` and decides each peer's route) on a recording
+    /// endpoint with no data plane. Off, no daemon has an overlay.
+    pub l3: bool,
+    /// With `fleet`: members that hold no certificate the owner signed (they
+    /// joined by a code or a key), so their fleet hello never verifies.
+    pub uncertified: Vec<String>,
+    /// With `fleet`: devices another owner certified. They share the fleet's
+    /// channel and secret but are no members of this mesh.
+    pub foreign_owner: Vec<String>,
+    /// With `fleet`: fleet members that are not started (an offline device
+    /// still has its key, and the others still enrol it).
+    pub fleet_extra: Vec<String>,
+    /// With `fleet`: the members every access store enrols (the engine's
+    /// members). `None` enrols every fleet member.
+    pub enrolled: Option<Vec<String>>,
+    /// With `fleet`: members that joined with a group join key, not enrolled
+    /// by the owner: every access store holds the key and their redemption.
+    pub key_joined: Vec<String>,
+    /// With `fleet`: members the owner enrolled and then removed (the
+    /// `Remove` object cuts the device everywhere).
+    pub removed: Vec<String>,
+    /// `(node, at_ms)`: record the overlay routes `node` holds, into
+    /// `SimOutcome::l3_routes`.
+    pub l3_queries: Vec<(String, u64)>,
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
     pub half_open_on_restart: bool,
 }
@@ -216,15 +280,22 @@ struct SimHost {
     /// world only): every decision a daemon makes asks the access engine
     /// over that store, as production does after `setup`.
     access_dir: Option<std::path::PathBuf>,
+    /// The overlay control plane, when the world runs one.
+    meshes: Option<crate::sim::mesh::SimMeshes>,
 }
 
-/// The roster clock. Production mints against the wall clock; the sim fixes
-/// "now" so a roster's bytes replay. It lies after any real wall clock a run
-/// can see, so the spoke's expiry check (which reads the wall clock) passes.
-/// With a fixed clock the validity is never refreshed: only a membership
-/// change (and the first mint) writes the owner state.
-const SIM_ROSTER_NOW: u64 = 4_000_000_000;
-const SIM_ROSTER_TTL: u64 = 15 * 60;
+/// The device key a sim node pairs under for the peer called `name`: a fixed
+/// function of the name, so a run replays and two nodes agree on it.
+pub fn sim_device_key(name: &str) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, format!("sim-device:{name}").as_bytes());
+    let mut k = [0u8; 32];
+    k.copy_from_slice(d.as_ref());
+    k
+}
+
+/// The sim's fixed "now", so a run's bytes replay. It lies after any real wall
+/// clock a run can see, so every certificate's expiry check passes.
+const SIM_NOW: u64 = 4_000_000_000;
 
 #[async_trait]
 impl HostServices for SimHost {
@@ -232,17 +303,52 @@ impl HostServices for SimHost {
         match key {
             "network.transports" => Some("direct,relay".to_string()),
             "lan" => Some("0".to_string()),
-            "auto-warm" => Some("1".to_string()),
+            "tun-addr" if self.meshes.is_some() => Some("auto".to_string()),
             _ => None,
         }
     }
 
-    fn settings_get_bool(&self, key: &str) -> bool {
-        key == "auto-warm"
+    #[cfg(feature = "mesh")]
+    fn overlay_identity(&self) -> std::result::Result<filament_overlay::Identity, String> {
+        self.fleet_member
+            .as_ref()
+            .map(|m| m.overlay_identity())
+            .ok_or_else(|| "this host has no overlay key store".to_string())
     }
 
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.peers.clone()
+    #[cfg(feature = "mesh")]
+    fn l3_start<'a>(
+        &'a self,
+        _cidr: &'a str,
+        _mtu: u32,
+        identity: Option<filament_overlay::Identity>,
+        _mode: crate::mesh::L3Mode,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Arc<dyn crate::mesh::MeshTunnel>, String>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let meshes = self.meshes.as_ref().ok_or("this host has no mesh overlay endpoint")?;
+            let id = identity.ok_or("the sim overlay needs an identity")?;
+            let m = crate::sim::mesh::SimMesh::new(id);
+            meshes.set(&self.node, m.clone());
+            Ok(m as Arc<dyn crate::mesh::MeshTunnel>)
+        })
+    }
+
+    fn settings_get_bool(&self, _key: &str) -> bool {
+        false
+    }
+
+    fn pairings(&self) -> Vec<crate::host::Pairing> {
+        self.peers
+            .iter()
+            .map(|(label, secret)| crate::host::Pairing::bind(sim_device_key(label), secret.clone(), label.clone()))
+            .collect()
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
@@ -265,39 +371,6 @@ impl HostServices for SimHost {
         crate::recv::store::channel_of(secret)
     }
 
-    /// As production `roster::mint_roster`: a primary snapshots the other
-    /// members, moves the epoch or the validity by the production rule
-    /// (`roster::next_roster_mark`) and, when either changed, writes the owner
-    /// state durably on this node's disk before it returns the signed roster.
-    /// Any other node holds no owner key and mints nothing.
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let f = self.fleet.as_ref().filter(|f| f.is_primary(&self.node))?;
-        let devices = f.roster_devices(&self.node);
-        let hash = crate::recv::roster::snapshot_hash(&devices);
-        let (pe, ph, pu) = self.store.owner_roster_state();
-        let (epoch, valid_until) = crate::recv::roster::next_roster_mark(
-            pe,
-            &ph,
-            pu,
-            &hash,
-            SIM_ROSTER_NOW,
-            SIM_ROSTER_TTL,
-        );
-        let roster = filament_id::MeshRoster {
-            owner_pub: f.owner_pub(),
-            epoch,
-            valid_until,
-            devices,
-        };
-        let sig = f.sign_roster(&roster).ok()?;
-        if epoch != pe || valid_until != pu {
-            self.store.save_owner_roster_state(epoch, hash, valid_until);
-            self.log.debug(&format!("roster: owner state written, epoch {epoch}"));
-        }
-        let mut blob = roster.to_json();
-        blob["sig"] = serde_json::json!(hex::encode(sig));
-        serde_json::to_string(&blob).ok()
-    }
 
     fn fleet_rv_present(&self) -> bool {
         self.fleet_member.is_some()
@@ -315,7 +388,7 @@ impl HostServices for SimHost {
     /// The access engine decides at a trusted time. The sim fixes it, so a
     /// run replays; it lies inside every sim certificate's validity.
     fn now_secs(&self) -> u64 {
-        SIM_ROSTER_NOW
+        SIM_NOW
     }
 
     fn overlay_pubkey(&self) -> std::result::Result<[u8; 32], String> {
@@ -325,10 +398,6 @@ impl HostServices for SimHost {
             .ok_or_else(|| "this host has no overlay key store".to_string())
     }
 
-
-    fn device_record_revoked(&self, _name: &str) -> bool {
-        false
-    }
 
 
     fn sync_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
@@ -362,9 +431,18 @@ struct SimIdentity {
     /// The production announce sequence over this node's store, opened when
     /// the node starts (before its loop), as the CLI daemon opens its own.
     announce_seq: Arc<filament_overlay::AnnounceSeq>,
+    /// This node's config directory holding its access store (a fleet world).
+    access_dir: Option<std::path::PathBuf>,
 }
 
 impl SimIdentity {
+    /// The SHIPPED `DeviceStore` over this node's real access store: every
+    /// membership answer (`mesh_standing`, `sibling_admissible`) is the one the
+    /// daemon gives, not a copy of it. `None` in a world with no fleet.
+    fn shipped_store(&self) -> Option<crate::recv::store::DeviceStore> {
+        self.access_dir.as_ref().map(crate::recv::store::DeviceStore::open)
+    }
+
     /// The fleet member this node is, when it runs possession proofs.
     fn prover(&self) -> Option<&(Arc<SimFleet>, Arc<SimFleetMember>)> {
         self.fleet.as_ref().filter(|_| self.proofs)
@@ -398,9 +476,9 @@ impl SimIdentity {
             last_seen,
             max_offline,
         );
-        // `DeviceStore::sibling_recognized`: a record, or (on a joined
-        // device, not the owner's) the owner's roster.
-        let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
+        // `DeviceStore::sibling_recognized`: a record, or the access store
+        // holding the key as a member.
+        let recognized = recorded || self.shipped_store().is_some_and(|s| s.sibling_admissible(&cert.device_pub, SIM_NOW));
         crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
@@ -668,15 +746,11 @@ impl RecvIdentity for SimIdentity {
         self.base.device_cert_revoked(device_pub)
     }
 
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.base.device_tombstoned(device_pub)
-    }
-
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        // The owner's roster lists every member of the sim fleet.
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        // The access store enrols every member of the sim fleet.
         match &self.fleet {
-            Some((f, _)) => f.lists(device_pub),
-            None => self.base.sibling_admissible(device_pub),
+            Some(_) => self.shipped_store().is_some_and(|s| s.sibling_admissible(device_pub, now)),
+            None => self.base.sibling_admissible(device_pub, now),
         }
     }
 
@@ -704,41 +778,6 @@ impl RecvIdentity for SimIdentity {
         self.base.is_armed()
     }
 
-    /// As production `roster::verify_and_store_roster` for a fleet member:
-    /// the owner key and the signature are checked, an expired or not newer
-    /// roster is a no-op, and a newer one is one durable write.
-    fn verify_and_store_roster(
-        &self,
-        v: &Value,
-        from_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        if self.fleet.is_none() {
-            return self.base.verify_and_store_roster(v, from_pub, now);
-        }
-        let Some(roster) = filament_id::MeshRoster::from_json(v) else {
-            anyhow::bail!("malformed roster");
-        };
-        if roster.owner_pub != *from_pub {
-            anyhow::bail!("roster owner does not match the owner key in this device's certificate");
-        }
-        let sig: [u8; 64] = hex::decode(v["sig"].as_str().unwrap_or(""))?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("roster signature has the wrong length"))?;
-        roster.verify(&sig)?;
-        if roster.valid_until <= now {
-            return Ok(false);
-        }
-        let (seen_epoch, seen_until) = match self.store.stored_roster() {
-            Some((e, u)) => (Some(e), Some(u)),
-            None => (None, None),
-        };
-        if !crate::recv::roster::roster_is_newer(roster.epoch, roster.valid_until, seen_epoch, seen_until) {
-            return Ok(false);
-        }
-        self.store.store_roster(roster.epoch, roster.valid_until);
-        Ok(true)
-    }
 
     fn verify_depart(
         &self,
@@ -781,8 +820,6 @@ impl RecvIdentity for SimIdentity {
 struct SimDaemon {
     pid: u32,
     inner: NoDaemon,
-    /// The daemon's liveness probes, for a warm send's preflight ping.
-    liveness: crate::daemon_ctl::LivenessProbes,
 }
 
 #[async_trait]
@@ -796,27 +833,19 @@ impl RecvDaemon for SimDaemon {
     ) {
         // A sim sender rides the daemon's held link, as `tunlion send --to`
         // does (see sim::sender). Everything else stays unserved.
-        #[cfg(unix)]
         if matches!(req.kind, ReqKind::SendLink { .. }) {
-            crate::l2::warm_send::handle_warm_send(conn, &self.liveness, req).await;
+            crate::l2::warm_send::handle_warm_send(conn, req).await;
             return;
         }
-        #[cfg(unix)]
         if matches!(req.kind, ReqKind::Ping { .. }) {
-            crate::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+            crate::daemon_ctl::handle_warm_ping(conn, req).await;
             return;
         }
         self.inner.warm_req(conn, muxes, tx, req).await;
     }
 
     async fn list_warm(&mut self, req: Req, conn: &Conn) {
-        #[cfg(unix)]
-        {
-            crate::daemon_ctl::handle_list_warm(conn, req).await;
-            return;
-        }
-        #[cfg(not(unix))]
-        self.inner.list_warm(req, conn).await;
+        crate::daemon_ctl::handle_list_warm(conn, req, None).await;
     }
 
     async fn mount(&mut self, req: Req, server: &str, relay: bool) {
@@ -848,27 +877,6 @@ impl RecvDaemon for SimDaemon {
         self.inner.warm_bootstrap(conn, tx, req).await;
     }
 
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        if let Some(t) = conn.transport_of(pid) {
-            let _ = t.send_control(&crate::daemon_ctl::liveness_pong(v)).await;
-        }
-    }
-
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        let peer = conn.link_peer_name(pid);
-        self.liveness.answered(peer.as_deref(), pid, v);
-    }
-
-    fn peer_present(
-        &self,
-        alive: bool,
-        direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        alive || direct
-    }
-
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value) {
         self.inner.complete_warm_bootstrap(conn, pid, reply).await;
     }
@@ -889,14 +897,6 @@ impl RecvDaemon for SimDaemon {
         self.inner.is_armed()
     }
 
-    fn verify_and_store_roster(
-        &self,
-        v: &Value,
-        from_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        self.inner.verify_and_store_roster(v, from_pub, now)
-    }
 
     fn verify_depart(
         &self,
@@ -1037,6 +1037,14 @@ struct NodeState {
     inbox_tag: String,
     /// Per node, the config directory holding its access store.
     access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
+    /// The overlay control plane's endpoints (`SimConfig::l3`).
+    meshes: Option<crate::sim::mesh::SimMeshes>,
+    /// `SimConfig::enrolled`.
+    enrolled: Option<Vec<String>>,
+    /// `SimConfig::key_joined`.
+    key_joined: Vec<String>,
+    /// `SimConfig::removed`.
+    removed: Vec<String>,
 }
 
 impl NodeState {
@@ -1081,19 +1089,67 @@ impl NodeState {
                 cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
             })?;
             owner(Object::Mesh { window: 24 * 3600, until: None })?;
-            for name in fleet.member_names() {
+            for name in fleet.member_names().filter(|n| self.enrolled.as_ref().map_or(true, |e| e.contains(n))) {
                 if let Some(m) = fleet.member(name) {
-                    owner(Object::Enrol { device: m.device_pub(), until: None })?;
+                    owner(Object::Enrol { device: m.device_pub(), until: None, name: Some(name.to_string()) })?;
                 }
             }
-            owner(Object::Grant(Grant {
+            for name in &self.removed {
+                if let Some(m) = fleet.member(name) {
+                    owner(Object::Enrol { device: m.device_pub(), until: None, name: Some(name.to_string()) })?;
+                    owner(Object::Remove { device: m.device_pub() })?;
+                }
+            }
+            // Members that joined with a group join key: the owner's key
+            // object, and each device's redemption recorded by an enrolled
+            // device (a redemption counts while its recorder stays enrolled).
+            if !self.key_joined.is_empty() {
+                use ring::signature::KeyPair as _;
+                let ak = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).expect("sim auth key");
+                let key_id = [0x42u8; 8];
+                owner(Object::AuthKey {
+                    key_id,
+                    public: ak.public_key().as_ref().try_into().expect("32 bytes"),
+                    uses: None,
+                    expires: SIM_NOW + 24 * 3600,
+                    ephemeral: false,
+                    groups: Vec::new(),
+                })?;
+            }
+            drop(owner);
+            if let Some(recorder) = fleet
+                .member_names()
+                .filter(|n| self.enrolled.as_ref().map_or(true, |e| e.contains(n)))
+                .find_map(|n| fleet.member(n))
+            {
+                use ring::signature::KeyPair as _;
+                let ak = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).expect("sim auth key");
+                let key_id = [0x42u8; 8];
+                for (nonce, name) in self.key_joined.iter().enumerate() {
+                    let Some(m) = fleet.member(name) else { continue };
+                    let (nonce, at) = (nonce as u64 + 1, SIM_NOW);
+                    let proof: [u8; 64] = ak
+                        .sign(&tunlion_objects::redeem_bytes(&key_id, &m.device_pub(), nonce, at))
+                        .as_ref()
+                        .try_into()
+                        .expect("64 bytes");
+                    let pk = tunlion_objects::PublicKey::ed25519(recorder.device_pub());
+                    let redeem = Object::Redeem { key_id, device: m.device_pub(), nonce, at, proof };
+                    ps.insert_signed(&Signed::sign(redeem, pk, |b| recorder.sign(b).to_vec()))?;
+                }
+            }
+            let mut owner = |o: Object| -> anyhow::Result<()> {
+                ps.insert_signed(&Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec()))?;
+                Ok(())
+            };
+            owner(Object::Grant(Grant { accounts: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Files),
                 target: Target::All,
                 until: None,
                 intro: None,
             }))?;
-            ps.record_heard(SIM_ROSTER_NOW)?;
+            ps.record_heard(SIM_NOW)?;
             ps.mark_setup_complete_and_activate(&me)?;
             Ok(())
         })();
@@ -1102,6 +1158,69 @@ impl NodeState {
         }
         dirs.insert(node.to_string(), dir.clone());
         Some(dir)
+    }
+
+    /// The owner signs a rename of every other member into `node`'s store,
+    /// as a CLI on that device would. False when the store cannot be written.
+    fn sign_owner_rename(&self, node: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        for other in fleet.member_names().filter(|n| n.as_str() != node) {
+            if let Some(m) = fleet.member(other) {
+                let o = tunlion_objects::Object::Rename { device: m.device_pub(), name: format!("{other}-renamed"), at: SIM_NOW };
+                if ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The owner signs the removal of `victim` into `node`'s store, as a CLI
+    /// on that device would. False when the store cannot be written.
+    fn sign_owner_removal(&self, node: &str, victim: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Some(m) = fleet.member(victim) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let o = tunlion_objects::Object::Remove { device: m.device_pub() };
+        ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
+    }
+
+    /// The owner signs the enrolment of `device` into `node`'s store, as a CLI
+    /// on that device would. False when the store cannot be written.
+    fn sign_owner_enrol(&self, node: &str, device: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Some(m) = fleet.member(device) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let o = tunlion_objects::Object::Enrol { device: m.device_pub(), until: None, name: Some(device.to_string()) };
+        ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
+    }
+
+    /// Does `node`'s store hold a removal naming `node` itself?
+    fn holds_removal_of_itself(&self, node: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(me) = fleet.member(node).map(|m| m.device_pub()) else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Ok(ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let held = ps.store().of_kind(tunlion_objects::Kind::Remove).any(|(_, s)| matches!(&s.object, tunlion_objects::Object::Remove { device } if *device == me));
+        held
+    }
+
+    /// Does `node`'s store hold a rename the owner signed?
+    fn holds_owner_rename(&self, node: &str) -> bool {
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Ok(ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let held = ps.store().of_kind(tunlion_objects::Kind::Rename).next().is_some();
+        held
     }
 
     fn fleet_member(&self, node: &str) -> Option<(Arc<SimFleet>, Arc<SimFleetMember>)> {
@@ -1138,7 +1257,8 @@ fn spawn_daemon(
         fleet: fleet.as_ref().map(|(f, _)| f.clone()),
         store: store.clone(),
         log: log.clone(),
-        access_dir,
+        access_dir: access_dir.clone(),
+        meshes: state.meshes.clone(),
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1153,13 +1273,13 @@ fn spawn_daemon(
             announce_seq: filament_overlay::AnnounceSeq::open(Box::new(
                 crate::sim::store::SimSeqStore(store.clone()),
             )),
+            access_dir,
         }),
         store,
         Box::new(NoServers),
         Box::new(SimDaemon {
             pid,
             inner: NoDaemon,
-            liveness: crate::daemon_ctl::LivenessProbes::new(),
         }),
         Arc::new(NoPrompt),
         Box::new(NoPty),
@@ -1212,7 +1332,7 @@ async fn send_ctl_req(
     kind: ReqKind,
 ) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (client, server) = UnixStream::pair().ok()?;
+    let (client, server) = ControlStream::pair().await.ok()?;
     let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {
@@ -1280,6 +1400,9 @@ struct WorldTracker {
     cap_status_results: Vec<CapStatusResult>,
     exec_results: Vec<CapStatusResult>,
     list_warm_results: Vec<CapStatusResult>,
+    store_probe_results: Vec<(String, u64, bool)>,
+    removal_probe_results: Vec<(String, u64, bool)>,
+    l3_routes: Vec<L3Routes>,
     next_pid: u32,
 }
 
@@ -1516,14 +1639,25 @@ impl SimWorld {
                 inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
                 access_dirs: Default::default(),
+                meshes: (config.fleet && config.l3).then(Default::default),
+                enrolled: config.enrolled.clone(),
+                key_joined: config.key_joined.clone(),
+                removed: config.removed.clone(),
                 fleet: if config.fleet {
-                    let names: Vec<String> = config.nodes.iter().map(|n| n.name.clone()).collect();
+                    let names: Vec<String> = config
+                        .nodes
+                        .iter()
+                        .map(|n| n.name.clone())
+                        .chain(config.fleet_extra.iter().cloned())
+                        .collect();
                     Some(
                         SimFleet::with_roles(
                             config.seed,
                             &names,
                             config.fleet_primary.as_deref(),
                             &config.renewal_due,
+                            &config.uncertified,
+                            &config.foreign_owner,
                         )
                         .expect("sim fleet keys"),
                     )
@@ -1678,6 +1812,12 @@ impl SimWorld {
                 QueryCapStatus(String),
                 QueryExec(String, String),
                 QueryListWarm(String),
+                OwnerSigns(String),
+                StoreProbe(String),
+                OwnerRemoves(String, String),
+                OwnerEnrols(String, String),
+                RemovalProbe(String),
+                QueryL3(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1697,8 +1837,26 @@ impl SimWorld {
             for (name, peer, at_ms) in &config.exec_queries {
                 timeline.push((*at_ms, Action::QueryExec(name.clone(), peer.clone())));
             }
+            for (name, at_ms) in &config.l3_queries {
+                timeline.push((*at_ms, Action::QueryL3(name.clone())));
+            }
             for (name, at_ms) in &config.list_warm_queries {
                 timeline.push((*at_ms, Action::QueryListWarm(name.clone())));
+            }
+            for (name, at_ms) in &config.owner_signs {
+                timeline.push((*at_ms, Action::OwnerSigns(name.clone())));
+            }
+            for (name, at_ms) in &config.store_probes {
+                timeline.push((*at_ms, Action::StoreProbe(name.clone())));
+            }
+            for (signer, victim, at_ms) in &config.owner_removes {
+                timeline.push((*at_ms, Action::OwnerRemoves(signer.clone(), victim.clone())));
+            }
+            for (signer, device, at_ms) in &config.owner_enrols {
+                timeline.push((*at_ms, Action::OwnerEnrols(signer.clone(), device.clone())));
+            }
+            for (name, at_ms) in &config.removal_probes {
+                timeline.push((*at_ms, Action::RemovalProbe(name.clone())));
             }
             if let Some((at_ms, stall_ms)) = config.inline_stall_injection {
                 timeline.push((at_ms, Action::InjectInlineStall(stall_ms)));
@@ -1772,6 +1930,74 @@ impl SimWorld {
                             }
                         }
                         cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerSigns(name) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == name).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_rename(&name) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&name, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerRemoves(signer, victim) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == signer).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_removal(&signer, &victim) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&signer, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerEnrols(signer, device) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == signer).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_enrol(&signer, &device) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&signer, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::RemovalProbe(name) => {
+                        let held = node_state.holds_removal_of_itself(&name);
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).removal_probe_results.push((name, at_ms, held));
+                    }
+                    Action::StoreProbe(name) => {
+                        let held = node_state.holds_owner_rename(&name);
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).store_probe_results.push((name, at_ms, held));
+                    }
+                    Action::QueryL3(name) => {
+                        if let (Some(meshes), Some(f)) = (node_state.meshes.as_ref(), node_state.fleet.as_ref()) {
+                            let mut peers: Vec<String> = meshes
+                                .get(&name)
+                                .map(|m| m.route_keys())
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|k| f.name_of(k))
+                                .collect();
+                            peers.sort();
+                            tracker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .l3_routes
+                                .push(L3Routes {
+                                    at_ms,
+                                    node_transports: net.live_transports_of(&name),
+                                    node: name,
+                                    peers,
+                                    hashes: tunlion_objects::hash_count::get(),
+                                    transports: net.live_transports(),
+                                });
+                        }
                     }
                     Action::InjectInlineStall(stall_ms) => {
                         sim_rt::set_sim_inline_stall_ms(stall_ms);
@@ -1911,6 +2137,9 @@ impl SimWorld {
                 cap_status_results: final_tracker.cap_status_results,
                 exec_results: final_tracker.exec_results,
                 list_warm_results: final_tracker.list_warm_results,
+                store_probe_results: final_tracker.store_probe_results,
+                removal_probe_results: final_tracker.removal_probe_results,
+                l3_routes: final_tracker.l3_routes,
                 telemetry,
                 assertions,
                 state_edges,

@@ -24,11 +24,6 @@ internal fun accessStateChip(state: CoreAccessState) = when (state) {
     CoreAccessState.UNKNOWN -> "Unknown"
 }
 
-/**
- * Only an authenticated observation is effective. `PENDING` is a local record
- * whose delivery or live access is unconfirmed, so it is never effective.
- */
-internal fun isEffective(state: CoreAccessState) = state == CoreAccessState.AVAILABLE
 
 internal const val PENDING_GROUP_NOTE =
     "Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access."

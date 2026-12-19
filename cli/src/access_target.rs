@@ -3,9 +3,10 @@
 //!
 //! A device is named by its full 64-hex key, by a unique hex prefix (at least
 //! 8 characters) of a key the store knows, or by a name this device gave it
-//! (a local petname), or this device's own name. A name another device
+//! (a name the owner gave it), or this device's own name. A name another device
 //! announced for itself is never used. Every screen that signs shows the full key next to the name.
 
+pub(crate) use filament_peerloop::owner_words::{shown, MAX_SHOWN};
 use std::collections::BTreeSet;
 
 use anyhow::Result;
@@ -73,22 +74,28 @@ pub(crate) fn name_candidates(items: &[(String, String)]) -> String {
 
 /// The name this device gave `dk`, if it gave one.
 pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
+    if let Some(given) = crate::device_names::given_names_here().get(dk) {
+        return Some(shown(given));
+    }
     let id = device_id(dk);
     crate::devices_store::store()
         .devices_records()
         .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str().or_else(|| d["devicePub"].as_str()) == Some(id.as_str()))
-        .and_then(|d| d["name"].as_str().map(shown))
+        .find(|d| filament_peerloop::recv::store::record_key_hex(d) == Some(id.as_str()))
+        .and_then(|d| filament_peerloop::recv::store::record_label(&d).map(shown))
 }
 
-/// Resolve a device argument against the store's keys and local petnames.
+/// Resolve a device argument against the store's keys and the owner-given names.
 /// A key prefix is taken only when `prefix_ok`: the store's content decides
 /// which keys a prefix can reach, so a run nobody watches names the full key.
-/// Pure: `petname` is the local lookup.
+/// A typed name is read by `device_names::resolve`, the one name-to-device rule
+/// every verb shares. Pure: `names` are the names this device knows, and
+/// `expose_peer` the one lookup that cannot be listed.
 pub(crate) fn resolve_device_in(
     input: &str,
     known: &BTreeSet<DeviceKey>,
-    petname: impl Fn(&str) -> Option<DeviceKey>,
+    names: &[(String, DeviceKey)],
+    expose_peer: impl Fn(&str) -> Option<DeviceKey>,
     name_of: impl Fn(&DeviceKey) -> String,
     prefix_ok: bool,
 ) -> Result<DeviceKey> {
@@ -99,7 +106,20 @@ pub(crate) fn resolve_device_in(
     if let Some(dk) = parse_device_id(t) {
         return Ok(dk);
     }
-    if let Some(dk) = petname(t) {
+    {
+        use crate::device_names::{ambiguous_msg, resolve, Resolution};
+        let listed: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
+        match resolve(t, &listed) {
+            Resolution::Exact(n) | Resolution::Unique(n) => {
+                if let Some((_, dk)) = names.iter().find(|(m, _)| *m == n) {
+                    return Ok(*dk);
+                }
+            }
+            Resolution::Ambiguous(hits) => bail_usage!("{}", ambiguous_msg(t, &hits)),
+            Resolution::NoMatch => {}
+        }
+    }
+    if let Some(dk) = expose_peer(t) {
         return Ok(dk);
     }
     let lower = t.to_ascii_lowercase();
@@ -122,7 +142,7 @@ pub(crate) fn resolve_device_in(
     bail_usage!("no device '{t}' here: use a name you gave it, or its key (at least {MIN_PREFIX} hex characters)")
 }
 
-/// Resolve a device argument against the store and this device's petnames.
+/// Resolve a device argument against the store and the owner-given names.
 /// This device's own name means this device.
 pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
     resolve_device_as(input, store, true)
@@ -131,15 +151,18 @@ pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
 /// `resolve_device` for freeze, unfreeze and remove: a key prefix only when a
 /// person is at the prompt (`at_prompt`), who then sees the full key.
 pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> Result<DeviceKey> {
+    let mut names: Vec<(String, DeviceKey)> = crate::device_names::given_names_here()
+        .into_iter()
+        .map(|(key, name)| (name, key))
+        .collect();
+    if let Some(me) = crate::overlay::existing_pubkey_bytes() {
+        names.push((crate::display_name(), me));
+    }
     resolve_device_in(
         input,
         &store_devices(store),
-        |n| {
-            if n == crate::display_name() {
-                return crate::overlay::overlay_pubkey_bytes().ok();
-            }
-            crate::owner_proof::resolve_expose_peer_device_key(n)
-        },
+        &names,
+        crate::owner_proof::resolve_expose_peer_device_key,
         label,
         at_prompt,
     )
@@ -150,22 +173,6 @@ pub(crate) fn label(dk: &DeviceKey) -> String {
     petname_of(dk).unwrap_or_else(|| device_id(dk)[..12].to_string())
 }
 
-/// Longest text from an object or a record shown on a screen.
-const MAX_SHOWN: usize = 120;
-
-/// Text from a signed object or a record, made safe to print: control
-/// characters (C0, DEL, C1, so ESC and every CSI or OSC sequence) and
-/// bidirectional controls are dropped, and the length is capped. Every string
-/// an access screen prints from the store goes through this, because the
-/// device or key that signed it may be the one being frozen. Pure.
-pub(crate) fn shown(s: &str) -> String {
-    let bidi = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let mut out: String = s.chars().filter(|c| !c.is_control() && !bidi(*c)).take(MAX_SHOWN).collect();
-    if s.chars().filter(|c| !c.is_control() && !bidi(*c)).count() > MAX_SHOWN {
-        out.push_str("...");
-    }
-    out
-}
 
 /// Is `c` allowed in a name inside an approval prompt? An allowlist, not a
 /// denylist: letters and digits (any script), spaces, and a short list of
@@ -294,20 +301,39 @@ mod tests {
 
     use super::*;
 
+    /// One name means one device for every verb: what `exec` takes for a name
+    /// (case and dashes forgiven), `freeze` and `remove` take too.
+    #[test]
+    fn an_owner_command_reads_a_name_the_way_exec_does() {
+        let (a, b) = ([0xab; 32], [0xac; 32]);
+        let known: BTreeSet<DeviceKey> = [a, b].into();
+        let names = vec![("home-box".to_string(), a), ("laptop".to_string(), b)];
+        let nm = |k: &DeviceKey| device_id(k)[..12].to_string();
+        for typed in ["home-box", "HomeBox", "home box", "Home-Box"] {
+            assert_eq!(resolve_device_in(typed, &known, &names, |_| None, nm, true).unwrap(), a, "{typed}");
+        }
+        // Two names that differ only by dashes: the person must say which.
+        let twins = vec![("home-box".to_string(), a), ("homebox".to_string(), b)];
+        let e = resolve_device_in("HomeBox", &known, &twins, |_| None, nm, true).unwrap_err().to_string();
+        assert!(e.contains("home-box") && e.contains("homebox"), "{e}");
+        assert_eq!(resolve_device_in("homebox", &known, &twins, |_| None, nm, true).unwrap(), b, "exact wins");
+    }
+
     #[test]
     fn devices_resolve_by_key_petname_or_unique_prefix() {
         let a = [0xab; 32];
         let b = [0xac; 32];
         let known: BTreeSet<DeviceKey> = [a, b].into();
-        let pet = |n: &str| (n == "laptop").then_some(b);
+        let pets = vec![("laptop".to_string(), b)];
+        let nopet = |_: &str| None;
         let nm = |k: &DeviceKey| if *k == b { "laptop".to_string() } else { device_id(k)[..12].to_string() };
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, true).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, nm, true).unwrap(), b);
-        assert_eq!(resolve_device_in("abababab", &known, pet, nm, true).unwrap(), a);
+        assert_eq!(resolve_device_in(&device_id(&a), &known, &pets, nopet, nm, true).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, &pets, nopet, nm, true).unwrap(), b);
+        assert_eq!(resolve_device_in("abababab", &known, &pets, nopet, nm, true).unwrap(), a);
         // too short, unknown, or empty
-        assert!(resolve_device_in("abab", &known, pet, nm, true).is_err());
-        assert!(resolve_device_in("ffffffff", &known, pet, nm, true).is_err());
-        assert!(resolve_device_in("  ", &known, pet, nm, true).is_err());
+        assert!(resolve_device_in("abab", &known, &pets, nopet, nm, true).is_err());
+        assert!(resolve_device_in("ffffffff", &known, &pets, nopet, nm, true).is_err());
+        assert!(resolve_device_in("  ", &known, &pets, nopet, nm, true).is_err());
         // a prefix shared by two keys is refused, not guessed
         let c = {
             let mut c = a;
@@ -318,24 +344,24 @@ mod tests {
         // Refused, not guessed, and the candidates are listed by name: only
         // names when they are distinct, no key fragments.
         let named = |k: &DeviceKey| if *k == a { "laptop".to_string() } else { "spare".to_string() };
-        let e = resolve_device_in("abababab", &known2, |_| None, named, true).unwrap_err().to_string();
+        let e = resolve_device_in("abababab", &known2, &[], nopet, named, true).unwrap_err().to_string();
         // In key order: spare's key sorts first.
         assert!(e.contains("matches 2 devices here: spare, laptop; name one of them"), "{e}");
         assert!(!e.contains("abababababab"), "no key fragments when the names tell them apart: {e}");
         // Two that share a name are told apart by the shortest prefix that
         // does it, and the line says why.
         let same = |_: &DeviceKey| "laptop".to_string();
-        let e = resolve_device_in("abababab", &known2, |_| None, same, true).unwrap_err().to_string();
+        let e = resolve_device_in("abababab", &known2, &[], nopet, same, true).unwrap_err().to_string();
         assert!(e.contains("two share a name"), "{e}");
         let p_a = &device_id(&a)[..63];
         let p_c = &device_id(&c)[..63];
         assert!(e.contains(&format!("laptop (key {p_a})")) && e.contains(&format!("laptop (key {p_c})")), "{e}");
         // with nobody at the prompt a prefix is refused; the full key and a
         // local name still resolve
-        let e = resolve_device_in("abababab", &known, pet, nm, false).unwrap_err().to_string();
+        let e = resolve_device_in("abababab", &known, &pets, nopet, nm, false).unwrap_err().to_string();
         assert!(e.contains("full key"), "{e}");
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, false).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, nm, false).unwrap(), b);
+        assert_eq!(resolve_device_in(&device_id(&a), &known, &pets, nopet, nm, false).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, &pets, nopet, nm, false).unwrap(), b);
     }
 
     #[test]

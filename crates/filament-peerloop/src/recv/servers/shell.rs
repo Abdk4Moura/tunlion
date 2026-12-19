@@ -467,26 +467,25 @@ pub async fn open_pty(
         &pid,
         v,
         &crate::shell::admit::ShellAdmissionConfig { serving: l2_enabled },
-        || backend.user_drop_available(shell_user),
+        shell_user,
+        |eff| backend.user_drop_available(eff),
     )
     .await;
-    let (t, sid, dev, device_pub, plan) = match admission {
+    let (login, t, sid, dev, device_pub, plan) = match admission {
         crate::shell::admit::ShellAdmission::Admitted {
+            login,
             transport,
             sid,
             device,
             device_pub,
             plan,
-        } => (transport, sid, device, device_pub, plan),
+            ..
+        } => (login, transport, sid, device, device_pub, plan),
         crate::shell::admit::ShellAdmission::Ignored => return,
         crate::shell::admit::ShellAdmission::Denied(d) => {
             let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
             let revoked = |p: &[u8; 32]| ports.identity.device_cert_revoked(p);
-            let delegated = |p: &[u8; 32]| {
-                conn.host
-                    .delegated_access_for(p)
-                    .is_some_and(|a| a.expired(filament_id::now_secs()))
-            };
+            let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*conn.host, p);
             if park_on_deny(
                 &known,
                 &revoked,
@@ -686,7 +685,7 @@ pub async fn open_pty(
     // The argv is resolved by the host's shell policy (its shell program and
     // user-drop decision), then the ONE shared attachment seam acks, reserves
     // and spawns. The library keeps the framing and session identity.
-    let shell_argv = backend.shell_argv(shell_user);
+    let shell_argv = backend.shell_argv(&login.drop_to());
     let shell_host = ShellHost::new(&shell_argv);
     let argv = if pty_cmd.is_empty() {
         shell_host.interactive_args()
@@ -1031,9 +1030,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             NoHost.is_self_uid(a, b)
         }
@@ -1048,9 +1045,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false

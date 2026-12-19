@@ -20,7 +20,7 @@ fn id_json_includes_the_device_name() {
             .unwrap()
     };
     let rec = dir.join("rec.txt");
-    let init = run(&["init", "--name", "id-json-box", "--recovery-file", rec.to_str().unwrap(), "--yes"]);
+    let init = run(&["setup", "--name", "id-json-box", "--primary-device", "--posture", "files", "--phrase-out", rec.to_str().unwrap(), "--yes"]);
     assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
     let out = run(&["id", "--json"]);
     let _ = std::fs::remove_dir_all(&dir);

@@ -102,8 +102,8 @@ def file_code(line):
 
 try:
     log("1/6 desktop identity")
-    host(["init", "--name", "acceptance-desktop", "--no-background",
-          "--recovery-file", str(root / "recovery.txt"), "--yes", "--json"])
+    host(["setup", "--posture", "files", "--primary-device", "--name", "acceptance-desktop",
+          "--phrase-out", str(root / "recovery.txt"), "--yes", "--json"])
     log("2/6 desktop receiver")
     host(["up", "--userspace", "--detach", "--dir", str(inbox)], check=False)
     if not json.loads(host(["status", "--json"]).stdout).get("running"):

@@ -12,6 +12,12 @@ Modes:
                 exempt only when an `allowance: #NNNN` marker sits on the
                 line or within the three lines above it, and that issue is
                 open. A marker whose issue is closed fails.
+                The per-file count of unmarked sleeps may only go DOWN against the
+                committed baseline (scripts/test-sleep-baseline.json), and so
+                may the whole-tree total; a lower count must lower the baseline
+                in the same commit (`--write-baseline`).
+  --existing    list every unmarked sleep-as-readiness in the tree's test
+                surface, per file, with the total (does not fail).
   --markers     scan the tree's test surface for every allowance marker and
                 fail if any names a closed issue.
 
@@ -30,6 +36,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 MARKER = re.compile(r"allowance:\s*#(\d+)")
+# A sleep whose subject IS time (a TTL lapsing, an idle hold) has no event to
+# wait for: `allowance: time (reason)` on or within three lines above it.
+TIME_MARKER = re.compile(r"allowance:\s*time\b")
+BASELINE = ROOT / "scripts" / "test-sleep-baseline.json"
 IGNORE_ATTR = re.compile(r"#\[\s*ignore\b")
 SLEEP_CALL = re.compile(r"\bsleep\s*\(|thread::sleep|time\.sleep\(")
 SHELL_SLEEP = re.compile(r"^\s*sleep\s+[\d.]")
@@ -138,6 +148,8 @@ def scan_diff(diff_text: str) -> list[dict]:
                 kind = next((k for k, rx in RULES if rx.search(body)), None)
                 if kind is None and RETRY_LOOP.search(body):
                     kind = "retry-loop"
+                if kind == "sleep-as-readiness" and time_marked(window, idx):
+                    kind = None
                 if kind is not None:
                     findings.append({
                         "file": current_file, "line": new_lineno, "kind": kind,
@@ -206,6 +218,80 @@ def evaluate(findings: list[dict], state_of) -> list[str]:
     return errors
 
 
+def time_marked(lines: list[str], idx: int) -> bool:
+    return any(TIME_MARKER.search(lines[j]) for j in range(idx, max(-1, idx - 4), -1))
+
+
+def existing_findings(path: str, text: str) -> list[dict]:
+    """Every sleep-as-readiness line in `text`, marked or not (comments skipped;
+    a time-is-the-subject marker exempts)."""
+    lines = text.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("//", "#")) and not line.lstrip().startswith("#["):
+            continue
+        if time_marked(lines, i):
+            continue
+        if SLEEP_CALL.search(line) or SHELL_SLEEP.search(line):
+            out.append({"file": path, "line": i + 1, "kind": "sleep-as-readiness",
+                        "text": line.strip(), "issue": marker_near(lines, i)})
+    return out
+
+
+def errors_for_existing(findings: list[dict], state_of) -> list[str]:
+    return evaluate(findings, state_of)
+
+
+def tracked_test_files() -> list[str]:
+    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
+    return [p for p in files if is_test_path(p) and p != "scripts/check_test_allowances.py"
+            and not p.startswith("scripts/test_")]
+
+
+def scan_existing() -> list[dict]:
+    out = []
+    for path in tracked_test_files():
+        try:
+            text = (ROOT / path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        out += [f for f in existing_findings(path, text) if f["issue"] is None]
+    return out
+
+
+def baseline() -> dict:
+    import json
+    try:
+        return json.loads(BASELINE.read_text())
+    except (OSError, ValueError):
+        return {"total": 0, "files": {}}
+
+
+def current_counts() -> dict:
+    files: dict[str, int] = {}
+    for f in scan_existing():
+        files[f["file"]] = files.get(f["file"], 0) + 1
+    return {"total": sum(files.values()), "files": dict(sorted(files.items()))}
+
+
+def ratchet_errors(base: str) -> list[str]:
+    """Counts of unmarked sleeps may only go down: per touched file, and in total."""
+    names = set(subprocess.run(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=ROOT,
+                               capture_output=True, text=True, check=True).stdout.splitlines())
+    was, now = baseline(), current_counts()
+    errors = []
+    for path in sorted(names):
+        if now["files"].get(path, 0) > was["files"].get(path, 0):
+            errors.append(f"{path}: {now['files'].get(path, 0)} unmarked sleeps, baseline {was['files'].get(path, 0)}: "
+                          f"the count may only go down")
+    if now["total"] > was["total"]:
+        errors.append(f"the tree holds {now['total']} unmarked sleeps, baseline {was['total']}: the total may only go down")
+    if now["total"] < was["total"]:
+        errors.append(f"the tree holds {now['total']} unmarked sleeps, baseline {was['total']}: "
+                      f"run `check_test_allowances.py --write-baseline` in the commit that removes them")
+    return errors
+
+
 def scan_markers(state_of) -> list[str]:
     errors = []
     files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
@@ -227,13 +313,27 @@ def scan_markers(state_of) -> list[str]:
 def main(argv: list[str]) -> int:
     if "--markers" in argv:
         errors = scan_markers(github_issue_state)
+    elif "--write-baseline" in argv:
+        import json
+        BASELINE.write_text(json.dumps(current_counts(), indent=1) + "\n")
+        print(f"baseline written: {current_counts()['total']}")
+        return 0
+    elif "--existing" in argv:
+        found = scan_existing()
+        by_file: dict[str, list[dict]] = {}
+        for f in found:
+            by_file.setdefault(f["file"], []).append(f)
+        for path in sorted(by_file):
+            print(f"{len(by_file[path]):4d}  {path}")
+        print(f"total unmarked sleep-as-readiness: {len(found)} in {len(by_file)} files")
+        return 0
     elif "--diff" in argv:
         base = argv[argv.index("--diff") + 1]
         diff = subprocess.run(
             ["git", "diff", "--unified=3", f"{base}...HEAD"], cwd=ROOT,
             capture_output=True, text=True, check=True,
         ).stdout
-        errors = evaluate(scan_diff(diff), github_issue_state)
+        errors = evaluate(scan_diff(diff), github_issue_state) + ratchet_errors(base)
     else:
         print(__doc__)
         return 2

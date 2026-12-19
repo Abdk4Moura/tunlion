@@ -60,9 +60,9 @@ fn unattended_cut_commands_refuse_a_key_prefix() {
     let phrase = store.0.join("phrase.txt");
     let phrase = phrase.to_str().unwrap();
     store.ok(&["setup", "--posture", "files", "--phrase-out", phrase, "--yes", "--json"], 0);
-    // Another device in the store: enrolled with owner proof.
+    // Another device in the store: a `never` for it, signed with owner proof.
     let other = "ab".repeat(32);
-    store.ok(&["enrol", &other, "--json"], 17);
+    store.ok(&["never", &other, "shell", "--json"], 17);
     let words = std::fs::read(phrase).unwrap();
     store.ok_in(&["pending", "confirm", "--phrase-file", "-", "--yes", "--json"], &words, 0);
     let prefix = &other[..8];

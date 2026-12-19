@@ -40,7 +40,11 @@
 #   K6   `add --for person --via code --json` with no terminal: the code is
 #        the first stdout line, joining with it pairs, and the result line
 #        says `"outcome":"paired"`. It refused for want of a terminal.
-#   K6b  the same with `--for device` on an owner: `"outcome":"member"`.
+#   K6b  the same with `--for device` on an owner: a script signs nothing.
+#        With the device's key expected (`--expect-key`, as the first run's
+#        hint names it) the Enrol is queued: `"outcome":"queued"`, exit 17.
+#        The owner confirms it with the phrase, and the next add and join
+#        end `"outcome":"member"`.
 #   K6c  the same joined by a device with its own identity: never
 #        `member` (`external`): nothing was certified.
 #   K7   its stdin is a pipe that closes (the program showing the code went
@@ -101,7 +105,7 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 # daemon of its own (that is also J2's "local daemon down").
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
 A() { env TUNLION_CONFIG_DIR="$DA" "$@"; }
-env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/A-drop" >"$WORK/A-up.log" 2>&1 &
 ADAEMON=$!; pids+=($ADAEMON)
 sleep 3
@@ -111,8 +115,9 @@ kill "$ADAEMON" 2>/dev/null; sleep 2
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
-# boxa sends to boxb's daemon on an owner grant of files in boxb's access store.
-access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 \
+# boxa sends to boxb's daemon on the owner's files grant on boxb (boxb joined
+# boxa: it holds no store of its own to grant from).
+access_grant "$DA" "$DA" "$DB" files >"$WORK/grant.log" 2>&1 \
   || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 DROP="$WORK/B-drop"; mkdir -p "$DROP"
 start_b() {
@@ -493,8 +498,8 @@ fi
 
 # One `add --via code --json` run in the background: its code from the first
 # stdout line, then (optionally) a join with it from a fresh config.
-k_add() { # NAME KIND OUT
-  env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for "$2" --name "$1" --via code --json >"$3" 2>"$3.err" &
+k_add() { # NAME KIND OUT [ADD ARGS...]
+  env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for "$2" --name "$1" --via code --json "${@:4}" >"$3" 2>"$3.err" &
   KPID=$!
   KCODE=""
   for _ in $(seq 1 30); do
@@ -507,29 +512,48 @@ print(d.get("code","") if d.get("event")=="code" else "")' "$3" 2>/dev/null)
   done
 }
 
-say "K6b: add --for device --via code --json on a primary device: the joiner becomes one of its devices"
+say "K6b: add --for device --via code --json on a primary device: queued, confirmed, then one of its devices"
 DK6B="$WORK/cfg-K6b"; mkdir -p "$DK6B"
-k_add laptop6b device "$WORK/k6b.json"
-[ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6B" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6b-join.log" 2>&1
-jrc=$?
-wait "$KPID"; rc=$?
-echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6b.json"
-if [ -n "$KCODE" ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && "$PYV" - "$WORK/k6b.json" <<'PY'
+k6b_round() { # OUT [ADD ARGS...]: one add and its join; sets rc and jrc
+  k_add laptop6b device "$@"
+  jrc=none
+  if [ -n "$KCODE" ]; then
+    env TUNLION_CONFIG_DIR="$DK6B" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$1.join.log" 2>&1; jrc=$?
+  fi
+  wait "$KPID"; rc=$?
+  echo "## $(basename "$1"): add rc=$rc join rc=$jrc"; cat "$1"
+}
+k6b_outcome() { # OUT OK OUTCOME: the code event first, then the result line saying OUTCOME
+  "$PYV" - "$@" <<'PY'
 import json, sys
 docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 assert docs[0].get("event") == "code", docs
-assert docs[-1].get("ok") is True and docs[-1].get("outcome") == "member", docs
+assert docs[-1].get("ok") is (sys.argv[2] == "true") and docs[-1].get("outcome") == sys.argv[3], docs
 PY
-then
-  ok "K6b: add --for device --via code --json: certified, and the result says member"
+}
+# A script has no person to sign: the first run names the key it saw.
+k6b_round "$WORK/k6b-1.json"
+KEY=$(grep -oE -- '--expect-key [0-9a-f]{64}' "$WORK/k6b-1.json.err" | head -1 | awk '{print $2}')
+# With that key expected the Enrol is queued, not signed (exit 17).
+q_rc=none; q_ok=no; c_ok=no
+if [ -n "$KEY" ]; then
+  k6b_round "$WORK/k6b-2.json" --expect-key "$KEY"; q_rc=$rc
+  [ "$rc" = 17 ] && [ "$jrc" = 0 ] && k6b_outcome "$WORK/k6b-2.json" false queued && q_ok=yes
+  # The owner confirms it with the phrase.
+  access_confirm "$DA" >"$WORK/k6b-confirm.log" 2>&1 && c_ok=yes
+fi
+# Added and joined again, it is one of the owner's devices.
+k6b_round "$WORK/k6b.json"
+if [ "$q_ok" = yes ] && [ "$c_ok" = yes ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && k6b_outcome "$WORK/k6b.json" true member; then
+  ok "K6b: add --for device --via code --json: queued (exit 17), confirmed by the owner, then the result says member"
 else
-  bad "K6b: add --for device --via code --json (rc=$rc join=$jrc code='$KCODE')"
-  tail -5 "$WORK/k6b.json.err"; tail -5 "$WORK/k6b-join.log"
+  bad "K6b: add --for device --via code --json (key=${KEY:+seen} queued rc=$q_rc ok=$q_ok, confirmed=$c_ok, final rc=$rc join=$jrc)"
+  tail -5 "$WORK/k6b-1.json.err"; cat "$WORK/k6b-confirm.log" 2>/dev/null; tail -5 "$WORK/k6b.json.err"; tail -5 "$WORK/k6b.json.join.log"
 fi
 
 say "K6c: add --for device --via code --json joined by a device with its own identity: external, never member"
 DK6C="$WORK/cfg-K6c"; mkdir -p "$DK6C"
-env TUNLION_CONFIG_DIR="$DK6C" "$BIN" init --name boxc --recovery-file "$DK6C/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DK6C" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DK6C.rec.txt" --yes >/dev/null 2>&1
 k_add laptop6c device "$WORK/k6c.json"
 [ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6C" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6c-join.log" 2>&1
 jrc=$?

@@ -119,48 +119,61 @@ else bad "K runner claim verb (rc=$K1)"; grep -n "runner\|ephemeral" "$WORK/k2.l
 
 # --------------------------------------------------------------------- F1 --
 say "F1: a forgotten device added again is re-admitted, and told so"
-t "$OWN" init --name own --recovery-file "$OWN/rec.txt" --no-background --yes >"$WORK/init-own.log" 2>&1
-if pair "$OWN" "$DEV" f1a own d1; then
+t "$OWN" setup --posture files --primary-device --name own --phrase-out "$OWN.rec.txt" --yes >"$WORK/init-own.log" 2>&1
+t "$DEV" set name d1 >/dev/null 2>&1
+# d1 becomes one of own's devices the way a person makes it one: the pair
+# ceremony (lib/ceremony.sh), where the owner's yes signs its Enrol. A
+# scripted `add` has no person to say yes, so it signs nothing.
+if own_device_by_code "$OWN" "$DEV" f1a; then
+  # Forgetting one of own's devices is its removal: queued for owner proof,
+  # which the owner's phrase confirms.
   t "$OWN" devices forget d1 -y >"$WORK/f1-forget.log" 2>&1
+  access_confirm "$OWN" >>"$WORK/f1-forget.log" 2>&1
   BEFORE=$(revoked_named "$OWN" d1)
-  if pair "$OWN" "$DEV" f1b own d1; then
+  if own_device_by_code "$OWN" "$DEV" f1b; then
     AFTER=$(revoked_named "$OWN" d1)
     t "$OWN" devices >"$WORK/f1-caps.log" 2>&1
     if [ "$BEFORE" -ge 1 ] && [ "$AFTER" -eq 0 ] \
-       && grep -q "was forgotten on" "$WORK/f1b-add.log" && grep -q "re-admits it" "$WORK/f1b-add.log" \
+       && grep -q "was forgotten on" "$WORK/f1b.owner.log" && grep -q "re-admits it" "$WORK/f1b.owner.log" \
        && grep -qw d1 "$WORK/f1-caps.log" \
        && ! grep -w d1 "$WORK/f1-caps.log" | grep -qi "revoked"; then
       ok "F1: re-adding a forgotten device lifts its key block (blocks $BEFORE -> $AFTER) and says it re-admits it"
     else
       bad "F1 re-add after forget (blocks $BEFORE -> $AFTER)"
-      tail -n 8 "$WORK/f1b-add.log"; cat "$WORK/f1-caps.log"
+      cat "$WORK/f1-forget.log"; tail -n 8 "$WORK/f1b.owner.log"; cat "$WORK/f1-caps.log"
     fi
-  else bad "F1 re-add pairing ($PAIR_RC)"; tail -n 5 "$WORK/f1b-add.log" "$WORK/f1b-join.log"; fi
-else bad "F1 first pairing ($PAIR_RC)"; tail -n 5 "$WORK/f1a-add.log" "$WORK/f1a-join.log"; fi
+  else bad "F1 re-add pairing"; tail -n 5 "$WORK/f1b.owner.log" "$WORK/f1b.join.log"; fi
+else bad "F1 first pairing"; tail -n 5 "$WORK/f1a.owner.log" "$WORK/f1a.join.log"; fi
 
 # ---------------------------------------------------------------------- Q --
 say "Q: a default-verbosity add/join prints the steps, never internal trace lines"
 # Owner report: ADOPT peer=..., ICE-CONFIG urls, drop_link(...) ordered by
 # <source path>, "deferring drop" and "waiting briefly" between the friendly
 # lines. They are debug output; at the default level none may appear.
-if [ -s "$WORK/f1a-add.log" ] && [ -s "$WORK/f1a-join.log" ]; then
+if [ -s "$WORK/f1a.owner.log" ] && [ -s "$WORK/f1a.join.log" ]; then
   LEAK=$(grep -nE 'peer=|\.rs:[0-9]|ICE-CONFIG|ADOPT|ESTABLISH|drop_link|deferring drop|dropping now|waiting briefly|caller=' \
-    "$WORK/f1a-add.log" "$WORK/f1a-join.log" "$WORK/f1b-add.log" "$WORK/f1b-join.log" 2>/dev/null)
-  if [ -z "$LEAK" ] && grep -q "one of your devices" "$WORK/f1a-add.log" \
-     && grep -q "Verified end to end" "$WORK/f1a-join.log" && grep -q "Certified by" "$WORK/f1a-join.log"; then
+    "$WORK/f1a.owner.log" "$WORK/f1a.join.log" "$WORK/f1b.owner.log" "$WORK/f1b.join.log" 2>/dev/null)
+  if [ -z "$LEAK" ] && grep -q "one of your devices" "$WORK/f1a.owner.log" \
+     && grep -q "Verified end to end" "$WORK/f1a.join.log" && grep -q "Certified by" "$WORK/f1a.join.log"; then
     ok "Q: add/join at the default level print steps and the outcome, no trace lines"
   else
-    bad "Q default-verbosity pairing output"; echo "$LEAK"; cat "$WORK/f1a-add.log" "$WORK/f1a-join.log"
+    bad "Q default-verbosity pairing output"; echo "$LEAK"; cat "$WORK/f1a.owner.log" "$WORK/f1a.join.log"
   fi
 else bad "Q has no pairing logs to read (F1 did not pair)"; fi
 
 # ---------------------------------------------------------------------- P --
 say "P: --for person cannot name one of your own devices"
-t "$OWN" add --for person --name d1 --word "gigantic-element" </dev/null >"$WORK/p.log" 2>&1; PR=$?
-if [ $PR -eq 2 ] && grep -q "already one of your devices" "$WORK/p.log" \
-   && ! grep -qiE 'gigantic-element-[0-9]{3,5}' "$WORK/p.log"; then
-  ok "P: add --for person naming an own device is refused with the reason, no code minted"
-else bad "P person names own device (rc=$PR)"; tail -n 5 "$WORK/p.log"; fi
+# d1 is not one of own's devices after F1: re-added without a reset, it holds
+# its first certificate and refuses the second, so the owner keeps it as a
+# pairing (and says so). P names d2, made one of own's devices here.
+DEV2="$WORK/dev2"; mkdir -p "$DEV2"; t "$DEV2" set name d2 >/dev/null 2>&1
+if own_device_by_code "$OWN" "$DEV2" p-own; then
+  t "$OWN" add --for person --name d2 --word "gigantic-element" </dev/null >"$WORK/p.log" 2>&1; PR=$?
+  if [ $PR -eq 2 ] && grep -q "already one of your devices" "$WORK/p.log" \
+     && ! grep -qiE 'gigantic-element-[0-9]{3,5}' "$WORK/p.log"; then
+    ok "P: add --for person naming an own device is refused with the reason, no code minted"
+  else bad "P person names own device (rc=$PR)"; tail -n 5 "$WORK/p.log"; fi
+else bad "P: d2 did not become one of own's devices"; tail -n 5 "$WORK/p-own.owner.log" "$WORK/p-own.join.log"; fi
 
 # --------------------------------------------------------------------- F2 --
 say "F2: restoring a forgotten device lifts its key block"
@@ -168,7 +181,7 @@ access_pending_arm "F2: restore of a forgotten device lifted its block and named
 
 # ---------------------------------------------------------------------- X --
 say "X: a person pairing between two identities warns neither side"
-t "$PER" init --name per --recovery-file "$PER/rec.txt" --no-background --yes >"$WORK/init-per.log" 2>&1
+t "$PER" setup --posture files --primary-device --name per --phrase-out "$PER.rec.txt" --yes >"$WORK/init-per.log" 2>&1
 if pair "$OWN" "$PER" x own --for person --name per; then
   if ! grep -q "filed as EXTERNAL" "$WORK/x-add.log" "$WORK/x-join.log"; then
     ok "X: --for person pairing prints no EXTERNAL warning on either side"

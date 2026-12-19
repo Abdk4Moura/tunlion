@@ -35,6 +35,9 @@ runs:
       run: |
         set -euo pipefail
         bins=(tunlion)
+        if [ "${{ inputs.shard }}" = daemon ]; then
+          bins+=(turn_fixture)
+        fi
         if [ "${{ inputs.shard }}" = core-web ]; then
           bins+=(receive-code send-code join-invitation join-key)
         fi
@@ -106,11 +109,14 @@ runs:
         TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
         TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
         TUNLION_CORE_KEY_BIN: ${{ github.workspace }}/target/ci-test/join-key
+        TURN_FIXTURE: ${{ github.workspace }}/target/ci-test/turn_fixture
       shell: bash
       run: |
         set -uo pipefail
         declare -A EXPECT=(
-          [cli/tests/roster-gates.sh]=8
+          # 12: R1 R2 R3 P1 U1 T1 T4 T2 T3 R5 R4 plus the pairing setup.
+          [cli/tests/relay-quic-gates.sh]=13
+          [cli/tests/membership-gates.sh]=8
           [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
           [cli/tests/warm-hold-idle-gates.sh]=9
@@ -156,9 +162,13 @@ runs:
           # 4: P1 preview, J1 join, J2 local cert/name and no owner key,
           # J3 the owner records the same transfer-only ceiling.
           [cli/tests/core-invitation-join-gates.sh]=4
-          # 6: K0 bad keys refused, K1 join, K2 key never printed or stored,
-          # K5 the owner's record, K3 joiner state, K4 a second join refused.
-          [cli/tests/core-key-join-gates.sh]=15
+          # 10: K0 bad keys refused, K1 join, K2 key never printed or stored,
+          # K5 the owner's record, K3 joiner state, K4 a second join refused,
+          # K10 an owned key, K11 a key member becomes an owner device by the
+          # pair ceremony, K15 a member shown by its own name, K16 a member's
+          # name is not given to an invitation. (The table said 15 for gates
+          # the script no longer has; a floor it could not reach.)
+          [cli/tests/core-key-join-gates.sh]=10
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
@@ -175,7 +185,7 @@ runs:
           # 3: W1 W2 C1 (exec streams a large output to a slow reader whole).
           [cli/tests/exec-stream-gates.sh]=3
           # 6: C1 C2 C3 C4 C5 C6 (enrolment matrix across owner, member, person, temporary, owner-device).
-          [cli/tests/enrol-matrix-gates.sh]=6
+          [cli/tests/enrol-matrix-gates.sh]=7
         )
         # Per-gate bound overrides (seconds); everything else gets 300. The
         # warm-hold idle gate measures a deliberate 180s idle window on top
@@ -236,13 +246,14 @@ runs:
               cli/tests/daemon-path-gates.sh
               cli/tests/hostile-env-gates.sh
               cli/tests/fixture-cleanup-gates.sh
-              cli/tests/roster-gates.sh
+              cli/tests/membership-gates.sh
               cli/tests/shell-gates.sh
               cli/tests/config-scope-gates.sh
               cli/tests/identity-relink-gates.sh
               cli/tests/scripting-contract-gates.sh
               cli/tests/state-ux-gates.sh
               cli/tests/exec-stream-gates.sh
+              cli/tests/relay-quic-gates.sh
             )
             ;;
           *)

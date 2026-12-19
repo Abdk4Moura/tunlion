@@ -994,10 +994,10 @@ class World:
     def setup(self) -> None:
         self.fresh_dirs()
         self.backend_start()
-        rc, out, err, _ = self.cli(OWNER, ["init", "--name", OWNER, "--recovery-file",
-                                           str(self.cfg(OWNER) / "cfg" / "rec.txt"), "--yes"], 60)
+        rc, out, err, _ = self.cli(OWNER, ["setup", "--posture", "files", "--primary-device", "--name", OWNER, "--phrase-out",
+                                           str(self.cfg(OWNER) / "rec.txt"), "--yes"], 60)
         if rc != 0:
-            raise Refused(f"init failed rc={rc}: {err.strip()[-300:]}")
+            raise Refused(f"setup failed rc={rc}: {err.strip()[-300:]}")
         self.daemon_start(OWNER)
         time.sleep(3)
         for d in DELEGATES:

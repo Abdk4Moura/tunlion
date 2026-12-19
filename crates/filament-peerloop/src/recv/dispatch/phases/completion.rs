@@ -75,6 +75,10 @@ impl RecvLoop<'_> {
     /// Transfers that stalled (budget phase `stall-watch`).
     pub(in crate::recv::dispatch) async fn stall_watch(&mut self) {
         let RecvLoop {
+            run: RunArgs {
+                daemon,
+                ..
+            },
             ref mut conn,
             ref mut st,
             ref tx,
@@ -105,16 +109,33 @@ impl RecvLoop<'_> {
                 // re-establishing it and this side answers its re-dial
                 // (see `Conn::detect_stall`).
                 if let Some(idle) = conn.detect_stall(&pid, in_flight, false) {
-                    let transport_dead = conn
-                        .transport_of(&pid)
-                        .map(|t| t.is_dead())
-                        .unwrap_or(false);
-                    if transport_dead || conn.link_alive(&pid).await {
+                    // The verdict: a link whose transport ended is repaired as a
+                    // stall; a peer that answers is stalled; one that is silent
+                    // is not ours to repair (the registry decides it).
+                    if conn.link_ended(&pid) || conn.link_answers(&pid) {
                         let _ = tx.send(Ev::TransferStalled(pid, idle));
                     } else {
                         conn.note_progress(&pid);
                     }
                 }
+            }
+            // A daemon's inbound transfer whose link was retired (a Down
+            // verdict, a stuck ladder) with no link in its place: nothing
+            // above reads a link that is gone, so its partial sat in memory
+            // until something else happened to end it. Park it now, for the
+            // resume the sender offers on the next link. The handler only
+            // parks for a peer with an inbound transfer, so a repeat finds
+            // nothing left to do. Not a one-shot receive: its streams in
+            // flight are what keeps it from exiting "done" mid-reconnect, and
+            // its peer-left and rejoin window park them.
+            let orphaned: std::collections::BTreeSet<String> = st
+                .by_sid
+                .keys()
+                .map(|(p, _)| p.clone())
+                .filter(|p| daemon && !conn.links.contains_key(p))
+                .collect();
+            for pid in orphaned {
+                let _ = tx.send(Ev::TransferStalled(pid, 0));
             }
             // Sender-side proposal edges (two-party agreement): a link this
             // daemon SENDS on (live warm session, no inbound transfer) whose

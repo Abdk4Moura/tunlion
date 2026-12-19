@@ -373,20 +373,24 @@ fn settle(core: &dyn AskCore, dir: &Path, started: &AskStarted, approval: Approv
     }
 }
 
-/// Set while `start` runs: an interrupt then waits for it to return, so the
-/// ask it sent is withdrawn too ([`withdraw_on_exit`]).
-static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many `start`s are sending now, and its signal: an interrupt waits for
+/// them to return (woken when the count falls), so the ask each one sent is
+/// withdrawn too ([`withdraw_on_exit`]).
+static STARTING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 
 /// Start the ask and record it as open before anything else can happen.
 fn start(core: &dyn AskCore, dir: &Path, payload: &AskPayload) -> Result<AskStarted, AskError> {
-    use std::sync::atomic::Ordering;
-    STARTING.fetch_add(1, Ordering::SeqCst);
+    *STARTING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     let r = core.start(payload.clone(), now());
     if let Ok(s) = &r {
-        set_open(Some((dir.to_path_buf(), s.ask_id)));
+        open_ask(dir, s.ask_id);
         rows::record(dir, s, &AskEvent::Waiting { offline: Vec::new() }, now());
     }
-    STARTING.fetch_sub(1, Ordering::SeqCst);
+    {
+        let mut n = STARTING.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+    }
+    STARTING.1.notify_all();
     r
 }
 
@@ -470,7 +474,7 @@ fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn A
             }
         }
     };
-    set_open(None);
+    close_ask(&started.ask_id);
     end
 }
 
@@ -583,7 +587,7 @@ pub(crate) fn unattended(
     let offset = utc_offset_minutes();
     let stop = |code: i32| {
         withdraw(core, dir, &started);
-        set_open(None);
+        close_ask(&started.ask_id);
         Err(anyhow::Error::new(Stopped(code)))
     };
     let ev = loop {
@@ -592,12 +596,12 @@ pub(crate) fn unattended(
         }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             withdraw(core, dir, &started);
-            set_open(None);
+            close_ask(&started.ask_id);
             return Err(err(ExitKind::Unreachable, WINDOW_CLOSED_LINE));
         }
         if chose_other() {
             withdraw(core, dir, &started);
-            set_open(None);
+            close_ask(&started.ask_id);
             return Ok(Unattended::Next(err(ExitKind::Denied, CHOSE_OTHER_LINE)));
         }
         let ev = core.poll(&started.ask_id, now());
@@ -621,7 +625,7 @@ pub(crate) fn unattended(
         // CannotShow, KeyNotCounting, KeyUnusable: the phone cannot answer.
         _ => Ok(Unattended::Next(err(ExitKind::Denied, line))),
     };
-    set_open(None);
+    close_ask(&started.ask_id);
     out
 }
 
@@ -773,12 +777,24 @@ pub(crate) fn no_terminal_error() -> anyhow::Error {
 
 // ------------------------------------------------ the ask after it ends --
 
-/// The ask waiting now: withdrawn on an interrupt.
-static OPEN: Mutex<Option<(PathBuf, Hash)>> = Mutex::new(None);
+/// The asks this process left waiting, each under its own id: withdrawn on
+/// an interrupt. One slot used to hold "the" open ask, so an ask that ended
+/// cleared whichever ask was open, another one's included, and the interrupt
+/// then withdrew nothing (an_interrupt_during_the_send_withdraws_the_ask
+/// failed under load: another ask in the process ended first).
+static OPEN: Mutex<Vec<(PathBuf, Hash)>> = Mutex::new(Vec::new());
 
-fn set_open(v: Option<(PathBuf, Hash)>) {
+/// `id` was sent from `dir` and is waiting.
+fn open_ask(dir: &Path, id: Hash) {
     if let Ok(mut o) = OPEN.lock() {
-        *o = v;
+        o.push((dir.to_path_buf(), id));
+    }
+}
+
+/// `id` ended (answered, withdrawn, expired): only it leaves the open set.
+fn close_ask(id: &Hash) {
+    if let Ok(mut o) = OPEN.lock() {
+        o.retain(|(_, open)| open != id);
     }
 }
 
@@ -792,13 +808,29 @@ pub(crate) fn withdraw_on_exit() {
 
 /// [`withdraw_on_exit`] with the core `core_for` gives.
 fn withdraw_open_with(core_for: &dyn Fn(&Path) -> Box<dyn AskCore>) {
-    let until = std::time::Instant::now() + Duration::from_secs(3);
-    while STARTING.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+    withdraw_open_where(core_for, &|_| true)
+}
+
+/// [`withdraw_open_with`] for the open asks sent from a dir `mine` takes.
+fn withdraw_open_where(core_for: &dyn Fn(&Path) -> Box<dyn AskCore>, mine: &dyn Fn(&Path) -> bool) {
+    // A send in flight records its ask when it returns: wait for that (woken
+    // by it), within the bound an interrupt allows.
+    {
+        let n = STARTING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = STARTING.1.wait_timeout_while(n, Duration::from_secs(3), |n| *n > 0);
     }
-    let Some((dir, id)) = OPEN.lock().ok().and_then(|mut o| o.take()) else { return };
-    let _ = core_for(&dir).withdraw(&id);
-    rows::close(&dir, &id, "withdrawn", now());
+    let taken: Vec<(PathBuf, Hash)> = match OPEN.lock() {
+        Ok(mut o) => {
+            let (taken, kept): (Vec<_>, Vec<_>) = o.drain(..).partition(|(dir, _)| mine(dir));
+            *o = kept;
+            taken
+        }
+        Err(_) => return,
+    };
+    for (dir, id) in taken {
+        let _ = core_for(&dir).withdraw(&id);
+        rows::close(&dir, &id, "withdrawn", now());
+    }
 }
 
 /// `requests deny <ask_id>` with a full 64-hex ask id (v1.2): withdraw this
@@ -1708,6 +1740,45 @@ mod tests {
         assert_eq!(e["phones"], serde_json::json!(["Pixel"]));
     }
 
+    /// Two asks in one process, and one of them ends while the other still
+    /// waits: the interrupt then withdraws the one still waiting. One slot
+    /// used to hold "the" open ask, and an ask that ended cleared it whichever
+    /// ask it held, so the interrupt withdrew nothing.
+    #[test]
+    fn an_ask_that_ends_leaves_another_open_ask_to_be_withdrawn() {
+        struct Fwd(std::sync::Arc<Scripted>);
+        impl AskCore for Fwd {
+            fn receivers(&self, n: u64) -> Vec<AskReceiver> {
+                self.0.receivers(n)
+            }
+            fn offered(&self, a: &AskPayload) -> bool {
+                self.0.offered(a)
+            }
+            fn start(&self, a: AskPayload, n: u64) -> Result<AskStarted, AskError> {
+                self.0.start(a, n)
+            }
+            fn poll(&self, id: &Hash, n: u64) -> AskEvent {
+                self.0.poll(id, n)
+            }
+            fn withdraw(&self, id: &Hash) -> Result<(), AskError> {
+                self.0.withdraw(id)
+            }
+            fn published(&self, id: &Hash) -> Result<(), AskError> {
+                self.0.published(id)
+            }
+        }
+        let d = dir();
+        let waiting = std::sync::Arc::new(phone(vec![vec![ev(1, "waiting")]]));
+        let held = start(&Fwd(waiting.clone()), &d.0, &payload()).unwrap();
+        // Another ask of this process runs to its end meanwhile.
+        let other = phone(vec![vec![ev(1, "accepted")]]);
+        let another = AskPayload::Object(Box::new(Object::KeyRevoke { key_id: [8; 8], at: 2 }));
+        unattended(&other, &d.0, &another, |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap();
+        let w = waiting.clone();
+        withdraw_open_with(&move |_| Box::new(Fwd(w.clone())) as Box<dyn AskCore>);
+        assert_eq!(waiting.calls().last().map(String::as_str), Some("withdraw"), "{:?} (ask {})", waiting.calls(), hex::encode(held.ask_id));
+    }
+
     /// An interrupt that lands while the ask is being sent waits for the
     /// send to return, then withdraws it.
     #[test]
@@ -1754,7 +1825,10 @@ mod tests {
             assert!(*flag, "the sender never entered the send");
         }
         let (s3, e3) = (shared.clone(), entered.clone());
-        withdraw_open_with(&move |_| Box::new(Slow(s3.clone(), e3.clone())) as Box<dyn AskCore>);
+        // Only this test's ask: other tests in the process (the end-to-end
+        // ones) have asks of their own open meanwhile.
+        let mine = d.0.clone();
+        withdraw_open_where(&move |_| Box::new(Slow(s3.clone(), e3.clone())) as Box<dyn AskCore>, &move |p| p == mine);
         sender.join().unwrap();
         assert_eq!(shared.calls().last().unwrap(), "withdraw", "{:?}", shared.calls());
     }
@@ -2045,8 +2119,8 @@ mod bridge_e2e {
                 cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
             }),
             by_phrase(Object::Mesh { window: 86_400, until: None }),
-            by_phrase(Object::Enrol { device: asker, until: None }),
-            by_phrase(Object::Enrol { device: phone, until: None }),
+            by_phrase(Object::Enrol { device: asker, until: None, name: None }),
+            by_phrase(Object::Enrol { device: phone, until: None, name: None }),
             by_phrase(Object::CredAdd {
                 cred: Credential {
                     kind: CredKind::Passkey,
@@ -2136,7 +2210,7 @@ mod bridge_e2e {
     }
 
     fn new_device() -> Object {
-        Object::Enrol { device: [77; 32], until: None }
+        Object::Enrol { device: [77; 32], until: None, name: None }
     }
 
     /// The phone receives, the person accepts on it, and the asker gets the

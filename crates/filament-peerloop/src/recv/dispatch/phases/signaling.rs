@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How often the arm gate reads the owner key and the armed set.
+const ARM_GATE_EVERY: Duration = Duration::from_secs(1);
+
 impl RecvLoop<'_> {
     /// The signaling self-heal: silence probes, reconnects, the watchdog
     /// (budget phase `signaling-heal`).
@@ -46,8 +49,13 @@ impl RecvLoop<'_> {
                 ref mut reconnect_task,
                 ..
             },
+            reads: StoreReads {
+                ref store_lane,
+                ..
+            },
             ticks: Ticks {
                 ref mut digest_epoch_fresh,
+                ref mut arm_gate_read,
                 ..
             },
             ..
@@ -207,7 +215,9 @@ impl RecvLoop<'_> {
                 );
                 // Drop the old client (no-op if already gone). Its close, when
                 // it lands, carries the old id and is ignored above.
+                loop_budget.enter("signaling-disconnect");
                 let _ = sio.disconnect().await;
+                loop_budget.enter("signaling-heal");
                 let (ctx, srv, tx2) = (transport_context.clone(), server.to_string(), tx.clone());
                 *reconnect_task = Some(tokio::spawn(async move { net::reconnect_signaling(&ctx, &srv, tx2).await }));
             }
@@ -239,6 +249,7 @@ impl RecvLoop<'_> {
                                 ));
                             }
                         }
+                        loop_budget.enter("signaling-resubscribe");
                         sess.invalidate();
                         // The re-subscribe below (and the `sync` emitted by
                         // `sess.tick`) puts every known-device channel back on
@@ -266,6 +277,7 @@ impl RecvLoop<'_> {
                         *signaling_down_since = None;
                         *signaling_up_since = Some(Instant::now());
                         *probed_silence = None;
+                        loop_budget.enter("signaling-heal");
                         health.note_redialed();
                         host.report_signaling(&health);
                         // Visible: pairs with the "reconnecting..." line so the
@@ -298,21 +310,19 @@ impl RecvLoop<'_> {
         // supports 1 room/socket. This MUST run at loop top-level, not nested in
         // the signaling-reconnect Ok arm: a stable daemon (signaling never down)
         // would otherwise never subscribe and no ephemeral device could enroll.
-        if let Some(pub_bytes) = host.owner_pub() {
-            let ek = ports.identity.enroll_channel(&pub_bytes);
-            let armed = ports.identity.is_armed();
-            let subscribed = sess.channels.contains(&ek);
-            if armed && !subscribed {
-                // At the FRONT: appended after 64+ device channels it would be
-                // cut by the server's channel cap on every re-sync.
-                sess.prioritize_channel(ek.clone());
-                let _ = sio.emit("subscribe", json!({ "channels": [ek] })).await;
-            } else if !armed && subscribed {
-                sess.channels.retain(|c| c != &ek);
-                let _ = sio
-                    .emit("channel-goodbye", json!({ "channels": [ek] }))
-                    .await;
-            }
+        loop_budget.enter("signaling-arm-gate");
+        // The owner key is read from the access store and the armed set from
+        // its file: reads that held the loop for as long as a loaded disk took
+        // (signaling-arm-gate/BuildWake, 2 to 2.7 s). They are queued on the
+        // store lane; the subscribe or goodbye is decided on the pass that
+        // applies them (StoreDone::ArmGateRead).
+        if arm_gate_read.is_none_or(|t| t.elapsed() >= ARM_GATE_EVERY) {
+            *arm_gate_read = Some(Instant::now());
+            let (host, identity) = (host.clone(), ports.identity.clone());
+            store_lane.write("arm-gate read", move || {
+                let channel = host.owner_pub().map(|p| identity.enroll_channel(&p));
+                StoreDone::ArmGateRead { channel, armed: identity.is_armed() }
+            });
         }
     }
 }

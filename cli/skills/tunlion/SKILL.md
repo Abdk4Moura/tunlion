@@ -21,7 +21,7 @@ the exit codes that command can return.
    `{"ok":false,"error":{"code":"unknown_device","exit":3,"message":"..."}}`.
 3. In a noninteractive tool session, prompts do not appear; commands that need
    confirmation (`down`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
-   action. A noninteractive `init` needs `--name`, `--recovery-file <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
+   action. A noninteractive `setup` needs `--name`, `--posture`, `--phrase-out <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
    explicitly asked. `tunlion demo` is a tour for people at a terminal; do not
    run it.
 4. Device names come from `tunlion devices --json` (the list is under
@@ -49,7 +49,7 @@ the exit codes that command can return.
 | 12 | `local_resource` | disk, quota, open files or memory ran out here | stop and report |
 | 13 | `tls_certificate` | the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA) | stop; tell the user to set `SSL_CERT_FILE` to their CA bundle |
 | 16 | | `up` (no `--detach`): a daemon already runs here; nothing was started | it is up: carry on (`tunlion status --json` shows it) |
-| 17 | `queued` | `grant`, `revoke`, `never`, `enrol`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
+| 17 | `queued` | `grant`, `revoke`, `never`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
 | 126 / 127 | | `exec`: remote command not executable / not on PATH | fix the command name or path |
 | 130 / 143 | | interrupted / terminated | report; do not retry automatically |
 | 141 | | output closed early (`| head`) | expected for piped reads |
@@ -238,14 +238,15 @@ when that access is within the user's request and the service's policy permits i
 ### Publish a local port to the mesh
 
 ```bash
-tunlion expose <port> [--to <host:port>] --peer <device>,...|mine|all
+tunlion expose <port> [--to <host:port>] --peer <device>,...|mine
 tunlion expose --list
 tunlion expose <port> --off
 ```
 
-`--peer` is required in a script: device names or keys, `mine` (every device of
-the owner, no runners) or `all` (everyone in the mesh, CI runners included).
-A device actually named `mine` or `all` is `name:mine` / `name:all` (or its key).
+`--peer` is required in a script: device names or keys, or `mine` (every device
+of the owner as the mesh counts them when the peer connects, so one added later
+reaches it too; never a CI runner). A device actually named `mine` is
+`name:mine` (or its key).
 Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
 over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 

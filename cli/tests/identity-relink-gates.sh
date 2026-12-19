@@ -72,7 +72,7 @@ if isinstance(d, dict):
 print(" ".join(sorted(x["name"] for x in d)))' 2>/dev/null; }
 
 mkdir -p "$WORK/A" "$WORK/p9b"
-A init --name alpha --recovery-file "$WORK/A/rec.txt" --yes >/dev/null 2>&1 || { echo "init failed"; exit 2; }
+A setup --posture files --primary-device --name alpha --phrase-out "$WORK/A.rec.txt" --yes >/dev/null 2>&1 || { echo "init failed"; exit 2; }
 A up --detach --dir "$WORK/Adrop" >"$WORK/upA.log" 2>&1 || { echo "owner daemon did not start"; cat "$WORK/upA.log"; exit 2; }
 A add --for p9b --out "$WORK/inv1.txt" --yes >"$WORK/add1.log" 2>&1 || { echo "add failed"; cat "$WORK/add1.log"; exit 2; }
 B join --invite-file "$WORK/inv1.txt" --name p9b --no-interactive >"$WORK/join1.log" 2>&1 \
@@ -84,7 +84,7 @@ sleep 2
 say "I1a: init -y on a joined device with its daemon running refuses"
 before=$(B id --json 2>/dev/null | who)
 outI1=$(env -u HOME TUNLION_CONFIG_DIR="$WORK/p9b" timeout 60 "$BIN" --server "$SERVER" \
-  init --name bogus --recovery-file "$WORK/rec2" --no-background -y </dev/null 2>&1); rcI1=$?
+  setup --posture files --primary-device --name bogus --phrase-out "$WORK/rec2" -y </dev/null 2>&1); rcI1=$?
 after=$(B id --json 2>/dev/null | who)
 echo "## rc=$rcI1 before=[$before] after=[$after] rec2 written: $([ -e "$WORK/rec2" ] && echo yes || echo no)"
 echo "$outI1" | sed 's/^/    /'
@@ -99,7 +99,7 @@ fi
 
 say "I1b: the same with the daemon stopped still refuses"
 B down -y >/dev/null 2>&1
-outI1b=$(B init --name bogus --recovery-file "$WORK/rec3" --no-background -y 2>&1); rcI1b=$?
+outI1b=$(B setup --posture files --primary-device --name bogus --phrase-out "$WORK/rec3" -y 2>&1); rcI1b=$?
 afterb=$(B id --json 2>/dev/null | who)
 echo "## rc=$rcI1b after=[$afterb]"; echo "$outI1b" | head -2 | sed 's/^/    /'
 if [ "$rcI1b" -ne 0 ] && [ "$afterb" = "$before" ] && [ ! -e "$WORK/rec3" ] && echo "$outI1b" | grep -q "already joined"; then
@@ -114,9 +114,9 @@ B reset -y >"$WORK/reset.log" 2>&1 || { bad "gateI2: reset failed"; cat "$WORK/r
 A add --for p9b --out "$WORK/inv2.txt" --yes >"$WORK/add2.log" 2>&1
 B join --invite-file "$WORK/inv2.txt" --name p9b --no-interactive >"$WORK/join2.log" 2>&1
 B up --detach --dir "$WORK/Bdrop" >"$WORK/upB2.log" 2>&1
-# alpha sends to the re-joined p9b on an owner grant of files in p9b's new
-# access store (the reset took the old one).
-access_allow "$WORK/p9b" "$WORK/A" files >"$WORK/grant.log" 2>&1 \
+# alpha sends to the re-joined p9b on the owner's files grant on it (p9b
+# joined alpha: it holds no store of its own to grant from).
+access_grant "$WORK/A" "$WORK/A" "$WORK/p9b" files >"$WORK/grant.log" 2>&1 \
   || bad "gateI2-setup: files grant on p9b failed: $(tail -3 "$WORK/grant.log" | tr '\n' ' ')"
 sleep 3
 names2=$(A devices --json 2>/dev/null | names)

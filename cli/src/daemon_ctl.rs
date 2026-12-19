@@ -13,9 +13,8 @@
 pub(crate) use crate::link_manager::peer_present;
 
 pub(crate) use filament_peerloop::daemon_ctl::{
-    LivenessProbes, WarmPtys, handle_warm_req, liveness_pong, sshd_listening,
+    WarmPtys, handle_warm_req, sshd_listening,
 };
-#[cfg(unix)]
 pub(crate) use filament_peerloop::daemon_ctl::{
     PendingBootstraps, complete_warm_bootstrap, handle_list_warm, handle_warm_bootstrap,
     handle_warm_ping, log_warm_miss, reap_warm_bootstraps,

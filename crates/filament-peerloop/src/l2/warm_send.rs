@@ -38,6 +38,7 @@
 //! PLATFORM: the session handler needs the Unix control socket. The routing
 //! table is platform-neutral (it is empty where no session can start).
 
+use crate::link_end::End;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -220,6 +221,131 @@ pub fn copy_link_frame(pid: &str, v: &Value) {
     }
 }
 
+
+// ---- the frame gates of the sessions riding each link ----------------------
+//
+// A session's frames go through a `HandoffTransport` around the daemon's
+// transport, registered by link (pid). When the link's path is replaced (a
+// relayed link upgrading to direct, `conn::stall::finish_upgrade_switch`),
+// every session on it is moved at a frame boundary by the same barrier a
+// post-PAKE promotion uses (`crate::handoff`): its gate closes, `path-promote`
+// goes out on the old path after the last frame, and once the peer answers
+// `path-promoted` (it has processed every frame the old path carried and
+// reads the new one) the frames continue on the new path from the next chunk.
+// Nothing is resent and the send is never cut.
+
+type Answer = tokio::sync::oneshot::Sender<Option<std::sync::Arc<dyn filament_transport::net::Transport>>>;
+
+#[derive(Default)]
+struct Gates {
+    by_pid: HashMap<String, Vec<std::sync::Weak<crate::handoff::HandoffTransport>>>,
+    /// The one barrier waiting for the peer's answer, per link.
+    waiting: HashMap<String, Answer>,
+}
+
+#[cfg(not(feature = "sim"))]
+fn gates() -> &'static Mutex<Gates> {
+    static G: std::sync::OnceLock<Mutex<Gates>> = std::sync::OnceLock::new();
+    G.get_or_init(|| Mutex::new(Gates::default()))
+}
+
+#[cfg(feature = "sim")]
+fn gates() -> &'static Mutex<Gates> {
+    thread_local! {
+        static G: &'static Mutex<Gates> = Box::leak(Box::new(Mutex::new(Gates::default())));
+    }
+    G.with(|g| *g)
+}
+
+/// Wrap the transport a session rides on link `pid` in a frame gate and
+/// register it, so a path replacement can move the session (see above). The
+/// registration lasts as long as the session holds the gate.
+pub fn gate_for(
+    pid: &str,
+    t: std::sync::Arc<dyn filament_transport::net::Transport>,
+) -> std::sync::Arc<crate::handoff::HandoffTransport> {
+    let gate = crate::handoff::HandoffTransport::wrap(t);
+    let mut g = gates().lock().unwrap_or_else(|e| e.into_inner());
+    let list = g.by_pid.entry(pid.to_string()).or_default();
+    list.retain(|w| w.strong_count() > 0);
+    list.push(std::sync::Arc::downgrade(&gate));
+    gate
+}
+
+/// How a session's move went, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandOffs {
+    pub moved: usize,
+    pub stayed: usize,
+}
+
+/// Move every session riding link `pid` that is not on `next` yet onto it,
+/// one at a time, each at a frame boundary: the ask goes out on the session's
+/// current path, and the peer's `path-promoted` (or `path-declined`) for this
+/// link resolves it (`answer_handoff`). A session whose peer does not answer
+/// within `backstop` sends `path-stay` and stays on its path.
+pub async fn hand_off_sessions(
+    pid: &str,
+    next: &std::sync::Arc<dyn filament_transport::net::Transport>,
+    backstop: std::time::Duration,
+    log: &dyn crate::host::LogSink,
+) -> HandOffs {
+    let live: Vec<std::sync::Arc<crate::handoff::HandoffTransport>> = {
+        let mut g = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let list = g.by_pid.entry(pid.to_string()).or_default();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut out = HandOffs { moved: 0, stayed: 0 };
+    log.debug(&format!("tunlion: WARM-HANDOFF peer={pid}: {} session(s) on the link", live.len()));
+    let ask = crate::handoff::message(crate::handoff::PATH_PROMOTE);
+    let stay = crate::handoff::message(crate::handoff::PATH_STAY);
+    for gate in live {
+        if gate.serves_on(next) {
+            continue;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .insert(pid.to_string(), tx);
+        let outcome = gate.hand_off(&ask, &stay, rx, backstop).await;
+        gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .remove(pid);
+        log.debug(&format!("tunlion: WARM-HANDOFF peer={pid} outcome={outcome:?}"));
+        if outcome == crate::handoff::Handoff::Moved {
+            out.moved += 1;
+        } else {
+            out.stayed += 1;
+        }
+    }
+    out
+}
+
+/// The peer answered a session's `path-promote` on link `pid`: `Some(next)`
+/// (it moved; `next` is this end's transport on the new path) or `None` (it
+/// declined). False when no session was waiting.
+pub fn answer_handoff(
+    pid: &str,
+    next: Option<std::sync::Arc<dyn filament_transport::net::Transport>>,
+) -> bool {
+    let tx = gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting
+        .remove(pid);
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(next);
+            true
+        }
+        None => false,
+    }
+}
 /// Tell the receiver this sender stopped streaming `id` on this link and will
 /// resume it elsewhere: keep the partial, release the stream.
 pub fn park_msg(id: &str) -> Value {
@@ -269,7 +395,6 @@ pub fn in_range(sid: u32, base: u32, n: u32) -> bool {
     sid >= base && sid - base < n.max(1)
 }
 
-#[cfg(unix)]
 pub use imp::handle_warm_send;
 
 /// Why the held `link` may not carry a send to `peer`, if it may not: the
@@ -278,14 +403,12 @@ pub use imp::handle_warm_send;
 pub fn key_refusal(
     host: &dyn crate::host::HostServices,
     link: &crate::conn::Link,
-    peer: &str,
     current: Option<(&str, &str)>,
 ) -> Option<&'static str> {
-    (!crate::conn::link_proves_recorded_key(host, link, peer, current))
+    (!crate::conn::link_proves_recorded_key(host, link, current))
         .then_some("no warm path: the held link has not proved that device's key")
 }
 
-#[cfg(unix)]
 mod imp {
     use super::*;
     use crate::conn::{warm_link_for, Conn};
@@ -302,34 +425,26 @@ mod imp {
     /// The longest a session waits to tell the peer to park its streams.
     const PARK_BUDGET: Duration = Duration::from_secs(3);
 
-    /// The bound on the preflight ping. Generous on purpose: a miss sends the
-    /// client to build its own link, which on the slow, lossy path this exists
-    /// for costs tens of seconds and often fails, while a live link there may
-    /// need a retransmission or two (and quinn's RTT estimate can still be the
-    /// one from before the path degraded). At least `PREFLIGHT_MIN`, four
-    /// round trips on a slower link, never more than `PREFLIGHT_MAX`. Only a
-    /// link that is truly gone pays it, once.
-    fn preflight_window(t: &Arc<dyn Transport>) -> Duration {
-        let base = crate::daemon_ctl::liveness_window().max(PREFLIGHT_MIN);
-        let rtt = t.rtt_ms().map(|ms| Duration::from_millis(ms.saturating_mul(4)));
-        rtt.map_or(base, |r| base.max(r)).min(PREFLIGHT_MAX)
-    }
-    const PREFLIGHT_MIN: Duration = Duration::from_secs(5);
-    const PREFLIGHT_MAX: Duration = Duration::from_secs(8);
-
     /// Handle one `send-link` control request. Resolves the warm link inline
     /// (cheap) and spawns the session, so nothing here blocks the receive loop.
-    pub async fn handle_warm_send(
-        conn: &Conn,
-        probes: &crate::daemon_ctl::LivenessProbes,
-        req: control::Req,
-    ) {
-        let control::ReqKind::SendLink { peer, ids, any } = req.kind.clone() else {
+    pub async fn handle_warm_send(conn: &Conn, req: control::Req) {
+        let control::ReqKind::SendLink { peer, ids, any, hold_until } = req.kind.clone() else {
             return;
         };
         let Some((pid, t)) = warm_link_for(conn, &peer) else {
             crate::daemon_ctl::log_warm_miss(conn, &peer);
-            req.reject("no warm path: no live link to that peer").await;
+            // The same decision as an exec: a link that may be this peer is
+            // still in flight (key not proven, caps not here), and nothing was
+            // sent to it, so the request is held until the link is ready or
+            // the hold runs out, and not bounced to a cold path.
+            let now = filament_transport::clock::Instant::now();
+            let held_out = hold_until.is_some_and(|until| now >= until);
+            if !held_out && crate::conn::proof_in_flight(conn, now) {
+                conn.log.debug(&format!("warm-send: '{peer}' held, its link is still in flight"));
+                conn.hold_request(req);
+            } else {
+                req.reject("no warm path: no live link to that peer").await;
+            }
             return;
         };
         let Some(link) = conn.link(&pid) else {
@@ -341,7 +456,7 @@ mod imp {
         // daemon's link may hold only the pair secret. The CLI's own link
         // then challenges for the key itself.
         let fps = crate::conn::proof_fps(link).await;
-        if let Some(why) = super::key_refusal(conn.host.as_ref(), link, &peer, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+        if let Some(why) = super::key_refusal(conn.host.as_ref(), link, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
             conn.log.debug(&format!("warm-send: refused for '{peer}' (pid={pid}): {why}"));
             req.reject(why).await;
             return;
@@ -358,81 +473,19 @@ mod imp {
         }
         let route = crate::daemon_ctl::RouteFacts::of(link);
         let log = conn.log.clone();
-        let probes = probes.clone();
         conn.log.debug(&format!(
             "warm-send: riding the daemon's link to '{peer}' (pid={pid})"
         ));
         tokio::spawn(async move {
-            // PREFLIGHT: a held link can be up at the QUIC layer and still
-            // black-hole frames. Nothing has been offered yet, so a miss is a
-            // clean "no warm path"; the link itself is left to its own
-            // keepalive (a slow answer is not proof it is dead).
-            let window = preflight_window(&t);
-            let answered = link_answers(&t, &probes, &peer, &pid, window).await;
-            if !answered {
-                log.debug(&format!(
-                    "warm-send: link to '{peer}' did not answer a preflight ping in {}ms; cold fallback",
-                    window.as_millis()
-                ));
-                req.reject("no warm path: the held link did not answer a preflight ping")
-                    .await;
-                return;
-            }
+            // No preflight of its own: the link was placed at the registry's
+            // Up verdict (the peer daemon answered a heartbeat within the
+            // window; its transport acks only while its loop makes passes).
             let route = crate::daemon_ctl::link_route(route).await;
+            // Through a frame gate, so a path replacement moves this send at
+            // a frame boundary instead of cutting it (`hand_off_sessions`).
+            let t: Arc<dyn Transport> = super::gate_for(&pid, t);
             run(t, pid, peer, ids, route, log, req).await;
         });
-    }
-
-    /// Datagrams this end has received on the link's QUIC connection, when it
-    /// has one. Any increase is the peer's QUIC stack answering.
-    fn rx_datagrams(t: &Arc<dyn Transport>) -> Option<u64> {
-        t.quic_connection().map(|c| c.stats().udp_rx.datagrams)
-    }
-
-    /// Does the peer answer on this link within `window`? Its daemon's pong
-    /// says so, and so does any datagram its QUIC stack sends back (the ack of
-    /// the ping, a keepalive): those are answered below the application, so a
-    /// ping queued behind a large frame on a slow link still counts as heard.
-    /// A peer whose process is gone sends neither.
-    async fn link_answers(
-        t: &Arc<dyn Transport>,
-        probes: &crate::daemon_ctl::LivenessProbes,
-        peer: &str,
-        pid: &str,
-        window: Duration,
-    ) -> bool {
-        let deadline = tokio::time::Instant::now() + window;
-        let rx0 = rx_datagrams(t);
-        let mut probe = probes.register(peer, pid);
-        let ping = crate::daemon_ctl::liveness_ping(probe.nonce());
-        let sent = tokio::time::timeout_at(deadline, t.send_control(&ping)).await;
-        if matches!(sent, Ok(Err(_))) {
-            return false;
-        }
-        let heard = || match (rx0, rx_datagrams(t)) {
-            (Some(a), Some(b)) => b > a,
-            _ => false,
-        };
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        let answered = {
-            let pong = probe.answered();
-            tokio::pin!(pong);
-            loop {
-                tokio::select! {
-                    ok = &mut pong => break ok,
-                    _ = tick.tick() => {
-                        if heard() {
-                            break true;
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            break false;
-                        }
-                    }
-                }
-            }
-        };
-        drop(probe);
-        answered
     }
 
     /// The largest data frame the session puts on the link. On a link with a
@@ -514,7 +567,7 @@ mod imp {
                     let frame = match read_frame(&mut r).await {
                         Ok(Some(f)) => f,
                         // The client went away (finished, fell back, or died).
-                        Ok(None) | Err(_) => return "the client closed",
+                        Ok(None) | Err(_) => return End::other("the client closed"),
                     };
                     match frame {
                         (WS_CONTROL, payload) => {
@@ -528,7 +581,7 @@ mod imp {
                                 continue;
                             }
                             if t.send_control(&v).await.is_err() {
-                                return "the warm link died";
+                                return End::link_died("while sending");
                             }
                         }
                         (WS_DATA, payload) => {
@@ -544,7 +597,7 @@ mod imp {
                             let mut at = off;
                             for chunk in bytes.chunks(piece) {
                                 if t.send_frame(sid, at, chunk).await.is_err() {
-                                    return "the warm link died";
+                                    return End::link_died("while sending");
                                 }
                                 at += chunk.len() as u64;
                             }
@@ -554,10 +607,10 @@ mod imp {
                             let mut ans = payload.get(..8).unwrap_or(&[0; 8]).to_vec();
                             ans.push(u8::from(ok));
                             if out_tx.send(Out::Frame(WS_FLUSHED, ans)).await.is_err() {
-                                return "the client closed";
+                                return End::other("the client closed");
                             }
                             if !ok {
-                                return "the warm link died";
+                                return End::link_died("while sending");
                             }
                         }
                         _ => {}
@@ -567,17 +620,17 @@ mod imp {
         };
 
         let mut health = tokio::time::interval(HEALTH_EVERY);
-        let why: String = {
+        let why: End = {
             let mut pump = pump;
             loop {
                 tokio::select! {
                     r = &mut pump => {
-                        break r.unwrap_or("the warm send session failed").to_string();
+                        break r.unwrap_or_else(|_| End::other("the warm send session failed"));
                     }
                     Some(v) = in_rx.recv() => {
                         if out_tx.send(Out::Frame(WS_INBOUND, v.to_string().into_bytes())).await.is_err() {
                             pump.abort();
-                            break "the client closed".to_string();
+                            break End::other("the client closed");
                         }
                     }
                     _ = health.tick() => {
@@ -592,7 +645,7 @@ mod imp {
                         let _ = out_tx.send(Out::Frame(WS_HEALTH, h.to_string().into_bytes())).await;
                         if dead {
                             pump.abort();
-                            break "the warm link died".to_string();
+                            break End::link_died("during the send");
                         }
                     }
                 }
@@ -607,7 +660,7 @@ mod imp {
                 .await;
         }
         let _ = out_tx
-            .send(Out::Close(json!({ "type": "warm-error", "err": why })))
+            .send(Out::Close(why.frame()))
             .await;
         drop(out_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
@@ -627,7 +680,8 @@ mod imp {
             .await;
         }
         log.debug(&format!(
-            "warm-send to '{peer}' ended ({why}); {} transfer(s) left for the client to finish",
+            "warm-send to '{peer}' ended ({}); {} transfer(s) left for the client to finish",
+            why.text(),
             unsettled.len()
         ));
     }

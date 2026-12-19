@@ -344,6 +344,41 @@ fn test_fleet_daemons_verify_each_others_hello() {
     assert!(verified >= 2, "no fleet-hello was verified");
 }
 
+/// A mesh member whose link drops is redialled, within a bound, once it can
+/// be reached again: "which peers this device keeps linked" includes its
+/// fleet members, whatever dial holds them. alpha and bravo are partitioned
+/// for a stretch long enough to retire their link, then healed; a fresh
+/// admission between them must follow the heal.
+#[test]
+fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
+    let heal_ms = 22_000u64;
+    let bound_ms = 15_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let out = SimWorld::run(cfg);
+    let admitted = |from: u64, to: u64| {
+        out.events
+            .iter()
+            .filter(|e| e.at_ms >= from && e.at_ms < to)
+            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
+            .count()
+    };
+    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
+    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
+    assert!(
+        admitted(heal_ms, heal_ms + bound_ms) > 0,
+        "the dropped member link was not redialled within {bound_ms} ms of the heal"
+    );
+}
+
 /// A slow disk makes a durable write ON the loop visible to the loop-budget
 /// oracle, and leaves an off-loop write alone: on clean main every periodic
 /// store write runs on a blocking thread, so a slow disk alone trips nothing
@@ -488,63 +523,6 @@ fn test_cert_renewal_writes_stay_off_the_loop() {
     // The requester adopts only what the owner acked, after its write.
     assert!(renewed < adopted, "adopted at event {adopted} before the owner renewed at {renewed}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
-}
-
-/// Owner roster push: the primary mints the roster (`mint_roster`), which
-/// writes its owner state durably when the epoch or the validity changes,
-/// and pushes it to every live link; each member stores a newer roster
-/// (`verify_and_store_roster`), also a durable write. With every disk slower
-/// than the loop budget, none of it may run on the event loop: the
-/// loop-budget oracle fires on `roster-push` (owner) or `Control:roster`
-/// (member) if it does. A member must accept the roster only after the
-/// owner wrote its state, and the epoch must not move or repeat across an
-/// owner restart.
-#[test]
-fn test_roster_push_writes_stay_off_the_loop() {
-    let mut cfg = fleet_config(3, vec![]);
-    cfg.duration_ms = 45_000;
-    cfg.fleet_primary = Some("alpha".to_string());
-    cfg.restart_node = Some(("alpha".to_string(), 20_000, 23_000));
-    cfg.schedule = ["alpha", "bravo", "charlie"]
-        .iter()
-        .map(|n| ScheduledFault {
-            at_ms: 0,
-            fault: Fault::SlowDisk { node: n.to_string(), write_ms: 1_500 },
-        })
-        .collect();
-    let out = SimWorld::run(cfg.clone());
-    let again = SimWorld::run(cfg);
-    let lines: Vec<(usize, &str, u64, &str)> = out
-        .events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.message.contains("roster: "))
-        .map(|(i, e)| (i, e.node.as_str(), e.at_ms, e.message.as_str()))
-        .collect();
-    println!("ROSTER: {lines:?}");
-    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
-    let written: Vec<usize> = lines
-        .iter()
-        .filter(|(_, n, _, m)| *n == "alpha" && m.contains("owner state written"))
-        .map(|(i, ..)| *i)
-        .collect();
-    // The first mint writes epoch 1; the restarted owner reads it back and
-    // does not write (or reissue) an epoch again.
-    assert_eq!(written.len(), 1, "owner state writes: {lines:?}");
-    for member in ["bravo", "charlie"] {
-        let accepted: Vec<(usize, &str)> = lines
-            .iter()
-            .filter(|(_, n, _, m)| *n == member && m.contains("accepted epoch"))
-            .map(|(i, _, _, m)| (*i, *m))
-            .collect();
-        // Not vacuous: the roster reached the member, under the slow disk.
-        assert_eq!(accepted.len(), 1, "{member} accepted: {accepted:?}");
-        assert!(accepted[0].1.contains("accepted epoch 1 "), "{member}: {accepted:?}");
-        // Pushed only after the owner's durable write.
-        assert!(accepted[0].0 > written[0], "{member} accepted before the owner wrote its state");
-    }
-    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
-    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
 }
 
 /// Receive completion: the fsync of the received file, the whole-file check
@@ -945,6 +923,59 @@ fn test_relay_establishes_under_direct_churn() {
     // the simulator lane; the product proposal path is unit-pinned.
 }
 
+/// The direct data path goes dark while the heartbeat keeps answering: the
+/// link verdict stays Up, so only the stall ladder can see it. The session
+/// must still reach the peer over the relay and complete byte-exact, with
+/// both ends holding the direct link until the relay is proven and neither
+/// closing it alone. (CI relay upgrade gate: the relay was never built,
+/// then built and installed unproven on one end only.)
+#[test]
+fn test_relay_rescues_a_blackholed_direct_data_path() {
+    let mut cfg = fleet_config(2_026_122, vec![]);
+    cfg.duration_ms = 90_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 16 << 20,
+        ..Default::default()
+    }];
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: 11_000,
+        fault: Fault::BlackholeData {
+            a: "alpha".to_string(),
+            b: "bravo".to_string(),
+            active: true,
+        },
+    }];
+    cfg.inbox_tag = "data-blackhole".to_string();
+    let outcome = SimWorld::run(cfg);
+    let joined = outcome
+        .events
+        .iter()
+        .filter(|e| {
+            ["stall", "relay", "verified", "send", "big", "sim-send", "upgrade", "link verdict", "drop_link", "ESTABLISH"]
+                .iter()
+                .any(|k| e.message.contains(k))
+        })
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        outcome.budget_violations.is_empty(),
+        "budget violations: {:?}",
+        outcome.budget_violations
+    );
+    assert!(
+        joined.contains("transfer stalled, cutting over to the warm relay standby"),
+        "the black hole was never seen by the stall ladder; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "the transfer did not complete over the relay; events: {joined}"
+    );
+}
+
 /// Completion fidelity: a transfer whose link partitions mid-send must
 /// not complete until the partition heals. The sender cannot call
 /// itself done on bytes the impaired network is still holding, and
@@ -1068,4 +1099,139 @@ fn test_lan_peer_restart_link_down_exec_reconnects() {
         "exec after restart did not reconnect: {:?}",
         out.exec_results[2]
     );
+}
+
+/// A member goes silent (a partition drops every packet, nothing closes): every
+/// viewer reads its link as not Up within the bound and never reads Up again
+/// without an answer. Up must mean the peer answered on this link recently.
+#[test]
+fn test_silent_partition_of_a_member_reads_not_up_within_the_bound() {
+    let cut = 8_000;
+    let mut cfg = fleet_config(11, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: cut,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    }];
+    // Just before the cut (Up, so the test is not vacuous), then every second
+    // from the Suspect bound (6 s) plus one beat (2 s) onward.
+    let mut at = vec![cut - 1_000];
+    at.extend((8..=30).map(|s| cut + s * 1_000));
+    cfg.list_warm_queries = at.iter().map(|t| ("alpha".to_string(), *t)).collect();
+    let out = SimWorld::run(cfg);
+    let up = |i: usize| -> bool {
+        out.list_warm_results[i].response["links"]
+            .as_array()
+            .map(|ls| ls.iter().any(|l| l["name"] == "bravo" && l["state"] == "up"))
+            .unwrap_or(false)
+    };
+    assert!(up(0), "bravo must be Up before the partition: {:?}", out.list_warm_results[0]);
+    for (i, t) in at.iter().enumerate().skip(1) {
+        assert!(
+            !up(i),
+            "alpha still reads bravo Up {} ms after the partition (bound: 6 s Suspect + one beat): {:?}",
+            t - cut,
+            out.list_warm_results[i]
+        );
+    }
+}
+
+/// A device that was down when the owner acted has the object as soon as its
+/// link to a holder is up again: the link's own hello (one decision, once per
+/// link instance) carries it, not the periodic gossip, which is only the
+/// backstop and comes every ten seconds.
+#[test]
+fn test_a_replaced_link_syncs_on_link_up_not_on_the_gossip_tick() {
+    let (ab, node) = ("s-ab".to_string(), |n: &str, u: &str, p: &str, s: &String| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), s.clone())],
+    });
+    let (kill, restart, sign) = (10_000u64, 12_000u64, 11_000u64);
+    let mut cfg = SimConfig {
+        seed: 21,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), kill, restart)),
+        owner_signs: vec![("alpha".into(), sign)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.store_probes = (0..=40).map(|i| ("bravo".to_string(), restart + i * 500)).collect();
+    let out = SimWorld::run(cfg);
+    let first = out.store_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
+    eprintln!("bravo holds the rename from {first:?} (restart at {restart})");
+    let at = first.expect("bravo never received the owner's object");
+    assert!(
+        at - restart <= 6_000,
+        "bravo got the object {} ms after its restart; the link's hello must carry it within the push bound, the 10 s gossip is the backstop",
+        at - restart
+    );
+}
+
+/// A device the owner removed is TOLD, as signed state, before its link is
+/// refused. Without the notice the removed device never holds its own removal,
+/// so it never knows its standing and its responder keeps serving the mesh's
+/// names. Two cases, each its own test: online at the cut, and offline at the
+/// cut then back (told at the first refusal after it returns).
+fn removal_config(restart: Option<(String, u64, u64)>) -> SimConfig {
+    let node = |n: &str, u: &str, p: &str, s: &String| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), s.clone())],
+    };
+    let ab = "s-ab".to_string();
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: restart,
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.removal_probes = (0..=50).map(|i| ("bravo".to_string(), 12_000 + i * 800)).collect();
+    cfg
+}
+
+#[test]
+fn test_a_device_online_at_its_removal_learns_it() {
+    let out = SimWorld::run(removal_config(None));
+    assert!(
+        out.removal_probe_results.iter().any(|(_, _, held)| *held),
+        "bravo was online when alpha removed it and never received the removal"
+    );
+}
+
+#[test]
+fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    let first = out.removal_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
+    let at = first.expect("bravo came back after its removal and was never told");
+    assert!(at >= 20_000, "told before it was back: {at}");
+}
+
+/// A removed member still holds a valid owner-signed certificate, so the
+/// certificate chain alone can never keep it out: when it comes back and says
+/// hello, the access store (which holds the owner's removal) refuses it by the
+/// key it proves, and no link of it is admitted afterwards.
+#[test]
+fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    // The outcome: once it is back, alpha never admits the removed bravo, and
+    // says it is revoked or removed. Which step refuses is not the point: the
+    // cut before its hello and the refusal of its hello take the one verdict
+    // (`the_cut_before_hello_and_the_hello_refusal_take_one_verdict`).
+    let after_return = || out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str());
+    let refused: Vec<&str> = after_return()
+        .filter(|m| (m.contains("fleet-hello") || m.contains("closed the link to")) && (m.contains("revoked") || m.contains("removed")))
+        .collect();
+    println!("REFUSALS: {refused:?}");
+    assert!(!refused.is_empty(), "alpha never refused the removed bravo after it returned");
+    let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
+    assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
 }

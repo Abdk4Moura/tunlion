@@ -150,10 +150,10 @@ echo "  receiver -> $LANHOST : $BEFORE"
 ok "negative control holds"
 
 say "4. owner identity + receiver daemon"
-# Non-interactive init REQUIRES --name and --recovery-file; without them it exits
+# Non-interactive setup REQUIRES --phrase-out and --yes; without them it exits
 # 1. Output is NOT swallowed: an earlier version sent init to /dev/null and the
 # run failed four steps later with "no identity", pointing at the wrong place.
-own init --yes --name "$MYNAME" --recovery-file "$W/recovery.txt" 2>&1 | tail -1
+own setup --posture files --primary-device --yes --name "$MYNAME" --phrase-out "$W/recovery.txt" 2>&1 | tail -1
 own id 2>&1 | head -3 | sed 's/^/  /'
 own id >/dev/null 2>&1 || { echo "SETUP: owner identity was not created"; exit 2; }
 # accept-routes BEFORE `up`: `set` prints "takes effect on next tunlion up" and

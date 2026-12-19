@@ -22,7 +22,7 @@ use crate::add_for::add_for_cmd;
 use crate::backup;
 use crate::cancelled;
 use crate::capability_list_summary;
-use crate::certified_device_names;
+use crate::enrolled_device_names;
 use crate::channel_of;
 use crate::classify_bare_token;
 use crate::codeentry;
@@ -34,9 +34,7 @@ use crate::daemon_alive;
 use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
-use crate::device_record_exists;
 use crate::devices_info;
-use crate::devices_store::devices_load;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;
@@ -46,7 +44,6 @@ use crate::first_screen_actions;
 use crate::fleet_ui;
 use crate::format_approval_expiry;
 use crate::identity;
-use crate::init_experience;
 use crate::install_transport_hooks;
 use crate::interactive_requested;
 use crate::invite_path_for;
@@ -91,10 +88,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod devices_view;
 mod gating;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
+pub(crate) mod read_verbs;
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in};
 #[cfg(test)]
 pub(crate) use devices_view::devices_json_rows_from;
-use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
@@ -148,7 +145,22 @@ pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(Str
     out
 }
 
+/// The commands that only look at this device. They must leave a fresh
+/// directory empty (guard `a_look_leaves_a_fresh_directory_empty`).
+fn is_a_look(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Status { .. } | Cmd::Grants | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
+        Cmd::Devices { action, .. } => action.is_none(),
+        Cmd::Pending { action } => action.is_none(),
+        Cmd::Owner { action } => action.is_none(),
+        Cmd::Expose { list, port, off, .. } => *list || (port.is_none() && !*off),
+        Cmd::Set { value, .. } => value.is_none(),
+        _ => false,
+    }
+}
+
 pub(crate) async fn async_main() -> Result<()> {
+    filament_peerloop::test_latmark("exec cli-main");
     // Pick the provider explicitly before anything touches TLS: ring with the
     // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
     // clients use. Kept UNCONDITIONAL on purpose: skipping it for local-only
@@ -207,7 +219,7 @@ pub(crate) async fn async_main() -> Result<()> {
             match classify_bare_token(
                 &first,
                 &|t| std::path::Path::new(t).exists(),
-                &|t| devices_load().iter().any(|(n, _)| n == t),
+                &|t| crate::device_names::pairing_key_for(t).is_some(),
                 crate::l3::mesh_name().as_deref(),
             ) {
                 BareTarget::Help => {
@@ -228,7 +240,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     let to_device = argv.len() == 3
                         && !argv[2].starts_with('-')
                         && !std::path::Path::new(&argv[2]).exists()
-                        && devices_load().iter().any(|(n, _)| *n == argv[2]);
+                        && crate::device_names::pairing_key_for(&argv[2]).is_some();
                     if to_device {
                         let device = argv.remove(2);
                         argv.insert(1, "send".into());
@@ -263,7 +275,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // The local and remote ports are the same number.
                     argv.remove(1);
                     argv.insert(1, "forward".into());
-                    argv.insert(2, format!("{peer}:{rport}"));
+                    argv.insert(2, format!("{peer}:{rport}", peer = crate::device_names::address_form(&peer)));
                     if lport != rport {
                         argv.insert(3, "--lport".into());
                         argv.insert(4, lport);
@@ -327,7 +339,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         return Err(crate::exit_codes::exit_with(2));
                     }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
-                    cands.extend(devices_load().into_iter().map(|(n, _)| n));
+                    cands.extend(crate::devices_store::paired_labels());
                     let hint = cands
                         .iter()
                         .map(|c| (settings::levenshtein(&first, c), c))
@@ -361,7 +373,7 @@ pub(crate) async fn async_main() -> Result<()> {
         return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
-        let device_count = devices_load().len();
+        let device_count = read_verbs::device_count().await;
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
         let devices = match device_count {
@@ -369,20 +381,20 @@ pub(crate) async fn async_main() -> Result<()> {
             1 => "1 device".to_string(),
             n => format!("{n} devices"),
         };
-        let header = if daemon_alive().is_some() {
+        let header = if crate::daemon_health::check().await.is_serving() {
             format!("TUNLION  /  {devices}  /  ready")
         } else {
             format!("TUNLION  /  {devices}")
         };
-        let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some();
-        let joined = !owner && local_device_cert().is_some();
+        let role = crate::identity_role::Role::current();
+        let (owner, joined) = (role.is_owner(), role.is_joined());
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
         crate::preconnect::start(crate::preconnect::default_server());
         // ONE list: everyday actions first, the rarer ones after; the picker
         // scrolls it in place. The last interactive shell, if its device is
         // still known, leads it: Enter repeats it.
-        let recent = crate::first_screen::recent_action(&devices_load().into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        let recent = crate::first_screen::recent_action(&crate::devices_store::paired_labels());
         let chosen = {
             let mut actions: Vec<(String, String)> = first_screen_actions(owner, joined, device_count)
                 .into_iter()
@@ -546,8 +558,13 @@ pub(crate) async fn async_main() -> Result<()> {
     let up_daemon = crate::up_logs::DaemonOpts::from_cli(&cli);
     // Bare `tunlion` (no subcommand): a short, state-aware tour of what you'd do
     // next, instead of clap's wall of subcommands. Power users still get --help.
+    // A command that only looks makes nothing: no key, no certificate, no
+    // file. Only `setup`, `join` and the verbs that sign create identity.
+    if cli.cmd.as_ref().is_none_or(is_a_look) {
+        filament_peerloop::recv::store::forbid_key_mint();
+    }
     let Some(cmd) = cli.cmd else {
-        return tour_cmd();
+        return tour_cmd().await;
     };
     if cli.json && !json_supported(&cmd) {
         return Err(crate::exit_codes::err(
@@ -576,30 +593,9 @@ pub(crate) async fn async_main() -> Result<()> {
     }
     // Device names: a name given to a device takes the label rule, and a name
     // that selects a device resolves to its stored spelling (device_names.rs).
-    let cmd = crate::device_names::canonicalize_cmd(cmd)?;
+    let links = crate::device_names::links_for(&cmd).await;
+    let cmd = crate::device_names::canonicalize_cmd_with(cmd, links)?;
     match cmd {
-        Cmd::Init {
-            name,
-            inbox,
-            recovery_file,
-            recovery_fd,
-            background,
-            no_background,
-        } => {
-            let out = init_experience(
-                &ui_caps,
-                &server,
-                relay,
-                name,
-                inbox,
-                recovery_file,
-                recovery_fd,
-                background,
-                no_background,
-            )
-            .await;
-            out
-        }
         Cmd::Setup {
             posture,
             name,
@@ -609,7 +605,6 @@ pub(crate) async fn async_main() -> Result<()> {
             phrase_file,
             add_passkey,
             passkey_label,
-            join_codes,
         } => {
             crate::owner_proof::setup_cmd(
                 posture,
@@ -620,22 +615,22 @@ pub(crate) async fn async_main() -> Result<()> {
                 phrase_file,
                 add_passkey,
                 passkey_label,
-                join_codes,
                 ui_caps.json || cli.json,
                 cli.yes,
             )
             .await
         }
         Cmd::Owner { action } => {
-            crate::owner_proof::owner_cmd(action, &server, ui_caps.json || cli.json, cli.yes).await
+            crate::owner_proof::owner_cmd(action, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Pending { action } => {
             crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Key { action } => match action {
-            crate::cli_def::KeyAction::Create { groups, uses, reusable, expires, ephemeral, auth } => {
+            crate::cli_def::KeyAction::Create { groups, own_devices, name, uses, reusable, expires, ephemeral, auth } => {
                 crate::auth_keys::key_create_cmd(
                     groups,
+                    own_devices.then_some(name.unwrap_or_default()),
                     uses,
                     reusable,
                     expires,
@@ -678,7 +673,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             let remember_name = remember.clone();
-            let peer = to.clone();
+            // The result and the history name the device; the send itself goes
+            // under its address (`to`, as resolved).
+            let peer = to.as_deref().map(crate::device_names::address_shown);
             crate::send_report::arm_history(
                 peer.as_deref(),
                 crate::send_report::source_labels(&paths, name.as_deref()),
@@ -692,7 +689,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     code || word.is_some(),
                     word,
                     room,
-                    to,
+                    to.map(crate::device_names::DeviceAddr::new),
                     name,
                     relay,
                     remember,
@@ -864,7 +861,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     crate::refusal::word(&device)
                 );
             }
-            crate::lockdown_off::run_remote(&device, ui_caps.json || cli.json).await
+            crate::lockdown_off::run_remote(&crate::device_names::DeviceAddr::new(device.as_str()), ui_caps.json || cli.json).await
         }
         Cmd::Set {
             key,
@@ -890,7 +887,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 return Ok(());
             };
-            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)?;
+            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json).await?;
             crate::render::mesh_name_queued(queued.as_deref());
             Ok(())
         }
@@ -921,132 +918,63 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Addr { device, v4 } => {
             let json_output = ui_caps.json || cli.json;
-            if let Some(name) = device {
-                // Show a specific device's info.
-                let all = devices_load();
-                let entry = all.iter().find(|(n, _)| n == &name);
-                if entry.is_none() && !device_record_exists(&name) {
-                    bail!("no device named '{name}', see `tunlion devices`");
-                }
-                // main's effective_device_caps (it folds in expiry and revocation
-                // rather than reading the raw list) with the fleet-safe channel:
-                // a fleet sibling has no pair secret and therefore no pair
-                // channel, and its overlay address is the thing this command
-                // exists to show, so report that and leave the channel empty
-                // rather than refusing to answer.
-                let caps = effective_device_caps(&name);
-                let channel = entry
-                    .map(|(_, secret)| channel_of(secret))
-                    .unwrap_or_default();
-                // Load lastSeen and overlay addresses from the device store.
-                let (last_seen, stored_v6, stored_v4) =
-                    devices_info(&name).unwrap_or((0, None, None));
-                let last_seen_str = if last_seen == 0 {
-                    "never".to_string()
-                } else {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let ago = now.saturating_sub(last_seen);
-                    if ago < 60 {
-                        "just now".to_string()
-                    } else if ago < 3600 {
-                        format!("{}m ago", ago / 60)
-                    } else if ago < 86400 {
-                        format!("{}h ago", ago / 3600)
-                    } else {
-                        format!("{}d ago", ago / 86400)
-                    }
-                };
-                let l3_status = crate::l3_state::current().await;
-                if json_output {
-                    crate::outln!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "verb": "addr",
-                            "name": name,
-                            "channel": channel,
-                            "caps": caps,
-                            "lastSeen": last_seen,
-                            "lastSeenLabel": last_seen_str,
-                            "overlayV6": stored_v6,
-                            "overlayV4": stored_v4,
-                            "host": crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()),
-                            "l3": l3_status,
-                        }))?
-                    );
-                } else {
-                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &name));
-                    crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
-                    // Show overlay addresses if we have them.
-                    if let Some(v6) = &stored_v6 {
-                        let v4_str = stored_v4
-                            .as_ref()
-                            .map(|a| format!(" / {a}"))
-                            .unwrap_or_default();
-                        crate::outln!("  overlay:  {v6}{v4_str}");
-                        crate::outln!("  host:     {}", crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()));
-                        if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                            ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
-                        }
-                        if let Some(p) = crate::proxy_state::current() {
-                            ui::say(&crate::proxy_state::mesh_hint(&p));
-                        }
-                    }
-                    // "granted" (not "caps") makes clear this is the LOCAL GRANT RECORD
-                    // (what THIS machine authorized the peer to do), NOT what the peer offers.
-                    crate::outln!("  granted:  {}", capability_list_summary(&caps));
-                    crate::outln!("  last seen: {last_seen_str}");
-                }
-            } else {
-                // Show this machine's address.
-                let id = overlay::load_identity()?;
-                let my_name = config_get("name").unwrap_or_else(|| l3::hostname());
-                let mesh_name = l3::sanitize_host(&my_name);
-                let l3_status = crate::l3_state::current().await;
-                if json_output {
-                    crate::outln!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "verb": "addr",
-                            "name": mesh_name,
-                            "overlayV6": id.addr().to_string(),
-                            "overlayV4": id.addr_v4().to_string(),
-                            "host": crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()),
-                            // LIVE endpoint truth. `state:down` means the
-                            // address above is identity-only: do not dial it.
-                            "l3": l3_status,
-                        }))?
-                    );
-                } else if v4 {
-                    // Keep the bare address for scripts, but never let the
-                    // exit status or stderr imply it is routable.
-                    crate::outln!("{}", id.addr_v4());
+            // The one read path (`read_verbs`), for the text as for the JSON:
+            // the running daemon answers, this process builds only when none
+            // does.
+            let a = read_verbs::answer(&read_verbs::ReadVerb::Addr(device.clone())).await?;
+            if json_output {
+                crate::outln!("{}", serde_json::to_string_pretty(&a)?);
+                return Ok(());
+            }
+            let l3_status = a["l3"].clone();
+            let s = |k: &str| a[k].as_str().map(str::to_string);
+            let shown = s("name").unwrap_or_default();
+            if device.is_some() {
+                let channel = s("channel").unwrap_or_default();
+                let caps: Vec<String> = a["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
+                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
+                crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
+                // Show overlay addresses if we have them.
+                if let Some(v6) = s("overlayV6") {
+                    let v4_str = s("overlayV4").map(|a| format!(" / {a}")).unwrap_or_default();
+                    crate::outln!("  overlay:  {v6}{v4_str}");
+                    crate::outln!("  host:     {}", s("host").unwrap_or_default());
                     if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                        // ui::say writes to stderr, so the bare address on stdout
-                        // stays machine-clean while a person still sees why it is
-                        // not routable.
-                        ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
-                    }
-                    for note in crate::l3_state::native_notes(&l3_status) {
-                        ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
-                    }
-                } else {
-                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &mesh_name));
-                    crate::outln!("  overlay:  {} (v4) / {} (v6)", id.addr_v4(), id.addr());
-                    crate::outln!("  host:     {}", crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()));
-                    if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
-                    }
-                    for note in crate::l3_state::native_notes(&l3_status) {
                         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
                     }
                     if let Some(p) = crate::proxy_state::current() {
                         ui::say(&crate::proxy_state::mesh_hint(&p));
                     }
+                }
+                // "granted" (not "caps") makes clear this is the LOCAL GRANT RECORD
+                // (what THIS machine authorized the peer to do), NOT what the peer offers.
+                crate::outln!("  granted:  {}", capability_list_summary(&caps));
+                crate::outln!("  last seen: {}", s("lastSeenLabel").unwrap_or_default());
+            } else if v4 {
+                // Keep the bare address for scripts, but never let the
+                // exit status or stderr imply it is routable.
+                crate::outln!("{}", s("overlayV4").unwrap_or_default());
+                if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
+                    // ui::say writes to stderr, so the bare address on stdout
+                    // stays machine-clean while a person still sees why it is
+                    // not routable.
+                    ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
+                }
+                for note in crate::l3_state::native_notes(&l3_status) {
+                    ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
+                }
+            } else {
+                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
+                crate::outln!("  overlay:  {} (v4) / {} (v6)", s("overlayV4").unwrap_or_default(), s("overlayV6").unwrap_or_default());
+                crate::outln!("  host:     {}", s("host").unwrap_or_default());
+                if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
+                    ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
+                }
+                for note in crate::l3_state::native_notes(&l3_status) {
+                    ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
+                }
+                if let Some(p) = crate::proxy_state::current() {
+                    ui::say(&crate::proxy_state::mesh_hint(&p));
                 }
             }
             Ok(())
@@ -1060,18 +988,17 @@ pub(crate) async fn async_main() -> Result<()> {
                     // refusing the machine for already having an identity.
                     // A keyless device gets the answer every read-only verb
                     // gives: no identity yet, exit 9 (exit_codes::NoIdentity).
-                    let owner_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
+                    let role = crate::identity_role::Role::current();
+                    let owner_pub = match &role {
+                        crate::identity_role::Role::Owner(p) => Some(*p),
+                        _ => None,
+                    };
                     match owner_pub {
                         None => {
-                            if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
-                                if let Ok(record) = serde_json::from_str::<Value>(&raw) {
-                                    if let Some(cert) =
-                                        identity::DeviceCert::from_json(&record["cert"])
+                            if let crate::identity_role::Role::Joined { cert: Some(cert) } = &role {
+                                {
                                     {
-                                        let fingerprint = hex::encode(cert.user_pub)
-                                            .chars()
-                                            .take(8)
-                                            .collect::<String>();
+                                        let fingerprint = role.fingerprint().unwrap_or_default();
                                         if ui_caps.json {
                                             crate::outln!(
                                                 "{}",
@@ -1084,7 +1011,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                                     "configured": true,
                                                     "identity": fingerprint,
                                                     "fingerprint": fingerprint,
-                                                    "role": "joined-device",
+                                                    "role": role.word(),
                                                     "holdsOwnerSigningKey": false,
                                                     "certificateExpires": cert.expires,
                                                 }))?
@@ -1095,7 +1022,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                                 ui::paint(ui::Tone::Bold, &fingerprint)
                                             );
                                             crate::outln!(
-                                                "  role:              joined device (no owner signing key)"
+                                                "  role:              {}",
+                                                crate::identity_role::Role::joined_line()
                                             );
                                             // #275: this printed the raw epoch, on the one
                                             // surface where a temporary guest's expiry is the
@@ -1116,7 +1044,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                     }
                                 }
                             }
-                            if local_device_cert_path().exists() {
+                            if role.is_joined() {
                                 if ui_caps.json {
                                     crate::outln!(
                                         "{}",
@@ -1128,7 +1056,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                             "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
-                                            "role": "joined-device",
+                                            "role": role.word(),
                                         }))?
                                     );
                                 } else {
@@ -1138,6 +1066,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                 }
                             } else if let Some(view) = crate::status_cmd::id_key_member_view(
                                 crate::auth_keys::self_membership().as_ref(),
+                                crate::auth_keys::store_owner_key().as_ref(),
+                                crate::overlay::existing_pubkey_bytes().as_ref(),
                                 &crate::display_name(),
                                 ui_caps.json,
                             ) {
@@ -1151,15 +1081,14 @@ pub(crate) async fn async_main() -> Result<()> {
                         Some(uk_pub) => {
                             let fp = hex::encode(&uk_pub[..4]);
                             let pub_hex = hex::encode(uk_pub);
-                            let certified = certified_device_names(&uk_pub);
+                            let enrolled = enrolled_device_names();
                             if ui_caps.json {
-                                let devices = certified
+                                let devices = enrolled
                                     .iter()
-                                    .map(|(name, cert)| {
+                                    .map(|(name, key)| {
                                         json!({
                                             "name": name,
-                                            "devicePub": hex::encode(cert.device_pub),
-                                            "expires": cert.expires,
+                                            "devicePub": hex::encode(key),
                                         })
                                     })
                                     .collect::<Vec<_>>();
@@ -1175,7 +1104,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "identity": fp,
                                         "fingerprint": fp,
                                         "publicKey": pub_hex,
-                                        "role": "owner",
+                                        "role": role.word(),
                                         "holdsOwnerSigningKey": true,
                                         "devices": devices,
                                     }))?
@@ -1191,19 +1120,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                 ui::paint(ui::Tone::Dim, &pub_hex)
                             );
                             let mut found = 0usize;
-                            for (name, cert) in certified {
-                                let exp = if identity::now_secs() >= cert.expires {
-                                    "EXPIRED".to_string()
-                                } else {
-                                    crate::device_view::remaining_span(
-                                        cert.expires.saturating_sub(identity::now_secs()),
-                                    )
-                                };
-                                crate::outln!(
-                                    "  {} {}",
-                                    ui::paint(ui::Tone::Bold, &name),
-                                    ui::paint(ui::Tone::Dim, &format!("(valid {exp})"))
-                                );
+                            for (name, _) in enrolled {
+                                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &name));
                                 found += 1;
                             }
                             if found == 0 {
@@ -1211,7 +1129,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                     "  {}",
                                     ui::paint(
                                         ui::Tone::Warn,
-                                        "no stored local device record; this device's certificate is minted on demand from the identity above"
+                                        "no other device is enrolled yet"
                                     )
                                 );
                             }
@@ -1340,6 +1258,7 @@ pub(crate) async fn async_main() -> Result<()> {
             via,
             withdraw,
             nearby,
+            expect_key,
         } => {
             // The inverse of minting lives on the verb that mints: `add` hands
             // out an invitation, `add --withdraw` takes it back.
@@ -1604,6 +1523,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if code.is_none() && word.is_none() && !crate::interactive_allowed() && !for_program {
                     return Err(add_code_needs_people(named.as_deref()));
                 }
+                let expected = crate::pair_cmd::expected_keys(&expect_key)?;
                 pair_cmd(
                     &server,
                     code,
@@ -1615,6 +1535,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     enrol_ttl,
                     quick,
                     nearby,
+                    expected,
                 )
                 .await
             } else {
@@ -1628,7 +1549,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if args_given && code.is_none() && word.is_none() && !crate::interactive_allowed() {
                     return Err(add_code_needs_people(name.as_deref()));
                 }
-                pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby).await
+                pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby, Vec::new()).await
             }
         }
         Cmd::Join {
@@ -1638,7 +1559,6 @@ pub(crate) async fn async_main() -> Result<()> {
             name,
             to,
             nearby,
-            timeout_secs,
         } => {
             // ONE VERB FOR THE PERSON HOLDING THE THING. They were handed a code
             // or a file; making them know WHICH, and then pick between `join
@@ -1675,19 +1595,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 if invite_file.is_some() || invite_fd.is_some() {
                     crate::bail_usage!("give a code or an invitation file, not both");
                 }
-                if filament_peerloop::access_store::MeshJoinCode::looks_like(&code) {
-                    return crate::owner_proof::join_mesh_cmd(
-                        &server,
-                        &code,
-                        name,
-                        timeout_secs,
-                        ui_caps.json || cli.json,
-                    )
-                    .await;
-                }
                 // Same ceremony `add <code>` runs: accepting a code confers no
                 // membership by itself, the offering side decides that.
-                pair_cmd(&server, Some(code), name, None, relay, false, Vec::new(), None, false, nearby).await
+                pair_cmd(&server, Some(code), name, None, relay, false, Vec::new(), None, false, nearby, Vec::new()).await
             } else if invite_file.is_none() && invite_fd.is_none() && ui_caps.interactive {
                 // Nothing given at a terminal: ONE prompt that takes a code, an
                 // invitation, or a file path, and runs whichever it is. The
@@ -1711,76 +1621,50 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Devices { action, json } => {
             crate::exit_codes::set_json_mode(json || ui_caps.json, Some("devices"));
             match action {
+                None if json || ui_caps.json => {
+                    // The one read path (`read_verbs`): the running daemon
+                    // answers every caller, and nothing here opens a store
+                    // first; this process builds the rows itself only when no
+                    // daemon answers.
+                    let envelope = read_verbs::answer(&read_verbs::ReadVerb::Devices).await?;
+                    ui::json_out(&envelope);
+                }
                 None => {
-                    let all = devices_load();
-                    // Every row below reads the device and access stores
-                    // through this one snapshot (`listing_snapshot`).
                     let listing = crate::listing_snapshot::Listing::new();
-                    // Nothing to list and no identity: the same answer `id`
-                    // gives (exit 9), not an empty list with exit 0 beside a
-                    // `status` that exits nonzero. A keyless device that
-                    // paired by code still lists its devices, with the hint.
                     let nothing_to_list = listing.run(|| {
                         crate::identity_flow::devices_has_nothing_to_list(
                             crate::identity_flow::has_identity_or_membership(),
                             crate::device_view::device_entries(None).len(),
                         )
                     });
-                    if nothing_to_list && (json || ui_caps.json) {
-                        return Err(crate::identity_flow::no_identity(true));
-                    }
-                    if json || ui_caps.json {
-                        // ONE source of truth for "online": the same answering
-                        // links and the same per-row rule the human list uses
-                        // (device_entries). The JSON computed its own set by
-                        // pinging the stored names, and said false for a
-                        // device the human list showed online and a send
-                        // reached. null when no daemon answers: then nothing
-                        // here can know, as the human row omits it (#217).
-                        let arr = devices_json_rows_in(&all, &listing).await;
-                        // The envelope every other --json verb uses
-                        // (docs/agent-output-audit.md section 4): the array
-                        // is `data.devices`, unchanged one level down.
-                        // `schema: 2`; schema 1 was the bare array.
-                        // `data.l3` makes the local endpoint's live state
-                        // explicit, so a script cannot read a stored overlay
-                        // address as a route that exists.
-                        let l3 = crate::l3_state::current().await;
-                        let mut envelope = devices_json_envelope(arr, l3);
-                        // Outstanding invitations: unexpired, not withdrawn,
-                        // claims left. `[]` when there are none, so a script
-                        // can tell "none" from "this version does not say".
-                        envelope["data"]["invitations"] = Value::Array(
-                            crate::armed::outstanding().iter().map(|o| o.to_json()).collect(),
-                        );
-                        ui::json_out(&envelope);
-                    } else {
+                    {
                         // "online" on this screen means what it means in
                         // --json (device_view::presence): the daemon lists
                         // an Up link to the device right now. Seen recently
                         // is shown as lastSeen, never as online.
-                        let warm = answering_links(ctl::try_list_warm().await).await;
+                        let warm = ctl::try_list_warm().await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();
-                        // Honest roster heading: show the epoch and when it was
-                        // received, never "current"; and distinguish an expired
-                        // roster (stale in both directions) from one never seen.
-                        let roster_heading = match crate::roster::roster_staleness(now) {
-                            crate::roster::RosterStaleness::Fresh { epoch, received_at } => {
-                                let ago = now.saturating_sub(received_at);
-                                let ago = if ago < 60 { "just now".to_string() } else if ago < 3600 { format!("{}m ago", ago / 60) } else { format!("{}h ago", ago / 3600) };
-                                Some(format!("MESH  /  your owner's other devices (epoch {epoch}, received {ago})"))
-                            }
-                            crate::roster::RosterStaleness::Expired => Some(
-                                "MESH  /  your owner's other devices (roster expired; reconnect to the owner to refresh)".to_string(),
-                            ),
-                            crate::roster::RosterStaleness::None => None,
-                        };
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {
                             (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
                         });
+                        // The owner's signed name is the name shown, even where a
+                        // pairing record still holds the name it paired under.
+                        let renamed = crate::device_names::given_over_record_names(
+                            &listing.run(crate::listing_snapshot::device_records),
+                            &crate::device_names::given_names_here(),
+                        );
+                        let entries: Vec<_> = entries
+                            .into_iter()
+                            .map(|mut e| {
+                                if let Some(g) = renamed.get(&e.name) {
+                                    e.name = g.clone();
+                                }
+                                e
+                            })
+                            .collect();
                         let w = fleet_ui::devices::name_width(
                             entries
                                 .iter()
@@ -1790,8 +1674,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         let rendered = fleet_ui::devices::render_devices_for(
                             &entries,
                             pending_request_count(pending.as_ref()),
-                            roster_heading,
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
+                            crate::identity_role::Role::current().is_owner(),
                             w,
                         );
                         // Outstanding invitations, beside the devices they may
@@ -1805,6 +1688,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        // THIS device was cut by its owner: say so, in the words
+                        // `status` and every refusal use.
+                        if let Some((_, text)) = crate::device_names::own_standing_here() {
+                            crate::outln!("\n  {text}");
+                        }
                         if !key_rows.is_empty() {
                             crate::outln!("\n{}", devices_view::key_members_text(&key_rows, w));
                         }
@@ -1839,13 +1727,44 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Destructive, so it asks like `down`, `reset` and `devices
                     // revoke` do: a prompt at a terminal, `-y` from a script.
                     // It was the one destructive verb that did neither.
-                    if !device_record_exists(&name) {
+                    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
                         bail!("no device named '{name}', see `tunlion devices`");
+                    }
+                    // Forgetting one of the owner's devices IS removing it: the
+                    // one owner-removal path (a signed Remove with owner proof,
+                    // as `remove`), then its record, its key refused for good.
+                    // A device without owner authority cannot remove one.
+                    let removed = crate::freeze_cmd::names_an_enrolled_device(&name);
+                    if removed {
+                        if !filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
+                            .holds_authority_here()
+                        {
+                            return Err(crate::exit_codes::err(
+                                crate::exit_codes::ExitKind::Denied,
+                                format!("'{name}' is one of the owner's devices: remove it from a primary device (`tunlion remove {name}` there)"),
+                            ));
+                        }
                     }
                     ui_caps.confirm(&format!(
                         "forget {name} (delete its record; its key stays refused)"
                     ))?;
-                    let outcome = crate::fleet_support::forget_device(&name, identity::now_secs())?;
+                    // Without a person at the owner device the Remove is queued for
+                    // `pending confirm` (one consent, F35), as `remove` queues it:
+                    // the record and the key go here now, and the exit says the
+                    // removal still waits on owner proof.
+                    let mut removal_queued = None;
+                    if removed {
+                        if let Err(e) = crate::freeze_cmd::remove_cmd(name.clone(), Vec::new(), Default::default(), false, true).await {
+                            let queued = e
+                                .downcast_ref::<crate::exit_codes::Reported>()
+                                .is_some_and(|r| r.0 == crate::exit_codes::ExitKind::Queued);
+                            if !queued {
+                                return Err(e);
+                            }
+                            removal_queued = Some(e);
+                        }
+                    }
+                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed)?;
                     // Its pending access requests cannot be approved into
                     // anything any more; drop them with the record.
                     crate::withdraw_requests_for(&name);
@@ -1857,14 +1776,20 @@ pub(crate) async fn async_main() -> Result<()> {
                         Ok(line) => crate::outln!("{line}"),
                         Err(e) => return Err(crate::revocation_live::unconfirmed_exit(e)),
                     }
+                    if let Some(queued) = removal_queued {
+                        return Err(queued);
+                    }
                 }
                 Some(DevicesAction::Rename { old, new }) => {
-                    // Rename in place on the raw record so caps/v2 fields ride
-                    // along (remove+store dropped the renamed device's caps).
-                    crate::fleet_support::rename_device(&old, &new)?;
-                    crate::outln!(
-                        "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
-                    );
+                    if crate::freeze_cmd::names_an_enrolled_device(&old) {
+                        crate::freeze_cmd::rename_cmd(old, new, Default::default(), ui_caps.json || cli.json, cli.yes).await?;
+                    } else {
+                        // A pairing record with no enrolment: only a local alias.
+                        crate::fleet_support::rename_device(&old, &new)?;
+                        crate::outln!(
+                            "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
+                        );
+                    }
                 }
                 Some(DevicesAction::Vouch { a, b }) => {
                     introduce_cmd(&server, &a, &b, relay).await?;
@@ -1917,17 +1842,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("OPEN A TERMINAL ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
@@ -1944,14 +1865,14 @@ pub(crate) async fn async_main() -> Result<()> {
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
             if let Some(caps) = principal_ceiling_for(&peer) {
-                if !caps.iter().any(|c| c == "shell") {
-                    bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &peer, "shell", &caps));
+                if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
+                    bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
             }
             if opened_flow {
                 eprintln!();
                 eprintln!("  {}", ui::paint(ui::Tone::Brand, "REMOTE TERMINAL"));
-                eprintln!("  device   {peer}");
+                eprintln!("  device   {peer}", peer = crate::device_names::shown(&peer));
                 eprintln!(
                     "  channel  {}",
                     if ssh {
@@ -1975,7 +1896,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if request {
                     crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
                 }
-                l2::ssh_cmd(&server, &peer, &args, relay).await
+                l2::ssh_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), &args, relay).await
             } else {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
@@ -1983,8 +1904,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
-                let (server, peer) = (server.as_str(), peer.as_str());
-                crate::access_ask::with_ask(&ctx, move |_ask| l2::pty_cmd(server, peer, relay, args.clone())).await
+                let (server, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
+                crate::access_ask::with_ask(&ctx, move |_ask| {
+                    let (addr, args) = (addr.clone(), args.clone());
+                    async move { l2::pty_cmd(server, &addr, relay, args).await }
+                })
+                .await
             }
         }
         Cmd::Exec {
@@ -2000,17 +1925,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("RUN COMMAND ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!(
@@ -2023,8 +1944,8 @@ pub(crate) async fn async_main() -> Result<()> {
             // so a device whose invitation ceiling excludes shell can never
             // serve one. Say so before opening anything, like #219 did.
             if let Some(caps) = principal_ceiling_for(&peer) {
-                if !caps.iter().any(|c| c == "shell") {
-                    bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &peer, "shell", &caps));
+                if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
+                    bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
             }
             if argv.is_empty() {
@@ -2053,11 +1974,12 @@ pub(crate) async fn async_main() -> Result<()> {
             // The remote status becomes our own exit code (backup.rs precedent).
             // Refusals and link failures bail with the reason instead; one an
             // approval could lift offers to ask (access_ask).
-            let (server_s, peer_s) = (server.as_str(), peer.as_str());
+            let (server_s, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
             let code = crate::access_ask::with_ask(&ctx, move |ask| {
                 let mut o = opts.clone();
                 o.ask = ask;
-                crate::exec_send::exec_cmd(server_s, peer_s, relay, o)
+                let addr = addr.clone();
+                async move { crate::exec_send::exec_cmd(server_s, &addr, relay, o).await }
             })
             .await?;
             match code {
@@ -2092,7 +2014,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 json: cli.json && !json_lines,
                 json_lines,
             };
-            match crate::sync_cmd::run(&server, &local, peer, remote_dir, relay, opts).await {
+            match crate::sync_cmd::run(&server, &local, &crate::device_names::DeviceAddr::new(peer), remote_dir, relay, opts).await {
                 0 => Ok(()),
                 code => Err(crate::exit_codes::exit_with(code)),
             }
@@ -2122,18 +2044,17 @@ pub(crate) async fn async_main() -> Result<()> {
                     // one the daemon formed on the fleet channel, admitted on
                     // its certificate. So reach asks the daemon about THAT link
                     // instead of attempting a cold dial that cannot work.
-                    let sibling = !devices_load().iter().any(|(n, _)| n == &d)
-                        && (crate::fleet_indexed_name(&d)
-                            || crate::roster::roster_device_names().iter().any(|n| n == &d));
+                    let sibling = crate::device_names::pairing_key_for(&d).is_none()
+                        && crate::fleet_indexed_name(&d);
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,
                         // which is the sibling's link, so it needs no branch.
-                        return crate::ping::reach_sibling(&d, json, timeout).await;
+                        return crate::ping::reach_sibling(&crate::device_names::DeviceAddr::new(d.as_str()), json, timeout).await;
                     }
                     if until_direct {
-                        crate::ping::reach_until_direct(&d, timeout.unwrap_or(30), json, relay).await
+                        crate::ping::reach_until_direct(&crate::device_names::DeviceAddr::new(d.as_str()), timeout.unwrap_or(30), json, relay).await
                     } else {
-                        crate::ping::ping_cmd(&server, &d, 1, json, relay, timeout).await
+                        crate::ping::ping_cmd(&server, &crate::device_names::DeviceAddr::new(d.as_str()), 1, json, relay, timeout).await
                     }
                 }
                 None => crate::bail_usage!(
@@ -2180,13 +2101,13 @@ pub(crate) async fn async_main() -> Result<()> {
                     // ssh ProxyCommand contract). `forward` owns the role; --stdio
                     // is the second plumbing.
                     require_known_device(&peer)?;
-                    l2::netcat_cmd(&server, &peer, rport, relay).await
+                    l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 } else if socks {
                     l2::proxy_cmd(&server, &bind, port, http_port, relay, allow_remote).await
                 } else {
                     require_known_device(&peer)?;
                     let lport = lport.unwrap_or(rport);
-                    l2::forward_cmd(&server, lport, &peer, rport, relay).await
+                    l2::forward_cmd(&server, lport, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
                 }
             }
         }
@@ -2210,7 +2131,7 @@ pub(crate) async fn async_main() -> Result<()> {
             #[cfg(feature = "forward-server")]
             {
                 require_known_device(&peer)?;
-                l2::netcat_cmd(&server, &peer, rport, relay).await
+                l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
             }
         }
         Cmd::Expose {
@@ -2242,7 +2163,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if let Some(d) = &device {
                 require_known_device(d)?;
             }
-            doctor::doctor_cmd(&server, device, watch, repeat, json || ui_caps.json, relay, timeout)
+            doctor::doctor_cmd(&server, device.map(crate::device_names::DeviceAddr::new), watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
         Cmd::Grant { from, verb, on, until, auth } => {
@@ -2257,9 +2178,6 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Freeze { device, auth } => {
             crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
-        }
-        Cmd::Enrol { device, until, auth } => {
-            crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
@@ -2320,7 +2238,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if let Err(why) = crate::platform::fuse_prerequisites() {
                     bail!("cannot mount here: {why}");
                 }
-                let client = l2::mount_cmd(&server, &plan.peer, relay, &plan.remote).await?;
+                let client = l2::mount_cmd(&server, &crate::device_names::DeviceAddr::new(plan.peer.as_str()), relay, &plan.remote).await?;
                 #[cfg(any(
                     target_os = "linux",
                     all(target_os = "macos", feature = "mount-macos"),
@@ -2357,7 +2275,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } => {
             require_known_device(&peer)?;
             backup::backup_cmd(
-                &server, &peer, &source, &dest, exclude, dry_run, delete, options, relay,
+                &server, &crate::device_names::DeviceAddr::new(peer.as_str()), &source, &dest, exclude, dry_run, delete, options, relay,
             )
             .await
         }

@@ -106,10 +106,62 @@ pub async fn run_ceremony(link: &mut PairLink, words: &str, nameplate: &str, rol
 /// earlier of one ceremony budget and the join's original fixed deadline, so a
 /// rejected candidate can never extend the total join budget.
 pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value, deadline: Instant) -> Result<(String, String, Option<DeviceCert>, Value)> {
+    run_ceremony_keyed(link, words, nameplate, role, local_hello, deadline, &CeremonyKey::here()).await
+}
+
+/// The device key a LAN pairing shows, signs its possession with, and checks
+/// a reflected key against: this device's own (`here`). One value, so the
+/// key shown and the key checked can never be two different ones.
+pub(crate) struct CeremonyKey {
+    /// The certificate shown: the one held, else a self-certificate for the
+    /// device key made for this exchange (`pair_cmd::shown_cert`), as a
+    /// pairing over the server shows.
+    shown: Option<DeviceCert>,
+    own: Option<[u8; 32]>,
+    sign: Box<dyn Fn(&[u8]) -> Option<[u8; 64]> + Send + Sync>,
+}
+
+impl CeremonyKey {
+    pub(crate) fn here() -> Self {
+        Self {
+            shown: crate::pair_cmd::shown_cert(local_cert_readonly()),
+            own: crate::overlay::overlay_pubkey_bytes().ok(),
+            sign: Box::new(|m: &[u8]| crate::overlay::overlay_sign_possession(m).ok()),
+        }
+    }
+
+    /// A device key of its own, for the far side of an in-process ceremony
+    /// (both sides of a test share one config dir, so one `here`).
+    #[cfg(test)]
+    pub(crate) fn generated() -> Self {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Arc::new(ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap());
+        let shown = DeviceCert::self_certify(&*kp, identity::now_secs(), 3_600).unwrap();
+        let own = Some(shown.device_pub);
+        Self {
+            shown: Some(shown),
+            own,
+            sign: Box::new(move |m: &[u8]| {
+                let mut out = [0u8; 64];
+                out.copy_from_slice(kp.sign(m).as_ref());
+                Some(out)
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_pub(&self) -> Option<[u8; 32]> {
+        self.own
+    }
+}
+
+/// [`run_ceremony_within`] showing `key`.
+pub(crate) async fn run_ceremony_keyed(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value, deadline: Instant, key: &CeremonyKey) -> Result<(String, String, Option<DeviceCert>, Value)> {
     let caps = pair_v2_caps();
     let scope = crate::identity::IntroScope::Device.to_byte();
     let mut cer = Ceremony::new(words, nameplate, caps.clone(), scope);
-    let my_cert = local_cert_readonly();
+    let my_cert = key.shown.clone();
     cer.set_exposes(my_cert.is_some());
     let my_fp = binding(&link.keying_material, role);
     let their_fp = binding(&link.keying_material, opposite(role));
@@ -149,7 +201,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
             }
             if !sent_expose {
                 if let Some(cert) = my_cert.as_ref() {
-                    let sign = |m: &[u8]| crate::overlay::overlay_sign_possession(m).ok();
+                    let sign = |m: &[u8]| (key.sign)(m);
                     if let Some(payload) = crate::pake_ceremony::build_identity_expose(
                         cer.k().map(|k| k.as_slice()).expect("a confirmed ceremony holds its session key"),
                         &my_fp,
@@ -212,7 +264,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                 let Some(k) = cer.k() else {
                     bail!("pairing REFUSED: a certificate arrived before key confirmation");
                 };
-                let own = crate::overlay::overlay_pubkey_bytes().ok();
+                let own = key.own;
                 let cert = crate::pake_ceremony::open_identity_expose(
                     &frame,
                     k,
@@ -315,13 +367,13 @@ pub(crate) fn saved_claim(peer_acked: bool) -> &'static str {
 /// A name is a petname, never an identity: an existing record with a different
 /// secret or certified key is never rewritten. A free name is chosen instead.
 fn choose_pair_name(records: &[Value], requested: &str, secret: &str, cert_pub: Option<&str>) -> (String, bool) {
-    let Some(existing) = records.iter().find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(requested))) else {
+    let Some(existing) = records.iter().find(|d| filament_peerloop::recv::store::record_label(&d).is_some_and(|n| n.eq_ignore_ascii_case(requested))) else {
         return (requested.to_string(), false);
     };
     let same = existing["secret"].as_str() == Some(secret)
-        && cert_pub.is_none_or(|p| existing["deviceCert"]["devicePub"].as_str() == Some(p));
+        && cert_pub.is_none_or(|p| filament_peerloop::recv::store::record_key_hex(existing) == Some(p));
     if same {
-        (existing["name"].as_str().unwrap_or(requested).to_string(), false)
+        (filament_peerloop::recv::store::record_label(&existing).unwrap_or(requested).to_string(), false)
     } else {
         (crate::devices_store::free_device_name(records, requested), true)
     }
@@ -416,16 +468,18 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
     let caps = pair_v2_caps();
     let scope = crate::identity::IntroScope::Device.to_byte();
     let now = identity::now_secs();
+    // The store is read first: one that cannot be read is said as such, not
+    // as a revocation the checks below would fail closed into.
+    let records: Vec<Value> = crate::devices_store::store()
+        .devices_snapshot()
+        .map_err(crate::devices_store::map_error)?;
     if let Some(cert) = outcome.cert.as_ref() {
         cert.verify(now).map_err(|e| anyhow!("the peer certificate does not verify: {e}"))?;
         if crate::fleet_support::device_key_revoked(&cert.device_pub, now) || crate::device_view::device_cert_revoked(&cert.device_pub) {
             bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
         }
     }
-    let records: Vec<Value> = crate::devices_store::store()
-        .devices_snapshot()
-        .map_err(crate::devices_store::map_error)?;
-    if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
+    if crate::device_names::revoked_named(&requested) {
         bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
     if outcome.cert.is_none() {
@@ -556,8 +610,9 @@ fn lan_enabled() -> bool {
 
 /// A hello for the pairing link. A joiner has no listener yet, so it advertises
 /// the port its daemon will use; a host advertises the port it actually bound.
-/// Read this device's existing certificate. NEVER mints one: PR A must not
-/// create a self-certificate as a side effect of pairing.
+/// Read this device's existing certificate. NEVER mints one: pairing writes
+/// no certificate file. With none, the ceremony shows a self-certificate made
+/// for the exchange (`pair_cmd::shown_cert`), as a pairing over the server does.
 fn reusable_cert(cert: &DeviceCert, own: [u8; 32], now: u64) -> bool {
     cert.device_pub == own && cert.verify(now).is_ok()
 }
@@ -1016,9 +1071,9 @@ mod tests {
     #[test]
     fn a_different_identity_never_overwrites_a_pinned_name() {
         let records = vec![serde_json::json!({
-            "name": "laptop",
+            "label": "laptop",
             "secret": "old",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         let (name, renamed) = choose_pair_name(&records, "laptop", "new", Some("bb"));
         assert!(renamed);
@@ -1028,9 +1083,9 @@ mod tests {
     #[test]
     fn the_same_pairing_can_be_updated_in_place() {
         let records = vec![serde_json::json!({
-            "name": "laptop",
+            "label": "laptop",
             "secret": "same",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         assert_eq!(choose_pair_name(&records, "laptop", "same", Some("aa")), ("laptop".into(), false));
         assert_eq!(choose_pair_name(&records, "laptop", "same", None), ("laptop".into(), false));
@@ -1044,9 +1099,9 @@ mod tests {
     #[test]
     fn a_case_different_pinned_name_is_not_overwritten() {
         let records = vec![serde_json::json!({
-            "name": "Laptop",
+            "label": "Laptop",
             "secret": "old",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         let (name, renamed) = choose_pair_name(&records, "laptop", "new", Some("bb"));
         assert!(renamed);
@@ -1056,9 +1111,9 @@ mod tests {
     #[test]
     fn a_case_different_same_pairing_keeps_the_stored_name() {
         let records = vec![serde_json::json!({
-            "name": "Laptop",
+            "label": "Laptop",
             "secret": "same",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         assert_eq!(choose_pair_name(&records, "laptop", "same", Some("aa")), ("Laptop".into(), false));
     }
@@ -1069,7 +1124,7 @@ mod tests {
         assert!(!FRAME_TYPES.contains(&"enrol-offer"));
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-stored","v":1}), false).is_err());
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-stored","v":1}), true).is_err());
-        assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-name","name":"x"}), false).is_err());
+        assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-name","label":"x"}), false).is_err());
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pake-msg","v":2}), false).is_ok());
     }
 
@@ -1097,7 +1152,7 @@ mod tests {
 
     #[test]
     fn the_actual_store_allocates_a_case_insensitive_free_name() {
-        let mut arr = vec![serde_json::json!({"name":"Laptop","secret":"old"})];
+        let mut arr = vec![serde_json::json!({"label":"Laptop","secret":"old"})];
         let final_name = filament_peerloop::recv::store::upsert_peer_record(
             &mut arr,
             "laptop",
@@ -1109,7 +1164,7 @@ mod tests {
             None,
         );
         assert_eq!(final_name, "laptop-2");
-        assert_eq!(arr[0]["name"], "Laptop", "the existing record is unchanged");
+        assert_eq!(arr[0]["label"], "Laptop", "the existing record is unchanged");
     }
 }
 

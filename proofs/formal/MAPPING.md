@@ -59,6 +59,16 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   date from an eviction: the membership (`evicted`) is tied to a held record
   naming the device (`evicted_has_date`, `evicted_at_held`), so a step that
   sets `evicted` alone cannot prove.
+- **Owned keys (OWNEDKEY, WITNESS).** A key signed as an owned key admits one
+  device as an owner device under the name its signer wrote. That rule, the
+  name and the single use are in `proofs/access_model.py` (`ownedkey_check`,
+  five mutants) and `crates/tunlion-access/tests/keyjoin.rs`, not in Ivy: here
+  an owned admission is one more way a device becomes `owner_enr`, which
+  `set_owner_enr` already ranges over (any outcome), and a recorder of any
+  redemption must be `owner_enr` at the judge (`admit`, `record_more`); the
+  witness rule (a recorder is directly enrolled, never itself key-admitted)
+  only narrows that. So no transition was added, and `check.sh` is re-run
+  unchanged to show the proof still stands.
 - **Not covered here:** the rank rules themselves (above). Restoration
   (Unfreeze, a re-redeem) is not modelled: it cannot violate a destruction
   property. Liveness (that a live lease IS eventually heard, or admitted) is

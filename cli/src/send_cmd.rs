@@ -17,9 +17,8 @@ use crate::conn::Conn;
 use crate::conn::{AdoptSource, Presence, Rung};
 use crate::ctl;
 
-use crate::device_cert_for;
+use crate::device_names::cert_named;
 use crate::device_name_for_pub;
-use crate::devices_store::devices_load;
 use crate::display_name;
 use crate::dlog;
 use crate::fleet;
@@ -53,6 +52,7 @@ use filament_peerloop::send::gate::{
     code_peer_event_allowed, remember_ack_effect, AnswerEffect, CodePeerEvent, RememberAck,
 };
 use crate::exit_codes::{self, ExitKind};
+use crate::device_names::DeviceAddr;
 use anyhow::{Context, Result, anyhow, bail};
 use filament_transfer::Outgoing;
 use filament_transport::direct;
@@ -72,6 +72,7 @@ use policy::*;
 use spool::*;
 use wording::*;
 pub(crate) use policy::{establish_window, offline_window};
+use filament_peerloop::send::ceremony::{pake_partner, PakePartner};
 pub(crate) use wording::{establish_timeout_hint, missing_input, no_peer_hint, refusal_text, unreachable_from_here_message};
 #[cfg(test)]
 pub(crate) use wording::offline_message;
@@ -197,12 +198,16 @@ pub(crate) async fn send_cmd(
     mut use_code: bool,
     mut word: Option<String>,
     room: Option<String>,
-    mut to: Option<String>,
+    to: Option<crate::device_names::DeviceAddr>,
     name: Option<String>,
     relay: bool,
     remember: Option<String>,
     timeout: Option<u64>,
 ) -> Result<()> {
+    // The device enters as a DeviceAddr; the transfer machinery below still
+    // carries its address as a string (l2's internals are converted last),
+    // and every sentence it builds names the device through a DeviceAddr.
+    let mut to: Option<DeviceAddr> = to;
     let opened_flow = interactive_allowed()
         && (paths.is_empty() || (!use_code && to.is_none()) || interactive_requested());
 
@@ -270,7 +275,8 @@ pub(crate) async fn send_cmd(
     // discovery silently turned a targeted, identity-verified send into a
     // discoverable one, and a mistyped name cost a minute of silence before the
     // timeout. Reject up front, like mount does.
-    if let Some(target) = to.as_deref() {
+    if let Some(addr) = to.as_ref() {
+        let target = addr.address_form();
         // A fleet sibling has no pair secret, so `devices_load` skips it, but it IS
         // a valid target: the cold path dials it on the fleet secret and then
         // PROVES its certificate before any bytes move (`verify_fleet_identity`).
@@ -279,23 +285,17 @@ pub(crate) async fn send_cmd(
         // lets the old unbrokered path be exercised deliberately; brokering does
         // not need it, because it does not have the reliability problem the flag
         // exists to warn about.
-        let known = devices_load()
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(target))
-            || (fleet_indexed_name(target)
-                && (ctl::daemon_present().await
-                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")))
-            // A member through a join key: reached over the daemon's link.
-            || crate::device_names::is_key_member_only(target);
-        if !known {
-            if fleet_indexed_name(target) {
-                bail!(
-                    "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
-                     Use its overlay name ({target}) for now, or pair with it directly."
-                );
-            }
+        // One question, asked of the one resolver: is this a device we know.
+        // (This verb used to answer it with its own expression, which missed
+        // the owner's enrolled devices.)
+        crate::require_known_device(target)?;
+        if fleet_indexed_name(target)
+            && !(ctl::daemon_present().await || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1"))
+        {
             bail!(
-                "send --to '{target}': no known device by that name; run `tunlion devices` to see who you can reach"
+                "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
+                 Use its overlay name ({target}) for now, or pair with it directly.",
+                target = addr.shown()
             );
         }
     }
@@ -304,19 +304,13 @@ pub(crate) async fn send_cmd(
     // item / Esc drops to the code path: Enter = local network, typed words mint a
     // shareable code. Skipped when reading payload from stdin ('-').
     if !use_code && to.is_none() && !paths.iter().any(|p| p == "-") && interactive_allowed() {
-        let names: Vec<String> = devices_load().into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = crate::devices_store::paired_labels();
         let mut chose_device = false;
         if !names.is_empty() {
             let mut items = names
                 .iter()
                 .map(|name| {
-                    let relation = device_cert_for(name)
-                        .and_then(|cert| {
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-                                .map(|owner| cert.user_pub == owner)
-                        })
-                        .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
-                        .unwrap_or("PAIRED");
+                    let relation = crate::device_names::device_relation(name);
                     format!("{name:<20} {relation}")
                 })
                 .collect::<Vec<_>>();
@@ -332,7 +326,7 @@ pub(crate) async fn send_cmd(
                         ui::paint(ui::Tone::Ok, ui::glyph_ok()),
                         names[i]
                     ));
-                    to = Some(names[i].clone());
+                    to = Some(DeviceAddr::new(names[i].clone()));
                     chose_device = true;
                 }
             }
@@ -500,17 +494,17 @@ pub(crate) async fn send_cmd(
         );
         eprintln!(
             "  to       {}",
-            to.as_deref().unwrap_or(if use_code {
-                "one-time code"
+            to.as_ref().map(|a| a.shown()).unwrap_or_else(|| if use_code {
+                "one-time code".to_string()
             } else {
-                "nearby receiver"
+                "nearby receiver".to_string()
             })
         );
         eprintln!("  proof    receiver must acknowledge the whole-file hash");
         let mut replay = vec!["tunlion".to_string(), "send".to_string()];
         replay.extend(paths.iter().map(|path| command_arg(path)));
-        if let Some(target) = to.as_deref() {
-            replay.extend(["--to".to_string(), command_arg(target)]);
+        if let Some(target) = to.as_ref() {
+            replay.extend(["--to".to_string(), command_arg(&target.shown())]);
         } else if use_code {
             replay.push("--code".to_string());
         }
@@ -530,29 +524,34 @@ pub(crate) async fn send_cmd(
     // A device known here only through its join key has no pair secret: the
     // daemon's link to it is the only way to it, relayed or not, and a send
     // to it never looks for it any other way (never by a presence name).
-    let key_target: Option<String> = to
-        .as_deref()
+    let key_target: Option<DeviceAddr> = to
+        .as_ref()
         .filter(|_| !use_code)
-        .filter(|t| crate::device_names::is_key_member_only(t))
-        .map(str::to_string);
+        .filter(|t| crate::device_names::is_key_member_only(t.address_form()))
+        .cloned();
     if relay {
-        if let Some(n) = key_target.as_deref() {
+        if let Some(n) = key_target.as_ref() {
             crate::bail_usage!(
-                "--relay asks for a link of this send's own, and '{n}' is reached only over the link this device's daemon holds with it; drop --relay"
+                "--relay asks for a link of this send's own, and '{n}' is reached only over the link this device's daemon holds with it; drop --relay",
+                n = n.shown()
             );
         }
     }
-    let warm_name: Option<String> = to
-        .as_deref()
+    let warm_name: Option<DeviceAddr> = to
+        .as_ref()
         .filter(|_| !use_code && !relay)
-        .and_then(|t| daemon_link_name(t, &devices_load(), fleet_indexed_name).or_else(|| key_target.clone()));
+        .and_then(|t| {
+            let t = t.address_form();
+            daemon_link_name(t, crate::device_names::pairing_of(t), fleet_indexed_name).map(DeviceAddr::new)
+        })
+        .or_else(|| key_target.clone());
     let send_ids: Vec<String> = outgoing.iter().map(|o| o.id.clone()).collect();
     let mut warm: Option<crate::send_warm::WarmSendLink> = None;
-    if let Some(n) = warm_name.as_deref() {
+    if let Some(n) = warm_name.as_ref().map(crate::device_names::DeviceAddr::address_form) {
         warm = crate::send_warm::try_send_link(n, &send_ids, key_target.is_some()).await;
     }
-    if let (Some(n), None) = (key_target.as_deref(), warm.as_ref()) {
-        return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
+    if let (Some(n), None) = (key_target.as_ref(), warm.as_ref()) {
+        return Err(crate::l2::key_member_err_now(n).await);
     }
     // The daemon may hold a link that is not direct (a relay). Only direct
     // links are taken while the server works, because the send's own build
@@ -561,7 +560,7 @@ pub(crate) async fn send_cmd(
     let may_ride_any = warm.is_none() && warm_name.is_some() && ctl::daemon_present().await;
     // What "nobody connected" means depends on who we were waiting for. Only a
     // code can be opened in a browser; a device name is another tunlion.
-    let peer_hint = no_peer_hint(to.as_deref(), use_code, room.as_deref());
+    let peer_hint = no_peer_hint(to.as_ref().map(|a| a.shown()).as_deref(), use_code, room.as_deref());
     // `to` moves into the connection below; the timeout message still names it.
     let to_name = to.clone();
     let transport_context = crate::transport_context::for_root(&crate::settings::config_dir())?;
@@ -577,9 +576,10 @@ pub(crate) async fn send_cmd(
     // Local discovery (docs/protocol/local-discovery.md): a send to a paired
     // device dials its remembered addresses at once, beside signaling, and
     // does not give up when the server is unreachable.
-    let lan_target: Option<(String, String)> = to
-        .as_deref()
-        .and_then(|t| devices_load().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(t)))
+    let lan_target: Option<(DeviceAddr, String)> = to
+        .as_ref()
+        .and_then(|t| crate::device_names::pairing_of(t.address_form()))
+        .map(|(n, sec)| (DeviceAddr::new(n), sec))
         .filter(|_| filament_transport::lan::enabled(&transport_context));
     // Used only when the server turns out to be unreachable, so a one-shot
     // never forms a second link beside the signaled one, and sends nothing on
@@ -629,7 +629,7 @@ pub(crate) async fn send_cmd(
         Err(_) => anyhow::bail!("the tunlion server did not answer"),
     };
     if lan_offline && may_ride_any {
-        if let Some(n) = warm_name.as_deref() {
+        if let Some(n) = warm_name.as_ref().map(crate::device_names::DeviceAddr::address_form) {
             warm = crate::send_warm::try_send_link(n, &send_ids, true).await;
         }
     }
@@ -663,7 +663,7 @@ pub(crate) async fn send_cmd(
             match crate::lan_send::start(&transport_context, tx.clone()).await {
                 Ok(svc) => {
                     if warm.is_none() {
-                        crate::lan_send::dial_now(&svc, n, sec);
+                        crate::lan_send::dial_now(&svc, n.address_form(), sec);
                     }
                     lan_svc = Some(svc);
                 }
@@ -693,7 +693,7 @@ pub(crate) async fn send_cmd(
     let mut fleet_target = false;
     // `to` is moved into the peer filter further down; keep the name for the
     // refusal messages, which are emitted long after that move.
-    let fleet_target_name: String = to.clone().unwrap_or_default();
+    let fleet_target_name: DeviceAddr = to.clone().unwrap_or_else(|| DeviceAddr::new(""));
     // BROKERED RENDEZVOUS, tried before anything else for a fleet sibling.
     //
     // Our daemon already holds a certificate-verified link to that peer, so it
@@ -709,13 +709,13 @@ pub(crate) async fn send_cmd(
     //
     // Falls through silently when there is no daemon or no verified link: then
     // the existing paths apply and nothing is lost.
-    let brokered_target: Option<(String, String)> = match (to.as_deref(), fleet::rv()) {
+    let brokered_target: Option<(DeviceAddr, String)> = match (to.as_ref().map(DeviceAddr::address_form), fleet::rv()) {
         (Some(t), Some(_)) if fleet_indexed_name(t) => match ctl::try_fleet_rendezvous(t).await {
             Some(sec) => {
                 ui::debug(&format!(
                     "fleet: daemon brokered a private rendezvous with '{t}'"
                 ));
-                Some((t.to_string(), sec))
+                Some((DeviceAddr::new(t), sec))
             }
             None => {
                 ui::debug(&format!(
@@ -727,24 +727,24 @@ pub(crate) async fn send_cmd(
         _ => None,
     };
     if brokered_target.is_none() && std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1") {
-        if let Some(t) = to.as_deref() {
+        if let Some(target) = to.as_ref() {
+            let t = target.address_form();
             if fleet_indexed_name(t)
-                && !devices_load()
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case(t))
+                && crate::device_names::pairing_of(t).is_none()
             {
                 bail!(
                     "send --to '{t}': your daemon has no verified link to it right now, so it \
                      cannot broker a private rendezvous. Start `tunlion up` on both devices and \
-                     retry, or use its overlay name ({t})."
+                     retry, or use its overlay name ({t}).",
+                    t = target.shown()
                 );
             }
         }
     }
-    let known_target: Option<(String, String)> = brokered_target.clone().or_else(|| to.as_ref().and_then(|t| {
-        devices_load()
-            .into_iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(t))
+    let known_target: Option<(DeviceAddr, String)> = brokered_target.clone().or_else(|| to.as_ref().and_then(|addr| {
+        let t = addr.address_form();
+        crate::device_names::pairing_of(t)
+            .map(|(n, sec)| (DeviceAddr::new(n), sec))
             .or_else(|| {
                 // INCOMPLETE, opt-in only. Everything up to identity proof works
                 // and is verified: the sender dials the fleet channel, skips a
@@ -795,10 +795,14 @@ pub(crate) async fn send_cmd(
                 let rv = fleet::rv()?;
                 fleet_indexed_name(t).then(|| {
                     fleet_target = true;
-                    (t.clone(), rv)
+                    (addr.clone(), rv)
                 })
             })
     }));
+    // The target as the link manager matches it (its address and secret): a
+    // machine value, never printed.
+    let known_target_pair: Option<(String, String)> =
+        known_target.as_ref().map(|(a, sec)| (a.address_form().to_string(), sec.clone()));
     // Proven identity for a fleet target, PER PEER.
     //
     // This was a single bool, and that was a misdelivery bug: it meant "some peer
@@ -829,7 +833,7 @@ pub(crate) async fn send_cmd(
             exit_codes::err(
                 ExitKind::NoIdentity,
                 format!(
-                    "refusing the fleet send: this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion init` if this device has no identity. No fleet handshake or file was sent.",
+                    "refusing the fleet send: this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion setup` if this device has no identity. No fleet handshake or file was sent.",
                     crate::overlay::key_path().display()
                 ),
             )
@@ -860,7 +864,7 @@ pub(crate) async fn send_cmd(
     // out the presence window and say "offline ... Is `tunlion up` running
     // there?", sending the user to check a machine this one has cut off.
     if let Some((n, _)) = &known_target {
-        if let Some(why) = revoked_send_refusal(n, &crate::devices_store::store().devices_records()) {
+        if let Some(why) = revoked_send_refusal(n.address_form(), &crate::devices_store::store().devices_records()) {
             return Err(exit_codes::err(ExitKind::Denied, why));
         }
     }
@@ -875,13 +879,16 @@ pub(crate) async fn send_cmd(
     if let Some(a) = send_span.0.as_mut() {
         a.enter(crate::diag::Phase::Presence);
     }
-    if let Some(n) = key_target.as_deref() {
+    if let Some(n) = key_target.as_ref() {
         // Rides the daemon's link (taken above); nothing to subscribe to.
-        ui::say(&format!("  sending to {} over this device's daemon link", ui::paint(ui::Tone::Bold, n)));
+        ui::say(&format!(
+            "  sending to {} over this device's daemon link",
+            ui::paint(ui::Tone::Bold, &n.shown())
+        ));
     } else if let Some((n, sec)) = &known_target {
         ui::say(&format!(
             "  waiting for known device {}",
-            ui::paint(ui::Tone::Bold, n)
+            ui::paint(ui::Tone::Bold, &n.shown())
         ));
         // Riding the daemon's link: stay off the device's presence channel, or
         // the device would dial this process and build the second link the
@@ -938,7 +945,7 @@ pub(crate) async fn send_cmd(
         tx.clone(),
         my_uid,
         relay,                    // relay_only
-        to,                       // to_filter
+        to.as_ref().map(|a| a.address_form().to_string()), // to_filter
         false,                    // warm_standby default (one-shot send)
         direct::direct_enabled(), // direct_ok: env gate only (file transfer keeps WebRTC default)
         send_log.clone(),
@@ -960,20 +967,23 @@ pub(crate) async fn send_cmd(
             // shared fleet channel never adopts it.
             Some((n, sec)) if !fleet_target => {
                 let t: Arc<dyn Transport> = w.transport.clone();
-                if conn.adopt_warm_link(&w.pid, t.clone(), n, Some(sec), w.route.clone()) {
+                if conn.adopt_warm_link(&w.pid, t.clone(), n.address_form(), Some(sec), w.route.clone()) {
                     w.transport.start(w.pid.clone(), tx.clone());
-                    ui::debug(&format!("send: riding the local daemon's warm link to '{n}'"));
+                    ui::debug(&format!("send: riding the local daemon's warm link to '{n}'", n = n.shown()));
                     let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
                     warm_pid = Some(w.pid.clone());
                     warm_link = Some(w.transport.clone());
                 }
             }
             None => {
-                if let Some(n) = key_target.as_deref() {
+                if let Some(n) = key_target.as_ref() {
                     let t: Arc<dyn Transport> = w.transport.clone();
-                    if conn.adopt_warm_link(&w.pid, t.clone(), n, None, w.route.clone()) {
+                    if conn.adopt_warm_link(&w.pid, t.clone(), n.address_form(), None, w.route.clone()) {
                         w.transport.start(w.pid.clone(), tx.clone());
-                        ui::debug(&format!("send: riding the local daemon's link to '{n}'"));
+                        ui::debug(&format!(
+                            "send: riding the local daemon's warm link to '{}'",
+                            n.shown()
+                        ));
                         let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
                         warm_pid = Some(w.pid.clone());
                         warm_link = Some(w.transport.clone());
@@ -991,8 +1001,8 @@ pub(crate) async fn send_cmd(
                 sess.emit(&sio, "subscribe", json!({ "channels": [channel_of(sec)] }))
                     .await;
             }
-            if let Some(n) = key_target.as_deref() {
-                return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
+            if let Some(n) = key_target.as_ref() {
+                return Err(crate::l2::key_member_err_now(n).await);
             }
         }
     }
@@ -1192,7 +1202,7 @@ pub(crate) async fn send_cmd(
     let mut remedy_said = false;
     let peer_label = known_target
         .as_ref()
-        .map(|(n, _)| format!("'{n}'"))
+        .map(|(n, _)| format!("'{}'", n.shown()))
         .unwrap_or_else(|| "the receiver".to_string());
     // One identity service for this send flow: repeated challenges must share
     // its drop-once bookkeeping, not rebuild it per event.
@@ -1202,8 +1212,8 @@ pub(crate) async fn send_cmd(
     // A known device whose key proves itself (a browser) is sent to only on a
     // link that proved that key: the pair secret that finds it is readable by
     // its page, the key is not.
-    let mut key_gate = known_target.as_ref().and_then(|(n, _)| {
-        filament_peerloop::send::engine::KeyGate::for_record(crate::host_impl::cli_host().as_ref(), n)
+    let mut key_gate = known_target.as_ref().and_then(|(_, secret)| {
+        filament_peerloop::send::engine::KeyGate::for_secret(crate::host_impl::cli_host().as_ref(), secret)
     });
 
     loop {
@@ -1263,7 +1273,8 @@ pub(crate) async fn send_cmd(
                     warm_link
                         .as_ref()
                         .and_then(|t| t.end_reason())
-                        .unwrap_or_else(|| "the warm link died".to_string())
+                        .unwrap_or_else(|| filament_peerloop::link_end::End::link_died("during the send"))
+                        .text()
                 };
                 ui::debug(&format!(
                     "send: the local daemon's warm link ended ({why}); asking it for the repaired one"
@@ -1301,7 +1312,7 @@ pub(crate) async fn send_cmd(
             }
         }
         // Waiting for the daemon's repaired link (see above).
-        let retry_target: Option<(String, Option<String>)> = known_target
+        let retry_target: Option<(DeviceAddr, Option<String>)> = known_target
             .clone()
             .map(|(n, sec)| (n, Some(sec)))
             .or_else(|| key_target.clone().map(|n| (n, None)));
@@ -1321,10 +1332,11 @@ pub(crate) async fn send_cmd(
                             }
                         }
                         let t: Arc<dyn Transport> = w.transport.clone();
-                        if conn.adopt_warm_link(&w.pid, t.clone(), &n, sec.as_deref(), w.route.clone()) {
+                        if conn.adopt_warm_link(&w.pid, t.clone(), n.address_form(), sec.as_deref(), w.route.clone()) {
                             w.transport.start(w.pid.clone(), tx.clone());
                             ui::debug(&format!(
-                                "send: riding the local daemon's repaired link to '{n}' ({})",
+                                "send: riding the local daemon's repaired link to '{}' ({})",
+                                n.shown(),
                                 w.route
                             ));
                             let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
@@ -1348,16 +1360,17 @@ pub(crate) async fn send_cmd(
                 let ids: Vec<String> = outgoing.lock().await.iter().map(|o| o.id.clone()).collect();
                 let name = n.clone();
                 warm_retry_task = Some(tokio::spawn(async move {
-                    crate::send_warm::try_send_link(&name, &ids, true).await
+                    crate::send_warm::try_send_link(name.address_form(), &ids, true).await
                 }));
             }
             if go_cold {
                 let Some(sec) = sec else {
                     // A key-joined device: nothing to connect to on our own.
-                    return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(&n)));
+                    return Err(crate::l2::key_member_err_now(&n).await);
                 };
                 ui::debug(&format!(
-                    "send: the local daemon has no link to '{n}' to offer; connecting on our own"
+                    "send: the local daemon has no link to '{n}' to offer; connecting on our own",
+                        n = n.address_form()
                 ));
                 warm_retry_until = None;
                 sess.channels = vec![channel_of(&sec)];
@@ -1388,17 +1401,12 @@ pub(crate) async fn send_cmd(
         );
         let (transport_down, silent) = match conn.active.as_deref() {
             Some(p) => {
-                let up = matches!(
-                    conn.link_liveness(p),
-                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                );
+                let verdict = conn.link_liveness(p);
                 match conn.transport_of(p) {
                     Some(t) => {
                         let heard = t.heard_ms();
                         (
-                            !up
-                                || heard == Some(u64::MAX)
-                                || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
+                            crate::send_liveness::link_reads_down(verdict, true, heard, conn.rejoin.rejoin_window),
                             match (t.keepalive_silence_ms(), heard) {
                                 (Some(ms), _) => Some(Duration::from_millis(ms)),
                                 // Tracks nothing itself: what this loop heard on it.
@@ -1410,7 +1418,7 @@ pub(crate) async fn send_cmd(
                             },
                         )
                     }
-                    None => (!up, None),
+                    None => (crate::send_liveness::link_reads_down(verdict, false, None, conn.rejoin.rejoin_window), None),
                 }
             }
             None => (established, None),
@@ -1431,7 +1439,11 @@ pub(crate) async fn send_cmd(
         );
         if link_down {
             link_seen_down = Some(Instant::now());
-            let unfinished = outgoing.lock().await.iter().any(|o| !o.done && !o.declined);
+            let (unfinished, bytes_all_sent) = {
+                let out = outgoing.lock().await;
+                let open: Vec<_> = out.iter().filter(|o| !o.done && !o.declined).collect();
+                (!open.is_empty(), open.iter().all(|o| o.sent))
+            };
             if unfinished {
                 if down_clock.expired(Instant::now(), down_window) {
                     ui::clear_sticky();
@@ -1440,7 +1452,10 @@ pub(crate) async fn send_cmd(
                     if down_clock.only_stalled() {
                         bail!(crate::send_liveness::receiver_stalled_message(down_window.as_secs(), by_code));
                     }
-                    bail!(crate::send_liveness::receiver_gone_message(down_window.as_secs(), by_code));
+                    return Err(exit_codes::err(
+                        ExitKind::Unreachable,
+                        crate::send_liveness::receiver_gone_outcome(down_window.as_secs(), by_code, bytes_all_sent),
+                    ));
                 }
             } else {
                 down_clock.clear();
@@ -1514,7 +1529,7 @@ pub(crate) async fn send_cmd(
             // With --relay the only path is the TURN relay. A peer that showed
             // up on the tunlion server and still never connected points at
             // the relay, not at the peer.
-            let hint = establish_timeout_hint(relay, to_name.as_deref(), !saw_known_peer.is_empty(), &peer_hint);
+            let hint = establish_timeout_hint(relay, to_name.as_ref().map(|a| a.shown()).as_deref(), !saw_known_peer.is_empty(), &peer_hint);
             return Err(exit_codes::err(
                 ExitKind::Unreachable,
                 format!(
@@ -1537,9 +1552,9 @@ pub(crate) async fn send_cmd(
                 if lan_offline {
                     return Err(exit_codes::err(ExitKind::Network, unreachable_from_here_message(n)));
                 }
-                let names: Vec<String> = devices_load().into_iter().map(|(name, _)| name).collect();
+                let names: Vec<String> = crate::devices_store::paired_labels();
                 let successor =
-                    crate::reset_hints::successor_of(n, names.iter().map(String::as_str));
+                    crate::reset_hints::successor_of(n.address_form(), names.iter().map(String::as_str));
                 return Err(exit_codes::err(
                     ExitKind::Unreachable,
                     offline_message_with(n, after, successor.as_deref()),
@@ -1558,10 +1573,11 @@ pub(crate) async fn send_cmd(
                 ui::clear_sticky();
                 if lan_offline {
                     ui::say(&format!(
-                        "still looking for '{n}' on the local network (the tunlion server is unreachable from here)"
+                        "still looking for '{n}' on the local network (the tunlion server is unreachable from here)",
+                            n = n.shown()
                     ));
                 } else {
-                    ui::say(&crate::conn::offline_hint(n));
+                    ui::say(&crate::conn::offline_hint(n.address_form()));
                 }
             }
         }
@@ -1573,9 +1589,18 @@ pub(crate) async fn send_cmd(
             if since.elapsed() > conn.rejoin.rejoin_window {
                 ui::clear_sticky();
                 let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
-                bail!(crate::send_liveness::receiver_gone_message(
-                    conn.rejoin.rejoin_window.as_secs(),
-                    use_code && known_target.is_none(),
+                let bytes_all_sent = {
+                    let out = outgoing.lock().await;
+                    let mut open = out.iter().filter(|o| !o.done && !o.declined).peekable();
+                    open.peek().is_some() && open.all(|o| o.sent)
+                };
+                return Err(exit_codes::err(
+                    ExitKind::Unreachable,
+                    crate::send_liveness::receiver_gone_outcome(
+                        conn.rejoin.rejoin_window.as_secs(),
+                        use_code && known_target.is_none(),
+                        bytes_all_sent,
+                    ),
                 ));
             }
         }
@@ -1668,9 +1693,9 @@ pub(crate) async fn send_cmd(
         // back to the target: re-dial its remembered addresses instead of
         // waiting minutes for the next sweep to find it.
         if let Some((n, sec)) = lan_target.as_ref() {
-            if redial.lan_due(lan_offline && redial.is_down(), conn.lan.is_some(), conn.has_link_to(n), Instant::now()) {
-                ui::debug(&format!("lan: no live link to '{n}', dialing its remembered addresses again"));
-                conn.lan_dial(n, sec, false, &[], &crate::lan_send::ownership(n));
+            if redial.lan_due(lan_offline && redial.is_down(), conn.lan.is_some(), conn.has_link_to(n.address_form()), Instant::now()) {
+                ui::debug(&format!("lan: no live link to '{n}', dialing its remembered addresses again", n = n.address_form()));
+                conn.lan_dial(n.address_form(), sec, false, &[], &crate::lan_send::ownership(n.address_form()));
                 if let Some(l) = conn.lan.as_ref() {
                     l.query_soon();
                 }
@@ -1842,7 +1867,7 @@ pub(crate) async fn send_cmd(
                         "  no word from the receiver for {}s while an offer waits: severing the link to re-dial",
                         t.keepalive_silence_ms().unwrap_or_default() / 1000
                     ));
-                    t.sever();
+                    conn.sever_after_notice(&active).await;
                 }
             }
             let severed = conn
@@ -1855,22 +1880,19 @@ pub(crate) async fn send_cmd(
             };
             // A dead channel is a stall here: the sender owns re-establishing it.
             if let Some(idle) = conn.detect_stall(&active, in_flight, true) {
-                let transport_dead = conn
-                    .transport_of(&active)
-                    .is_some_and(|t| Conn::transport_severed(t.as_ref()));
-                // A dead transport can't pass link_alive (write_framed sees
-                // dead=true and returns Err), but a structurally dead transport
-                // (I/O error, not a vanished peer) IS repairable via the
-                // ladder's re-dial rung. Only suppress the stall when the
-                // transport is NOT dead AND the control path is silent — which
-                // means the peer itself is gone (the C3/C4 establishment path
-                // owns that case).
+                let transport_dead = conn.link_ended(&active);
+                // A structurally dead transport (I/O error, not a vanished
+                // peer) IS repairable via the ladder's re-dial rung. Only
+                // suppress the stall when the transport has NOT ended AND the
+                // peer is not answering (the registry's verdict), which means
+                // the peer itself is gone (the C3/C4 establishment path owns
+                // that case).
                 // The daemon's warm link has no C3/C4 path of its own here,
                 // and its probe can sit behind a data write the daemon is not
                 // taking: the stall always goes to the warm grace (the
                 // TransferStalled arm), never to "the peer is gone".
                 let warm_active = warm_pid.as_deref() == Some(active.as_str());
-                if transport_dead || warm_active || conn.link_alive(&active).await {
+                if transport_dead || warm_active || conn.link_answers(&active) {
                     let _ = tx.send(Ev::TransferStalled(active, idle));
                 } else {
                     conn.note_progress(&active);
@@ -1884,7 +1906,17 @@ pub(crate) async fn send_cmd(
         conn.tick_upgrade_prober().await;
         let Some(ev) = ev else { continue };
 
-        let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        let Some((ev, event_source)) = conn.stage_event(ev) else { continue };
+        // The one place the send loop receives a control frame from a link:
+        // say what arrived, so a send that logs "no answer" can be told apart
+        // from one whose answers never reached the loop.
+        if let Ev::Control(pid, v) = &ev {
+            ui::debug(&format!(
+                "send: control frame from {pid}: type={} active={}",
+                v["type"].as_str().unwrap_or("?"),
+                conn.active.as_deref() == Some(pid.as_str())
+            ));
+        }
         // A frame from the receiver on the active link: it is talking.
         if let Ev::Control(pid, _) | Ev::Chunk(pid, ..) = &ev {
             if conn.active.as_deref() == Some(pid.as_str()) {
@@ -2022,11 +2054,11 @@ pub(crate) async fn send_cmd(
                             // Same claim-before-establish rule as the KnownPeer
                             // arm: an in-flight candidate keeps its answered
                             // channel and a live-but-unbound link is announced.
-                            conn.note_binding(&pid, (name.clone(), secret.clone()));
-                            conn.start_direct(&pid, name, secret).await;
+                            conn.note_binding(&pid, (name.clone().address_form().to_string(), secret.clone()));
+                            conn.start_direct(&pid, secret).await;
                             conn.maybe_adopt_from(p, true, AdoptSource::Digest).await?;
                             if let Some(l) = conn.link_mut(&pid) {
-                                l.expected_secret = Some((name.clone(), secret.clone()));
+                                l.expected_secret = Some((name.clone().address_form().to_string(), secret.clone()));
                             }
                         }
                     }
@@ -2151,7 +2183,7 @@ pub(crate) async fn send_cmd(
                         // link per send. The loop subscribes again (and is
                         // told again) if that link fails.
                         if warm_pid.is_some() {
-                            saw_known_peer.insert(n.clone());
+                            saw_known_peer.insert(n.address_form().to_string());
                             continue;
                         }
                         // Already linked over local discovery (only ever formed
@@ -2160,29 +2192,26 @@ pub(crate) async fn send_cmd(
                         // case: a name-wide check here also matched a dead
                         // link that has not timed out yet, and swallowed the
                         // restarted receiver's presence (gate 14b).
-                        if lan_offline && conn.has_link_to(n) {
-                            saw_known_peer.insert(n.clone());
+                        if lan_offline && conn.has_link_to(n.address_form()) {
+                            saw_known_peer.insert(n.address_form().to_string());
                             continue;
                         }
                         // Liveness-aware: skip only if a healthy link already exists.
                         // If the link is dead or absent, re-establish (reconnect-after-loss).
-                        let link_alive = matches!(
-                            conn.link_liveness(&pid),
-                            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                        );
+                        let link_alive = conn.link_liveness(&pid).usable_for_continuity();
                         if link_alive {
-                            if !saw_known_peer.contains(n) {
-                                saw_known_peer.insert(n.clone());
+                            if !saw_known_peer.contains(n.address_form()) {
+                                saw_known_peer.insert(n.address_form().to_string());
                             }
                             continue;
                         }
-                        if !saw_known_peer.contains(n) {
+                        if !saw_known_peer.contains(n.address_form()) {
                             // Presence on the server, not an answer: a frozen
                             // or killed daemon stays listed there for a while,
                             // so this must not claim the peer is online.
-                            ui::say(&format!("found '{n}' on the tunlion server, connecting"));
+                            ui::say(&format!("found '{n}' on the tunlion server, connecting", n = n.shown()));
                         }
-                        saw_known_peer.insert(n.clone());
+                        saw_known_peer.insert(n.address_form().to_string());
                         // rung-1: both ends are CLIs (known device), try direct
                         // QUIC FIRST. start_direct records the pending so the
                         // maybe_adopt->establish below skips the WebRTC offer
@@ -2196,11 +2225,11 @@ pub(crate) async fn send_cmd(
                         // rival outbound build; a LIVE but unbound link is
                         // re-announced with it. Patching after the fact only
                         // reaches a link that already exists.
-                        conn.note_binding(&pid, (n.clone(), sec.clone()));
-                        conn.start_direct(&pid, &n, &sec).await;
+                        conn.note_binding(&pid, (n.clone().address_form().to_string(), sec.clone()));
+                        conn.start_direct(&pid, &sec).await;
                         conn.maybe_adopt(&v, true).await?;
                         if let Some(l) = conn.link_mut(&pid) {
-                            l.expected_secret = Some((n.clone(), sec.clone()));
+                            l.expected_secret = Some((n.clone().address_form().to_string(), sec.clone()));
                         }
                     }
                 }
@@ -2276,7 +2305,10 @@ pub(crate) async fn send_cmd(
                     // winner posts DirectUpgradeReady (verify-before-upgrade), never
                     // clobbering the serving relay link.
                     if data["probe"].as_bool() == Some(true) {
-                        conn.answer_upgrade_probe(&from).await;
+                        // `relay_only`: the peer's stall ladder is moving the
+                        // link onto the relay (rung d over QUIC).
+                        let relay_only = data["relay_only"].as_bool() == Some(true);
+                        conn.answer_upgrade_probe(&from, None, relay_only).await;
                     }
                     // Bug 2: same buffer-and-replay as the recv-side handler.
                     // The receiver's re-dial transport-offer may arrive before
@@ -2291,11 +2323,9 @@ pub(crate) async fn send_cmd(
                             peer_proto,
                         );
                     } else {
-                        let known = crate::devices_load().into_iter().find(|(n, _)| {
-                            conn.links.get(&from).map(|l| l.name == *n).unwrap_or(false)
-                        });
+                        let known = conn.links.get(&from).and_then(|l| crate::device_names::pairing_of(&l.name));
                         if let Some((name, secret)) = known {
-                            conn.start_direct(&from, &name, &secret).await;
+                            conn.start_direct(&from, &secret).await;
                         }
                         if conn.direct_pending.contains_key(&from) {
                             conn.on_transport_offer(
@@ -2466,9 +2496,9 @@ pub(crate) async fn send_cmd(
             }
             Ev::Lan(e) => match e {
                 filament_transport::lan::LanEvent::Found { name, addr } => {
-                    if let Some((n, sec)) = lan_target.as_ref().filter(|(n, _)| lan_offline && n.eq_ignore_ascii_case(&name)) {
-                        if !conn.has_link_to(n) {
-                            conn.lan_dial(n, sec, false, &[addr], &crate::lan_send::ownership(n));
+                    if let Some((n, sec)) = lan_target.as_ref().filter(|(n, _)| lan_offline && n.address_form().eq_ignore_ascii_case(&name)) {
+                        if !conn.has_link_to(n.address_form()) {
+                            conn.lan_dial(n.address_form(), sec, false, &[addr], &crate::lan_send::ownership(n.address_form()));
                         }
                     }
                 }
@@ -2476,8 +2506,8 @@ pub(crate) async fn send_cmd(
                     // A one-shot send links only to its target: anything else
                     // that answered is dropped.
                     let ours = matches!(&e, filament_transport::lan::LanEvent::Linked { name, .. }
-                        if lan_target.as_ref().is_some_and(|(n, _)| n.eq_ignore_ascii_case(name)));
-                    if ours && !lan_target.as_ref().is_some_and(|(n, _)| conn.has_link_to(n)) {
+                        if lan_target.as_ref().is_some_and(|(n, _)| n.address_form().eq_ignore_ascii_case(name)));
+                    if ours && !lan_target.as_ref().is_some_and(|(n, _)| conn.has_link_to(n.address_form())) {
                         filament_peerloop::lan_glue::on_linked(&mut conn, &tx, e, send_log.as_ref());
                     }
                 }
@@ -2529,10 +2559,7 @@ pub(crate) async fn send_cmd(
                 // clock ended the send with its receiver online and linked
                 // (chaos corpus send-lan-link-lost-during-server-outage, 12/12).
                 let active_lost = conn.active.as_ref().is_none_or(|a| {
-                    !matches!(
-                        conn.link_liveness(a),
-                        filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    !conn.link_liveness(a).usable_for_continuity()
                 });
                 if !conn.is_active(&pid) && (!established || warm_fell_back || active_lost) && !use_code && !fleet_target {
                     // A pair-proof link matches on `expected_secret`; a LAN link
@@ -2544,7 +2571,7 @@ pub(crate) async fn send_cmd(
                     // by the key that link authenticated.
                     let proves_target = known_target
                         .as_ref()
-                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec))
+                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n.address_form(), sec))
                         || (key_target.is_some() && warm_pid.as_deref() == Some(pid.as_str()));
                     // Prove ourselves BEFORE asking for the slot. Our proof
                     // carries no file information (it is an HMAC over this
@@ -2583,7 +2610,7 @@ pub(crate) async fn send_cmd(
                     // A link that only matched a channel hash may be claimed
                     // only when it needs to be, to run the key-possession
                     // challenge below; it still carries no offer until proven.
-                    let may_claim = conn.link_may_carry(&pid, use_code, known_target.as_ref()) || key_gate.is_some();
+                    let may_claim = conn.link_may_carry(&pid, use_code, known_target_pair.as_ref()) || key_gate.is_some();
                     if proves_target && may_claim {
                         if let Some(old) = conn.active.clone() {
                             ui::debug(&format!(
@@ -2680,13 +2707,20 @@ pub(crate) async fn send_cmd(
                             }
                         });
                     } else if is_direct {
+                        // The words reach and doctor use (RouteKind::reach_words),
+                        // so a relayed QUIC link reads "relay (tunlion)".
+                        let label = crate::conn::shown_direct_route(&direct_route, &t);
                         ui::debug(&format!(
                             "    {}",
                             ui::paint(
                                 ui::Tone::Dim,
-                                &format!("route: {}", crate::conn::shown_direct_route(&direct_route, &t))
+                                &format!("route: {}", filament_peerloop::route_kind::RouteKind::reach_words(&label))
                             )
                         ));
+                        // Relay honesty (§3.3) holds on a relayed QUIC link too.
+                        if filament_peerloop::route_kind::RouteKind::is_relay(&label) {
+                            ui::critical(&format!("    {}", relay_banner()));
+                        }
                     }
                     // L1-a: on the `--code` path, run the ephemeral SPAKE2
                     // ceremony BEFORE offering any byte. While auth is pending,
@@ -2804,7 +2838,7 @@ pub(crate) async fn send_cmd(
                         fleet_proven
                     } else {
                         may_offer_on(
-                            conn.link_may_carry(&pid, use_code, known_target.as_ref()),
+                            conn.link_may_carry(&pid, use_code, known_target_pair.as_ref()),
                             proven_here,
                         )
                     };
@@ -2928,7 +2962,7 @@ pub(crate) async fn send_cmd(
                         &v,
                         exporter,
                         fleet::my_owner_pub(),
-                        Some(&fleet_target_name),
+                        Some(fleet_target_name.address_form()),
                         identity::now_secs(),
                         link_nonce,
                         |cb| fleet::make_hello(cb, &display_name()),
@@ -2950,7 +2984,8 @@ pub(crate) async fn send_cmd(
                             // whenever a sibling answered sooner.
                             ui::debug(&format!(
                                 "fleet: '{}' answered for '{fleet_target_name}'; not the target, waiting",
-                                proved.as_deref().unwrap_or("an unknown device")
+                                proved.as_deref().unwrap_or("an unknown device"),
+                                fleet_target_name = fleet_target_name.address_form()
                             ));
                             if conn.is_active(&pid) {
                                 conn.active = None;
@@ -2961,7 +2996,8 @@ pub(crate) async fn send_cmd(
                         }
                         fleet_session::Outcome::Proved { .. } => {
                             ui::debug(&format!(
-                                "fleet target '{fleet_target_name}' proved its certificate on pid={pid}"
+                                "fleet target '{fleet_target_name}' proved its certificate on pid={pid}",
+                                fleet_target_name = fleet_target_name.address_form()
                             ));
                             // THE PROVEN PEER IS THE TARGET. On a fleet send
                             // identity is the selector: a peer whose certificate
@@ -2984,7 +3020,8 @@ pub(crate) async fn send_cmd(
                             }
                         }
                         fleet_session::Outcome::Refused(e) => bail!(
-                            "refusing to send to '{fleet_target_name}': its certificate did not verify ({e})"
+                            "refusing to send to '{fleet_target_name}': its certificate did not verify ({e})",
+                                fleet_target_name = fleet_target_name.shown()
                         ),
                     }
                 }
@@ -3106,7 +3143,7 @@ pub(crate) async fn send_cmd(
                 // the target; the channel hash alone is a dial hint.
                 Some("pair-proof") if !fleet_target => {
                     let Some((target_name, secret)) = known_target.clone() else { continue };
-                    if !conn.link_matches_device(&pid, &target_name, &secret) {
+                    if !conn.link_matches_device(&pid, target_name.address_form(), &secret) {
                         continue;
                     }
                     let Some(l) = conn.link(&pid) else { continue };
@@ -3145,7 +3182,6 @@ pub(crate) async fn send_cmd(
                     if !filament_peerloop::conn::link_proves_recorded_key(
                         host.as_ref(),
                         l,
-                        &target_name,
                         Some((my_fp.as_str(), their_fp.as_str())),
                     ) {
                         continue;
@@ -3193,7 +3229,7 @@ pub(crate) async fn send_cmd(
                             )
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                         }) =>
                 {
                     ui::debug(&format!(
@@ -3244,7 +3280,7 @@ pub(crate) async fn send_cmd(
                             )
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                         });
                     if let (true, Some(obj)) = (trusted, v["transfers"].as_object()) {
                         let mut out = outgoing.lock().await;
@@ -3281,7 +3317,7 @@ pub(crate) async fn send_cmd(
                                         )
                                     } else {
                                         proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                            || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                                     };
                                     if !may {
                                         ui::debug(&format!(
@@ -3385,6 +3421,12 @@ pub(crate) async fn send_cmd(
                         }
                     }
                 }
+                Some("link-revoked") if filament_peerloop::conn::PathRefusal::from_frame(&v).is_some() => {
+                    // This is a path decision, not a denial of the transfer.
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        None, conn.reply_transports(&pid, event_source), &v,
+                    ).await;
+                }
                 // The receiver forgot or revoked this device while the send ran
                 // and is closing the link: a refusal (exit 4), not a lost peer.
                 Some("link-revoked")
@@ -3394,13 +3436,13 @@ pub(crate) async fn send_cmd(
                             key_target.is_some(),
                             fleet_target,
                         ) || proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())) =>
+                            || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())) =>
                 {
                     ui::clear_sticky();
                     let n = known_target
                         .as_ref()
                         .map(|(n, _)| n.clone())
-                        .unwrap_or_else(|| "the receiver".to_string());
+                        .unwrap_or_else(|| DeviceAddr::new("the receiver"));
                     let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
                     return Err(exit_codes::err(
                         ExitKind::Denied,
@@ -3426,7 +3468,7 @@ pub(crate) async fn send_cmd(
                                 )
                             } else {
                                 proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                    || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                    || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                             });
                         if !trusted {
                             continue;
@@ -3662,7 +3704,7 @@ pub(crate) async fn send_cmd(
                                 // for this cause, once per send.
                                 if !remedy_said {
                                     if let Some(peer) = known_target.as_ref().map(|(n, _)| n.clone()) {
-                                        if let Some(text) = final_refusal_remedy(&peer, &why) {
+                                        if let Some(text) = final_refusal_remedy(&peer, v["reason"].as_str().and_then(crate::refusal::Code::from_wire), &why) {
                                             ui::critical(&text);
                                             remedy_said = true;
                                         }
@@ -3694,7 +3736,7 @@ pub(crate) async fn send_cmd(
                             )
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                         }))
                     {
                         continue;
@@ -3802,7 +3844,7 @@ pub(crate) async fn send_cmd(
                     } else {
                         conn.active.as_ref().is_some_and(|p| {
                             proven_on(&proven_send, p, conn.transport_epoch(p))
-                                || conn.link_may_carry(p, use_code, known_target.as_ref())
+                                || conn.link_may_carry(p, use_code, known_target_pair.as_ref())
                         })
                     };
                     if cancel_ok {
@@ -3939,7 +3981,7 @@ pub(crate) async fn send_cmd(
                             )
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                || conn.link_may_carry(&pid, use_code, known_target_pair.as_ref())
                         })
                         {
                             ui::debug(&format!(
@@ -4451,11 +4493,9 @@ fn answer_owed(out: &[Outgoing], offered: &mut std::collections::HashSet<String>
 /// The device name to ask the local daemon for a link to, when `to` names a
 /// device it may hold one to: a paired device (its stored name) or a fleet
 /// sibling. Both ride the daemon's link the same way (#930).
-fn daemon_link_name(to: &str, devices: &[(String, String)], fleet_indexed: impl Fn(&str) -> bool) -> Option<String> {
-    devices
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(to))
-        .map(|(n, _)| n.clone())
+fn daemon_link_name(to: &str, pairing: Option<(String, String)>, fleet_indexed: impl Fn(&str) -> bool) -> Option<String> {
+    pairing
+        .map(|(n, _)| n)
         .or_else(|| fleet_indexed(to).then(|| to.to_string()))
 }
 
@@ -4681,11 +4721,11 @@ mod daemon_link_name_tests {
     /// sibling never asked and met its peer on the server.
     #[test]
     fn paired_devices_and_fleet_siblings_both_ask_the_daemon() {
-        let devices = vec![("Laptop".to_string(), "ab".repeat(32))];
+        let laptop = Some(("Laptop".to_string(), "ab".repeat(32)));
         let fleet = |n: &str| n.eq_ignore_ascii_case("charlie");
-        assert_eq!(daemon_link_name("laptop", &devices, fleet).as_deref(), Some("Laptop"), "the stored name");
-        assert_eq!(daemon_link_name("charlie", &devices, fleet).as_deref(), Some("charlie"));
-        assert_eq!(daemon_link_name("stranger", &devices, fleet), None);
+        assert_eq!(daemon_link_name("laptop", laptop.clone(), fleet).as_deref(), Some("Laptop"), "the stored name");
+        assert_eq!(daemon_link_name("charlie", None, fleet).as_deref(), Some("charlie"));
+        assert_eq!(daemon_link_name("stranger", None, fleet), None);
     }
 }
 
@@ -4697,7 +4737,7 @@ mod daemon_link_name_tests {
 mod remember_capture_pin {
     #[test]
     fn the_remember_proof_is_checked_with_the_links_code_authority() {
-        let src = include_str!("send_cmd.rs");
+        let src = tunlion_source_scan::source!("send_cmd.rs");
         let src: String = src.split("mod remember_capture_pin").next().unwrap().split_whitespace().collect();
         let start = src.find("Some(\"identity-expose\")ifremember_nonce").expect("the remember arm");
         let arm = &src[start..];

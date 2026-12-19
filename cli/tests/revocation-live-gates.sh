@@ -25,7 +25,7 @@
 # order a real owner runs them in.
 #
 # Gates:
-#   enrolment x3  the spoke is a certified fleet device (lib/fixture.sh)
+#   enrolment x3  the spoke is a fleet device by the store's enrolment (lib/fixture.sh)
 #   LA   POSITIVE send   -- before the forget, the spoke's file is delivered
 #   LA2  POSITIVE exec   -- and its exec runs
 #   LP   PREMISE: the owner's daemon holds a direct link to the spoke now
@@ -77,7 +77,7 @@ start_spoke "$DS" "$SPOKE"
 sleep 6
 
 say "enrolment: a certified fleet relationship, built by the product"
-assert_certified "$DA" "$DS" "$SPOKE"
+assert_enrolled "$DA" "$DS" "$SPOKE"
 
 # ==================================================================== GATE LA ==
 say "LA: before the forget, the spoke's send is delivered"
@@ -127,14 +127,19 @@ else
 fi
 
 say "LB: forget while both daemons run; the running daemon confirms it"
+# Forgetting one of the owner's devices is removing it (a signed Remove with
+# owner proof): the line says its key is refused for good.
 LOG_MARK=$(wc -l <"$WORK/up.log")
+# From a script the removal is queued (exit 17) and confirmed with the owner's
+# phrase, as every owner-proof change a gate makes.
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$SPOKE" -y >"$WORK/forget.log" 2>&1
 rcLB=$?
+[ "$rcLB" = 17 ] && access_confirm "$DA" >>"$WORK/forget.log" 2>&1 && rcLB=0
 echo "## (forget) rc=$rcLB"; cat "$WORK/forget.log"
 if [ "$rcLB" = "0" ] \
    && grep -q "Forgot $SPOKE" "$WORK/forget.log" \
    && grep -qE "closed [1-9][0-9]* link" "$WORK/forget.log" \
-   && grep -qE "key refused for [0-9]+ days?" "$WORK/forget.log" \
+   && grep -qE "key refused for ([0-9]+ days?|good)" "$WORK/forget.log" \
    && ! grep -q "never met you" "$WORK/forget.log" \
    && ! grep -q "looks offline" "$WORK/forget.log"; then
   ok "gateLB: the forget was applied by the running daemon and says what the device will see"
@@ -198,20 +203,35 @@ fi
 # ==================================================================== GATE IA ==
 GAMMA=gamma
 DG="$WORK/$GAMMA"
+# I is about the one-use invitation FILE (`add --for NAME --out`, then `join
+# --invite-file`), so its devices join that way. enroll_delegate is the code
+# ceremony and leaves no invitation to replay.
+invite_join() {  # $1 name: mint its invitation file, and join with it
+  mkdir -p "$WORK/$1"
+  fs_bounded 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for "$1" --allow transfer \
+    --out "$WORK/$1-inv.txt" --yes >"$WORK/$1-add.out" 2>&1
+  [ "$(fs_state)" = ok ] || { echo "invitation for $1 not minted: $(tail -3 "$WORK/$1-add.out")"; return 1; }
+  fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$1" "$BIN" --server "$SERVER" \
+    join --invite-file "$WORK/$1-inv.txt" --name "$1" --no-interactive >"$WORK/$1-join.out" 2>&1
+  [ "$(fs_state)" = ok ] || { echo "$1 did not join: $(tail -3 "$WORK/$1-join.out")"; return 1; }
+}
 say "IA: a fresh invitation enrols (positive control for the join path)"
-enroll_delegate "$GAMMA" --allow transfer
-if grep -q "\"name\": *\"$GAMMA\"" "$DA/devices.json"; then
+invite_join "$GAMMA"
+if grep -q "\"label\": *\"$GAMMA\"" "$DA/devices.json"; then
   ok "gateIA: a fresh invitation enrolled '$GAMMA'"
 else
   bad "gateIA: the fresh invitation did not enrol '$GAMMA'"
 fi
 # Keep the joined device's own state, to replay the invitation with its key.
 cp -a "$DG" "$WORK/$GAMMA-samekey"
-rm -f "$WORK/$GAMMA-samekey/identity/device-cert.json" "$WORK/$GAMMA-samekey/devices.json"
+# Same key, none of the first join's local state (its certificate, its
+# records, its access store): the owner, not this device, must refuse it.
+rm -rf "$WORK/$GAMMA-samekey/identity/device-cert.json" "$WORK/$GAMMA-samekey/devices.json" "$WORK/$GAMMA-samekey/access"
 
 # The owner forgets it and restarts, the order S2 was found in. The restart is
 # what used to clear the one-use marker.
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$GAMMA" -y >"$WORK/forget-gamma.log" 2>&1
+[ $? = 17 ] && access_confirm "$DA" >>"$WORK/forget-gamma.log" 2>&1
 kill "$OWNER_PID" 2>/dev/null
 sleep 2
 cp "$WORK/up.log" "$WORK/up-before-restart.log"
@@ -225,7 +245,7 @@ mkdir -p "$WORK/$GAMMA-newkey"
 fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$GAMMA-newkey" "$BIN" --server "$SERVER" \
   join --invite-file "$WORK/$GAMMA-inv.txt" --name "$GAMMA" --no-interactive >"$WORK/IB.out" 2>&1
 stIB=$(fs_state); rcIB=$(fs_rc)
-REC_IB=$(grep -c "\"name\": *\"$GAMMA" "$DA/devices.json" || true)
+REC_IB=$(grep -c "\"label\": *\"$GAMMA" "$DA/devices.json" || true)
 echo "## (replay, new key) state=$stIB rc=$rcIB records=$REC_IB"
 if [ "$stIB" = "err" ] && grep -qi "already been used" "$WORK/IB.out" && [ "$REC_IB" = "0" ]; then
   ok "gateIB: the used invitation was refused for a new key ('already been used'), nothing enrolled"
@@ -239,7 +259,7 @@ say "IC: the used invitation is refused for the SAME device key"
 fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$GAMMA-samekey" "$BIN" --server "$SERVER" \
   join --invite-file "$WORK/$GAMMA-inv.txt" --name "$GAMMA" --no-interactive >"$WORK/IC.out" 2>&1
 stIC=$(fs_state); rcIC=$(fs_rc)
-REC_IC=$(grep -c "\"name\": *\"$GAMMA" "$DA/devices.json" || true)
+REC_IC=$(grep -c "\"label\": *\"$GAMMA" "$DA/devices.json" || true)
 echo "## (replay, same key) state=$stIC rc=$rcIC records=$REC_IC"
 if [ "$stIC" = "err" ] && grep -qiE "already been used|revoked" "$WORK/IC.out" && [ "$REC_IC" = "0" ]; then
   ok "gateIC: the used invitation was refused for the same key, nothing enrolled"
@@ -250,8 +270,8 @@ fi
 
 # ==================================================================== GATE ID ==
 say "ID: on the restarted owner, a fresh invitation still enrols"
-enroll_delegate delta --allow transfer
-if grep -q "\"name\": *\"delta\"" "$DA/devices.json"; then
+invite_join delta
+if grep -q "\"label\": *\"delta\"" "$DA/devices.json"; then
   ok "gateID: a fresh invitation enrolled on the restarted owner, so IB/IC were the burn"
 else
   bad "gateID: the restarted owner enrolled nothing, so IB/IC prove nothing"

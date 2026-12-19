@@ -121,8 +121,32 @@ pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::
 /// it dies (the link stays genuinely alive across idle gaps); max_idle_timeout
 /// (must exceed 2x the keepalive) then closes a TRULY dead peer in ~21s so
 /// teardown and warm-link liveness checks see it instead of hanging on a zombie.
+/// The largest IP packet the overlay carries (the TUN MTU): IPv6's minimum
+/// link MTU, so every link can carry it on every path IPv6 runs on.
+pub const L3_MTU: u16 = 1280;
+
+/// What quinn takes from a 1-RTT packet's UDP payload around one DATAGRAM
+/// frame, at most: short header (1) + destination connection ID (8, quinn's
+/// default length) + packet number (4, the bound quinn reserves) + AEAD tag
+/// (16) + DATAGRAM frame type and length (1 + 8). quinn's
+/// `max_datagram_size` is `current_mtu - 38` with these.
+pub const DATAGRAM_OVERHEAD: u16 = 38;
+
+/// The UDP payload a link starts at: the size at which its first datagram
+/// already carries an `L3_MTU` packet. quinn's default (1200) gives 1162-byte
+/// datagrams, so until path MTU discovery ran, and forever on a path where it
+/// does not run (a relay that refuses DONT-FRAGMENT), every full-size overlay
+/// packet was dropped. 1318 bytes of UDP payload is 1366 on the wire over
+/// IPv6, within every common path MTU; a path below it is found by quinn's
+/// black-hole detection, which falls back to 1200 and the overlay answers
+/// packets that no longer fit (peerloop `l3::too_big`).
+pub const fn initial_mtu() -> u16 {
+    L3_MTU + DATAGRAM_OVERHEAD
+}
+
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
+    tc.initial_mtu(initial_mtu());
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(21)) {
         tc.max_idle_timeout(Some(idle));
@@ -133,16 +157,18 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     tc.stream_receive_window(quinn::VarInt::from_u32(16_777_216));
     tc.receive_window(quinn::VarInt::from_u32(33_554_432));
     tc.send_window(16_777_216_u64);
-    // Congestion control: BBR by default (tolerates non-congestion loss).
-    // CUBIC can be selected via TUNLION_CUBIC=1 — it responds more
-    // aggressively to policer loss (rate-limit drops), which can hold closer
-    // to the link ceiling on policed paths (e.g. DO 2 Gbps VM cap).
-    if std::env::var("TUNLION_CUBIC").map(|v| v == "1").unwrap_or(false) {
-        use quinn_proto::congestion::CubicConfig;
-        tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
-    } else {
-        tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::BbrConfig::default()));
-    }
+    // Congestion control: CUBIC. quinn 0.11's BBR pins the window of a link
+    // that carries the L3 overlay at about its initial window (15 KB): measured
+    // on a 20 ms path, the window stayed at 14,981 bytes for a whole transfer
+    // while datagrams queued behind it, 5.6 Mbit/s against 1.3 Gbit/s for
+    // kernel WireGuard on the same rig; with CUBIC the window grew to tens of
+    // MB and the queue stayed empty. The likely mechanism: its bandwidth filter
+    // takes samples only while the sender is not application-limited, a
+    // tunnel's sender is application-limited most of the time, and with no
+    // estimate `get_target_cwnd` returns the initial window. Not yet confirmed
+    // inside quinn; to be reported upstream with this repro, and BBR revisited
+    // on a fixed quinn.
+    tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::CubicConfig::default()));
     // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
     // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
     // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.
@@ -235,19 +261,63 @@ pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(
     }
 }
 
+/// The socket buffers a link's UDP socket asks for, each way.
+const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Give a link's UDP socket `want` bytes of kernel buffer each way, and the
+/// size it really got.
+///
+/// `SO_RCVBUF` never fails for being too large: Linux silently caps it at
+/// `net.core.rmem_max` (212992 by default, so 416 KiB once doubled). The
+/// 8 MiB this asked for was therefore 416 KiB on every default host, and a
+/// burst of a tunneled TCP window overflowed it: at 20 ms RTT the receiver's
+/// UDP `RcvbufErrors` matched the link's lost packets, run for run, and every
+/// one was an inner retransmit. A daemon that holds CAP_NET_ADMIN (the kernel
+/// overlay needs it) may exceed the cap with `SO_RCVBUFFORCE`; one that does
+/// not keeps the capped size, and says so once.
+pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let v = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX);
+        for opt in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+            // SAFETY: a valid fd and a c_int option value of the right size.
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    &v as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    // The plain request applies where the forced one did not (no privilege,
+    // another OS); it never lowers a forced size below `want`.
+    if sock.recv_buffer_size().unwrap_or(0) < want {
+        sock.set_recv_buffer_size(want).context("set SO_RCVBUF")?;
+    }
+    if sock.send_buffer_size().unwrap_or(0) < want {
+        sock.set_send_buffer_size(want).context("set SO_SNDBUF")?;
+    }
+    let got = sock.recv_buffer_size().unwrap_or(0);
+    if got < want {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::hooks::trace(&format!(
+                "tunlion: UDP receive buffer is {got} bytes, under the {want} asked for (net.core.rmem_max caps it without CAP_NET_ADMIN); a fast link may drop bursts"
+            ));
+        });
+    }
+    Ok(())
+}
+
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
-    let buf_size: usize = 8 * 1024 * 1024; // 8 MiB
-    sock.set_recv_buffer_size(buf_size)
-        .or_else(|_| sock.set_recv_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_recv_buffer_size(1024 * 1024))
-        .context("set SO_RCVBUF")?;
-    sock.set_send_buffer_size(buf_size)
-        .or_else(|_| sock.set_send_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_send_buffer_size(1024 * 1024))
-        .context("set SO_SNDBUF")?;
+    size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();

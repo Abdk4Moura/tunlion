@@ -197,14 +197,17 @@ say "J: join names the inviting device, never its signaling id"
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate guestj
-JL=$(grep "sent enrollment request to" "$WORK/guestj-join.log" | head -1)
+# enroll_delegate makes the device by the code ceremony (lib/ceremony.sh); its
+# join transcript is member-guestj.join.log. The join names the inviting
+# device, and no line of it carries a raw signaling id.
+JLOG="$WORK/member-guestj.join.log"
+JL=$(grep -E "Connected to alpha|Certified by \"alpha\"" "$JLOG" | head -1)
 echo "## $JL"
-printf '%s\n' "$JL" >"$WORK/j-line.txt"
-JSID=$(sid_like "$WORK/j-line.txt")
+JSID=$(sid_like "$JLOG")
 if [ -n "$JL" ] && [ -z "$JSID" ]; then
-  ok "J: join's enrollment line names the device, with no raw signaling id"
+  ok "J: join names the inviting device, with no raw signaling id anywhere in its output"
 else
-  bad "J join names the peer by id ('$JSID')"; cat "$WORK/guestj-join.log"
+  bad "J join names the peer by id ('$JSID') or not at all"; cat "$JLOG"
 fi
 
 declare_known_red_summary

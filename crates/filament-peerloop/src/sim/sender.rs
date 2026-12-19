@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::UnixStream;
+use crate::control::ControlStream;
 use tokio::sync::mpsc;
 
 use crate::control::{Req, ReqKind};
@@ -126,9 +126,9 @@ async fn session(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or("no-control-socket")?;
-    let (client, server) = UnixStream::pair().map_err(|_| "socketpair")?;
+    let (client, server) = ControlStream::pair().await.map_err(|_| "socketpair")?;
     tx.send(Req {
-        kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true },
+        kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true, hold_until: None },
         sock: server,
     })
     .map_err(|_| "daemon-gone")?;
@@ -140,7 +140,7 @@ async fn session(
     }
     let reply: Value = serde_json::from_str(line.trim()).map_err(|_| "bad-reply")?;
     if reply["ok"] != true {
-        return Err(format!("refused:{}", reply["error"].as_str().unwrap_or("?").replace(' ', "_")));
+        return Err(format!("refused:{}", reply["err"].as_str().unwrap_or("?").replace(' ', "_")));
     }
     let sid = reply["sid_base"].as_u64().ok_or("no-sid")? as u32;
     // One buffered reader for everything the daemon sends (it may already

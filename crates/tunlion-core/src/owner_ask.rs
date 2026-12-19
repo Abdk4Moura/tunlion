@@ -357,7 +357,7 @@ pub(crate) fn answer(
     let signer = &signer;
     let key = PublicKey { alg: tunlion_objects::Alg::P256, key: public.to_vec() };
     let signed = match oa::payload(&ask) {
-        Some(AskPayload::Object(o)) => owner_key::chip_sign(&public, (**o).clone(), signer, prompt).map(Approval::Object),
+        Some(AskPayload::Object(o)) => owner_key::sign_owner_object(dir, (**o).clone(), signer, prompt).map(Approval::Object),
         Some(AskPayload::LockdownOff { challenge, device }) => {
             let message = filament_peerloop::access_gate::lockdown_off_message(challenge, device);
             owner_key::chip_assert(&public, &message, signer, prompt).map(|sig| Approval::LockdownOff { key, sig })
@@ -401,7 +401,7 @@ pub(crate) fn answer(
 /// Whether `asker` still asks and this phone still receives, in this phone's
 /// own view now.
 fn still_routed(dir: &Path, me: &DeviceKey, asker: &DeviceKey) -> bool {
-    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return false };
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open_shared(dir) else { return false };
     let (b, now) = oa::bridged(ps.store(), Some(me), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
     let engine = oa::engine_of(&b, now);
     oa::receivers_in(ps.store(), &engine, asker).iter().any(|(d, _)| d == me)
@@ -456,14 +456,15 @@ pub(crate) fn freeze_device(dir: &Path, device_key: &str, signer: &dyn OwnerSign
         detail: "Its sessions close everywhere now, and nothing it signs counts.".into(),
         subtitle: String::new(),
     };
-    let public = owner_key::ready_key(dir)?;
-    let signed = match owner_key::chip_sign(&public, Object::Freeze { device }, signer, prompt) {
+    let signed = match owner_key::sign_owner_object(dir, Object::Freeze { device }, signer, prompt) {
         Ok(s) => s,
         Err(CoreError::Cancelled) => return Ok(lines::freeze_cancelled()),
         Err(e) => return Err(e),
     };
     let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir).map_err(|e| CoreError::Io(e.to_string()))?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the freeze was not recorded: {e}")))?;
+    // The daemon running here decides on the store: tell it what changed.
+    let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
     Ok(lines::frozen(&who))
 }
 
@@ -519,8 +520,8 @@ mod tests {
         let base = [
             Object::Genesis { cred },
             Object::Mesh { window: 7 * 24 * 3600, until: None },
-            Object::Enrol { device: phone, until: None },
-            Object::Enrol { device: mac, until: None },
+            Object::Enrol { device: phone, until: None, name: None },
+            Object::Enrol { device: mac, until: None, name: None },
         ];
         for d in [phone_dir.path(), mac_dir.path()] {
             let mut ps = PersistentAccessStore::open(d).unwrap();
@@ -598,7 +599,7 @@ mod tests {
         let laptop: DeviceKey = [2; 32];
         let now = filament_peerloop::access_store::now_utc_secs();
         assert_eq!(oa::ask_receivers(m, now).iter().map(|r| r.device).collect::<Vec<_>>(), vec![phone]);
-        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: laptop, until: None })), now).unwrap();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: laptop, until: None, name: None })), now).unwrap();
         assert_eq!(deliver_ask(m, mac, p, phone), "card");
         assert_eq!(deliver_ask(m, mac, p, phone), "duplicate", "a re-push shows nothing new");
 
@@ -621,7 +622,7 @@ mod tests {
         deliver_reply(p, phone, m, mac);
         match oa::poll_ask(m, &started.ask_id, now) {
             oa::AskEvent::Accepted { approval: oa::Approval::Object(s), .. } => {
-                assert_eq!(s.object, Object::Enrol { device: laptop, until: None }, "the exact object");
+                assert_eq!(s.object, Object::Enrol { device: laptop, until: None, name: None }, "the exact object");
                 assert_eq!(s.signer.key, chip.public().to_vec());
             }
             e => panic!("{e:?}"),
@@ -711,7 +712,7 @@ mod tests {
         let (p, m) = (phone_dir.path(), mac_dir.path());
         let now = filament_peerloop::access_store::now_utc_secs();
         let until = now + 3 * 86_400;
-        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: [5; 32], until: Some(until) })), now).unwrap();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: [5; 32], until: Some(until), name: None })), now).unwrap();
         deliver_ask(m, mac, p, phone);
         let card = asks(p, 330).unwrap().cards.remove(0);
         answer(p, &card.ask_id, started.number, true, &chip).unwrap();
@@ -795,7 +796,7 @@ mod tests {
         let cut = |dir: &Path, mac: DeviceKey| {
             let other = SoftChip::new(9);
             let public = owner_key::ready_key(dir).unwrap();
-            let f = owner_key::chip_sign(&public, Object::Freeze { device: mac }, &other, OwnerPrompt { title: String::new(), detail: String::new(), subtitle: String::new() }).unwrap();
+            let f = owner_key::chip_sign_as(&public, Object::Freeze { device: mac }, &other, OwnerPrompt { title: String::new(), detail: String::new(), subtitle: String::new() }).unwrap();
             filament_peerloop::access_store::PersistentAccessStore::open(dir).unwrap().insert_signed(&f).unwrap();
         };
         let signer = CutDuring { chip: &chip, dir: p, mac, phrase_cut: &cut };
@@ -937,8 +938,8 @@ mod tests {
                 let base = [
                     Object::Genesis { cred },
                     Object::Mesh { window: 7 * 24 * 3600, until: None },
-                    Object::Enrol { device: phone, until: None },
-                    Object::Enrol { device: asker, until: None },
+                    Object::Enrol { device: phone, until: None, name: None },
+                    Object::Enrol { device: asker, until: None, name: None },
                 ];
                 for d in [&phone_dir, &asker_dir] {
                     let mut ps = PersistentAccessStore::open(d).unwrap();

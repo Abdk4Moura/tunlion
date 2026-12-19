@@ -145,7 +145,7 @@ pub(crate) fn human_line(v: &Value) -> String {
         Some(s) if v["direction"] == "in" || s != file => format!(" -> {s}"),
         _ => String::new(),
     };
-    format!("{arrow} {file}{stored}  {bytes}  {prep} {peer}{state}")
+    format!("{arrow} {file}{stored}  {bytes}  {prep} {peer}{state}", peer = crate::device_names::shown(&peer))
 }
 
 #[cfg(test)]

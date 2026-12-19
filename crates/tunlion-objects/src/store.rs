@@ -151,7 +151,7 @@ impl Store {
             Object::Genesis { cred } | Object::CredAdd { cred } => {
                 self.credentials.entry(cred.key.clone()).or_default().insert(cred.kind);
             }
-            Object::AuthKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
+            Object::AuthKey { key_id, public, .. } | Object::OwnedKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
             Object::Batch { items } => {
                 for (i, it) in items.iter().enumerate() {
                     self.items.entry(Signed::item_name(&it.object, &s.signer)).or_insert((h, i));
@@ -162,7 +162,20 @@ impl Store {
         self.objects.insert(h, s);
     }
 
-    pub fn root(&self) -> &Hash {
+    /// The objects `keep` names, as a store of their own, without checking
+    /// them again: each was checked when this store took it. What a peer
+    /// would hold of this store (gossip judges a shown set as the peer will).
+    pub fn subset(&self, keep: impl Fn(&Hash) -> bool) -> Store {
+        let mut out = Store::new(self.root);
+        for (h, s) in &self.objects {
+            if keep(h) {
+                out.append(*h, s.clone());
+            }
+        }
+        out
+    }
+
+        pub fn root(&self) -> &Hash {
         &self.root
     }
     pub fn len(&self) -> usize {
@@ -244,6 +257,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::Genesis { cred } | Object::CredAdd { cred } => vec![Ref::Credential(cred.key.clone())],
         Object::CredRm { key, keep } => std::iter::once(key).chain(keep).map(|k| Ref::Credential(k.clone())).collect(),
         Object::Enrol { device, .. }
+        | Object::Rename { device, .. }
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
@@ -258,7 +272,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
             me().into_iter().collect()
         }
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_target(&g.target).into_iter().collect(),
-        Object::AuthKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]
         }
         Object::Batch { items } => items.iter().flat_map(|i| refs(&i.object, signer)).collect(),

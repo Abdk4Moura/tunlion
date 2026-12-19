@@ -8,6 +8,7 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) async fn exit_checks(&mut self) -> Result<Step> {
         let RecvLoop {
             ref log,
+            ref host,
             ref mut ports,
             ref mut conn,
             ref mut st,
@@ -158,10 +159,7 @@ impl RecvLoop<'_> {
         // at 120 s, once same-host transfers stopped falling back to WebRTC).
         let no_healthy_link = conn.links.iter().all(|(pid, l)| {
             !matches!(l.presence, Presence::Ready)
-                || !matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                || !conn.link_liveness(pid).answering()
         });
         let links_clear = if !test_hooks::disable_modeb_drop() {
             no_healthy_link
@@ -207,8 +205,9 @@ impl RecvLoop<'_> {
         // backoff. The peer answers every nonce with a hello, so one lost nonce
         // or one lost answer costs a backoff step, not the link's life. Runs on
         // ticks as well as events.
-        if let Some(rv) = ports.identity.fleet_rv() {
+        if ports.identity.fleet_rv().is_some() {
             if !bind_challenge.is_empty() {
+                let pairings = host.pairings();
                 let now = Instant::now();
                 let due: Vec<String> = bind_challenge
                     .iter()
@@ -219,7 +218,7 @@ impl RecvLoop<'_> {
                         });
                         fleet_bind::retry_allowed(c, installed, fleet_verified.contains(p.as_str()), now)
                             && (fleet_pending.contains(p.as_str())
-                                || crate::recv::fleet::shaped_link(&conn, p.as_str(), Some(rv.as_str())))
+                                || crate::recv::fleet::shaped_link(&conn, p.as_str(), &pairings))
                     })
                     .map(|(p, _)| p.clone())
                     .collect();

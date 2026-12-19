@@ -38,6 +38,8 @@ init_owner "$DA"
 start_acceptor "$DA"
 ACCEPTOR_PID="${FIX_PIDS[-1]}"
 enroll_delegate bravo --allow shell
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 # Run `tunlion shell alpha -- <cmd>` for bravo on a real terminal, recording it
 # to $1 and the client's pid to $1.pid.

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// How long `doctor` waits for the daemon to answer.
-const PROBE: Duration = Duration::from_millis(1500);
+pub(crate) const PROBE: Duration = Duration::from_millis(1500);
 
 /// The daemon's `signaling` object, or None when no daemon answered or it is
 /// too old to report one.
@@ -61,7 +61,7 @@ pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
 pub(crate) fn read_lane_reason(lane: &Value) -> Option<String> {
     match lane["state"].as_str()? {
         "stuck" => Some(format!(
-            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; `tunlion down` then `tunlion up` restarts it",
+            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; restart the daemon (`tunlion status` names how)",
             lane["job"].as_str().unwrap_or("daemon"),
             lane["for_secs"].as_u64().unwrap_or(0),
             lane["held"].as_u64().unwrap_or(0),
@@ -107,10 +107,7 @@ pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
 /// `list-warm` reply (passive: listing never dials or wakes a peer). None
 /// when no daemon answered. Pure.
 pub(crate) fn linked_names(warm: Option<&Value>) -> Option<Vec<String>> {
-    let warm = warm?;
-    let mut names: Vec<String> = crate::warm_device_names(Some(warm)).into_iter().collect();
-    names.sort();
-    Some(names)
+    Some(filament_peerloop::warm_view::WarmView::parse(warm?).names())
 }
 
 /// The refused links in the daemon's `list-warm` reply: (name, reason, unix
@@ -129,6 +126,29 @@ pub(crate) fn refused_links(warm: Option<&Value>) -> Option<Vec<(String, String,
             })
             .unwrap_or_default(),
     )
+}
+
+/// The refusal `peer` gave this device, as the daemon recorded it in its
+/// `list-warm` reply: the entry listed under `peer`'s name, or the one whose
+/// refusing device key is `key` (the key the CLI resolves `peer` to). Its
+/// typed code comes with it, so a caller tells a policy refusal from a refused
+/// key exchange without reading the words. None when no daemon answered or
+/// that peer refused nothing. Pure.
+pub(crate) fn refusal_from(
+    warm: Option<&Value>,
+    peer: &str,
+    key: Option<&[u8; 32]>,
+) -> Option<filament_peerloop::refusal::Refused> {
+    let key_hex = key.map(hex::encode);
+    let r = warm?["refused"].as_array()?.iter().find(|r| {
+        r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer))
+            || (key_hex.is_some() && r["key"].as_str() == key_hex.as_deref())
+    })?;
+    Some(filament_peerloop::refusal::Refused {
+        reason: r["reason"].as_str()?.to_string(),
+        code: r["code"].as_str().and_then(filament_peerloop::refusal::Code::from_wire),
+        as_name: None,
+    })
 }
 
 /// The lines `status` prints for refused links, one per peer. Pure.
@@ -184,6 +204,12 @@ pub(crate) struct DaemonHealth {
 }
 
 impl DaemonHealth {
+    /// What supervises this daemon (systemd, launchd, or nothing): read where
+    /// the pid is, so restart advice and `status` ask the same snapshot.
+    pub(crate) fn supervisor(&self) -> crate::update_cmd::Supervisor {
+        self.pid.map(crate::update_cmd::supervisor_of).unwrap_or(crate::update_cmd::Supervisor::None)
+    }
+
     pub(crate) fn is_serving(&self) -> bool {
         self.state == HealthState::Serving
     }
@@ -384,7 +410,7 @@ impl Daemon {
             Daemon::Suspended(p) => (
                 Tone::Err,
                 "SUSPENDED",
-                format!("pid {p} is stopped (SIGSTOP) and serves nothing; `tunlion down` then `tunlion up` restarts it"),
+                format!("pid {p} is stopped (SIGSTOP) and serves nothing; resume it with `kill -CONT {p}` or restart the daemon (`tunlion status` names how)"),
             ),
             Daemon::NotResponding(p) => (
                 Tone::Err,
@@ -435,6 +461,24 @@ mod tests {
         );
         assert_eq!(refused_links(Some(&json!({ "ok": true, "links": [] }))), Some(vec![]));
         assert_eq!(refused_links(None), None, "no daemon answered: unknown, not none");
+    }
+
+    #[test]
+    fn a_peer_s_held_refusal_is_found_by_its_name_or_its_key_with_its_code() {
+        use filament_peerloop::refusal::Code;
+        let key = [0xab; 32];
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "old-laptop", "reason": "the other device did not run the ML-KEM-768 link key exchange", "at": 5 },
+            { "name": "alpha", "reason": "device revoked", "at": 6, "code": "cert-revoked", "key": hex::encode(key) },
+        ] });
+        let by_key = refusal_from(Some(&warm), "abababababababababab", Some(&key)).unwrap();
+        assert_eq!((by_key.reason.as_str(), by_key.code), ("device revoked", Some(Code::CertRevoked)));
+        assert_eq!(refusal_from(Some(&warm), "ALPHA", None).unwrap().code, Some(Code::CertRevoked));
+        // A refused key exchange carries no code: never mistaken for policy.
+        assert_eq!(refusal_from(Some(&warm), "old-laptop", None).unwrap().code, None);
+        // Another peer's refusal is not this peer's.
+        assert!(refusal_from(Some(&warm), "bravo", Some(&[0xcd; 32])).is_none());
+        assert!(refusal_from(None, "alpha", Some(&key)).is_none(), "no daemon answered");
     }
 
     #[test]

@@ -314,8 +314,8 @@ fn the_loop_ties_each_read_to_what_queued_it() {
     assert!(text[handler + end..].starts_with("drop(store_scope);\n        Ok(step)\n"));
     assert_eq!(
         text.matches("scope_store_view(").count(),
-        3,
-        "a store view is set only by the handler, by each served warm-link request and by the warm-hold tick"
+        4,
+        "a store view is set only by the handler, by each warm-link request served on arrival (from the loop's facts) or after its read, and by the warm-hold tick"
     );
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
@@ -444,7 +444,7 @@ fn the_loop_backs_off_after_a_lost_read() {
     }
     // Each read is queued with its loss ladder, at every site, however the
     // site spells its other arguments.
-    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 4)] {
+    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 3)] {
         let mut sites = 0;
         for (at, _) in text.match_indices(call) {
             if text[..at].ends_with("fn ") {
@@ -530,7 +530,7 @@ fn the_warm_hold_tick_runs_on_a_read_made_off_the_loop() {
         assert!(inline.is_none(), "the warm-hold phase reads the store inline: {banned}");
     }
     let scope = phase.find("let warm_scope = conn.scope_store_view(Some(Arc::new(view)));").expect("the tick's scope");
-    let tick = phase.find("conn.warm_hold_tick_with(&settings, auto_warm).await;").expect("the tick");
+    let tick = phase.find("conn.warm_hold_tick_with(&settings).await;").expect("the tick");
     let dropped = phase.find("drop(warm_scope);").expect("the scope dropped");
     assert!(scope < tick && tick < dropped, "the tick runs inside its read's scope");
     assert!(phase[..scope].contains("if let Some((_, view, settings)) = warm_ready.take() {"), "the tick runs only on a read that came back");
@@ -717,9 +717,8 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
         record: rec,
         fps: None,
     });
-    // The cut (here, the roster write that removes the device) is queued
-    // after the proof.
-    priority_lane.write("test", || StoreDone::RosterStored { epoch: 2, result: Ok(true) });
+    // The cut (here, a departure write) is queued after the proof.
+    priority_lane.write("test", || StoreDone::Departed { name: None, pid: "p".into() });
     let mut done = Vec::new();
     while done.len() < 2 {
         let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
@@ -727,7 +726,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
     }
     assert!(store_lane.running_for().is_some(), "the store lane job is still running");
     assert!(matches!(done[0], StoreDone::IdentityExposed { .. }), "the proof first");
-    assert!(matches!(done[1], StoreDone::RosterStored { .. }), "then the cut");
+    assert!(matches!(done[1], StoreDone::Departed { .. }), "then the cut");
 
     let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
     let mut link = crate::shell_gate::link_fixture::link(host, None, None);
@@ -767,7 +766,7 @@ fn a_stuck_priority_lane_job_is_reported_once_and_when_it_ends() {
 /// too; the store-lane phase applies what the priority lane finished, and the
 /// lane is watched and reported.
 #[test]
-fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
+fn proofs_and_cuts_are_written_on_the_priority_lane() {
     let text = super::source::production();
     let at = text.find("async fn on_identity_expose(").expect("the identity-expose handler");
     let end = text[at..].find("Ok(Step::Proceed)\n    }").expect("its end");
@@ -776,7 +775,6 @@ fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
     assert!(!body.contains("store_lane"), "the proof queued behind the store lane: {body}");
     let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
     assert!(text[sync..sync + 1200].contains("priority_lane.write(\"access sync\", move || {"), "access changes behind the store lane");
-    assert!(text.contains("priority_lane.write(\"roster\", move || StoreDone::RosterStored {"), "rosters behind the store lane");
     assert!(text.contains(".chain(priority_lane.take_done())"), "the priority lane is never drained");
     assert!(text.contains("priority_watch.observe("), "the priority lane is not watched");
     assert!(text.contains("\"priority_lane\": priority_watch.health("), "the priority lane is not reported");
@@ -853,4 +851,101 @@ fn inbound_stall_parks_without_unilateral_ladder() {
         park_at < guard_at && guard_at < ladder_at,
         "ladder reachable on the receiver path: {body}"
     );
+}
+
+// ---- the arm gate reads the owner key and the armed set off the loop ----
+
+/// The arm gate ran on every loop pass and read the owner key (the access
+/// store, opened from disk) and the armed set (a file) inline: a loaded CI
+/// disk held the loop 2 to 2.7 s (signaling-arm-gate/BuildWake, the
+/// direct-flap gate's boxa and boxb panicking on the loop budget). Now the
+/// reads are queued on the store lane, one at a time and no more often than
+/// the cadence, and the subscribe or goodbye is decided on the pass that
+/// applies them.
+#[test]
+fn the_arm_gate_reads_the_owner_key_and_the_armed_set_off_the_loop() {
+    let text = super::source::production();
+    let at = text.find("loop_budget.enter(\"signaling-arm-gate\");").expect("the arm-gate stretch");
+    let end = at + text[at..].find("\n    }\n").expect("the stretch ends");
+    let stretch = &text[at..end];
+    for banned in ["host.owner_pub()", ".is_armed()", ".enroll_channel("] {
+        let inline = stretch.find(banned).filter(|i| !stretch[..*i].contains("store_lane.write(\"arm-gate read\""));
+        assert!(inline.is_none(), "the arm gate reads inline on the loop: {banned}");
+    }
+    assert!(stretch.contains("store_lane.write(\"arm-gate read\""), "the arm gate's reads are not queued on the store lane");
+    assert!(stretch.contains("arm_gate_read.is_none_or(|t| t.elapsed() >= ARM_GATE_EVERY)"), "a read is queued over one in flight, or every pass");
+    assert!(text.contains("StoreDone::ArmGateRead { channel, armed } => {"), "the result is not applied on a later pass");
+}
+
+// ---- the loop's store facts are rebuilt after a write the lanes finished ----
+
+/// A write finished on a store lane changes what the loop's facts hold. The
+/// facts are rebuilt on the next pass, not within their cadence: every
+/// finished item sets the rebuild due (`StoreDone::marks_facts_due`), except
+/// the reads (which change nothing), the rebuild itself (which would then
+/// never rest), and a record whose kind changes no decision (the History
+/// record every served command appends).
+#[test]
+fn a_write_the_lanes_finished_makes_the_loop_facts_due() {
+    let text = super::source::production();
+    assert!(
+        text.contains("if done.marks_facts_due() {\n                *facts_read = None;"),
+        "a finished write does not make the facts due"
+    );
+    let at = text.find("pub(super) fn marks_facts_due(&self) -> bool {").expect("the rule");
+    let end = at + text[at..].find("\n    }\n").expect("its end");
+    let rule = &text[at..end];
+    assert!(
+        rule.contains("StoreDone::Recorded { kind, .. }") && rule.contains("crate::access_store::changes_decisions(*kind)"),
+        "a record is not judged by whether its kind changes decisions"
+    );
+    for read in ["FactsRefreshed", "ReconfigureSynced", "ArmGateRead", "HeldRead", "CtlRead", "WarmRead", "DevicesScanned", "LanDialPlanned", "ReadLost"] {
+        assert!(rule.contains(&format!("StoreDone::{read}")), "{read} is not excluded: it would rebuild the facts on every read");
+    }
+}
+
+/// An access change another process made (`remove`, `revoke`, `freeze`,
+/// `lockdown`) reaches the daemon as an access-sync request, and the CLI
+/// returns when it is answered. The loop's store facts are rebuilt by the job
+/// that request queues, before the reply, so nothing the loop decides after
+/// the CLI returned reads the store as it was before the change.
+#[test]
+fn an_access_sync_rebuilds_the_loop_facts_before_it_answers() {
+    let text = super::source::production();
+    let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
+    let job = &text[sync..];
+    let at = job.find("priority_lane.write(\"access sync\", move || {").expect("the access-sync job");
+    let body = &job[at..at + 400];
+    assert!(body.lines().any(|l| l.trim() == "facts.refresh();"), "the access-sync job does not rebuild the loop facts first: {body}");
+}
+
+/// A revocation sync (`devices forget`, `revoke`) is answered by the devices
+/// scan its request forced. That scan rebuilds the loop's store facts first
+/// when it was forced, so the reply means the loop already holds the change.
+#[test]
+fn a_forced_devices_scan_rebuilds_the_loop_facts_before_it_reads() {
+    let text = super::source::production();
+    let at = text.find("let seq = scan_in_flight.start(").expect("the scan queue");
+    let body = &text[at..at + 700];
+    assert!(
+        body.lines().any(|l| l.trim() == "if forced { facts.refresh(); }"),
+        "a forced devices scan does not rebuild the loop facts: {body}"
+    );
+}
+
+/// `tunlion set <key>` writes the config file in the CLI's process and asks
+/// the daemon to take it live. The daemon reads config through the loop's
+/// facts, so it rebuilds them first, off the loop, and only then applies the
+/// key and answers: otherwise the key is applied against, and every later
+/// read (a mount's share root, say) answers from, the config as it was.
+#[test]
+fn a_reconfigure_rebuilds_the_loop_facts_before_it_applies() {
+    let text = super::source::production();
+    let at = text.find("} else if let ReqKind::Reconfigure { .. } = &req.kind {").expect("the reconfigure request");
+    let branch = &text[at..at + 700];
+    assert!(branch.contains("priority_lane.write(\"reconfigure sync\""), "a reconfigure is not queued behind a facts rebuild: {branch}");
+    assert!(branch.lines().any(|l| l.trim() == "facts.refresh();"), "the reconfigure job does not rebuild the loop facts: {branch}");
+    assert!(!branch.contains("apply_reconfigure("), "the key is applied before the facts are rebuilt: {branch}");
+    let done = text.find("StoreDone::ReconfigureSynced { req } => {").expect("the synced handler");
+    assert!(text[done..done + 700].contains("apply_reconfigure("), "the key is not applied once the facts are rebuilt");
 }

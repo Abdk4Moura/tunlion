@@ -31,6 +31,7 @@
 
 use crate::conn::{dropped_no_transport, Conn};
 use crate::l2::{is_l2_sid, note_inbound_sid, wire_sid};
+use crate::login_account::{self, Lend, Login};
 use crate::refusal::{Code, Refusal};
 use crate::shell::exec::{parse_exec_open, ExecOpen};
 use crate::shell::off::serving_off_refusal;
@@ -52,6 +53,8 @@ pub struct ShellAdmissionConfig {
 pub enum ShellAdmission<A> {
     /// Admitted. The caller owns the shared mux, ack, session lookup, spawn.
     Admitted {
+        /// The account the shell opens as ([`crate::login_account`]).
+        login: Login,
         /// The link the decision examined; use this, not a second lookup.
         transport: Arc<dyn Transport>,
         sid: u32,
@@ -60,6 +63,9 @@ pub enum ShellAdmission<A> {
         /// rather than in the verb plan.
         device: Option<String>,
         device_pub: Option<[u8; 32]>,
+        /// When the grant the open was admitted on ends (the decision's
+        /// own `until`): no second decision is made for it.
+        until: Option<u64>,
         plan: A,
     },
     /// Refused by the shared shell gate. The caller's existing
@@ -144,7 +150,8 @@ pub async fn admit_pty_open(
     pid: &str,
     v: &Value,
     cfg: &ShellAdmissionConfig,
-    user_drop_unavailable: impl Fn() -> bool,
+    shell_user: &Option<String>,
+    user_drop_unavailable: impl Fn(&Option<String>) -> bool,
 ) -> ShellAdmission<PtyOpen> {
     let Some(t) = conn.transport_of(pid) else {
         dropped_no_transport(conn.log.as_ref(), pid, "pty open");
@@ -186,7 +193,15 @@ pub async fn admit_pty_open(
     // live) needs root for runuser. Without it the spawn "succeeds" into a
     // shell that dies at once with runuser's own complaint; refuse up front
     // and say which setting is the problem.
-    if user_drop_unavailable() {
+    let login = match resolve_login(conn, v, &gate, shell_user) {
+        Ok(l) => l,
+        Err(refusal) => {
+            conn.log.say(&format!("l2: pty refused: {}", refusal.reason));
+            let _ = t.send_control(&refusal.close_frame(sid)).await;
+            return ShellAdmission::Ignored;
+        }
+    };
+    if user_drop_unavailable(&login.drop_to()) {
         let refusal = Refusal::new(Code::UserDropUnavailable, device.clone());
         conn.log
             .say(&format!("l2: pty refused: {}", refusal.reason));
@@ -227,12 +242,50 @@ pub async fn admit_pty_open(
         rows: fields.rows,
     };
     ShellAdmission::Admitted {
+        login,
         transport: t,
         sid,
         device,
         device_pub: gate.device_pub,
+        until: gate.verdict.until,
         plan,
     }
+}
+
+/// The account a shell-class open asked for (`as`, absent = the default),
+/// resolved through the one decision. A refusal is the frame to send, naming
+/// the lock that refused, and the one log line of the login is written for an
+/// allow.
+fn resolve_login(
+    conn: &Conn,
+    v: &Value,
+    gate: &crate::shell_gate::ShellGate,
+    shell_user: &Option<String>,
+) -> Result<Login, Refusal> {
+    let who = conn.host.machine_label();
+    let login = login_for(&conn.host.daemon_account(), v["as"].as_str(), gate, shell_user, &who)?;
+    let key = gate.device_pub.map(hex::encode).unwrap_or_default();
+    conn.log.say(&format!("login: {key} as {} on {who}", login.account));
+    Ok(login)
+}
+
+/// [`resolve_login`] over its facts: the daemon's account and whether it is
+/// root, the account the open asked for, the gate's decision, the `shell-user`
+/// setting (the lend set, comma separated) and the machine's name. Pure.
+pub(crate) fn login_for(
+    daemon: &(String, bool),
+    requested: Option<&str>,
+    gate: &crate::shell_gate::ShellGate,
+    shell_user: &Option<String>,
+    who: &str,
+) -> Result<Login, Refusal> {
+    let (daemon, daemon_is_root) = (&daemon.0, daemon.1);
+    let lent: Vec<String> = shell_user
+        .as_deref()
+        .map(|s| s.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default();
+    let lend = Lend { daemon, daemon_is_root, accounts: &lent };
+    login_account::resolve(&lend, &gate.cover, requested).map_err(|r| Refusal::account(&r, who, gate.device.clone()))
 }
 
 /// Admit one `exec-open` frame.
@@ -241,6 +294,7 @@ pub async fn admit_exec_open(
     pid: &str,
     v: &Value,
     cfg: &ShellAdmissionConfig,
+    shell_user: &Option<String>,
 ) -> ShellAdmission<ExecOpen> {
     // The live arm denies an exec-open when serving is off BEFORE the handler,
     // but a PARKED open is re-driven straight here, bypassing that guard. Apply
@@ -276,7 +330,9 @@ pub async fn admit_exec_open(
     };
     note_inbound_sid(t.as_ref(), sid, "exec-open");
     note_inbound_sid(t.as_ref(), plan.err_sid, "exec-open stderr");
+    crate::test_hooks::latmark("exec admit-start");
     let gate = shell_gate(conn, pid);
+    crate::test_hooks::latmark("exec admit-decided");
     if !gate.allowed() {
         let refusal = gate.refusal();
         return ShellAdmission::Denied(ShellDenial {
@@ -289,11 +345,22 @@ pub async fn admit_exec_open(
             refusal,
         });
     }
+    let login = match resolve_login(conn, v, &gate, shell_user) {
+        Ok(l) => l,
+        Err(refusal) => {
+            conn.log.say(&format!("l2: exec refused: {}", refusal.reason));
+            let _ = t.send_control(&refusal.close_frame(sid)).await;
+            return ShellAdmission::Ignored;
+        }
+    };
+    crate::test_hooks::latmark("exec admit-login");
     ShellAdmission::Admitted {
+        login,
         transport: t,
         sid,
         device: gate.device,
         device_pub: gate.device_pub,
+        until: gate.verdict.until,
         plan,
     }
 }

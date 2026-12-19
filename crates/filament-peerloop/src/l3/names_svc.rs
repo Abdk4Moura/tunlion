@@ -152,6 +152,50 @@ pub(crate) fn merge_known(
     out
 }
 
+/// The owner-signed name is the device's DNS label: each entry whose overlay
+/// address is a signed-named device's takes that name (an entry's v6 is the
+/// hash of its key, so the key finds it); one no signed name covers keeps the
+/// name its link proved. A name two devices share still resolves to nothing
+/// (the zone), and signed names are unique by construction. Pure.
+pub(crate) fn signed_labels(entries: Vec<Entry>, given: &BTreeMap<[u8; 32], String>) -> Vec<Entry> {
+    let by_addr: BTreeMap<std::net::Ipv6Addr, &String> =
+        given.iter().map(|(k, n)| (filament_overlay::addr_from_pubkey(k), n)).collect();
+    entries
+        .into_iter()
+        .map(|mut e| {
+            if let Some(n) = by_addr.get(&e.v6) {
+                e.name = crate::mesh::sanitize_host(n);
+            }
+            e
+        })
+        .collect()
+}
+
+/// The members whose remembered names are served: none when THIS device was
+/// removed or frozen by its owner (it belongs to no mesh now, so it serves no
+/// mesh's names), else the members the store lists. Pure.
+pub(crate) fn names_served_from_memory(
+    own: Option<crate::access_store::Standing>,
+    members: BTreeSet<[u8; 32]>,
+) -> BTreeSet<[u8; 32]> {
+    if own.is_some_and(|s| s.is_cut()) { BTreeSet::new() } else { members }
+}
+
+/// Every entry this device serves: none at all when THIS device was removed
+/// or frozen by its owner (it belongs to no mesh, so it answers for no mesh
+/// name, a link still up included), else [`merge_known`]. Pure.
+pub(crate) fn served_entries(
+    own: Option<crate::access_store::Standing>,
+    live: &[Entry],
+    known: &BTreeMap<[u8; 32], Entry>,
+    members: &BTreeSet<[u8; 32]>,
+) -> Vec<Entry> {
+    if own.is_some_and(|standing| standing.is_cut()) {
+        return Vec::new();
+    }
+    merge_known(live, known, members)
+}
+
 /// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
     live.iter().any(|l| {
@@ -236,9 +280,22 @@ impl NameService {
         }
     }
 
+    /// The names the owner signed for this mesh's devices, read from the one
+    /// name reader (empty with no store).
+    fn given_names(&self) -> BTreeMap<[u8; 32], String> {
+        let access = (self.access)();
+        access
+            .store
+            .as_deref()
+            .map(|s| crate::access_store::owner_given_names(s, access.self_key.as_ref(), &access.local, now_secs()))
+            .unwrap_or_default()
+    }
+
     /// The live entries with the remembered members merged in, as of the last
-    /// rebuild (for `dial`, which must agree with what the OS resolves).
+    /// rebuild (for `dial`, which must agree with what the OS resolves): the
+    /// same signed labels the zone serves.
     pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
+        let live = signed_labels(live, &self.given_names());
         let Ok(st) = self.state.lock() else { return live };
         let remembered: Vec<Entry> = st.merged.iter().filter(|e| !clashes_with_live(&live, e)).cloned().collect();
         let mut out = live;
@@ -257,16 +314,20 @@ impl NameService {
             self.running.store(false, Ordering::Release);
             return;
         };
-        rt.spawn_blocking(move || {
+        // On the runtime: the OS registration is awaited (the network
+        // helper's request, the resolver's bus call), and only the blocking
+        // part of a rebuild goes to the blocking pool (`rebuild`).
+        rt.spawn(async move {
+            let latch = RebuildLatch(me.clone());
             loop {
                 me.again.store(false, Ordering::Release);
-                me.rebuild();
+                me.rebuild().await;
                 if !me.again.swap(false, Ordering::AcqRel) {
                     break;
                 }
             }
-            me.running.store(false, Ordering::Release);
-            // A refresh that arrived between the last check and the store.
+            drop(latch);
+            // A refresh that arrived between the last check and the release.
             if me.again.swap(false, Ordering::AcqRel) {
                 me.rebuild_soon();
             }
@@ -287,7 +348,34 @@ impl NameService {
         }))
     }
 
-    fn rebuild(&self) {
+    /// One rebuild: the zone (files, the hosts file, the upstream checks:
+    /// blocking work, on the blocking pool), then the OS registration, awaited
+    /// on the runtime.
+    async fn rebuild(self: &Arc<Self>) {
+        let me = self.clone();
+        let Ok(Some(z)) = tokio::task::spawn_blocking(move || me.rebuild_zone()).await else { return };
+        // Checked on every rebuild (every 30 s, and on every refresh), so a
+        // move to a network that uses the mesh name, or away from it, takes
+        // effect without a restart.
+        let domains = without_ours(host_domains(&z.dev, &z.search).await, &z.apexes);
+        let want = desired(&z.apexes, &domains);
+        let call = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !due(&st.reg, &want, z.now) {
+                return;
+            }
+            needs_call(&st.reg, &want, LINK_SCOPED)
+        };
+        let result = if call { register(&z.dev, &want).await } else { Ok(Applied::all(&want)) };
+        if result.is_err() && !want.is_empty() {
+            let _ = register(&z.dev, &[]).await;
+        }
+        self.record_registration(&z, &want, result);
+    }
+
+    /// The zone for this rebuild, served from now on, and what the OS
+    /// registration needs (`None` with no kernel TUN: nothing to register).
+    fn rebuild_zone(&self) -> Option<RebuiltZone> {
         let now = now_secs();
         let access = (self.access)();
         // The label is the mesh's own (from its root); the local mesh name, if any, is
@@ -295,17 +383,25 @@ impl NameService {
         let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
         let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
         // Members per the local store only: offline, nothing else is asked.
+        let own = access.store.as_deref().and_then(|s| {
+            access.self_key.as_ref().map(|me| crate::access_store::standing_of(s, Some(me), &access.local, me, now))
+        });
         let members: BTreeSet<[u8; 32]> = access
             .store
             .as_deref()
-            .map(|s| crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect())
+            .map(|s| {
+                names_served_from_memory(
+                    own,
+                    crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect(),
+                )
+            })
             .unwrap_or_default();
         let hosts = read_hosts_names();
         // Read once per rebuild (on Windows it costs a PowerShell run).
         let (servers, search) = read_resolv_conf();
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let merged = merge_known(&st.entries, &st.known, &members);
+            let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
             st.merged = merged.clone();
             merged
         };
@@ -366,17 +462,15 @@ impl NameService {
         if let Ok(mut z) = self.zone.write() {
             *z = zone;
         }
-        let Some(dev) = &self.dev else { return };
-        // Checked on every rebuild (every 30 s, and on every refresh), so a
-        // move to a network that uses the mesh name, or away from it, takes
-        // effect without a restart.
-        let domains = without_ours(host_domains(dev, &search), &apexes);
-        let want = desired(&apexes, &domains);
+        let dev = self.dev.clone()?;
+        Some(RebuiltZone { dev, search, apexes, now })
+    }
+
+    /// Record what the OS registration did, and say it once.
+    fn record_registration(&self, z: &RebuiltZone, want: &[String], result: Result<Applied, String>) {
+        let (apexes, now) = (&z.apexes, z.now);
+        let want = want.to_vec();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !due(&st.reg, &want, now) {
-            return;
-        }
-        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(Applied::all(&want)) };
         let line = match result {
             Ok(applied) => {
                 // What went in is what is recorded. A part refused for a
@@ -419,9 +513,6 @@ impl NameService {
                 line
             }
             Err(e) => {
-                if !want.is_empty() {
-                    let _ = register(dev, &[]);
-                }
                 st.reg.applied = None;
                 let n = match st.reg.failed_want.as_ref() == Some(&want) {
                     true => st.reg.failed.map_or(0, |(_, n)| n) + 1,
@@ -439,6 +530,26 @@ impl NameService {
     }
 }
 
+/// What a rebuild's zone step hands its OS registration step.
+struct RebuiltZone {
+    dev: String,
+    search: Vec<String>,
+    apexes: Vec<String>,
+    now: u64,
+}
+
+/// The rebuild single-flight latch, released when the rebuild task ends by
+/// any way out, a panic included. Left set, it kept every later refresh from
+/// rebuilding for the life of the daemon (a macOS rebuild panicked in the
+/// helper request and never cleared it).
+struct RebuildLatch(Arc<NameService>);
+
+impl Drop for RebuildLatch {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
 impl Drop for NameService {
     /// A root macOS daemon registered the key itself, and a Windows daemon
     /// the NRPT rule: withdraw it with the endpoint (a helper session
@@ -449,7 +560,7 @@ impl Drop for NameService {
         #[cfg(any(target_os = "macos", windows))]
         if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
             if st.reg.applied.as_ref().is_some_and(|a| !a.is_empty()) {
-                let _ = register(dev, &[]);
+                let _ = register_blocking(dev, &[]);
             }
         }
     }
@@ -614,12 +725,11 @@ fn host_search_domains() -> Vec<String> {
 /// Linux with systemd-resolved: every other link's routing and search domains
 /// and the global ones, read per link so our own registration never counts.
 /// Elsewhere: the resolv.conf search list.
-fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
+async fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     #[cfg(target_os = "linux")]
-    if let Ok(o) = super::command("resolvectl").arg("domain").output() {
-        if o.status.success() {
-            return dns::resolvectl_domains(&String::from_utf8_lossy(&o.stdout), dev);
-        }
+    if let Ok(rows) = super::resolve1::domains().await {
+        // No such link yet: it holds no domains, so nothing to skip.
+        return dns::resolved_domains(&rows, super::resolve1::ifindex(dev).unwrap_or(0));
     }
     let _ = dev;
     search.to_vec()
@@ -753,8 +863,8 @@ pub fn public_verdict(local: Upstream, control_answered: bool, public: &[Upstrea
 
 /// The host's own domains (search and, on Linux, every link's routing and
 /// search domains), for refusing a mesh name that would capture one.
-pub fn host_domains_now() -> Vec<String> {
-    host_domains(crate::mesh::IFNAME, &host_search_domains())
+pub async fn host_domains_now() -> Vec<String> {
+    host_domains(crate::mesh::IFNAME, &host_search_domains()).await
 }
 
 /// One query, to the first server that answers.
@@ -791,17 +901,11 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Opt
 /// `b.<mesh>` as a search domain (which is what resolves a bare `dvps`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
-fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
-    // systemd-resolved accepts link changes only from root (CAP_NET_ADMIN is
-    // not enough). A non-root daemon registers nothing: its names work
-    // through tunlion's own commands, and `status` says so.
-    let root = unsafe { libc::geteuid() } == 0;
-    if !root {
-        return match domains.is_empty() {
-            true => Ok(Applied::all(domains)),
-            false => Err("this daemon is not root, so the system resolver is not told; names work through `tunlion shell` and the proxy".into()),
-        };
-    }
+async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+    // systemd-resolved takes link changes from root, or from a caller polkit
+    // allows: `tunlion up --install --system` installs the rule that lets the
+    // service's user make exactly these calls. Without it the call is refused
+    // and `status` says names work only through tunlion's own commands.
     //
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
@@ -809,37 +913,9 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     // a failure part way reverts the link. Without resolved nothing is
     // registered: rewriting resolv.conf would fight its owner (NetworkManager,
     // dhclient) and put every lookup through this responder.
-    let plan: Vec<Vec<String>> = match domains.first() {
-        Some(first) => {
-            let mut domain = vec!["domain".to_string(), dev.to_string()];
-            domain.extend(domains.iter().map(|d| format!("~{d}")));
-            domain.push(dns::bare_domain(first));
-            vec![
-                vec!["default-route".into(), dev.into(), "false".into()],
-                vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
-                domain,
-            ]
-        }
-        None => vec![vec!["revert".into(), dev.into()]],
-    };
-    for args in &plan {
-        super::tun::raise_net_admin_ambient();
-        let out = super::command("resolvectl")
-            .args(args)
-            .output()
-            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"));
-        let failed = match out {
-            Ok(o) if o.status.success() => None,
-            Ok(o) => Some(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => Some(e),
-        };
-        if let Some(e) = failed {
-            if !domains.is_empty() {
-                let _ = super::command("resolvectl").args(["revert", dev]).output();
-            }
-            return Err(e);
-        }
-    }
+    super::resolve1::apply(dev, super::resolve1::plan(dns::RESPONDER_V6, domains).as_ref())
+        .await
+        .map_err(|e| format!("{e}; names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"))?;
     Ok(Applied::all(domains))
 }
 
@@ -849,11 +925,11 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// and the label alone is not, the label is registered and the local name's
 /// refusal is reported, so the pair is not retried for ever.
 #[cfg(target_os = "macos")]
-fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     let d: Vec<&str> = domains.iter().map(String::as_str).collect();
-    match super::tun::set_mesh_dns(&d) {
+    match super::tun::set_mesh_dns_async(&d).await {
         Ok(()) => Ok(Applied::all(domains)),
-        Err(e) if d.len() == 2 => match super::tun::set_mesh_dns(&d[..1]) {
+        Err(e) if d.len() == 2 => match super::tun::set_mesh_dns_async(&d[..1]).await {
             Ok(()) => {
                 let permanent = e
                     .downcast_ref::<super::tun::utun_helper::Refused>()
@@ -866,13 +942,28 @@ fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     }
 }
 
+/// macOS, for `Drop` (no runtime to await on): the same withdrawal, blocking.
+#[cfg(target_os = "macos")]
+fn register_blocking(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+    let d: Vec<&str> = domains.iter().map(String::as_str).collect();
+    super::tun::set_mesh_dns(&d).map(|()| Applied::all(domains)).map_err(|e| format!("{e:#}"))
+}
+
 /// Windows: an NRPT rule sends `<mesh>` and everything under it to the
 /// responder, and `b.<mesh>` is our adapter's connection-specific suffix,
 /// which the DNS client appends to a bare name. Needs administrator rights
 /// (the tunlion service). The rule outlives the daemon, so a start removes a
 /// crashed run's rule, and stop and `tunlion uninstall` remove it.
 #[cfg(windows)]
-fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+    let (dev, domains) = (dev.to_string(), domains.to_vec());
+    tokio::task::spawn_blocking(move || register_blocking(&dev, &domains))
+        .await
+        .map_err(|e| format!("the DNS client settings task: {e}"))?
+}
+
+#[cfg(windows)]
+fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let out = super::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
@@ -894,7 +985,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// macOS helper removes its own keys when its session or it ends.
 pub fn withdraw_os_names() -> Result<(), String> {
     #[cfg(windows)]
-    return register(crate::mesh::IFNAME, &[]).map(|_| ());
+    return register_blocking(crate::mesh::IFNAME, &[]).map(|_| ());
     #[cfg(target_os = "macos")]
     if unsafe { libc::geteuid() } == 0 {
         return super::tun::set_mesh_dns(&[]).map_err(|e| format!("{e:#}"));
@@ -938,13 +1029,57 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
+async fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
+}
+
+#[cfg(test)]
+mod signed_label_tests {
+    use super::*;
+
+    fn entry(name: &str, key: &[u8; 32]) -> Entry {
+        Entry { name: name.into(), v6: filament_overlay::addr_from_pubkey(key), v4: None }
+    }
+
+    #[test]
+    fn the_owner_signed_name_is_the_dns_label() {
+        let (dovm, other) = ([7u8; 32], [9u8; 32]);
+        // The link proved nothing, so the entry carries the key name.
+        let live = vec![entry("3d0d9df3f6e1f3ae884e", &dovm), entry("loose", &other)];
+        let given: BTreeMap<[u8; 32], String> = [(dovm, "dovm".to_string())].into();
+        let out = signed_labels(live.clone(), &given);
+        assert_eq!(out[0].name, "dovm", "the signed name labels the device, not its key");
+        assert_eq!(out[1].name, "loose", "a device no signed name covers keeps its proved name");
+        // A rename is the next rebuild's input: the label follows it.
+        let renamed: BTreeMap<[u8; 32], String> = [(dovm, "server".to_string())].into();
+        assert_eq!(signed_labels(live, &renamed)[0].name, "server");
+        // The bare and mesh forms both resolve it, and only it.
+        let zone = Zone::new(Some("m1"), signed_labels(vec![entry("3d0d", &dovm)], &given), &Default::default());
+        assert!(zone.resolve("dovm").is_some() && zone.resolve("dovm.m1").is_some());
+        assert!(zone.resolve("3d0d").is_none());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rebuild that panics still releases the single-flight latch, so the
+    /// next refresh rebuilds. Left set, names never re-registered for the
+    /// life of the daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuild_that_panics_releases_its_latch() {
+        let access: Arc<dyn Fn() -> HostAccess + Send + Sync> = Arc::new(|| panic!("a rebuild that panics"));
+        let svc = Arc::new(NameService::new(None, access, Arc::new(crate::host::NoLog), None));
+        svc.rebuild_soon();
+        for _ in 0..500 {
+            if !svc.running.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the rebuild latch is still set after the rebuild ended");
+    }
 
     #[test]
     fn registration_follows_the_host_and_retries_with_backoff() {
@@ -1162,7 +1297,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [me, mem, gone] {
-            ps.insert_signed(&sign(Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         ps.insert_signed(&sign(Object::Remove { device: gone })).unwrap();
         ps.record_heard(now).unwrap();
@@ -1189,7 +1324,7 @@ mod tests {
         save_checked(&cache, &checked);
 
         let svc = NameService::new(None, access.clone(), Arc::new(crate::host::NoLog), Some(cache.clone()));
-        svc.rebuild();
+        let _ = svc.rebuild_zone();
         let z = svc.zone();
         assert_eq!(z.mesh(), Some(label.as_str()));
         assert_eq!(z.resolve(&format!("memdev.{label}")).map(|e| e.v6), Some(entry("memdev", 2).v6));
@@ -1203,7 +1338,7 @@ mod tests {
         // Control: the same restart without the remembered file serves nothing.
         std::fs::remove_file(known_path(&cache)).unwrap();
         let bare = NameService::new(None, access, Arc::new(crate::host::NoLog), Some(cache));
-        bare.rebuild();
+        let _ = bare.rebuild_zone();
         assert_eq!(bare.zone().resolve(&format!("memdev.{label}")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1307,5 +1442,34 @@ mod tests {
         // A real host domain under the mesh name still counts.
         let real = without_ours(vec!["office.lab".into()], &["lab".to_string()]);
         assert_eq!(dns::domain_taken("lab", &real), Some("office.lab"));
+    }
+}
+
+#[cfg(test)]
+mod served_from_memory_tests {
+    use super::*;
+    use crate::access_store::Standing;
+
+    /// A removed or frozen device serves no remembered mesh names.
+    #[test]
+    fn a_device_out_of_the_mesh_serves_no_remembered_names() {
+        let members: BTreeSet<[u8; 32]> = [[1u8; 32]].into();
+        assert_eq!(names_served_from_memory(Some(Standing::InMesh), members.clone()), members);
+        assert_eq!(names_served_from_memory(None, members.clone()), members);
+        assert!(names_served_from_memory(Some(Standing::Removed), members.clone()).is_empty());
+        assert!(names_served_from_memory(Some(Standing::Frozen), members).is_empty());
+    }
+
+    /// A removed or frozen device answers for no name, a live link's
+    /// included: the link outliving the removal is not membership.
+    #[test]
+    fn a_removed_device_serves_no_name_not_even_a_live_links() {
+        let live = vec![Entry { name: "dev-a".into(), v6: "fdf1::1".parse().unwrap(), v4: None }];
+        let known = BTreeMap::new();
+        let members: BTreeSet<[u8; 32]> = BTreeSet::new();
+        assert!(served_entries(Some(Standing::Removed), &live, &known, &members).is_empty());
+        assert!(served_entries(Some(Standing::Frozen), &live, &known, &members).is_empty());
+        assert_eq!(served_entries(Some(Standing::InMesh), &live, &known, &members), live);
+        assert_eq!(served_entries(None, &live, &known, &members), live);
     }
 }

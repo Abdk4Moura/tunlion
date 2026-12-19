@@ -99,6 +99,7 @@ impl Fake {
     fn arm(&self, mode: &str, after_grant_counts: bool) {
         std::fs::write(self.dir.join("mode"), mode).unwrap();
         std::fs::write(self.dir.join("grants.json"), &self.grants).unwrap();
+        // The fake CLI's `devices --json` answer, not a device store: plain JSON.
         std::fs::write(self.dir.join("devices.json"), &self.devices).unwrap();
         let _ = std::fs::remove_file(self.dir.join("no-grants"));
         let state = if after_grant_counts { ("counts", true) } else { ("revoked", false) };

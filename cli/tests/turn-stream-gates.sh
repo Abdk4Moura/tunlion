@@ -76,7 +76,7 @@ BIN="${TUNLION_BIN:?set TUNLION_BIN to the tunlion binary under test}"
 SERVER="${TUNLION_SERVER:-https://api.tunlion.autumated.com}"
 APP="${TUNLION_APP:-https://tunlion.autumated.com}"
 K="${TURN_GATE_K:-3}"
-CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11 C12}"
+CELLS="${TURN_GATE_CELLS:-}"; [ -n "$CELLS" ] || CELLS="C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11 C12"
 APP_DIST="${TURN_GATE_APP_DIST:-}"
 RESTART_MIB="${RESTART_MIB:-80}"
 RESTART_MIB_TLS="${RESTART_MIB_TLS:-240}"
@@ -249,9 +249,9 @@ want_any() { local c; for c in "$@"; do want_cell "$c" && return 0; done; return
 mkid() {
   local dir="$1" name="$2"
   mkdir -p "$dir"
-  timeout -k 5 60 env HOME="$dir" TUNLION_CONFIG_DIR="$dir" "$BIN" --server "$SERVER" init --name "$name" \
-    --recovery-file "$dir/rec.txt" --yes >"$WORK/init-$name.log" 2>&1 \
-    || { echo "REFUSED: init $name failed"; tail -20 "$WORK/init-$name.log"; exit 2; }
+  timeout -k 5 60 env HOME="$dir" TUNLION_CONFIG_DIR="$dir" "$BIN" --server "$SERVER" setup --posture files --primary-device --name "$name" \
+    --phrase-out "$dir.rec.txt" --yes >"$WORK/init-$name.log" 2>&1 \
+    || { echo "REFUSED: setup $name failed"; tail -20 "$WORK/init-$name.log"; exit 2; }
 }
 S="$WORK/home-sender"; R="$WORK/home-receiver"
 mkid "$S" turn-gate-sender
@@ -280,15 +280,25 @@ wait_bounded() {
   kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
 }
 
+# Each line of the sender's log carries the wall-clock time it was written
+# (UTC, ms), so its events line up with the browser's timestamped console.
+stamp() { python3 -uc 'import sys,datetime
+for l in sys.stdin: sys.stdout.write(datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:12]+" "+l)'; }
+
 # send_in_ns LOGPREFIX ROOM [extra env/args...]: run the sender inside the ns
 # as this user (never root: HOME and config are the scratch identity).
 send_in_ns() {
   local log="$1" room="$2"; shift 2
-  local envs=() args=()
+  local envs=() args=() t0; t0="$(date +%s)"
   while [ $# -gt 0 ]; do case "$1" in *=*) envs+=("$1") ;; *) args+=("$1") ;; esac; shift; done
   nsx sudo -n -u "$ME" env HOME="$S" TUNLION_CONFIG_DIR="$S" TUNLION_NONINTERACTIVE=1 "${envs[@]}" \
     "$BIN" --server "$SERVER" send "$PAY" --room "$room" --timeout 90 -vv "${args[@]}" \
-    </dev/null >"$log.out" 2>"$log.err"
+    </dev/null >"$log.out" 2> >(stamp >"$log.err")
+  local rc=$?
+  wait $! 2>/dev/null
+  # wall-clock evidence: when the sender started and ended, so a red names the side that was late
+  echo "sender_start=$t0 sender_end=$(date +%s) rc=$rc" >"$log.times"
+  return $rc
 }
 
 # cli_transfer NAME [sender args/env...]: sets T_SRC T_RRC T_HASH LAST_SEND_MS.
@@ -337,7 +347,7 @@ browser_cell() {
   say "$cell: CLI (ns, $mode) -> Chromium (host)"
   firewall "$mode"
   local room="tsg-$cell-$RANDOM$RANDOM"
-  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_FORCE_RESUME="$resume" TSG_BROWSER_TRACE="${force:+1}${resume:+1}" \
+  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_FORCE_RESUME="$resume" TSG_BROWSER_TRACE="${force:+1}${resume:+1}" TSG_STATS="${force:+1}${resume:+1}" \
       node turn-stream-browser.cjs "$APP/rooms/$room$query" "$WORK/dl-$cell" ) \
     >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
@@ -404,7 +414,9 @@ restart_cell() {
   PAY="$pay"; PAYHASH="$hash"
   local forced probed regather builds
   forced=$(grep -c '^\[pw\] forced restartIce at' "$EVID/$cell-browser.log")
-  probed=$(grep -c 'upgrade probe: restartIce' "$EVID/$cell-browser.log")
+  # Only restarts BEFORE the transfer completes count as "under the transfer": the
+  # prober rightly fires once the link goes idle after the file is in.
+  probed=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep -c 'upgrade probe: restartIce')
   # Connected once, then a gathering round: the CLI's agent took a restart.
   regather=$(sed -n '/\[pc-state\] .* -> connected/,$p' "$EVID/$cell-send.err" | grep -c '\[ice-gathering\] state=gathering')
   builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")

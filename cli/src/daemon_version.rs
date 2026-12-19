@@ -148,19 +148,9 @@ fn exe_deleted(pid: u32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
 }
 
-/// What restarts the daemon, from how `up --install` registers it: a systemd
-/// unit (its cgroup), a launchd job, or the Windows logon Run key.
+/// What restarts the daemon: `update_cmd::supervisor_of`, the one reader.
 fn supervisor(pid: u32) -> crate::update_cmd::Supervisor {
-    use crate::update_cmd::Supervisor;
-    match crate::service_manager_for_pid(pid) {
-        Some(crate::ServiceManager::SystemdSystem) => return Supervisor::SystemdSystem,
-        Some(crate::ServiceManager::SystemdUser) => return Supervisor::SystemdUser,
-        None => {}
-    }
-    match crate::platform::launchd_target_running(pid) {
-        Some(target) => Supervisor::Launchd(target),
-        None => Supervisor::None,
-    }
+    crate::update_cmd::supervisor_of(pid)
 }
 
 /// The HKCU Run value `up --install` writes on Windows. Asked only where the

@@ -21,10 +21,11 @@ fn mint_writes_the_armed_store_without_a_daemon() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // init (local, no network): creates the identity the mint signs with.
-    let rec = dir.join("recovery.txt");
+    let rec = std::env::temp_dir().join(format!("filament-arm-recovery-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&rec);
     let init = Command::new(filament_bin())
         .env("TUNLION_CONFIG_DIR", &dir)
-        .args(["init", "--json", "--name", "armtest", "--recovery-file", rec.to_str().unwrap(), "--yes"])
+        .args(["setup", "--json", "--primary-device", "--name", "armtest", "--posture", "files", "--phrase-out", rec.to_str().unwrap(), "--yes"])
         .output()
         .expect("init");
     assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));

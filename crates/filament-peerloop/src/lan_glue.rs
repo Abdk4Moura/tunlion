@@ -80,6 +80,8 @@ impl Conn {
                 racing: true,
                 endpoint: None,
                 punch_sock: None,
+                peer_relay: Default::default(),
+                relay_only: false,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -98,15 +100,15 @@ impl Conn {
     /// is this device. This is identity for DEDUP only and grants no capability.
     pub fn has_link_to(&self, name: &str) -> bool {
         let devices = self.store_devices();
-        crate::conn::link_reaches_in(self, name, &devices, &|n: &str| self.store_record_revoked(n))
+        crate::conn::link_reaches_in(self, name, &devices, &|secret: &str| self.store_secret_revoked(secret))
             || self.has_lan_link_to(name)
     }
 
     /// [`Conn::has_link_to`] against a device store snapshot (see
     /// [`crate::conn::warm_link_for_in`]): no store read, for a loop applying
     /// a plan read off the loop.
-    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_records: &std::collections::HashSet<String>) -> bool {
-        crate::conn::link_reaches_in(self, name, devices, &|n: &str| revoked_records.contains(n))
+    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_secrets: &std::collections::HashSet<String>) -> bool {
+        crate::conn::link_reaches_in(self, name, devices, &|secret: &str| revoked_secrets.contains(secret))
             || self.has_lan_link_to(name)
     }
 
@@ -118,10 +120,7 @@ impl Conn {
                     .lan_binding
                     .as_ref()
                     .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
-                && matches!(
-                    self.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && self.link_liveness(pid).answering()
         })
     }
 
@@ -172,7 +171,7 @@ pub fn dial_addrs(store: &lan::LanStore, name: &str, extra: &[SocketAddr], owner
 #[derive(Debug, Clone, Default)]
 pub struct DialPlan {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: std::collections::HashSet<String>,
+    pub revoked_secrets: std::collections::HashSet<String>,
     pub targets: Vec<DialTarget>,
 }
 
@@ -191,7 +190,7 @@ pub struct DialTarget {
 /// Who a local discovery round may dial, and with which secret (#932). Every
 /// paired device by its pair secret; and, while this device holds the fleet
 /// secret, every sibling we still hold a record for (`siblings`, see
-/// `RecvStore::sibling_dial_names`) AND whose addresses we hold (`remembered`, only
+/// `RecvStore::sibling_dial_targets`) AND whose addresses we hold (`remembered`, only
 /// ever learned from a link its fleet-hello proved, [`hello_identity`]). A
 /// sibling whose record was removed (cut) or revoked is not dialed: its
 /// remembered addresses outlive the record, and dialing it would only end in
@@ -201,9 +200,9 @@ pub struct DialTarget {
 pub fn dial_targets(
     devices: &[(String, String)],
     remembered: &[String],
-    siblings: &[String],
+    siblings: &[(String, [u8; 32])],
     fleet_rv: Option<&str>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    key_revoked: &dyn Fn(&[u8; 32]) -> bool,
     only: Option<&str>,
 ) -> Vec<(String, String, bool)> {
     let wanted = |n: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(n));
@@ -215,9 +214,11 @@ pub fn dial_targets(
     if let Some(rv) = fleet_rv {
         for name in remembered {
             let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-            let held = siblings.iter().any(|n| n.eq_ignore_ascii_case(name));
-            if held && !paired && wanted(name) && !record_revoked(name) {
-                out.push((name.clone(), rv.to_string(), true));
+            let held = siblings.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            if let Some((_, key)) = held {
+                if !paired && wanted(name) && !key_revoked(key) {
+                    out.push((name.clone(), rv.to_string(), true));
+                }
             }
         }
     }
@@ -372,18 +373,30 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
     }
 }
 
-/// Duplicate LAN links to one verified sibling: two that dialed each other at
-/// once each hold a link from each side. Both ends keep the same one, the
-/// link the LOWER device key dialed, from facts both hold the same way (the
-/// two verified certificate keys, and which side dialed each link), and drop
-/// the rest. A side holding no link of the kept shape drops nothing, so a
-/// race never leaves the pair with no link. `links` is (pid, we_dialed).
-/// Pure.
-pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<String> {
-    let Some(keep) = links.iter().find(|(_, we_dialed)| *we_dialed == ours_is_lower) else {
+/// Duplicate LAN links to one verified sibling. Both ends must keep the same
+/// one, from facts both hold the same way.
+///
+/// When every link has a channel binding (every QUIC link does), the one kept
+/// is the lowest binding: both ends of a connection derive the same exporter,
+/// so they keep the same connection whoever dialed it and whatever pid each
+/// end gave it. Which side dialed is not such a fact (a link met through a
+/// reused mesh connection is recorded as dialed by neither end), and the
+/// first by pid never is (each end names its links its own way): either
+/// kept a different connection on each end, and both died.
+///
+/// Without bindings, the link the LOWER device key dialed, as before: a side
+/// holding no link of that shape drops nothing, so a race never leaves the
+/// pair with no link. `links` is (pid, we_dialed, channel binding). Pure.
+pub fn lan_duplicates(links: &[(String, bool, Option<Vec<u8>>)], ours_is_lower: bool) -> Vec<String> {
+    let keep = if links.iter().all(|(_, _, cb)| cb.is_some()) {
+        links.iter().min_by(|a, b| a.2.cmp(&b.2))
+    } else {
+        links.iter().find(|(_, we_dialed, _)| *we_dialed == ours_is_lower)
+    };
+    let Some(keep) = keep else {
         return Vec::new();
     };
-    links.iter().filter(|(p, _)| p != &keep.0).map(|(p, _)| p.clone()).collect()
+    links.iter().filter(|(p, _, _)| p != &keep.0).map(|(p, _, _)| p.clone()).collect()
 }
 
 /// The LAN links to the verified sibling `device_pub` this end should drop
@@ -391,19 +404,15 @@ pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<Stri
 /// fleet-hello admitted as that key count: a link that merely carries the
 /// key, or proved it by possession alone, is neither kept nor dropped here.
 pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
-    let mut links: Vec<(String, bool)> = conn
+    let mut links: Vec<(String, bool, Option<Vec<u8>>)> = conn
         .links
         .iter()
         .filter(|(pid, l)| {
             l.direct_route == lan::ROUTE_LAN
-                && l.fleet_admitted()
-                && l.identity_device_pub.as_ref() == Some(device_pub)
-                && matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && l.fleet_admitted_key().as_ref() == Some(device_pub)
+                && conn.link_liveness(pid).answering()
         })
-        .map(|(p, _)| (p.clone(), conn.lan_dialed.contains(p)))
+        .map(|(p, l)| (p.clone(), conn.lan_dialed.contains(p), l.transport.as_ref().and_then(|t| t.channel_binding())))
         .collect();
     if links.len() < 2 {
         return Vec::new();
@@ -433,10 +442,7 @@ pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
             l.direct_route != lan::ROUTE_LAN
                 && l.lan_binding.is_none()
                 && hello_identity(l).is_some()
-                && matches!(
-                    conn.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                && conn.link_liveness(pid).answering()
         })
         .filter_map(|(_, l)| {
             let t = l.transport.as_ref()?;
@@ -486,9 +492,10 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
 /// server is. Its name is the one no petname can be, so it never keys the
 /// capability store.
 pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
-    host.devices_load()
+    let revoked = host.revoked_secrets();
+    host.secret_holders()
         .into_iter()
-        .filter(|(name, _)| !host.device_record_revoked(name))
+        .filter(|(_, secret)| !revoked.contains(secret))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })
         .chain(fleet_rv.map(|secret| LanKey { name: crate::limits::FLEET_LINK_NAME.to_string(), secret, fleet: true }))
         .collect()
@@ -529,18 +536,56 @@ mod tests {
     /// without that link drops nothing.
     #[test]
     fn duplicate_lan_links_keep_the_one_the_lower_key_dialed() {
-        let ab = ("ab".to_string(), true); // we dialed it
-        let ba = ("ba".to_string(), false); // they dialed it
+        let ab = ("ab".to_string(), true, None); // we dialed it
+        let ba = ("ba".to_string(), false, None); // they dialed it
         // We are lower: keep the link we dialed. They are higher: the same
         // physical link is one they accepted, and they keep it too.
         assert_eq!(lan_duplicates(&[ab.clone(), ba.clone()], true), vec!["ba".to_string()]);
-        let their_ab = ("x".to_string(), false);
-        let their_ba = ("y".to_string(), true);
+        let their_ab = ("x".to_string(), false, None);
+        let their_ba = ("y".to_string(), true, None);
         assert_eq!(lan_duplicates(&[their_ab, their_ba], false), vec!["y".to_string()]);
         // Only the other shape is held here (the kept link is still coming
         // up): nothing is dropped.
         assert!(lan_duplicates(&[ba.clone()], true).is_empty());
-        assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false)], true).is_empty());
+        assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false, None)], true).is_empty());
+    }
+
+    /// Which side dialed a link is not a fact both ends hold alike: a link
+    /// met through a reused mesh connection is recorded as dialed by neither
+    /// end. The lower end then held no link "of the kept shape" and dropped
+    /// nothing, the higher end dropped one, and the lower end placed an exec
+    /// on the one being dropped (exec gate R on 638fb237). Both ends keep the
+    /// same single link, the lowest channel binding, whoever dialed.
+    #[test]
+    fn both_ends_keep_the_same_single_lan_link_whoever_dialed() {
+        let (c1, c2) = (Some(vec![1u8; 32]), Some(vec![2u8; 32]));
+        let lower = [("a1".to_string(), false, c2.clone()), ("a2".to_string(), false, c1.clone())];
+        let higher = [("b1".to_string(), false, c1.clone()), ("b2".to_string(), false, c2.clone())];
+        let kept = |links: &[(String, bool, Option<Vec<u8>>)], lower_end: bool| -> Vec<Option<Vec<u8>>> {
+            let dropped = lan_duplicates(links, lower_end);
+            links.iter().filter(|(p, _, _)| !dropped.contains(p)).map(|(_, _, cb)| cb.clone()).collect()
+        };
+        assert_eq!(kept(&lower, true), vec![c1.clone()], "the lower end kept more than one link");
+        assert_eq!(kept(&higher, false), vec![c1], "the higher end kept a different link");
+    }
+
+    /// Two links of the kept shape (the lower key dialed both: a re-dial
+    /// raced its own first dial). Each end names its links by its own pids,
+    /// so "the first by pid" kept a different connection on each end and both
+    /// died (exec gate R, pty-resume V1). The one kept is the one with the
+    /// lowest channel binding, which both ends of a connection derive alike.
+    #[test]
+    fn two_links_of_the_kept_shape_keep_the_same_connection_on_both_ends() {
+        let (c1, c2) = (Some(vec![1u8; 32]), Some(vec![2u8; 32]));
+        // The lower end dialed both; its pids sort with c2 first.
+        let lower = [("a1".to_string(), true, c2.clone()), ("a2".to_string(), true, c1.clone())];
+        // The higher end accepted both; its pids sort with c1 first.
+        let higher = [("b1".to_string(), false, c1.clone()), ("b2".to_string(), false, c2.clone())];
+        let kept = |links: &[(String, bool, Option<Vec<u8>>)], lower_end: bool| {
+            let dropped = lan_duplicates(links, lower_end);
+            links.iter().find(|(p, _, _)| !dropped.contains(p)).map(|(_, _, cb)| cb.clone()).unwrap()
+        };
+        assert_eq!(kept(&lower, true), kept(&higher, false), "the two ends kept different connections");
     }
 
     /// #932: a fleet sibling (no pair secret) whose addresses we hold is a
@@ -552,8 +597,8 @@ mod tests {
         let devices = vec![("owner".to_string(), "pair-s".to_string())];
         let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string(), "cut".to_string()];
         // "cut" was removed from the store: its addresses outlive its record.
-        let siblings = vec!["sib".to_string(), "gone".to_string()];
-        let revoked = |n: &str| n == "gone";
+        let siblings = vec![("sib".to_string(), [1u8; 32]), ("gone".to_string(), [2u8; 32])];
+        let revoked = |k: &[u8; 32]| *k == [2u8; 32];
         assert_eq!(
             dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, None),
             vec![

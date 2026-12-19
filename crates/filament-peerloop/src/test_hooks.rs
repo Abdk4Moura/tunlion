@@ -5,6 +5,50 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    /// Hold the loop in the exec-open handler, for the gate that tells the
+    /// loop's own work from waiting: `TUNLION_TEST_EXEC_OPEN_SPIN_MS` spins
+    /// the thread (work), `TUNLION_TEST_EXEC_OPEN_BLOCK_MS` blocks it (no
+    /// work).
+    pub fn exec_open_hold() {
+        let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let spin = ms("TUNLION_TEST_EXEC_OPEN_SPIN_MS");
+        if spin > 0 {
+            // That much of the thread's own CPU time, however long it takes.
+            let cpu = crate::recv::loop_budget::thread_cpu;
+            if let Some(start) = cpu() {
+                let mut n = 0u64;
+                while cpu().unwrap_or(start).saturating_sub(start) < std::time::Duration::from_millis(spin) {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
+            }
+        }
+        let block = ms("TUNLION_TEST_EXEC_OPEN_BLOCK_MS");
+        if block > 0 {
+            let (_keep, rx) = std::sync::mpsc::channel::<()>();
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(block));
+        }
+    }
+    /// `TUNLION_TEST_LATMARK=1`: print `LATMARK <unix us> <pid> <what>` to
+    /// stderr at a moment of a served command, so a gate can name the phase
+    /// a slow call spent its time in, across the client and both daemons.
+    pub fn latmark(what: &str) {
+        if std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+            return;
+        }
+        let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+        eprintln!("LATMARK {us} {} {what}", std::process::id());
+    }
+    /// How often the loop's store facts are rebuilt with nothing due: the
+    /// gate stretches it so a change another process made is seen only if
+    /// that process told the daemon (`access-sync`), not because a periodic
+    /// rebuild happened to fall in between.
+    pub fn facts_every(real: std::time::Duration) -> std::time::Duration {
+        std::env::var("TUNLION_TEST_FACTS_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(real)
+    }
     /// Shorten the "unheard before a member records a departure" window, so a
     /// two-machine arm that needs a departure does not have to wait half an
     /// hour per arm. Test-only: the production twin returns the real const.
@@ -244,6 +288,12 @@ mod on {
     }
 
     pub fn trace_store_read(what: &str) {
+        // The loop's store reads are answered from its facts (recv/store/
+        // loop_facts.rs): a method asking is not a read. Only a read the facts
+        // do not hold (`MISS path`, on the loop) is reported.
+        if !what.starts_with("MISS ") {
+            return;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("TUNLION_TEST_STORE_READ_TRACE").as_deref() == Ok("1")) {
             return;
@@ -310,6 +360,14 @@ mod on {
 
 #[cfg(not(feature = "test-hooks"))]
 mod off {
+    #[inline]
+    pub fn facts_every(real: std::time::Duration) -> std::time::Duration {
+        real
+    }
+    #[inline]
+    pub fn latmark(_what: &str) {}
+    #[inline]
+    pub fn exec_open_hold() {}
     /// No hook in a release build: the env is NEVER read, so setting it there
     /// changes nothing (pinned by `the_unheard_hook_is_inert_without_the_feature`).
     #[inline]

@@ -89,7 +89,7 @@ fn roster_wire_roundtrip_preserves_the_signed_content() {
 // ---------------------------------------------------------------------------
 
 fn record(name: &str, cert: &DeviceCert) -> serde_json::Value {
-    serde_json::json!({ "name": name, "deviceCert": cert.to_json() })
+    serde_json::json!({ "label": name, "deviceCert": cert.to_json() })
 }
 
 /// A device whose record pins a certificate may only bring up an overlay with
@@ -145,7 +145,7 @@ fn first_identity_for_an_unknown_peer_becomes_its_anchor() {
     let mut arr: Vec<serde_json::Value> = vec![];
     apply_peer_identity(&mut arr, "phone", &cert, 0x00).unwrap();
     assert_eq!(arr.len(), 1, "the anchor was not recorded exactly once");
-    assert_eq!(arr[0]["name"], "phone");
+    assert_eq!(arr[0]["label"], "phone");
     assert_eq!(arr[0]["userKey"], hex::encode(u.public_key().as_ref()));
 
     assert!(

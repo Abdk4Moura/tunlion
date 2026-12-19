@@ -1,25 +1,84 @@
 {
   "_comment": "Weight gate for desktop-weight.yml (reviewer's decision, 2026-11-30, option a). All memory is PRIVATE: PSS on Linux, USS on Windows, the vmmap physical footprint on macOS. It covers the app, its webview and the dashboard child; the daemon is reported apart. (1) HARD gate on the DEFAULT states: idle, closed and browser mode must each stay under default_private_mb. (2) Popover-open and window-open are a no-regression RATCHET: each must stay within ratchet_tolerance (10%) of the value measured at 055ffb2da. Run-to-run noise seen so far is under 3%. Lower a ratchet when a change makes it smaller. The window-open numbers are reported against Electron showing the same dashboard page, in CI and in the README. (3) open_popover_private_mb: the Slint popover process open (the default popover), measured by scripts/popover_bench.py beside an idle tray over 20 opens; the idle tray must also stay under default_private_mb and not grow across the opens. Set from the Slint trial and a lease run (Linux Xvfb 12.3 PSS, Windows CI 5.8 to 6.5 USS, macOS 25 to 28 footprint on an M-series Mac) plus 30 to 40% until CI numbers settle; then lower them. The open_tray ratchet is the webview popover, kept as the TUNLION_POPOVER=webview fallback for one release. Size limits: measured values plus about 10%, raised for the popover binary (11.8 MB on Linux, about 7 MB on Windows and macOS; 4.6 to 6 MB compressed). Size limits raised 2026-12-07 for the native window (#919 with #1055, the dashboard retired, the review renders out of release): the measured combined size (desktop-weight run 47810223856) rounded up to 0.1 MB plus 0.1 MB, within the owner's cap of +2 MB installed and +0.7 MB installer. Size limits raised 2026-12-08 with the owner's approval: 50.7 MB installed on Linux and Windows (measured 50.6) and 37.9 MB on macOS (measured 37.8) after #1066, #1067 and #1068; a size-trim pass is post-launch. Raised 2026-12-09 with the owner's approval for the desktop devices view, lockdown, Connect a device, the join key and the QR (the popover binary +0.55 MB raw, +0.22 MB gzipped on macOS): installed 38.4 macOS, 51.2 Linux, 51.5 Windows; installers .dmg 18.75, .deb and .rpm 23.55, -setup.exe 15.05; set to the CI-measured values plus headroom, and a size-trim pass follows after launch. Set again 2026-12-09, owner-approved (\"raise again, trim later\"): installed 51.6 Linux, 51.8 Windows, 38.6 macOS; installers .deb and .rpm 23.5, -setup.exe 15.0, .dmg 18.8; trim after launch. Raised 2026-12-10 by the owner's decision (fit what CI measures plus about 0.3 MB, trim after launch): the devices view measured 52.1 Linux (.deb 23.74), 52.2 Windows (setup 15.11), 38.9 macOS (.dmg 18.93); set to installed 52.4, 52.5, 39.2 and installers 24.05, 15.45, 19.25. Raised again 2026-12-10 by the same decision for Ask my phone (the CLI sidecar's phone flow): measured 52.8 Linux (.deb 24.03, .rpm 24.04), 53.0 Windows (setup 15.33), 39.5 macOS (.dmg 19.2) in desktop-weight run 48535274859; set to installed 53.1, 53.3, 39.8 and installers 24.35, 15.65, 19.5. Raised 2026-12-10, same decision, after the join-key approval merged (#1155): Windows measured 53.4 on a docs-only change, so installed 53.7 on Windows, and Linux measured 53.2 here and 53.3 on main, so 53.6, and macOS measured 39.9, so 40.2; trim after launch. Raised 2026-12-11, same decision, with 0.8 MB headroom so the last launch-week desktop merges do not trip it again: main measured 53.5 Linux, 53.8 Windows (over the 53.7 cap) and 40.1 macOS in desktop-weight run 48715533213, so installed 54.3, 54.6 and 40.9; installer limits unchanged; trim after launch.",
-  "ratchet_tolerance": 0.10,
+  "_raised_2026_12_17": {
+    "_how": "Raised 2026-12-17 by the coordinator's ruling (trim first, then old budget plus the measured product growth). Baseline: the last green mainline run 48766384383 (main a8d24a9a); measured: run 50025640606 (fresh-mesh 36edf726), the first measurement after 492 commits. The growth is the bundled tunlion CLI sidecar; desktop, tray and popover are flat or smaller. Trimmed first: zbus on tokio instead of async-io (12 crates out of the lock); the Linux release CLI measured 31,768,736 -> 31,737,120 bytes on the same commit (-31.6 KB), so the growth that remains is product.",
+    "linux.installed_mb": "54.3 -> 56.9: +2.6 measured (CLI 27.80 -> 30.47 MB: tunlion-core redeem ceremony in the CLI d162a63f, registry-only enrolment, peerloop growth, systemd-resolved names over D-Bus f880eea8)",
+    "linux.installer_mb": ".deb and .rpm 24.35 -> 25.6: +1.25 measured, same cause",
+    "windows.installed_mb": "54.6 -> 55.8: +1.2 measured (CLI 36.06 -> 37.31 MB, same product work)",
+    "windows.installer_mb": "-setup.exe 15.65 -> 15.91: +0.26 measured, same cause",
+    "darwin.installed_mb": "40.9 -> 41.6: +0.7 measured (CLI 22.95 -> 23.80 MB; 40.8 still fit, raised with the dmg for one rule)",
+    "darwin.installer_mb": ".dmg 19.5 -> 19.84: +0.34 measured, same cause"
+  },
+  "_raised_2026_12_17_563d2e3c": {
+    "_how": "Raised again 2026-12-17 by the same ruling (trim first, then the old budget plus the measured growth). Baseline: run 50025640606 (fresh-mesh 36edf726), the measurement the budgets above were set from; measured: run 50167207171 (fresh-mesh 563d2e3c). Only the bundled tunlion CLI grew (desktop, tray and popover unchanged to 0.01 MB in both runs): Linux 30.47 -> 31.0 MB, Windows 37.31 -> 39.62 MB, macOS 23.80 -> 24.03 MB. Linux release CLI built locally at both commits, stripped 31,957,080 -> 32,535,016 bytes; by crate: zbus and zvariant +0.29 MB and tokio +0.13 MB (resolve1 made async on the daemon's tokio, 83beff92 and 2235609d; the async-io stack it replaced was only -0.10 MB), filament_peerloop +0.12 MB (gossip convergence #1327, the one name resolver, the enrol hook). No dependency was added that the product does not call, so nothing was trimmed.",
+    "linux.installer_mb": ".deb 25.6 -> 25.81 (+0.21 measured, 25.59 -> 25.8) and .rpm 25.6 -> 25.82 (+0.22 measured, 25.59 -> 25.81): the CLI growth above; installed 56.6 still fits 56.9",
+    "windows.installed_mb": "55.8 -> 58.1: +2.3 measured (55.0 -> 57.3; CLI +2.31 MB): the control channel on Windows (00e4678b: the named-pipe transport, and the warm-reuse handlers, the loop's control phase, exec/send warm reuse and the terminal no longer unix-only), the Windows LAN interface listing and network category (8b2b5fbc, GetAdaptersAddresses and the Network List Manager), and the shared peerloop growth",
+    "windows.installer_mb": "-setup.exe 15.91 -> 16.42: +0.51 measured (15.83 -> 16.34), same cause",
+    "darwin.installer_mb": ".dmg 19.84 -> 20.01: +0.17 measured (19.77 -> 19.94), the shared peerloop and tokio growth (CLI +0.23 MB); installed 41.1 still fits 41.6"
+  },
+  "_raised_2026_12_18_de888bc3": {
+    "_how": "Raised again 2026-12-18, same ruling (the old budget plus the measured growth). Baseline: run 50167207171 (563d2e3c), the measurement the block above was set from; measured: the desktop-weight run on de888bc3 (PR #1336 after its merge of fresh-mesh bf64641c). Only the CLI sidecar grew (desktop, tray and popover unchanged to 0.01 MB): Linux 31.0 -> 31.25 MB, Windows 39.62 -> 39.96 MB, macOS 24.03 -> 24.24 MB. Linux release CLI built locally at de888bc3, stripped 32,787,000 bytes against 32,535,016 at 563d2e3c (+252 KB). No dependency was added (Cargo.lock gains only a test crate); the growth is product code, 160 files and about 5,100 net lines under cli/ and crates/: the overlay route's one link decision, owner credentials retired on remove, the daemon view's key members, warm caps, pair_words, and this PR's group visibility and gossip push. Nothing to trim.",
+    "linux.installer_mb": ".deb 25.81 -> 25.92 (+0.11 measured, 25.8 -> 25.91) and .rpm 25.82 -> 25.93 (+0.11 measured, 25.81 -> 25.92): the CLI growth above; installed 56.9 still fits 56.9",
+    "windows.installer_mb": "-setup.exe 16.42 -> 16.51: +0.09 measured (16.34 -> 16.43), same cause; installed 57.6 still fits 58.1",
+    "darwin.installer_mb": ".dmg 20.01 -> 20.09: +0.08 measured (19.94 -> 20.02), same cause; installed 41.3 still fits 41.6"
+  },
+  "_raised_2026_12_18_8a3c1120": {
+    "_how": "Raised again 2026-12-18, same ruling (old budget plus measured growth). Baseline: the de888bc3 measurement above; measured: the desktop-weight run on 8a3c1120 (PR #1336 with fresh-mesh cb47fa1c merged and this PR's held-name rule, re-greet on enrolment and signed re-rename). Only the CLI sidecar grew: Linux 31.25 -> 31.36 MB; desktop, tray and popover unchanged. No dependency was added; product code.",
+    "linux.installed_mb": "56.9 -> 57.0: +0.1 measured (56.9 -> 57.0)",
+    "linux.installer_mb": ".deb 25.92 -> 25.97 (+0.05 measured, 25.91 -> 25.96) and .rpm 25.93 -> 25.98 (+0.05 measured, 25.92 -> 25.97)"
+  },
+  "_raised_2026_12_19_ebfc61f0": {
+    "_how": "Raised 2026-12-19, same ruling (old budget plus measured growth). Baseline: the 8a3c1120 measurement above (run on 342d5ed3: CLI 31.36 Linux, 24.33 macOS); measured: desktop-weight run 50409722373 on fresh-mesh ebfc61f0. The tunlion-popover is unchanged to 0.01 MB (16.59 -> 16.6 Linux, 10.9 -> 10.9 macOS); only the bundled CLI grew: Linux 31.36 -> 31.53 MB, macOS 24.33 -> 24.49 MB. Cause: the webrtc fork moved from p1.1 to p1.3 (ICE restart make-before-break, the turn-stream C8/C9 fix) and 115 product commits; no dependency was added (Cargo.lock changes only the fork rev). Nothing to trim. Windows still fits (setup 16.51).",
+    "linux.installed_mb": "57.0 -> 57.2: +0.2 measured (57.0 -> 57.2)",
+    "linux.installer_mb": ".deb 25.97 -> 26.07 (+0.10 measured, 25.96 -> 26.06) and .rpm 25.98 -> 26.08 (+0.10 measured, 25.97 -> 26.07)",
+    "darwin.installer_mb": ".dmg 20.09 -> 20.15: +0.06 measured (20.07 -> 20.13); installed 41.5 still fits 41.6"
+  },
+  "_raised_2026_12_19_82796bbe": {
+    "_how": "Raised 2026-12-19, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50432881445 on fresh-mesh 638fb237 (green); measured: run 50472048698 on fresh-mesh 82796bbe. The tunlion-popover, desktop and tray binaries are unchanged to 0.01 MB on every platform (popover 16.6 Linux, 11.79 Windows, 10.9 macOS in both runs; the 10.9 and 11.79 are two platforms, not growth). Only the bundled CLI grew: Linux 31.54 -> 32.09 MB, Windows 40.34 -> 41.16 MB, macOS 24.49 -> 24.94 MB. Linux release CLI built on build-1 at both commits, stripped 33,093,016 -> 33,667,336 bytes (+574,320; .text +475,648, unwind tables +74,164); by crate: filament_transport +214 KB (relay::{socket,turn_client,path,pool,leg,servers}, the direct race's relay legs, turn_bridge on the relayed path), core and tokio +158 KB (the new async state machines), filament_peerloop +46 KB (the relay pool, upgrade prober and hole-punch leg). Cause: relayed QUIC as rung 3 of the direct race with hole punching on by default (f0735a3c and the relay stack before it). Cargo.lock is unchanged, nothing test-only is linked (no relay::probe or turn::server symbol in the binary), and fat LTO drops what nothing calls, so nothing to trim.",
+    "linux.installed_mb": "57.2 -> 57.7: +0.5 measured (57.2 -> 57.7), the CLI growth above",
+    "linux.installer_mb": ".deb 26.07 -> 26.32 and .rpm 26.08 -> 26.33: the measured sizes (26.06 -> 26.32 and 26.07 -> 26.33), same cause",
+    "windows.installed_mb": "58.1 -> 58.9: the measured size (58.0 -> 58.9; CLI +0.82 MB), same cause",
+    "windows.installer_mb": "-setup.exe 16.51 -> 16.7: +0.19 measured (16.51 -> 16.7), same cause",
+    "darwin.installed_mb": "41.6 -> 42.0: the measured size (41.5 -> 42.0; CLI +0.45 MB), same cause",
+    "darwin.installer_mb": ".dmg 20.15 -> 20.36: the measured size (20.14 -> 20.36), same cause"
+  },
+  "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
-    "ratchet_private_mb": { "open_tray": 195.3, "open_window": 200.5 },
+    "ratchet_private_mb": {
+      "open_tray": 195.3,
+      "open_window": 200.5
+    },
     "open_popover_private_mb": 16,
-    "installed_mb": 54.3,
-    "installer_mb": { ".deb": 24.35, ".rpm": 24.35, ".AppImage": 100 }
+    "installed_mb": 57.7,
+    "installer_mb": {
+      ".deb": 26.32,
+      ".rpm": 26.33,
+      ".AppImage": 100
+    }
   },
   "windows": {
     "default_private_mb": 15,
-    "ratchet_private_mb": { "open_tray": 130.9, "open_window": 141.2 },
+    "ratchet_private_mb": {
+      "open_tray": 130.9,
+      "open_window": 141.2
+    },
     "open_popover_private_mb": 9,
-    "installed_mb": 54.6,
-    "installer_mb": { "-setup.exe": 15.65 }
+    "installed_mb": 58.9,
+    "installer_mb": {
+      "-setup.exe": 16.7
+    }
   },
   "darwin": {
     "default_private_mb": 15,
-    "ratchet_private_mb": { "open_tray": 65.3, "open_window": 79.3 },
+    "ratchet_private_mb": {
+      "open_tray": 65.3,
+      "open_window": 79.3
+    },
     "open_popover_private_mb": 40,
-    "installed_mb": 40.9,
-    "installer_mb": { ".dmg": 19.5 }
+    "installed_mb": 42.0,
+    "installer_mb": {
+      ".dmg": 20.36
+    }
   }
 }

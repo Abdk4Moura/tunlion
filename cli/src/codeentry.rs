@@ -629,13 +629,13 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
                 if stopped() {
                     break;
                 }
-                ready = event::poll(std::time::Duration::from_millis(100))?;
+                ready = crate::keys::poll(std::time::Duration::from_millis(100))?;
             }
             if !ready {
                 break Picked::Cancelled;
             }
         }
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -660,6 +660,16 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
             KeyCode::Char(c) if k.modifiers.is_empty() && opts.hints.iter().any(|(h, _)| *h == c) => {
                 break Picked::Key(c)
             }
+            // y and n answer a yes/no picker the way they answer every
+            // [y/N] prompt: n is the "No" row, never Enter on the default.
+            KeyCode::Char(c)
+                if (k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT) && yes_no_row(items, c).is_some() =>
+            {
+                sel = yes_no_row(items, c).unwrap_or(sel);
+                first = viewport_follow(first, sel, items.len(), viewport_rows()).0;
+                drawn = render_picker(header, items, sel, drawn, opts.hints, opts.item_keys, first);
+                break Picked::Item(sel);
+            }
             KeyCode::Char(c) if k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT => {
                 if let Some(i) = (0..items.len()).find(|&i| digit_for(i, items.len(), opts.hints) == Some(c)) {
                     // Show the choice (scrolled into view) before running it.
@@ -678,6 +688,49 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
         write_frame(&format!("\r\x1b[2K  {}\r\n", ui::paint(ui::Tone::Dim, &fit(&summary_line(&items[*i]), width))));
     }
     Ok(outcome)
+}
+
+/// The row `y` or `n` chooses in a picker: the one row whose first word is
+/// "Yes" (for y), or "No", "Not" or "Never" (for n: "Not now" is the no of an
+/// offer), case-insensitive. None when the picker has
+/// no such row, or more than one. Pure.
+pub(crate) fn yes_no_row(items: &[String], c: char) -> Option<usize> {
+    let words: &[&str] = match c.to_ascii_lowercase() {
+        'y' => &["yes"],
+        'n' => &["no", "not", "never"],
+        _ => return None,
+    };
+    let starts = |item: &String| {
+        let first = item.trim_start().split(|ch: char| !ch.is_alphanumeric()).next().unwrap_or("");
+        words.iter().any(|w| first.eq_ignore_ascii_case(w))
+    };
+    let mut rows = items.iter().enumerate().filter(|(_, it)| starts(it)).map(|(i, _)| i);
+    match (rows.next(), rows.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod yes_no_tests {
+    use super::yes_no_row;
+
+    /// Typing n in a yes/no picker is No, whatever row the cursor is on;
+    /// y is Yes; a picker with no such row ignores them.
+    #[test]
+    fn n_picks_the_no_row_and_y_the_yes_row() {
+        let items = vec!["Yes, run in the background".to_string(), "No, only while this window is open".to_string()];
+        assert_eq!(yes_no_row(&items, 'n'), Some(1));
+        assert_eq!(yes_no_row(&items, 'N'), Some(1));
+        assert_eq!(yes_no_row(&items, 'y'), Some(0));
+        let offer = vec!["Yes, run in the background".to_string(), "Not now".to_string()];
+        assert_eq!(yes_no_row(&offer, 'n'), Some(1), "n is Not now, never Enter on Yes");
+        let mine = vec!["Yes, dev-a is mine".to_string(), "No, just pair (files only)".to_string()];
+        assert_eq!(yes_no_row(&mine, 'n'), Some(1));
+        let other = vec!["Nothing".to_string(), "Notes".to_string()];
+        assert_eq!(yes_no_row(&other, 'n'), None, "a word that only starts with n is not No");
+        assert_eq!(yes_no_row(&items, 'x'), None);
+    }
 }
 
 /// How a live wait ended.
@@ -710,10 +763,10 @@ pub(crate) fn wait_live<T>(every: std::time::Duration, mut tick: impl FnMut() ->
         let until = std::time::Instant::now() + every;
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() || !event::poll(left)? {
+            if left.is_zero() || !crate::keys::poll(left)? {
                 break;
             }
-            let Event::Key(k) = event::read()? else { continue };
+            let Event::Key(k) = crate::keys::read()? else { continue };
             if k.kind == KeyEventKind::Release || drawn.elapsed() < TYPEAHEAD_GUARD {
                 continue;
             }
@@ -740,7 +793,7 @@ pub fn run(prompt: &str, mode: Mode, prefill: &str, auto_nameplate: &str) -> std
     }
 
     loop {
-        let ev = event::read()?;
+        let ev = crate::keys::read()?;
         let Event::Key(KeyEvent { code, modifiers, kind, .. }) = ev else { continue };
         // Only react to presses (Windows sends Release/Repeat too).
         if kind == KeyEventKind::Release {
@@ -944,7 +997,7 @@ pub fn run_accept(prompt: &str) -> std::io::Result<Outcome> {
     let draw = |raw: &str| render(prompt, &accept_display(raw), &judge_accept(raw, &is_file));
     draw(&raw);
     let outcome = loop {
-        match event::read()? {
+        match crate::keys::read()? {
             Event::Paste(text) => {
                 for c in text.chars() {
                     accept_insert(&mut raw, c);
@@ -1183,11 +1236,11 @@ fn raw_line(prompt: &str, opts: &LineOpts<'_>) -> std::io::Result<LineAnswer> {
             if stop.load(Ordering::Acquire) {
                 break LineAnswer::Cancelled;
             }
-            if !event::poll(std::time::Duration::from_millis(100))? {
+            if !crate::keys::poll(std::time::Duration::from_millis(100))? {
                 continue;
             }
         }
-        match event::read()? {
+        match crate::keys::read()? {
             Event::Paste(text) => text.chars().for_each(|c| line_insert(&mut buf, c)),
             Event::Key(key) if key.kind != KeyEventKind::Release => match line_key(&mut buf, &key) {
                 LineKey::Edit => {}

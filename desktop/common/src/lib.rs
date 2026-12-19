@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 #[allow(dead_code, unused_imports)]
 #[path = "../../../cli/src/api_types.rs"]
 pub mod api_types;
+/// The one version order, from the one shared file.
+pub mod version_order {
+    pub use crate::api_types::Version;
+}
 
 pub use api_types::API_VERSION;
 

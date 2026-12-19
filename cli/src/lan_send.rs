@@ -17,7 +17,7 @@ pub(crate) async fn start(context: &filament_transport::TransportContext, tx: Un
 /// The circular-route guard for a one-shot: every paired device's recorded
 /// overlay addresses (the daemon's live table is not ours to read).
 pub(crate) fn ownership(_target: &str) -> Ownership {
-    let stored = crate::devices_store::devices_load().into_iter().map(|(n, _)| {
+    let stored = crate::devices_store::paired_labels().into_iter().map(|n| {
         let (_, v6, v4) = crate::device_view::devices_info(&n).unwrap_or((0, None, None));
         (n, v6, v4)
     });
