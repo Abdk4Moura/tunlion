@@ -1906,7 +1906,7 @@ pub(crate) async fn send_cmd(
         conn.tick_upgrade_prober().await;
         let Some(ev) = ev else { continue };
 
-        let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        let Some((ev, event_source)) = conn.stage_event(ev) else { continue };
         // The one place the send loop receives a control frame from a link:
         // say what arrived, so a send that logs "no answer" can be told apart
         // from one whose answers never reached the loop.
@@ -3420,6 +3420,12 @@ pub(crate) async fn send_cmd(
                             ));
                         }
                     }
+                }
+                Some("link-revoked") if filament_peerloop::conn::PathRefusal::from_frame(&v).is_some() => {
+                    // This is a path decision, not a denial of the transfer.
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        None, conn.reply_transports(&pid, event_source), &v,
+                    ).await;
                 }
                 // The receiver forgot or revoked this device while the send ran
                 // and is closing the link: a refusal (exit 4), not a lost peer.

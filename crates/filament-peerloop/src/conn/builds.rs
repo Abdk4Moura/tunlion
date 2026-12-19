@@ -225,6 +225,64 @@ pub(super) fn discard_state(state: BuildState, peer: Arc<net::Peer>) {
     close_built(peer);
 }
 
+fn candidate_transport(ev: &Ev, built: &BuiltPeer) -> Option<Arc<dyn net::Transport>> {
+    let Ev::Sourced { source, inner, .. } = ev else { return None };
+    let Ev::ChannelReady(pid, transport) = inner.as_ref() else { return None };
+    (*source == built.source && pid == &built.peer_id).then(|| transport.clone())
+}
+
+pub(super) fn refuse_built_candidate(
+    log: Arc<dyn crate::host::LogSink>,
+    state: BuildState,
+    built: BuiltPeer,
+    reason: super::PathRefusal,
+) {
+    let ready = state.early.iter().find_map(|ev| candidate_transport(ev, &built));
+    let mut rx = state.events_rx.into_inner().unwrap_or_else(|p| p.into_inner());
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + super::REFUSAL_ACK_BUDGET;
+        let ready = tokio::time::timeout_at(deadline, async {
+            if ready.is_some() { return ready; }
+            while let Some(ev) = rx.recv().await {
+                if let Some(t) = candidate_transport(&ev, &built) { return Some(t); }
+            }
+            None
+        }).await.ok().flatten();
+        let Some(t) = ready else {
+            log.debug(&format!(
+                "link-revoked to {} ({}): dropped_no_transport (the candidate never reached ChannelReady)",
+                built.peer_id, reason.wire()
+            ));
+            close_built(built.peer);
+            return;
+        };
+        let nonce = super::refusal_nonce();
+        let frame = reason.frame(&nonce);
+        let watch = super::AckWatch { pid: built.peer_id.clone(), nonce, signal: None, stream: Some(rx) };
+        let notified = super::NotifiedClose {
+            pid: built.peer_id,
+            t,
+            frame,
+            watch: Some(watch),
+            budget: deadline.saturating_duration_since(tokio::time::Instant::now()),
+            closing: Vec::new(),
+            peer: Some(built.peer),
+        };
+        notified.run(log).await;
+    });
+}
+
+impl Conn {
+    pub(super) fn notify_parked_rescue(&mut self, pid: &str) {
+        let Some((built, _, notified)) = self.resil.rescue_parked.get_mut(pid) else { return };
+        if *notified { return; }
+        let Some(state) = self.builds.builds.get(pid) else { return };
+        let Some(t) = state.early.iter().find_map(|ev| candidate_transport(ev, built)) else { return };
+        *notified = true;
+        self.notify_path_refusal(pid, t, super::PathRefusal::RescueParked, false, None);
+    }
+}
+
 /// Move the build's own queued events into its bounded early buffer. Returns
 /// false when a bound was hit; the caller cancels that build. Nothing from the
 /// previous link can enter this channel, so everything here is candidate-local.
@@ -1216,16 +1274,17 @@ impl Conn {
                     "a second rescue candidate for {pid} while one is parked"
                 );
                 self.builds.builds.insert(pid.clone(), state);
-                if let Some((old, _)) = self.resil.rescue_parked.insert(pid, (built, Instant::now())) {
+                if let Some((old, _, _)) = self.resil.rescue_parked.insert(pid.clone(), (built, Instant::now(), false)) {
                     discard_built(old);
                 }
+                self.notify_parked_rescue(&pid);
                 return;
             }
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
                 built.peer_id, built.caller
             ));
-            discard_state(state, built.peer);
+            refuse_built_candidate(self.log.clone(), state, built, super::PathRefusal::IncumbentUp);
             return;
         }
         let live = self.has_live_transport(&built.peer_id);
