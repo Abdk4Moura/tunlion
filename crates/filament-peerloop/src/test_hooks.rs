@@ -13,10 +13,13 @@ mod on {
         let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let spin = ms("TUNLION_TEST_EXEC_OPEN_SPIN_MS");
         if spin > 0 {
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(spin);
-            let mut n = 0u64;
-            while std::time::Instant::now() < until {
-                n = std::hint::black_box(n.wrapping_add(1));
+            // That much of the thread's own CPU time, however long it takes.
+            let cpu = crate::recv::loop_budget::thread_cpu;
+            if let Some(start) = cpu() {
+                let mut n = 0u64;
+                while cpu().unwrap_or(start).saturating_sub(start) < std::time::Duration::from_millis(spin) {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
             }
         }
         let block = ms("TUNLION_TEST_EXEC_OPEN_BLOCK_MS");

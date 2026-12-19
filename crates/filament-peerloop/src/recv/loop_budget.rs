@@ -119,7 +119,7 @@ impl Exceeded {
 const NO_EVENT: &str = "none";
 
 /// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`, Linux and macOS).
-fn thread_cpu() -> Option<Duration> {
+pub(crate) fn thread_cpu() -> Option<Duration> {
     #[cfg(unix)]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -664,9 +664,11 @@ mod tests {
         const BUDGET: Duration = Duration::from_millis(25);
         let mut spun = IterationBudget::new(BUDGET, false, None);
         spun.enter("handler");
-        let until = std::time::Instant::now() + Duration::from_millis(30);
+        // 30 ms of the thread's own CPU time, however long the machine
+        // takes to give it.
+        let start = thread_cpu().expect("a thread CPU clock");
         let mut n = 0u64;
-        while std::time::Instant::now() < until {
+        while thread_cpu().unwrap().saturating_sub(start) < Duration::from_millis(30) {
             n = std::hint::black_box(n.wrapping_add(1));
         }
         let spun = spun.finish().expect("30 ms of work is over a 25 ms budget");
