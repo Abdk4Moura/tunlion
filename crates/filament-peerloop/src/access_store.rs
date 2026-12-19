@@ -3356,38 +3356,150 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
 
 pub struct AccessLock {
     _file: File,
+    #[allow(dead_code)]
     path: PathBuf,
+    pl: Arc<PathLock>,
 }
 
-/// The store locks this process holds now, by lock path: a lock that is busy
-/// while this process holds none of it is another process's.
-static HELD_HERE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, usize>>> = std::sync::Mutex::new(None);
+/// Where this process stands on one store lock. Threads of this process
+/// serialize on it BEFORE the kernel lock, so the kernel lock is only ever
+/// contended by other processes, and "this process holds it" is one fact
+/// with the lock itself, read and written under the same mutex.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// No thread of this process holds or is taking it.
+    Free,
+    /// A thread of this process found it held by another process and is
+    /// waiting in the kernel for that process to let go.
+    Waiting,
+    /// A thread of this process holds it.
+    Held,
+}
 
-fn note_held(path: &Path, delta: isize) {
-    let mut g = HELD_HERE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = g.get_or_insert_with(Default::default);
-    let n = map.entry(path.to_path_buf()).or_insert(0);
-    *n = (*n as isize + delta).max(0) as usize;
-    if *n == 0 {
-        map.remove(path);
-    }
+struct PathLock {
+    phase: std::sync::Mutex<Phase>,
+    freed: std::sync::Condvar,
+}
+
+/// One `PathLock` per lock path, for the life of the process.
+static PATH_LOCKS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Arc<PathLock>>>> =
+    std::sync::Mutex::new(None);
+
+fn path_lock(path: &Path) -> Arc<PathLock> {
+    let mut g = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default)
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(PathLock { phase: std::sync::Mutex::new(Phase::Free), freed: std::sync::Condvar::new() }))
+        .clone()
 }
 
 /// Does another process hold the store lock under `config_dir` now? It may be
 /// writing a change the daemon has not been told of yet. False while this
 /// process holds it (its own writes), and when the lock is free. A lock that
-/// cannot even be tried counts as held. Never waits.
+/// cannot even be tried counts as held. Never waits on the kernel lock.
+///
+/// Asked under this process's `PathLock`: while a thread here holds it the
+/// answer is no; while one waits for another process, yes; with neither, no
+/// thread here can take it during the try, so a held kernel lock is another
+/// process's.
 pub fn held_by_another_process(config_dir: &Path) -> bool {
     let lock_path = config_dir.join(ACCESS_DIR).join(LOCK_FILE);
-    let mine = HELD_HERE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| m.contains_key(&lock_path));
-    if mine {
-        return false;
+    let pl = path_lock(&lock_path);
+    let phase = pl.phase.lock().unwrap_or_else(|e| e.into_inner());
+    match *phase {
+        Phase::Held => false,
+        Phase::Waiting => true,
+        Phase::Free => match open_lock_file(&lock_path) {
+            Ok(file) => match os_lock(&file, false) {
+                Ok(true) => {
+                    os_unlock(&file);
+                    false
+                }
+                _ => true,
+            },
+            Err(_) => true,
+        },
     }
-    !matches!(AccessLock::acquire_mode(&lock_path, false), Ok(Some(_)))
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        crate::recv::store::create_private_dir_all(parent)?;
+    }
+    #[allow(unused_mut)]
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Take the kernel lock on `file`: `Ok(false)` when `block` is false and
+/// another holder has it.
+fn os_lock(file: &File, block: bool) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let op = if block { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+        if unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
+            let e = io::Error::last_os_error();
+            if !block && e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+        let flags = if block { LOCKFILE_EXCLUSIVE_LOCK } else { LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY };
+        let ok = unsafe { LockFileEx(handle, flags, 0, u32::MAX, u32::MAX, &mut overlapped) };
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            // ERROR_LOCK_VIOLATION: another handle holds it.
+            if !block && e.raw_os_error() == Some(33) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, block);
+        Ok(true)
+    }
+}
+
+fn os_unlock(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+        unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped) };
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
 }
 
 
@@ -3515,89 +3627,56 @@ impl AccessLock {
     }
 
     /// `wait`: block until the lock is free. Otherwise `Ok(None)` when another
-    /// holder has it.
+    /// holder (a thread here or another process) has it.
+    ///
+    /// Threads of this process take the `PathLock` first (blocking on its
+    /// condvar, never on the kernel), then the kernel lock, which only another
+    /// process can then contend.
     fn acquire_mode(path: &Path, wait: bool) -> io::Result<Option<Self>> {
-        if let Some(parent) = path.parent() {
-            crate::recv::store::create_private_dir_all(parent)?;
+        let pl = path_lock(path);
+        let mut phase = pl.phase.lock().unwrap_or_else(|e| e.into_inner());
+        while *phase != Phase::Free {
+            if !wait {
+                return Ok(None);
+            }
+            phase = pl.freed.wait(phase).unwrap_or_else(|e| e.into_inner());
         }
-        #[allow(unused_mut)]
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let file = open_lock_file(path)?;
+        if os_lock(&file, false)? {
+            *phase = Phase::Held;
+            return Ok(Some(AccessLock { _file: file, path: path.to_path_buf(), pl: pl.clone() }));
         }
-        let file = opts.open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-            let rc = unsafe { libc::flock(fd, op) };
-            if rc != 0 {
-                let e = io::Error::last_os_error();
-                if !wait && e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                    return Ok(None);
-                }
-                return Err(e);
+        if !wait {
+            return Ok(None);
+        }
+        // Another process holds it: wait for it in the kernel, as `Waiting`,
+        // so no other thread here starts a take meanwhile.
+        *phase = Phase::Waiting;
+        drop(phase);
+        let taken = os_lock(&file, true);
+        let mut phase = pl.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match taken {
+            Ok(_) => {
+                *phase = Phase::Held;
+                Ok(Some(AccessLock { _file: file, path: path.to_path_buf(), pl: pl.clone() }))
+            }
+            Err(e) => {
+                *phase = Phase::Free;
+                pl.freed.notify_one();
+                Err(e)
             }
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::{
-                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-            };
-            use windows_sys::Win32::System::IO::OVERLAPPED;
-            let handle = file.as_raw_handle() as HANDLE;
-            let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
-            let flags = if wait { LOCKFILE_EXCLUSIVE_LOCK } else { LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY };
-            let ok = unsafe {
-                LockFileEx(
-                    handle,
-                    flags,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut overlapped,
-                )
-            };
-            if ok == 0 {
-                let e = io::Error::last_os_error();
-                // ERROR_LOCK_VIOLATION: another handle holds it.
-                if !wait && e.raw_os_error() == Some(33) {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        let _ = wait;
-        note_held(path, 1);
-        Ok(Some(AccessLock { _file: file, path: path.to_path_buf() }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
-        note_held(&self.path, -1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-            use windows_sys::Win32::System::IO::OVERLAPPED;
-            let handle = self._file.as_raw_handle() as HANDLE;
-            let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
-            unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped) };
-        }
+        // Let go of the kernel lock, then of this process's phase, as one
+        // step under the phase mutex: a probe never sees the gap.
+        let mut phase = self.pl.phase.lock().unwrap_or_else(|e| e.into_inner());
+        os_unlock(&self._file);
+        *phase = Phase::Free;
+        self.pl.freed.notify_one();
     }
 }
 
