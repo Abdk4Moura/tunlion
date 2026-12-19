@@ -9490,15 +9490,19 @@ mod tests {
         assert!(other_live, "another device's credential is untouched");
     }
 
-    /// Every order of the owner's ledger actions over three devices, to depth 3,
+    /// Every order of the owner's ledger actions over three devices, to depth 5,
     /// on the real store and engine (not a model of them): after each one, a
     /// credential the engine counts live is held on a device the engine counts
     /// as a member in good standing (enrolled, not removed, not frozen). The
     /// fuzzer reaches this ledger through the CLI by random sequences; this
     /// visits every one of these orders, so "a removed device's credential
     /// stays listed" is answered for all of them, not for the ones drawn.
+    /// The check reads only the store, so a store already walked with as many
+    /// steps left is not walked again: every order is covered, each distinct
+    /// store is judged once.
     #[test]
     fn a_live_credential_is_always_held_on_a_device_in_good_standing() {
+        const DEPTH: usize = 5;
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let verifier = OwnerVerifier::tunlion();
@@ -9520,7 +9524,9 @@ mod tests {
         ] {
             base.insert(&sign_phrase(&phrase, o).encode(), &verifier).unwrap();
         }
-        let actions: Vec<(&str, Object)> = vec![
+        // Signing is deterministic: an unfreeze names the one freeze object.
+        let freeze_of = |d: [u8; 32]| sign_phrase(&phrase, Object::Freeze { device: d }).hash();
+        let actions: Vec<(&str, Signed)> = vec![
             ("enrol x", Object::Enrol { device: x, until: None, name: None }),
             ("enrol y", Object::Enrol { device: y, until: None, name: None }),
             ("cred on x", Object::CredAdd { cred: cred(kx, x) }),
@@ -9529,55 +9535,73 @@ mod tests {
             ("remove y", Object::Remove { device: y }),
             ("freeze x", Object::Freeze { device: x }),
             ("freeze y", Object::Freeze { device: y }),
+            ("unfreeze x", Object::Unfreeze { freeze: freeze_of(x) }),
+            ("unfreeze y", Object::Unfreeze { freeze: freeze_of(y) }),
             ("cred x removed", Object::CredRm { key: PublicKey::ed25519(kx), keep: vec![] }),
             ("cred y removed", Object::CredRm { key: PublicKey::ed25519(ky), keep: vec![] }),
-        ];
+        ]
+        .into_iter()
+        .map(|(l, o)| (l, sign_phrase(&phrase, o)))
+        .collect();
         let holders = [(kx, x, "x"), (ky, y, "y")];
-        let mut visited = 0usize;
-        let mut violations: Vec<String> = Vec::new();
-        fn walk(
-            store: &Store,
-            path: &mut Vec<&'static str>,
-            depth: usize,
-            actions: &[(&'static str, Object)],
-            phrase: &RecoveryPhrase,
-            verifier: &OwnerVerifier,
-            holders: &[([u8; 32], [u8; 32], &'static str)],
-            srv: &[u8; 32],
-            visited: &mut usize,
-            distinct: &mut std::collections::HashSet<Hash>,
-            violations: &mut Vec<String>,
-        ) {
-            *visited += 1;
-            distinct.insert(store.fingerprint());
-            let b = bridge_store(store, Some(srv), &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
-            let e = Engine::new(&b.objects, &b.local, &b.world, 100);
-            for (k, dev, name) in holders {
-                let (live, declared) = e.credential(&cred_id(&PublicKey::ed25519(*k)));
-                let held_on = declared.and_then(|(_, h)| h);
-                if live && held_on == Some(device_id(dev)) && !e.device_ok(&device_id(dev)) && violations.len() < 6 {
-                    violations.push(format!("credential on {name} live, its device is not ok, after: {}", path.join(", ")));
+        struct Walk<'a> {
+            actions: &'a [(&'static str, Signed)],
+            verifier: &'a OwnerVerifier,
+            holders: &'a [([u8; 32], [u8; 32], &'static str)],
+            srv: [u8; 32],
+            // store -> the most steps left it was walked with
+            walked: std::collections::HashMap<Hash, usize>,
+            judged: usize,
+            refused: usize,
+            violations: Vec<String>,
+        }
+        impl Walk<'_> {
+            fn go(&mut self, store: &Store, path: &mut Vec<&'static str>, left: usize) {
+                let fp = store.fingerprint();
+                match self.walked.get(&fp) {
+                    Some(&had) if had >= left => return,
+                    Some(_) => {}
+                    None => {
+                        self.judged += 1;
+                        let b = bridge_store(store, Some(&self.srv), &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+                        let e = Engine::new(&b.objects, &b.local, &b.world, 100);
+                        for (k, dev, name) in self.holders {
+                            let (live, declared) = e.credential(&cred_id(&PublicKey::ed25519(*k)));
+                            let held_on = declared.and_then(|(_, h)| h);
+                            if live && held_on == Some(device_id(dev)) && !e.device_ok(&device_id(dev)) && self.violations.len() < 6 {
+                                self.violations.push(format!("credential on {name} live, its device is not ok, after: {}", path.join(", ")));
+                            }
+                        }
+                    }
                 }
-            }
-            if depth == 0 {
-                return;
-            }
-            for (label, obj) in actions {
-                let mut next = store.clone();
-                if next.insert(&sign_phrase(phrase, obj.clone()).encode(), verifier).is_err() {
-                    continue;
+                self.walked.insert(fp, left);
+                if left == 0 {
+                    return;
                 }
-                path.push(label);
-                walk(&next, path, depth - 1, actions, phrase, verifier, holders, srv, visited, distinct, violations);
-                path.pop();
+                for (label, obj) in self.actions {
+                    let mut next = store.clone();
+                    if next.insert(&obj.encode(), self.verifier).is_err() {
+                        self.refused += 1;
+                        continue;
+                    }
+                    path.push(label);
+                    self.go(&next, path, left - 1);
+                    path.pop();
+                }
             }
         }
-        let mut distinct = std::collections::HashSet::new();
-        walk(&base, &mut Vec::new(), 3, &actions, &phrase, &verifier, &holders, &srv, &mut visited, &mut distinct, &mut violations);
+        let mut w = Walk { actions: &actions, verifier: &verifier, holders: &holders, srv, walked: Default::default(), judged: 0, refused: 0, violations: Vec::new() };
+        w.go(&base, &mut Vec::new(), DEPTH);
+        let orders: usize = (0..=DEPTH).map(|d| actions.len().pow(d as u32)).sum();
         // The counts the rule book's COVERAGE.md reports (`--nocapture` shows them).
-        eprintln!("ledger exploration: {visited} orders, {} distinct stores, depth 3, {} actions", distinct.len(), actions.len());
-        assert!(visited > 1_000, "explored only {visited} states");
-        assert!(violations.is_empty(), "{} states visited; first violations:\n{}", visited, violations.join("\n"));
+        eprintln!(
+            "ledger exploration: depth {DEPTH}, {} actions, {orders} orders, {} distinct stores judged, {} refused inserts",
+            actions.len(),
+            w.judged,
+            w.refused
+        );
+        assert!(w.judged > 500, "judged only {} stores", w.judged);
+        assert!(w.violations.is_empty(), "{} stores judged; first violations:\n{}", w.judged, w.violations.join("\n"));
     }
 
     #[test]
