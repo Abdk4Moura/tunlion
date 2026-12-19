@@ -27,8 +27,10 @@ pub(crate) struct DatagramCounters {
     pub(crate) rx_read: AtomicU64,
     /// IP packets queued for the L3 pump.
     pub(crate) rx_ip: AtomicU64,
-    /// IP packets dropped because the pump's queue was full.
+    /// IP packets dropped because the pump's queue was full (the backstop).
     pub(crate) rx_queue_full: AtomicU64,
+    /// IP packets dropped because they waited past `RX_MAX_SOJOURN`.
+    pub(crate) rx_stale: AtomicU64,
 }
 
 impl DatagramCounters {
@@ -71,6 +73,7 @@ impl DatagramCounters {
             "rx_dropped_in_quinn": rx_frames.saturating_sub(rx_read),
             "rx_ip": self.rx_ip.load(Relaxed),
             "rx_queue_full": self.rx_queue_full.load(Relaxed),
+            "rx_stale": self.rx_stale.load(Relaxed),
             "path_lost_packets": st.path.lost_packets,
             "path_congestion_events": st.path.congestion_events,
             "path_cwnd": st.path.cwnd,
@@ -81,8 +84,20 @@ impl DatagramCounters {
     }
 }
 
+/// How long an inbound IP packet may wait for the L3 pump before it is
+/// dropped (and counted as `rx_stale`). The queue is bounded by time, like a
+/// router's buffer, not by a packet count: the 256-slot queue this replaces
+/// dropped a burst arriving at line rate whenever the pump's one-packet TUN
+/// writes fell a few hundred packets behind, and the inner TCP read each drop
+/// as congestion (measured: every inner retransmit at 20 ms RTT matched one).
+const RX_MAX_SOJOURN: std::time::Duration = std::time::Duration::from_millis(25);
+/// A backstop so a pump that stopped reading cannot hold unbounded memory:
+/// about 25 ms at 3 Gbit/s of 1280-byte packets, 10 MiB.
+const RX_QUEUE_PACKETS: usize = 8192;
+
 pub(super) struct PrimaryDatagrams {
-    ip: Mutex<mpsc::Receiver<Bytes>>,
+    ip: Mutex<mpsc::Receiver<(std::time::Instant, Bytes)>>,
+    counters: Arc<DatagramCounters>,
     acks: std::sync::Mutex<mpsc::Receiver<HeartbeatAck>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -93,7 +108,7 @@ impl PrimaryDatagrams {
         progress: crate::heartbeat::LoopProgress,
         counters: Arc<DatagramCounters>,
     ) -> Self {
-        let (ip_tx, ip) = mpsc::channel(256);
+        let (ip_tx, ip) = mpsc::channel(RX_QUEUE_PACKETS);
         let task_counters = counters.clone();
         let (ack_tx, acks) = mpsc::channel(8);
         let task = tokio::spawn(async move {
@@ -114,7 +129,7 @@ impl PrimaryDatagrams {
                         });
                     }
                     None if packet.first().is_some_and(|b| matches!(b >> 4, 4 | 6)) => {
-                        if ip_tx.try_send(packet).is_ok() {
+                        if ip_tx.try_send((std::time::Instant::now(), packet)).is_ok() {
                             task_counters.rx_ip.fetch_add(1, Relaxed);
                         } else {
                             task_counters.rx_queue_full.fetch_add(1, Relaxed);
@@ -126,18 +141,21 @@ impl PrimaryDatagrams {
         });
         Self {
             ip: Mutex::new(ip),
+            counters,
             acks: std::sync::Mutex::new(acks),
             task,
         }
     }
 
     pub(super) async fn recv_ip(&self) -> Result<Bytes> {
-        self.ip
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| anyhow!("primary datagram lane closed"))
+        let mut ip = self.ip.lock().await;
+        loop {
+            let (queued, packet) = ip.recv().await.ok_or_else(|| anyhow!("primary datagram lane closed"))?;
+            if queued.elapsed() <= RX_MAX_SOJOURN {
+                return Ok(packet);
+            }
+            self.counters.rx_stale.fetch_add(1, Relaxed);
+        }
     }
 
     pub(super) fn take_ack(&self) -> Option<HeartbeatAck> {

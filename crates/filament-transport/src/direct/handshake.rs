@@ -133,16 +133,18 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     tc.stream_receive_window(quinn::VarInt::from_u32(16_777_216));
     tc.receive_window(quinn::VarInt::from_u32(33_554_432));
     tc.send_window(16_777_216_u64);
-    // Congestion control: BBR by default (tolerates non-congestion loss).
-    // CUBIC can be selected via TUNLION_CUBIC=1 — it responds more
-    // aggressively to policer loss (rate-limit drops), which can hold closer
-    // to the link ceiling on policed paths (e.g. DO 2 Gbps VM cap).
-    if std::env::var("TUNLION_CUBIC").map(|v| v == "1").unwrap_or(false) {
-        use quinn_proto::congestion::CubicConfig;
-        tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
-    } else {
-        tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::BbrConfig::default()));
-    }
+    // Congestion control: CUBIC. quinn 0.11's BBR pins the window of a link
+    // that carries the L3 overlay at about its initial window (15 KB): measured
+    // on a 20 ms path, the window stayed at 14,981 bytes for a whole transfer
+    // while datagrams queued behind it, 5.6 Mbit/s against 1.3 Gbit/s for
+    // kernel WireGuard on the same rig; with CUBIC the window grew to tens of
+    // MB and the queue stayed empty. The likely mechanism: its bandwidth filter
+    // takes samples only while the sender is not application-limited, a
+    // tunnel's sender is application-limited most of the time, and with no
+    // estimate `get_target_cwnd` returns the initial window. Not yet confirmed
+    // inside quinn; to be reported upstream with this repro, and BBR revisited
+    // on a fixed quinn.
+    tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::CubicConfig::default()));
     // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
     // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
     // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.

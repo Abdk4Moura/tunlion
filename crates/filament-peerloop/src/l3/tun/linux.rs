@@ -217,6 +217,12 @@ impl KernelTun {
         raise_net_admin_ambient();
         ip(&["addr", "add", cidr, "dev", name]).with_context(|| format!("ip addr add {cidr} dev {name}"))?;
         ip(&["link", "set", "dev", name, "mtu", &mtu.to_string()]).context("ip link set mtu")?;
+        // The queue between the host and this daemon's TUN reader. The kernel
+        // default (500) dropped bursts of an inner TCP window while the reader
+        // was one packet at a time behind (counted as the TUN's tx_dropped):
+        // 352 drops in a 10 s transfer at 20 ms RTT. 2000 packets is about
+        // 14 ms at 1.5 Gbit/s of 1280-byte packets.
+        ip(&["link", "set", "dev", name, "txqueuelen", "2000"]).context("ip link set txqueuelen")?;
         ip(&["link", "set", "dev", name, "up"]).context("ip link set up")?;
 
         let fd = AsyncFd::new(owned).context("register tun fd with the reactor")?;
