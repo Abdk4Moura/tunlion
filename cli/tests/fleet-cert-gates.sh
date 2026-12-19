@@ -151,6 +151,19 @@ dump_fleet_steps() {
   echo "-- fleet steps ($1) --"
   tail -n +"$((${3:-0} + 1))" "$2" 2>/dev/null | grep -E "fleet pid=|fleet unverified for" | tail -20
 }
+# The life of every owner link a hello carrying device key $3 (hex) arrived
+# on since line $2 of the owner log $1: how each link opened, what it heard
+# and what closed it (drop_link names the caller). A hello judged on a link
+# that is already gone (step=ignored reason=no-transport) is explained here.
+dump_link_life() {
+  local f="$1" from="${2:-0}" key="${3:0:16}" pid
+  echo "-- owner link life for device ${key} --"
+  [ -n "$key" ] || return 0
+  for pid in $(tail -n +"$((from + 1))" "$f" 2>/dev/null | grep -E "fleet pid=[^ ]+ .*dev=${key}" | grep -oE "fleet pid=[^ ]+" | sort -u | cut -d= -f2); do
+    tail -n +"$((from + 1))" "$f" | grep -F "$pid" | grep -vE "^\[STALL\]" \
+      | grep -E "link (opened|closed|verdict)|drop_link|identity|retire|replaced|step=" | tail -25 | sed "s|^|$pid: |"
+  done
+}
 # Signaling health as each daemon logged it, and the fixture backend's tail,
 # so a signaling stall is evidenced on its own rather than folded into a
 # binding verdict.
@@ -636,6 +649,7 @@ PY
       dump_fleet_steps "impostor, this variant" "$WORK/up-$MALLORY-$tag.log"
       dump_signaling "$WORK/up.log" "$WORK/up-$MALLORY-$tag.log" "$WORK/up-$SPOKE.log"
     fi
+    dump_link_life "$WORK/up.log" "$owner_log_from" "$MALLORY_PUB"
     bad "gateI-$tag: transplant refusal line absent (containment=$([ "$attempted$victim_ok$intact$execref" = "1111" ] && echo held || echo broken); no refusal emitted for this attempt)"
   fi
   # NOT EXERCISED is its own verdict, neither a pass nor a product failure:
