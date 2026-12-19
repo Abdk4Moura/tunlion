@@ -763,14 +763,17 @@ class LocalMesh:
         return obs
 
     def _probe_pairs(self, up, names):
-        """`l3` and `dns` for every ordered pair of `up`, one probe after another."""
-        l3, dns = {}, {}
-        for a in up:
-            for b in up:
-                if a != b:
-                    l3[f"{a}>{b}"] = self._l3(a, b, names)
-                    dns[f"{a}>{b}"] = self._dns(a, b, names)
-        return l3, dns
+        """`l3` and `dns` for every ordered pair of `up`, all at once: a poll
+        costs one probe's time (a cut pair waits out its timeout), not the sum,
+        so a settle is read to within one probe."""
+        from concurrent.futures import ThreadPoolExecutor
+        pairs = [(a, b) for a in up for b in up if a != b]
+        if not pairs:
+            return {}, {}
+        with ThreadPoolExecutor(max_workers=2 * len(pairs)) as ex:
+            l3 = {f"{a}>{b}": ex.submit(self._l3, a, b, names) for a, b in pairs}
+            dns = {f"{a}>{b}": ex.submit(self._dns, a, b, names) for a, b in pairs}
+            return {k: f.result() for k, f in l3.items()}, {k: f.result() for k, f in dns.items()}
 
     def _mark_iter(self):
         """A poll of the observation begins: what a daemon logged before the
