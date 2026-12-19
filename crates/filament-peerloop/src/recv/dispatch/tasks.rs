@@ -54,6 +54,36 @@ pub(super) fn spawn_state_ping(
     inflight.insert(pid.to_string(), task);
 }
 
+/// How long one owner-ask push (the book read and its sends) may take
+/// before it is abandoned; the next tick pushes again.
+pub(super) const OWNER_ASK_PUSH_BOUND: Duration = Duration::from_secs(10);
+
+/// Push the owner-ask frames due on `links` (device key, link id, transport)
+/// off the event loop: the ask book is read and written on a blocking worker
+/// (`owner_ask::link::due_frames` takes the book's file lock and fsyncs), and
+/// each frame is sent from this task, never from the loop.
+pub(super) fn spawn_owner_ask_push(
+    dir: std::path::PathBuf,
+    links: Vec<([u8; 32], String, Arc<dyn Transport>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let push = async move {
+            let keys: Vec<([u8; 32], String)> = links.iter().map(|(d, pid, _)| (*d, pid.clone())).collect();
+            let Ok(frames) =
+                tokio::task::spawn_blocking(move || crate::owner_ask::link::due_frames(&dir, &keys)).await
+            else {
+                return;
+            };
+            for (pid, frame) in frames {
+                if let Some((_, _, t)) = links.iter().find(|(_, p, _)| *p == pid) {
+                    let _ = t.send_control(&frame).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(OWNER_ASK_PUSH_BOUND, push).await;
+    })
+}
+
 /// One served sync task. In a reduced profile the type is inert so the loop's
 /// ownership methods stay unconditional.
 #[cfg(feature = "mount-server")]

@@ -1330,22 +1330,32 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// The C30 state ping on each link, off the loop (budget phase
-    /// `state-ping`).
     /// "Ask my phone": push this device's open asks to the phones that
     /// receive them, withdraws while an ask would have lived, and a phone's
     /// undelivered replies to their asker, over proven same-owner sibling
     /// links only (owner_ask/link.rs). Every 2 s; each frame again only after
-    /// its own interval.
-    pub(in crate::recv::dispatch) async fn owner_ask_push(&mut self) {
-        if !self.run.daemon || !crate::owner_ask::link::push_tick() {
+    /// its own interval. Budget phase `owner-ask-push`.
+    ///
+    /// The loop only picks the links. Reading the ask book (a stat, its file
+    /// lock, a read and an fsynced write when the linked set changed) and the
+    /// sends run in one task off the loop (`spawn_owner_ask_push`); a tick
+    /// while the last push still runs starts none.
+    pub(in crate::recv::dispatch) fn owner_ask_push(&mut self) {
+        self.loop_budget.enter("owner-ask-push");
+        if !self.run.daemon {
+            return;
+        }
+        if self.ticks.owner_ask_push.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        if !crate::owner_ask::link::push_tick() {
             return;
         }
         let dir = self.host.config_dir();
         if dir.as_os_str().is_empty() {
             return;
         }
-        let links: Vec<([u8; 32], String)> = self
+        let links: Vec<([u8; 32], String, Arc<dyn Transport>)> = self
             .conn
             .links
             .iter()
@@ -1354,15 +1364,19 @@ impl RecvLoop<'_> {
                     && l.fleet_admitted()
                     && self.conn.link_liveness(pid).answering()
             })
-            .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
+            .filter_map(|(pid, l)| {
+                let device = crate::access_gate::peer_device_key(l)?;
+                Some((device, pid.clone(), l.transport.clone()?))
+            })
             .collect();
-        for (pid, frame) in crate::owner_ask::link::due_frames(&dir, &links) {
-            if let Some(t) = self.conn.transport_of(&pid) {
-                let _ = t.send_control(&frame).await;
-            }
+        if links.is_empty() {
+            return;
         }
+        self.ticks.owner_ask_push = Some(spawn_owner_ask_push(dir, links));
     }
 
+    /// The C30 state ping on each link, off the loop (budget phase
+    /// `state-ping`).
     pub(in crate::recv::dispatch) fn state_ping(&mut self) {
         let RecvLoop {
             ref mut conn,
