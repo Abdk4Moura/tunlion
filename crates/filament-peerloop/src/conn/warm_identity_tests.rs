@@ -5951,24 +5951,32 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     );
 }
 
-/// A link that is SERVING bytes is never torn down for an offer from an
-/// EARLIER peer connection than the one it answered (a late copy of a
-/// connection the peer already replaced); it keeps the old renegotiation path
-/// and its transport. An offer from a LATER connection is the peer replacing
-/// this one, see
-/// `a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_serving`;
-/// a link whose peer answers is kept by `drop_link`'s gate either way.
+/// A link whose peer still ANSWERS (verdict Up) is never torn down for an
+/// offer its responder refuses: `drop_link`'s gate keeps it, with its peer
+/// and transport. The refusal is logged; the offerer still has the working
+/// link it is answering on. A link whose peer does not answer is replaced,
+/// see `a_refused_offer_is_answered_by_a_fresh_responder`.
 #[tokio::test]
 async fn a_serving_link_never_gets_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-serving";
     let first = offer_from(&conn, pid, 2).await;
     conn.ensure_responder(pid, &first["data"]).await.expect("responder");
     conn.apply_signal(pid, first["data"].clone()).await;
     let old = conn.links[pid].peer.clone().expect("responder");
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    conn.links.get_mut(pid).unwrap().transport = Some(serving.clone());
+    let serving: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    {
+        let l = conn.links.get_mut(pid).unwrap();
+        l.transport = Some(serving.clone());
+        l.trusted = true;
+        l.verified_name = Some("far".into());
+    }
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
+        "fixture: the link must be Up"
+    );
 
     let second = offer_from(&conn, pid, 1).await;
     conn.apply_signal(pid, second["data"].clone()).await;

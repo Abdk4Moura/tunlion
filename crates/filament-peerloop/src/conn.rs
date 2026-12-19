@@ -3757,7 +3757,46 @@ impl Conn {
             }
             return;
         }
+        let offer = is_offer_data(&data).then(|| data.clone());
         match peer.handle_signal(data).await {
+            Err(e) if offer.is_some() && e.downcast_ref::<net::DescriptionRefused>().is_some() => {
+                // Refusal is not silence: the old responder can never take an
+                // offer from another DTLS endpoint, and a trace line left the
+                // sender waiting out its watchdog, then retrying into the same
+                // refusal. Say so, and answer it from a fresh responder
+                // (`drop_link`'s gate keeps a link whose peer still answers).
+                let offer = offer.unwrap_or_default();
+                self.log.note(&format!(
+                    "link {from}: offer refused by the current connection ({e}); answering it from a fresh responder"
+                ));
+                if let Err(e) = self.replace_responder(from, &offer).await {
+                    self.log.note(&format!("link {from}: fresh responder for a refused offer failed: {e}"));
+                    return;
+                }
+                let envelope = json!({ "from": from, "data": offer.clone() });
+                if self.build_pending(from) {
+                    self.stage_signal(&envelope);
+                    return;
+                }
+                if self.hold_for_direct(&envelope) {
+                    return;
+                }
+                let replaced = self
+                    .link(from)
+                    .and_then(|l| l.peer.clone())
+                    .filter(|p| !Arc::ptr_eq(p, &peer));
+                let Some(fresh) = replaced else {
+                    self.log.note(&format!(
+                        "link {from}: kept the current connection, its peer still answers; the refused offer stays unanswered"
+                    ));
+                    return;
+                };
+                {
+                    if let Err(e) = fresh.handle_signal(offer).await {
+                        self.log.note(&format!("link {from}: fresh responder could not take the offer: {e}"));
+                    }
+                }
+            }
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
                 if let Err(e) = self.replace_responder(from, &offer).await {
