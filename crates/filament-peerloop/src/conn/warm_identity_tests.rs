@@ -10414,6 +10414,7 @@ async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
         l.identity_proven_fps = None;
         l.transport = Some(Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) }));
         l.admit_fleet([1; 32], sib, u64::MAX);
+        l.peer_daemon = true;
         l
     };
     for keeper in [true, false] {
@@ -10443,6 +10444,38 @@ async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
     }
 }
 
+/// Work for a sibling goes on the link its arbiter keeps, also when the link
+/// was admitted by a fleet hello (no identity proof, so placement's own view
+/// names no key for it): exec gate R placed an exec on a duplicate the
+/// keeper closed a moment later.
+#[tokio::test]
+async fn work_for_a_fleet_sibling_rides_the_kept_link() {
+    let sib = [9u8; 32];
+    let link = |pid: &str, ip: &str, b: u8| {
+        let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
+        l.identity_proven_fps = None;
+        l.identity_binding = BindingStrength::None;
+        l.transport = Some(Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) }));
+        l.admit_fleet([1; 32], sib, u64::MAX);
+        l.verified_name = Some("sib".into());
+        l.peer_daemon = true;
+        l
+    };
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("lan-a".into(), link("lan-a", "192.168.1.7", 2));
+    conn.links.insert("lan-z".into(), link("lan-z", "192.168.1.9", 1));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let higher = [0xffu8; 32];
+    conn.arbiter_link_ready("lan-a", &higher);
+    conn.arbiter_link_ready("lan-z", &higher);
+    let keep = serde_json::json!({ "type": crate::conn::LINK_KEEP, "binding": hex::encode([2u8; 32]), "epoch": 1 });
+    conn.arbiter_frame("lan-a", &keep, &higher);
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-a"));
+    let placed = warm_link_for(&conn, "sib").map(|(p, _)| p);
+    assert_eq!(placed.as_deref(), Some("lan-a"), "work went on a link the keeper does not keep");
+}
+
 /// #965 review: a device's arbiter counts only links on which the sibling's
 /// key is PROVEN. A second link that merely carries the key, unproven, is
 /// neither kept nor closed by it.
@@ -10457,10 +10490,12 @@ async fn a_devices_arbiter_counts_only_proven_links() {
     proven.identity_proven_fps = None;
     proven.transport = Some(at("192.168.1.7", 2));
     proven.admit_fleet([1; 32], sib, u64::MAX);
+    proven.peer_daemon = true;
     let mut unproven = direct_link("lan-u", "sib", "sib", at("192.168.1.8", 1));
     unproven.trusted = false;
     unproven.direct_route = filament_transport::lan::ROUTE_LAN.into();
     unproven.identity_device_pub = Some(sib);
+    unproven.peer_daemon = true;
     conn.links.insert("lan-p".into(), proven);
     conn.links.insert("lan-u".into(), unproven);
     conn.observe_heartbeats();

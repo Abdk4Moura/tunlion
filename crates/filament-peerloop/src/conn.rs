@@ -1583,10 +1583,13 @@ pub fn warm_link_for_in(
             Placement::Reuse { pid } => {
                 // Work for a device goes on the link both ends keep of its
                 // links (`link_arbiter`), when that one serves the request.
-                let kept = links
-                    .iter()
-                    .find(|l| l.pid == pid)
-                    .and_then(|l| l.device_key)
+                // The device is the one the arbiter holds the link under (a
+                // fleet admission is not an identity proof, so the placement
+                // view's proven key can be absent for a sibling link).
+                let kept = conn
+                    .links
+                    .get(&pid)
+                    .and_then(Conn::arbiter_key)
                     .and_then(|k| conn.arbiter_primary(&k));
                 let pid = match kept {
                     Some(k) if k != pid && links.iter().any(|l| l.pid == k && crate::link_manager::serves_requests(l, peer)) => k,

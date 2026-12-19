@@ -17,11 +17,14 @@ pub const LINK_KEEP: &str = "link-keep";
 pub const LINK_KEEP_ACK: &str = "link-keep-ack";
 
 impl Conn {
-    /// The key a link joins its arbiter under: the sibling key a verified
-    /// fleet-hello admitted it as, else a key it proved on a link to the
-    /// device's daemon (the links placement may choose).
-    fn arbiter_key(l: &Link) -> Option<[u8; 32]> {
-        l.fleet_admitted_key().or_else(|| l.peer_daemon.then(|| crate::access_gate::peer_device_key(l)).flatten())
+    /// The key a link joins its arbiter under: exactly the key placement
+    /// reaches the device by (`LinkObs::device_key`, a key proved on a link to
+    /// the device's daemon). The arbiter weighs the links work can be placed
+    /// on and no others: a second notion of "the links to this device" (a
+    /// fleet admission placement does not count) made the arbiter keep a link
+    /// placement never chose, and work went on a duplicate the keeper closed.
+    pub(crate) fn arbiter_key(l: &Link) -> Option<[u8; 32]> {
+        l.peer_daemon.then(|| crate::access_gate::peer_device_key(l)).flatten()
     }
 
     /// The link as the arbiter weighs it: its channel binding, its path class
