@@ -1849,18 +1849,30 @@ async fn exit_closes_a_connecting_peer_connection() {
     conn.apply_signal(pid, offer["data"].clone()).await;
     let peer = conn.links[pid].peer.clone().expect("a connecting responder");
     assert!(conn.links[pid].transport.is_none(), "fixture: no transport yet");
+    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
+    // The peer connection's own state events, watched from before the stop.
+    let (states_tx, mut states) = mpsc::unbounded_channel();
+    peer.raw_pc().on_peer_connection_state_change(Box::new(move |s| {
+        let _ = states_tx.send(s);
+        Box::pin(async {})
+    }));
     conn.close_links_for_exit();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while peer.raw_pc().connection_state()
-        != webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the connecting peer connection outlived the engine's stop (state {:?})",
-            peer.raw_pc().connection_state()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        if peer.raw_pc().connection_state() == State::Closed {
+            return;
+        }
+        while let Some(s) = states.recv().await {
+            if s == State::Closed {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the connecting peer connection outlived the engine's stop (state {:?})",
+        peer.raw_pc().connection_state()
+    );
 }
 
 #[tokio::test]
