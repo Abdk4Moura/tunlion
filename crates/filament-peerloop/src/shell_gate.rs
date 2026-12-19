@@ -416,6 +416,25 @@ mod tests {
         assert!(!scope.withdrawn(host.as_ref()));
     }
 
+    /// A busy store's refusal says it is busy, in the refusal table's words
+    /// and with its own code, never "this device does not know yours": that
+    /// sent the owner after an enrolment that was fine (dovm's `exec mac`,
+    /// 2026-12-19) for what was a lock held a moment.
+    #[tokio::test]
+    async fn a_busy_store_refusal_says_busy() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let held = hold_lock(&rig);
+        let gate = rig.gate(Some(rig.peer), None).await;
+        drop(held);
+        assert!(!gate.allowed());
+        assert_eq!(gate.verdict.reason, Reason::Busy, "a busy store refused as {:?}", gate.verdict.reason);
+        let r = gate.refusal();
+        assert_eq!(r.code, crate::refusal::Code::Busy, "{r:?}");
+        assert!(r.reason.contains(crate::refusal::BUSY_REASON), "{}", r.reason);
+        assert!(!r.reason.contains("does not know yours"), "{}", r.reason);
+    }
+
     /// A revoke written by the lock's holder: no recheck while the lock is
     /// held ends the terminal (no answer), and the first one after it is
     /// released does.

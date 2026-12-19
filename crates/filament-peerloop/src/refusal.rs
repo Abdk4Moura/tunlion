@@ -171,6 +171,9 @@ pub enum Code {
     /// The peer presented a certificate not signed by this device's current
     /// registry owner authority (stale/legacy cert); re-enrol it.
     StaleCert,
+    /// The acceptor could not decide: another program there holds its access
+    /// store. Nothing about this device; ask again shortly.
+    Busy,
 }
 
 /// What the acceptor knows about the invitation that ended, so the initiator
@@ -277,6 +280,7 @@ impl Code {
             Code::MembershipEnded => "membership-ended",
             Code::Lockdown => "lockdown",
             Code::StaleCert => "stale-cert",
+            Code::Busy => "busy",
         }
     }
 
@@ -296,6 +300,7 @@ impl Code {
             "membership-ended" => Code::MembershipEnded,
             "lockdown" => Code::Lockdown,
             "stale-cert" => Code::StaleCert,
+            "busy" => Code::Busy,
             _ => return None,
         })
     }
@@ -318,6 +323,11 @@ pub fn revoked_reason(as_name: Option<&str>) -> String {
         None => "shell revoked for this device here".to_string(),
     }
 }
+
+/// Canonical human reason for a decision the acceptor could not make while
+/// another program there held its access store.
+pub const BUSY_REASON: &str =
+    "this device is busy: another program here holds its access store, so nothing could be decided; try again in a moment";
 
 /// Canonical human reason for a device the acceptor does not recognize.
 pub const UNRECOGNIZED_REASON: &str =
@@ -432,6 +442,7 @@ impl Refusal {
             Code::MembershipEnded => MEMBERSHIP_ENDED_REASON.to_string(),
             Code::Lockdown => crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown).text("access"),
             Code::StaleCert => LEGACY_CERT_REASON.to_string(),
+            Code::Busy => BUSY_REASON.to_string(),
         };
         Refusal {
             code,

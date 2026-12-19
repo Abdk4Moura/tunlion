@@ -422,6 +422,12 @@ pub(crate) fn remedy_for(
         // Nothing granted anywhere lifts a lockdown, and no request reaches a
         // card: only someone at that device turns it off. Files still work.
         Code::Lockdown => (lockdown_text(peer), None),
+        // Nothing is wrong with this device or its access: the peer could
+        // not decide while another program there held its store.
+        Code::Busy => (
+            format!("'{peer}' could not decide just now: another program there holds its access store. Try again in a moment.", peer = peer.shown()),
+            None,
+        ),
     }
 }
 
@@ -643,6 +649,7 @@ mod tests {
         Code::MembershipEnded,
         Code::Lockdown,
         Code::StaleCert,
+        Code::Busy,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an

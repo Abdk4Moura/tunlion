@@ -56,6 +56,7 @@ impl Verdict {
             Reason::Never => "switched off on this device",
             Reason::OwnerShell => "this is a primary device, and it opens a shell only to a device granted one on it",
             Reason::Lockdown => "this device is in lockdown",
+            Reason::Busy => crate::refusal::BUSY_REASON,
         };
         format!("{what} refused: {why}")
     }

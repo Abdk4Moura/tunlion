@@ -41,6 +41,11 @@ pub enum Reason {
     OwnerShell,
     /// Refused: the target is in lockdown (everything but files).
     Lockdown,
+    /// Refused for now: the target could not decide, because another program
+    /// on it holds its access store (it may be writing a change). Not an
+    /// engine rule: the gate's answer while the store is busy. Asking again
+    /// shortly is the remedy.
+    Busy,
 }
 
 impl Reason {
@@ -59,6 +64,7 @@ impl Reason {
             Reason::Never => "NEVER",
             Reason::OwnerShell => "OWNERSHELL",
             Reason::Lockdown => "LOCKDOWN",
+            Reason::Busy => "BUSY",
         }
     }
 }
