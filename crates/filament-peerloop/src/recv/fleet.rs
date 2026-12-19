@@ -118,12 +118,22 @@ mod fleet_exchange_tests {
     fn a_group_key_joiner_with_no_fleet_rv_still_exchanges_on_a_shaped_link() {
         let web = fleet_exchange(false, true, false, true, false, true);
         assert!(web.send_nonce, "the relayed link opens the challenge");
-        assert!(web.send_hello, "the member owes a hello");
-        assert!(!web.hello_now, "the hello answers the peer's challenge");
         let direct = fleet_exchange(true, true, false, true, false, true);
         assert!(!direct.send_nonce, "a direct link has its own exporter");
-        assert!(direct.send_hello);
-        assert!(direct.hello_now, "the direct link sends the hello at once");
+        #[cfg(feature = "fleet")]
+        {
+            assert!(web.send_hello, "the member owes a hello");
+            assert!(!web.hello_now, "the hello answers the peer's challenge");
+            assert!(direct.send_hello);
+            assert!(direct.hello_now, "the direct link sends the hello at once");
+        }
+        #[cfg(not(feature = "fleet"))]
+        {
+            assert!(!web.send_hello, "no fleet feature: the link never owes a hello");
+            assert!(!web.hello_now);
+            assert!(!direct.send_hello);
+            assert!(!direct.hello_now);
+        }
     }
 
     #[test]
@@ -138,8 +148,16 @@ mod fleet_exchange_tests {
         assert!(!owed_done.send_nonce);
         assert!(!owed_done.send_hello, "nothing is owed on a verified link");
         let pending = fleet_exchange(true, false, true, true, true, false);
-        assert!(pending.send_hello, "the fleet channel itself owes the hello");
-        assert!(pending.hello_now);
+        #[cfg(feature = "fleet")]
+        {
+            assert!(pending.send_hello, "the fleet channel itself owes the hello");
+            assert!(pending.hello_now);
+        }
+        #[cfg(not(feature = "fleet"))]
+        {
+            assert!(!pending.send_hello, "no fleet feature: no hello on the fleet channel");
+            assert!(!pending.hello_now);
+        }
     }
 }
 
