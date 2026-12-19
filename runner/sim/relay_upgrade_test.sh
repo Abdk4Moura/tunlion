@@ -149,7 +149,10 @@ sleep 2
 # bind (port taken, a distro service holding it) leaves no relay at all, and
 # every later "fell to relay" check would then be measuring nothing.
 turn_listening() {
-  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)$TURN_PORT\$"
+  # grep reads all of its input (no -q): under pipefail an early-exiting grep
+  # fails the pipeline when awk takes SIGPIPE, which a host with many sockets
+  # (a long ss listing) hits every time.
+  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -E "(^|:)$TURN_PORT\$" >/dev/null
 }
 if kill -0 "$OWN_TURN" 2>/dev/null && turn_listening; then
   ok "coturn up and listening on udp 127.0.0.1:$TURN_PORT (relay candidates available)"
