@@ -682,11 +682,31 @@ fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Op
     }
 }
 
-/// A redeem's proof under one auth key's public key: an Ed25519 check.
+/// A redeem's proof under one auth key's public key: an Ed25519 check,
+/// made once per process for the same bytes. The answer is a fact about
+/// immutable inputs (the key, the signed message, the proof), and every
+/// derivation from the store bridges it again: unmemoized, listing devices
+/// re-ran every proof per row and cost dovm's daemon 4 s of a core each time.
 fn redeem_proof_holds(public: &[u8; 32], msg: &[u8], proof: &[u8; 64]) -> bool {
+    type Key = ([u8; 32], [u8; 64], Vec<u8>);
+    /// Bounded: a store holds a bounded number of redeems; past this the memo
+    /// starts over rather than grow.
+    const MAX_REMEMBERED: usize = 4096;
+    static CHECKED: std::sync::Mutex<Option<std::collections::HashMap<Key, bool>>> = std::sync::Mutex::new(None);
+    let key: Key = (*public, *proof, msg.to_vec());
+    if let Some(known) = CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()) {
+        return known;
+    }
     #[cfg(test)]
     REDEEM_PROOFS_CHECKED.with(|n| n.set(n.get() + 1));
-    UnparsedPublicKey::new(&ED25519, public).verify(msg, proof).is_ok()
+    let holds = UnparsedPublicKey::new(&ED25519, public).verify(msg, proof).is_ok();
+    let mut g = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= MAX_REMEMBERED {
+        map.clear();
+    }
+    map.insert(key, holds);
+    holds
 }
 
 #[cfg(test)]
