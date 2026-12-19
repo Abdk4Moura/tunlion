@@ -27,6 +27,12 @@
     "linux.installed_mb": "56.9 -> 57.0: +0.1 measured (56.9 -> 57.0)",
     "linux.installer_mb": ".deb 25.92 -> 25.97 (+0.05 measured, 25.91 -> 25.96) and .rpm 25.93 -> 25.98 (+0.05 measured, 25.92 -> 25.97)"
   },
+  "_raised_2026_12_19_ebfc61f0": {
+    "_how": "Raised 2026-12-19, same ruling (old budget plus measured growth). Baseline: the 8a3c1120 measurement above (run on 342d5ed3: CLI 31.36 Linux, 24.33 macOS); measured: desktop-weight run 50409722373 on fresh-mesh ebfc61f0. The tunlion-popover is unchanged to 0.01 MB (16.59 -> 16.6 Linux, 10.9 -> 10.9 macOS); only the bundled CLI grew: Linux 31.36 -> 31.53 MB, macOS 24.33 -> 24.49 MB. Cause: the webrtc fork moved from p1.1 to p1.3 (ICE restart make-before-break, the turn-stream C8/C9 fix) and 115 product commits; no dependency was added (Cargo.lock changes only the fork rev). Nothing to trim. Windows still fits (setup 16.51).",
+    "linux.installed_mb": "57.0 -> 57.2: +0.2 measured (57.0 -> 57.2)",
+    "linux.installer_mb": ".deb 25.97 -> 26.07 (+0.10 measured, 25.96 -> 26.06) and .rpm 25.98 -> 26.08 (+0.10 measured, 25.97 -> 26.07)",
+    "darwin.installer_mb": ".dmg 20.09 -> 20.15: +0.06 measured (20.07 -> 20.13); installed 41.5 still fits 41.6"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -35,10 +41,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 57.0,
+    "installed_mb": 57.2,
     "installer_mb": {
-      ".deb": 25.97,
-      ".rpm": 25.98,
+      ".deb": 26.07,
+      ".rpm": 26.08,
       ".AppImage": 100
     }
   },
@@ -63,7 +69,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 41.6,
     "installer_mb": {
-      ".dmg": 20.09
+      ".dmg": 20.15
     }
   }
 }
