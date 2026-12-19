@@ -1867,7 +1867,7 @@ pub(crate) async fn send_cmd(
                         "  no word from the receiver for {}s while an offer waits: severing the link to re-dial",
                         t.keepalive_silence_ms().unwrap_or_default() / 1000
                     ));
-                    t.sever();
+                    conn.sever_after_notice(&active).await;
                 }
             }
             let severed = conn

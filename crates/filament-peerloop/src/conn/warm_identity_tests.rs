@@ -2956,6 +2956,10 @@ impl Transport for Rec {
         self.alive.store(false, Ordering::Relaxed);
         self.closed.notify_one();
     }
+    fn sever(&self) {
+        self.log.lock().unwrap().push(format!("{}:severed", self.name));
+        self.alive.store(false, Ordering::Relaxed);
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -10344,6 +10348,18 @@ async fn await_path_close(conn: &mut Conn, pid: &str, candidate: &dyn Transport)
     let rec = candidate.as_any().downcast_ref::<Rec>().unwrap();
     tokio::time::timeout(Duration::from_secs(1), rec.closed.notified()).await.expect("close after ack");
     assert!(candidate.is_dead());
+}
+
+#[tokio::test]
+async fn a_half_open_link_is_told_before_it_is_severed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-half-open";
+    let link = Rec::new("link", &log);
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", link.clone()));
+    conn.sever_after_notice(pid).await;
+    assert_eq!(&*log.lock().unwrap(), &["link:link-revoked", "link:severed"]);
+    assert!(link.is_dead());
 }
 
 #[test]
