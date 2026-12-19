@@ -317,6 +317,22 @@ if [ -n "$mkey" ] && { wait_log "$WORK/up-bravo.log" "$u6_refused" 40 \
     ok "gateU6: an impostor's hello on the fleet channel is refused for its unknown key ($mkey) and its link dropped ($who)"
   else bad "gateU6: the impostor's link to $who was not refused and dropped, or a sibling admitted it"; grep -E "$mpid" "$WORK/up-$who.log" | grep -E "fleet|drop_link" | tail -5; fi
 else bad "gateU6: no sibling evaluated the impostor's hello (mallory's device key: '${mkey:-unread}')"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
+# Refusal is not silence: a daemon that refuses a fleet hello on a link has
+# sent its own hello on that link (same pid, same generation) first, so the
+# other side judges it too. Checked on every daemon that met the impostor.
+refused_unGreeted() { # LOG: the refusals made before this daemon's own hello
+  awk '/fleet pid=.* step=sent-hello / && !/reason=send-failed/ {
+         match($0, /pid=[^ ]+/); p=substr($0, RSTART+4, RLENGTH-4)
+         match($0, /gen=[^ ]+/); g=substr($0, RSTART+4, RLENGTH-4); sent[p " " g]=1 }
+       /fleet pid=.* step=dropped / {
+         match($0, /pid=[^ ]+/); p=substr($0, RSTART+4, RLENGTH-4)
+         match($0, /gen=[^ ]+/); g=substr($0, RSTART+4, RLENGTH-4)
+         if (!((p " " g) in sent)) print }' "$1"
+}
+u6b_refusals=$(grep -hcE "fleet pid=.* step=dropped " "$WORK/up-mallory.log" "$WORK/up-bravo.log" "$WORK/up-charlie.log" | awk '{s+=$1} END{print s+0}')
+u6b_bad=$(for n in mallory bravo charlie; do refused_unGreeted "$WORK/up-$n.log" | sed "s/^/$n: /"; done)
+if [ "$u6b_refusals" -gt 0 ] && [ -z "$u6b_bad" ]; then ok "gateU6b: every refusal of a fleet hello came after the refuser's own hello on that link ($u6b_refusals refusals)"
+else bad "gateU6b: a fleet hello was refused before the refuser greeted ($u6b_refusals refusals)"; printf '%s\n' "$u6b_bad" | head -5; fi
 kill "$PID_mallory" 2>/dev/null
 
 # A sibling link adopted onto direct starts its identity over and loses its
