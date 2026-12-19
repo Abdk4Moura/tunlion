@@ -371,7 +371,7 @@ pub(crate) fn agreement_veto(
     peer: &[u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) -> Option<tunlion_access::Reason> {
-    agreement_veto_inner(host, access, peer, verb, true).unwrap_or(Some(tunlion_access::Reason::NoChain))
+    agreement_veto_inner(host, access, peer, verb, true).unwrap_or(Some(tunlion_access::Reason::Busy))
 }
 
 /// [`agreement_veto`], with a store not free within `DECISION_WAIT` told apart

@@ -56,6 +56,7 @@ impl Verdict {
             Reason::Never => "switched off on this device",
             Reason::OwnerShell => "this is a primary device, and it opens a shell only to a device granted one on it",
             Reason::Lockdown => "this device is in lockdown",
+            Reason::Busy => crate::refusal::BUSY_REASON,
         };
         format!("{what} refused: {why}")
     }
@@ -946,7 +947,9 @@ pub fn decide_for(
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
+    // A busy store is refused as busy, in its own words: it says nothing about
+    // the peer, and "does not know yours" sent the owner after a sound enrolment.
+    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::Busy))
 }
 
 /// What the owner's grants say about the accounts `peer` may log in as for a
