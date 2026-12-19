@@ -5942,6 +5942,42 @@ mod tests {
     use tunlion_objects::{authkey_seed, owner_fingerprint, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
 
+    /// The daemon's own lock holds are never "another process": an admission
+    /// refuses while another process holds the store lock, so a false "held"
+    /// here refused the daemon's own peers as "this device does not know
+    /// yours" (dovm's `exec mac`, 2026-12-19, the Mac on 638fb237). The
+    /// probe read the in-process count, then tried the lock: a thread of
+    /// this process that took the lock between the two (or still held it
+    /// after uncounting itself on release) read as another process.
+    #[test]
+    fn this_process_holding_the_lock_is_never_another_process() {
+        let dir = TempDir::new("lock-probe-race");
+        let lock = dir.0.join(ACCESS_DIR).join(LOCK_FILE);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (lock, stop) = (lock.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let held = AccessLock::acquire(&lock).expect("in-process writer");
+                        drop(held);
+                    }
+                })
+            })
+            .collect();
+        let mut false_held = 0;
+        for _ in 0..20_000 {
+            if held_by_another_process(dir.0.as_path()) {
+                false_held += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(false_held, 0, "this process's own lock read as another process's {false_held} times");
+    }
+
     /// One verified read serves every reader until a write changes the files:
     /// the second `open_shared` is the same store (no second read), and a write
     /// by anyone makes the next one a fresh read that sees it.
