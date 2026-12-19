@@ -59,8 +59,10 @@ class Dev:
 # device: the cut is bounded by that link coming up plus one exchange, not by
 # any period. Seconds, at the daemon log's resolution (one second).
 EXCHANGE_BOUND_S = 2
-_TRACE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) gossip trace \w+ \w+ n=\d+ link=(\S+)")
-_CLOSED = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) .*closed the link to '([^']+)'")
+_TS = r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) "
+_UP = re.compile(_TS + r"link verdict \S+ -> Up ")
+_PID_NAME = re.compile(r"pid=(\S+) name=\"([^\"]*)\"(?: verified=Some\(\"([^\"]*)\"\))?")
+_CLOSED = re.compile(_TS + r".*closed the link to '([^']+)'")
 
 
 def _epoch(ts):
@@ -70,20 +72,25 @@ def _epoch(ts):
 
 def heal_cut(before, after, cut_name):
     """From one device's daemon log, the lines `before` and `after` a heal:
-    (link_up, cut) in epoch seconds. `link_up` is the first gossip line on a
-    link the log had not used before the heal (a link that came back); `cut`
-    the first line closing the link to `cut_name`. Either is None when it is
-    not in the log. Pure."""
-    old = {m.group(2) for m in map(_TRACE.match, before) if m}
+    (link_up, cut) in epoch seconds. `cut` is the first line after the heal
+    closing the link to `cut_name` (named, or by a link id the log tied to
+    that name); `link_up` the last link verdict to Up at or before it (the
+    link that carried the removal). Either is None when it is not in the log.
+    Pure."""
+    pids = set()
+    for line in before + after:
+        for pid, name, verified in _PID_NAME.findall(line):
+            if cut_name in (name, verified):
+                pids.add(pid)
     up = cut = None
     for line in after:
-        tm = _TRACE.match(line)
-        if up is None and tm and tm.group(2) not in old:
-            up = _epoch(tm.group(1))
+        um = _UP.match(line)
+        if um and cut is None:
+            up = _epoch(um.group(1))
         cm = _CLOSED.match(line)
-        if cut is None and cm and cut_name in cm.group(2):
+        if cut is None and cm and (cut_name in cm.group(2) or cm.group(2) in pids):
             cut = _epoch(cm.group(1))
-    return up, cut
+    return (up if cut is not None else None), cut
 
 
 class LocalMesh:

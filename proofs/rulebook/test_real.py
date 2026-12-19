@@ -307,26 +307,34 @@ class OnePollCostsOneProbe(unittest.TestCase):
 
 class HealCut(unittest.TestCase):
     """After a heal, the cut of a removed device is read from the daemon log of
-    a device that had not heard of it: when a link came back, when it closed
-    its link to the removed device."""
+    a device that had not heard of it: when the link that carried the removal
+    came Up, when it closed its link to the removed device. Lines from the
+    heal replay on build-1 (2026-12-19, run 1)."""
 
-    BEFORE = ["2026-12-19T12:03:41Z gossip trace send fp n=0 link=OLD ms=42871"]
+    BEFORE = [
+        '2026-12-19T12:35:30Z link verdict Proving -> Up (heartbeat): pid=CPZ60w name="build-1" verified=Some("dev-a") key=5621 route=direct-quic',
+    ]
+    AFTER = [
+        '2026-12-19T12:35:57Z link opened (built): pid=nP6G name="dev-b" verified=None key=none route=direct-quic direct=false gen=4 age=0s',
+        '2026-12-19T12:36:08Z link verdict Proving -> Up (heartbeat): pid=nP6G name="dev-b" verified=Some("dev-b") key=9efa route=direct-quic',
+        '2026-12-19T12:36:09Z gossip trace recv objs n=1 link=nP6G ms=44419',
+        '2026-12-19T12:36:09Z closed the link to \'dev-a\': frozen or removed in access store (device revoked)',
+    ]
 
     def test_the_link_back_and_the_cut_are_read(self):
         from .real import heal_cut
-        after = [
-            "2026-12-19T12:03:50Z gossip trace send fp n=0 link=OLD ms=52000",
-            "2026-12-19T12:06:00Z gossip trace send fp n=0 link=NEW ms=181154",
-            "2026-12-19T12:06:01Z · closed the link to 'dev-a': frozen or removed in access store (device revoked)",
-        ]
-        up, cut = heal_cut(self.BEFORE, after, "dev-a")
+        up, cut = heal_cut(self.BEFORE, self.AFTER, "dev-a")
         self.assertEqual(cut - up, 1)
+
+    def test_a_cut_named_by_link_id_is_the_cut_of_that_device(self):
+        from .real import heal_cut
+        after = self.AFTER[:2] + ["2026-12-19T12:36:10Z closed the link to 'CPZ60w': frozen or removed in access store (device revoked)"]
+        up, cut = heal_cut(self.BEFORE, after, "dev-a")
+        self.assertEqual(cut - up, 2)
 
     def test_no_cut_is_none(self):
         from .real import heal_cut
-        up, cut = heal_cut(self.BEFORE, ["2026-12-19T12:06:00Z gossip trace recv fp n=0 link=NEW ms=1"], "dev-a")
-        self.assertIsNotNone(up)
-        self.assertIsNone(cut)
+        self.assertEqual(heal_cut(self.BEFORE, self.AFTER[:2], "dev-a"), (None, None))
 
     def test_the_oracle_holds_the_cut_to_one_exchange(self):
         from . import model as m, oracle
