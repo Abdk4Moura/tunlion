@@ -330,7 +330,7 @@ pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{bind_endpoint, bind_endpoint_with_context, client_config, kx_refusal, negotiated_group, server_config};
+pub use handshake::{bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.

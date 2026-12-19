@@ -218,3 +218,36 @@ async fn a_dropped_allocation_latches_lost_on_the_next_check() {
     );
     srv.close().await.expect("close");
 }
+
+/// A full-size overlay packet (1280 bytes, the TUN MTU) crosses a relayed
+/// link from its first datagram. `turn::server` refuses DONT-FRAGMENT, as
+/// Cloudflare does, so quinn never runs path MTU discovery here: the link
+/// keeps the size it started at for its whole life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_size_overlay_packet_crosses_a_relay_that_refuses_dont_fragment() {
+    let (srv, addr) = server().await;
+    let a = bounded("allocate a", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("b");
+    assert!(!a.dont_fragment() && !b.dont_fragment(), "the server refuses DONT-FRAGMENT");
+    let (ea, eb) = (endpoint_on(a.clone()), endpoint_on(b.clone()));
+    bounded("permit", b.permit(vec![a.relayed().ip()])).await.expect("permission");
+    let dial = async { ea.connect(b.relayed(), "filament-direct").expect("connect").await.expect("dial") };
+    let accept = async { eb.accept().await.expect("incoming").await.expect("accept") };
+    let (ca, cb) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    for (end, c) in [("dialer", &ca), ("acceptor", &cb)] {
+        let max = c.max_datagram_size().expect("datagrams negotiated");
+        assert!(max >= 1280, "{end}: a relayed link carries {max}-byte datagrams, under the 1280-byte TUN MTU");
+    }
+    let packet = payload(1280);
+    ca.send_datagram(packet.clone().into()).expect("a 1280-byte datagram is accepted");
+    let got = bounded("the full-size datagram", cb.read_datagram()).await.expect("read");
+    assert_eq!(&got[..], &packet[..]);
+    ca.close(0u32.into(), b"done");
+    bounded("release a", a.release()).await.expect("release");
+    bounded("release b", b.release()).await.expect("release");
+    srv.close().await.expect("close");
+}

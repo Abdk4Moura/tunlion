@@ -984,3 +984,43 @@ fn kx_refusal_is_only_the_handshake_failure() {
     assert!(kx_refusal(&closed(40)));
     assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
 }
+
+/// A direct link carries a full-size overlay packet (1280 bytes, the TUN MTU)
+/// from the moment its handshake completes, not only once path MTU discovery
+/// has raised it: until then every full-size packet was dropped. Read at
+/// handshake completion, before any further round trip lets discovery run.
+#[tokio::test]
+async fn a_direct_link_carries_a_full_size_overlay_packet_from_the_start() {
+    let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+    let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+    let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+    let ((dialer, dial_max), (acceptor, acc_max)) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(
+            async {
+                let c = dialing.await.expect("dial handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+            async {
+                let c = acc_ep.accept().await.expect("accept").await.expect("handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+        )
+    })
+    .await
+    .expect("handshake within 20 s");
+    for (end, max) in [("dialer", dial_max), ("acceptor", acc_max)] {
+        let max = max.expect("datagrams negotiated");
+        assert!(max >= 1280, "{end}: the link starts at {max}-byte datagrams, under the 1280-byte TUN MTU");
+    }
+    let mut packet = vec![0u8; 1280];
+    packet[0] = 0x60;
+    dialer.send_datagram(packet.clone().into()).expect("a full-size packet is accepted");
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), acceptor.read_datagram())
+        .await
+        .expect("the full-size packet did not arrive")
+        .expect("receive lane closed");
+    assert_eq!(&got[..], &packet[..]);
+}

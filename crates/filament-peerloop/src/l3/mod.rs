@@ -38,6 +38,15 @@ use filament_overlay::{Announce, Identity};
 use filament_transport::net::Transport;
 
 pub use crate::dns;
+
+/// Packets read from the TUN that were larger than their link could carry,
+/// by what happened to them (`too_big::decide`).
+#[derive(Default)]
+pub struct TooBigCounts {
+    replied: std::sync::atomic::AtomicU64,
+    fragmented: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
 pub mod exit_route;
 mod names_svc;
 pub mod resolve1;
@@ -45,6 +54,7 @@ pub use crate::access_store::mesh_label_of;
 pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
+pub mod too_big;
 
 pub use gate::HostAccess;
 use gate::Gate;
@@ -355,6 +365,8 @@ pub struct L3 {
     /// reachable peer: that is Up; a route is kept until the verdict is Down
     /// ([`Liveness::usable_for_continuity`]).
     verdicts: Arc<std::sync::Mutex<HashMap<String, Liveness>>>,
+    /// Oversize packets and what was done with each (`access_report`).
+    too_big: Arc<TooBigCounts>,
     /// This node's overlay identity (crypto mode) for signing announces; `None` in
     /// manual/PSK addressing mode (no announce, routes added out of band).
     identity: Option<Identity>,
@@ -596,6 +608,7 @@ impl L3 {
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
             verdicts: Default::default(),
+            too_big: Default::default(),
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
@@ -615,8 +628,10 @@ impl L3 {
         let _ = names_svc.spawn_rebuilder();
 
         // TUN -> datagram: one reader for the whole node. Each packet's dest IP
-        // selects the peer link (cryptokey-routing style). A miss (no route) or a
-        // send error is a silent drop, correct for a lossy datagram plane.
+        // selects the peer link (cryptokey-routing style). A miss (no route) is
+        // counted by the gate; a packet too big for its link is answered
+        // (too_big.rs); a send error is the lossy plane's own drop.
+        let size_counts = l3.too_big.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
@@ -644,7 +659,26 @@ impl L3 {
                 if let Some((t, pid)) = peer {
                     // Recorded first, so the reply to it is recognised.
                     gate.outbound(&pid, &buf[..n]);
-                    let _ = t.send_datagram(&buf[..n]);
+                    // Never a silent drop for size: a packet the link cannot
+                    // carry gets the answer a router gives (too_big.rs).
+                    match too_big::decide(&buf[..n], t.max_datagram_size()) {
+                        too_big::Fit::Send => {
+                            let _ = t.send_datagram(&buf[..n]);
+                        }
+                        too_big::Fit::Reply(r) => {
+                            size_counts.replied.fetch_add(1, Ordering::Relaxed);
+                            let _ = tun.send(&r).await;
+                        }
+                        too_big::Fit::Fragments(fs) => {
+                            size_counts.fragmented.fetch_add(1, Ordering::Relaxed);
+                            for f in fs {
+                                let _ = t.send_datagram(&f);
+                            }
+                        }
+                        too_big::Fit::Drop => {
+                            size_counts.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 } else {
                     gate.unrouted();
                 }
@@ -1419,7 +1453,19 @@ impl MeshTunnel for L3 {
         L3::route_host(self, pid, v6, v4.map(IpAddr::V4), t).await
     }
     fn access_report(&self) -> serde_json::Value {
-        self.gate.report()
+        let mut r = self.gate.report();
+        if let Some(o) = r.as_object_mut() {
+            let c = &self.too_big;
+            o.insert(
+                "too_big".into(),
+                serde_json::json!({
+                    "replied": c.replied.load(Ordering::Relaxed),
+                    "fragmented": c.fragmented.load(Ordering::Relaxed),
+                    "dropped": c.dropped.load(Ordering::Relaxed),
+                }),
+            );
+        }
+        r
     }
     async fn refresh_access(&self) {
         L3::refresh_access(self).await
@@ -2378,6 +2424,7 @@ mod tests {
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             verdicts: Default::default(),
+            too_big: Default::default(),
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
