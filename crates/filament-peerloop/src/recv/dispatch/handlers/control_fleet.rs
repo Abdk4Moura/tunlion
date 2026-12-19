@@ -874,6 +874,40 @@ impl RecvLoop<'_> {
                                 e.to_string()
                             ),
                         );
+                        // Refusal is not silence: before the link goes, the
+                        // peer gets our own hello on it when this link epoch
+                        // has not had one yet, so it judges us as we judged
+                        // it. Without it, the side that read the other's
+                        // hello first dropped the link before greeting, and
+                        // the other side never evaluated anything.
+                        if fleet_standing.hello_owed(&pid, link_epoch(&conn, &pid)) {
+                            if let Some(t) = conn.transport_of(&pid) {
+                                if let Some(sign_cb) =
+                                    signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref())
+                                {
+                                    if let Ok(hello) = ports
+                                        .identity
+                                        .make_fleet_hello(&sign_cb, &ports.env.display_name)
+                                    {
+                                        let sent = t.send_control(&hello).await.is_ok();
+                                        if let (true, Some(e)) = (sent, link_epoch(&conn, &pid)) {
+                                            fleet_standing.greeted(&pid, e);
+                                        }
+                                        fleet_step(
+                                            log.as_ref(),
+                                            daemon,
+                                            fleet_trace.as_deref(),
+                                            &conn,
+                                            &pid,
+                                            "sent-hello",
+                                            if sent { "before-refusal" } else { "send-failed" },
+                                            cb_kind(&t),
+                                            "none",
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         fleet_step(
                             log.as_ref(),
                             daemon,
