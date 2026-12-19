@@ -346,3 +346,53 @@ class RenameUnderPartition(unittest.TestCase):
         mesh.devs = {l: type("D", (), {"label": l})() for l in s.labels}
         self.assertEqual(mesh.owner_of(s).label, m.signer(s))
         self.assertEqual(mesh.owner_of(s, but="a").label, m.signer(s, but="a"))
+
+
+class RemoveUnderPartition(unittest.TestCase):
+    """fuzz (fresh-mesh 82796bbe, run 50472048751, root, 2): setup b,
+    owned_join c, owned_join a, partition b, remove a. b signed the removal
+    while cut off; the real run showed only b's store holds the Remove (a and c
+    list each other as active members), so a and c still dial each other. A
+    device cut off from the signer cannot know until the heal: it keeps
+    counting the removed device a member, and the cut reaches it with the heal."""
+
+    CUT = [("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+           ("partition", {"d": "b"}), ("remove", {"d": "a"})]
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_far_side_keeps_dialing_the_removed_device_until_the_heal(self):
+        want = m.expect(self.run_(*self.CUT))
+        self.assertTrue(want["l3"]["a>c"])
+        self.assertTrue(want["l3"]["c>a"])
+        self.assertTrue(want["listing"]["c>a"])
+        self.assertTrue(want["dns"]["a>b"], "a has not heard: it still resolves the names it holds")
+        self.assertIn("a", want["members"], "c still lists it")
+        self.assertEqual(want["exec"]["b>a"], "offline", "b knows, but no link crosses the partition")
+
+    def test_the_cut_reaches_everyone_with_the_heal(self):
+        want = m.expect(self.run_(*self.CUT, ("heal", {})))
+        self.assertFalse(want["l3"]["a>c"])
+        self.assertFalse(want["l3"]["c>a"])
+        self.assertFalse(want["listing"]["c>a"])
+        self.assertNotIn("a", want["members"])
+        self.assertEqual(want["exec"]["c>a"], "revoked")
+        self.assertEqual(want["exec"]["a>c"], "revoked")
+
+    def test_a_grant_to_the_removed_device_holds_on_the_far_side_until_the_heal(self):
+        steps = self.CUT[:3] + [("grant", {"a": "a", "b": "c"})] + self.CUT[3:]
+        self.assertEqual(m.expect(self.run_(*steps))["exec"]["a>c"], "ok", "c has not heard: a's grant still holds")
+        self.assertEqual(m.expect(self.run_(*steps, ("heal", {})))["exec"]["a>c"], "revoked")
+
+    def test_a_removal_on_the_signers_side_is_heard_at_once(self):
+        s = self.run_(("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+                      ("partition", {"d": "c"}), ("remove", {"d": "a"}))
+        want = m.expect(s)
+        self.assertEqual(want["exec"]["b>a"], "revoked")
+        self.assertFalse(want["listing"]["b>a"])
+        self.assertTrue(want["listing"]["c>a"], "c, cut off from b, has not heard")
+        self.assertEqual(want["exec"]["a>b"], "revoked", "a was told: it is linked to b")
