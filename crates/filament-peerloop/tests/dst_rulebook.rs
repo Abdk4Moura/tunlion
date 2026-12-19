@@ -366,6 +366,13 @@ impl Driver {
             if a.0 == "setup" {
                 setup_dev = a.1["d"].as_str().map(str::to_string);
             }
+            // A world here is one store every device holds. A state in which a
+            // device has not heard a signed change (made across a partition)
+            // has stores that differ per device: this world cannot be that
+            // state, so it is not compared (the real mesh compares it).
+            if state["unheard"] == true {
+                continue;
+            }
             // The same state is observed on direct links and with every link
             // forced onto the relay: the rule book expects one answer.
             for relay in [false, true] {

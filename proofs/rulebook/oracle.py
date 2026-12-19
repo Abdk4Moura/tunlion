@@ -60,7 +60,7 @@ def compare(state: m.State, observed: dict) -> list:
     bad = []
     if "members" in observed and sorted(observed["members"]) != sorted(want["members"]):
         bad.append({"what": "members", "model": want["members"], "real": observed["members"]})
-    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty", "listing", "notice", "ignored"):
+    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty", "listing", "notice", "ignored", "creds", "reset_says"):
         for k, real in (observed.get(key) or {}).items():
             if k in want[key] and want[key][k] != real:
                 bad.append({"what": f"{key} {k}", "model": want[key][k], "real": real})
@@ -80,6 +80,11 @@ def compare(state: m.State, observed: dict) -> list:
     after = observed.get("join_listing_after")
     if after is not None and after > m.JOIN_SETTLE_BOUND:
         bad.append({"what": "settle join listing", "model": f"<= {m.JOIN_SETTLE_BOUND} s", "real": f"{after} s"})
+    # After a heal, a device that had not heard a removal cuts the removed
+    # device within one exchange of its link coming back.
+    for k, v in sorted((observed.get("heal_cut") or {}).items()):
+        if not v.get("within_one_exchange"):
+            bad.append({"what": f"heal_cut {k}", "model": "cut within one exchange of the link coming back", "real": v})
     for b in bad:
         b.setdefault("decision", decision_of(b["what"]))
     return bad

@@ -396,3 +396,172 @@ class ToldOfRemoval(unittest.TestCase):
         self.assertFalse(m.told_of_removal(cut, "c", "a"), "cut off from c: told when it returns")
         offline = m.apply(s, "offline", {"d": "a"})
         self.assertFalse(m.told_of_removal(offline, "c", "a"), "offline: told when it returns")
+
+
+class OwnerCredentials(unittest.TestCase):
+    """`owner list` shows `credentials: N/M live`. The model had no credential
+    state, so "a removed or reset device's credential stays listed" could be
+    neither confirmed nor refuted: a real run showed `remove` cuts the
+    credential held on the device, and a `reset` leaves it live until that
+    removal (the reset says so on its own screen)."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    BASE = [("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"})]
+
+    def test_every_owner_key_device_and_the_phrase_is_a_live_credential(self):
+        want = m.expect(self.run_(*self.BASE))
+        self.assertEqual(want["creds"], {"a": "3/3", "c": "3/3"}, "the phrase, c's and a's")
+
+    def test_a_code_joined_device_holds_no_credential(self):
+        want = m.expect(self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"})))
+        self.assertEqual(want["creds"], {"c": "2/2"})
+
+    def test_removing_the_device_cuts_its_credential_and_the_total_keeps_it(self):
+        want = m.expect(self.run_(*self.BASE, ("remove", {"d": "a"})))
+        self.assertEqual(want["creds"], {"c": "2/3"})
+
+    def test_a_reset_owner_device_leaves_its_credential_live_until_it_is_removed(self):
+        s = self.run_(*self.BASE, ("reset_device", {"d": "a"}))
+        self.assertEqual(m.expect(s)["creds"], {"c": "3/3"}, "reset is not a removal")
+        self.assertIn(("remove_ghost", {"d": "a"}), m.enabled(s))
+        after = m.apply(s, "remove_ghost", {"d": "a"})
+        self.assertEqual(m.expect(after)["creds"], {"c": "2/3"})
+        self.assertNotIn(("remove_ghost", {"d": "a"}), m.enabled(after), "nothing left to remove")
+
+    def test_a_reset_device_that_held_no_credential_leaves_nothing_to_remove(self):
+        s = self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("reset_device", {"d": "a"}))
+        self.assertNotIn(("remove_ghost", {"d": "a"}), m.enabled(s))
+        self.assertEqual(m.expect(s)["creds"], {"c": "2/2"})
+
+    def test_a_partition_or_an_offline_member_leaves_the_count_unobservable(self):
+        self.assertEqual(m.expect(self.run_(*self.BASE, ("partition", {"d": "a"})))["creds"], {})
+        self.assertEqual(m.expect(self.run_(*self.BASE, ("offline", {"d": "a"})))["creds"], {})
+
+    def test_the_count_is_compared_per_viewer(self):
+        s = self.run_(*self.BASE)
+        bad = oracle.compare(s, {"creds": {"a": "3/3", "c": "2/3"}})
+        self.assertEqual([b["what"] for b in bad], ["creds c"])
+
+    def test_a_reset_says_the_credential_stays_listed_only_when_it_held_one(self):
+        owner = self.run_(*self.BASE, ("reset_device", {"d": "a"}))
+        self.assertTrue(m.expect(owner)["reset_says"]["a"])
+        member = self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("reset_device", {"d": "a"}))
+        self.assertFalse(m.expect(member)["reset_says"]["a"])
+        bad = oracle.compare(owner, {"reset_says": {"a": False}})
+        self.assertEqual([b["what"] for b in bad], ["reset_says a"])
+
+
+class RenameUnderPartition(unittest.TestCase):
+    """fuzz minimal: setup b, group_join c, partition c, rename b. The model
+    said c shows b as dev-b-r1 at once; c is cut off from b, which signed the
+    rename, so it cannot know until the heal. A viewer cut off from the signer
+    keeps the old name, and the new one arrives with the heal."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    CUT = [("setup", {"d": "b"}), ("group_join", {"d": "c"}), ("partition", {"d": "c"}), ("rename", {"d": "b"})]
+
+    def test_a_viewer_cut_off_from_the_signer_keeps_the_old_name(self):
+        want = m.expect(self.run_(*self.CUT))
+        self.assertEqual(want["names"]["c"]["b"], "dev-b")
+        self.assertEqual(oracle.compare(self.run_(*self.CUT), {"names": {"c": {"b": "dev-b"}}}), [])
+
+    def test_the_new_name_arrives_with_the_heal(self):
+        healed = self.run_(*self.CUT, ("heal", {}))
+        self.assertEqual(m.expect(healed)["names"]["c"]["b"], "dev-b-r1")
+        bad = oracle.compare(healed, {"names": {"c": {"b": "dev-b"}}})
+        self.assertEqual([b["what"] for b in bad], ["name c sees b"])
+
+    def test_a_viewer_on_the_signers_side_hears_at_once(self):
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("group_join", {"d": "c"}),
+                      ("partition", {"d": "c"}), ("rename", {"d": "a"}))
+        want = m.expect(s)
+        self.assertEqual(want["names"]["b"]["a"], "dev-a-r1")
+        self.assertEqual(want["names"]["c"]["a"], "dev-a")
+
+    def test_two_renames_under_one_partition_keep_the_name_last_heard(self):
+        s = self.run_(*self.CUT, ("rename", {"d": "b"}))
+        self.assertEqual(m.expect(s)["names"]["c"]["b"], "dev-b")
+        self.assertEqual(m.expect(m.apply(s, "heal", {}))["names"]["c"]["b"], "dev-b-r2")
+
+    def test_the_driver_signs_on_the_device_the_model_names(self):
+        from .real import LocalMesh
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"}))
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.devs = {l: type("D", (), {"label": l})() for l in s.labels}
+        self.assertEqual(mesh.owner_of(s).label, m.signer(s))
+
+
+class RemoveUnderPartition(unittest.TestCase):
+    """fuzz (fresh-mesh 82796bbe, run 50472048751, root, 2): setup b,
+    owned_join c, owned_join a, partition b, remove a. b signed the removal
+    while cut off; the real run showed only b's store holds the Remove (a and c
+    list each other as active members), so a and c still dial each other. A
+    device cut off from the signer cannot know until the heal: it keeps
+    counting the removed device a member, and the cut reaches it with the heal."""
+
+    CUT = [("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+           ("partition", {"d": "b"}), ("remove", {"d": "a"})]
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_far_side_keeps_dialing_the_removed_device_until_the_heal(self):
+        want = m.expect(self.run_(*self.CUT))
+        self.assertTrue(want["l3"]["a>c"])
+        self.assertTrue(want["l3"]["c>a"])
+        self.assertTrue(want["listing"]["c>a"])
+        self.assertTrue(want["dns"]["a>b"], "a has not heard: it still resolves the names it holds")
+        self.assertIn("a", want["members"], "c still lists it")
+        self.assertEqual(want["exec"]["b>a"], "revoked", "b, the signer, knows")
+
+    def test_the_cut_reaches_everyone_with_the_heal(self):
+        want = m.expect(self.run_(*self.CUT, ("heal", {})))
+        self.assertFalse(want["l3"]["a>c"])
+        self.assertFalse(want["l3"]["c>a"])
+        self.assertFalse(want["listing"]["c>a"])
+        self.assertNotIn("a", want["members"])
+        self.assertEqual(want["exec"]["c>a"], "revoked")
+        self.assertEqual(want["exec"]["a>c"], "revoked")
+
+    def test_a_grant_to_the_removed_device_holds_on_the_far_side_until_the_heal(self):
+        steps = self.CUT[:3] + [("grant", {"a": "a", "b": "c"})] + self.CUT[3:]
+        self.assertEqual(m.expect(self.run_(*steps))["exec"]["a>c"], "ok", "c has not heard: a's grant still holds")
+        self.assertEqual(m.expect(self.run_(*steps, ("heal", {})))["exec"]["a>c"], "revoked")
+
+    def test_a_removal_on_the_signers_side_is_heard_at_once(self):
+        s = self.run_(("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+                      ("partition", {"d": "c"}), ("remove", {"d": "a"}))
+        want = m.expect(s)
+        self.assertEqual(want["exec"]["b>a"], "revoked")
+        self.assertFalse(want["listing"]["b>a"])
+        self.assertTrue(want["listing"]["c>a"], "c, cut off from b, has not heard")
+        self.assertEqual(want["exec"]["a>b"], "revoked", "a was told: it is linked to b")
+
+
+class RemovedGroupMemberUnderPartition(unittest.TestCase):
+    def test_a_group_member_removed_unheard_still_has_no_l3(self):
+        # sim fuzz (dst_rulebook): setup a, group_join b, code_join c, partition a,
+        # remove b. c has not heard; b is still a group member to it, and a
+        # group member has no L3 reach and no signed name.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "b"}), ("code_join", {"d": "c"}),
+                           ("partition", {"d": "a"}), ("remove", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        want = m.expect(s)
+        self.assertFalse(want["l3"]["b>c"])
+        self.assertFalse(want["l3"]["c>b"])
+        self.assertNotIn("b", want["names"]["c"])
+        self.assertTrue(want["listing"]["c>b"], "still listed: it has not heard")

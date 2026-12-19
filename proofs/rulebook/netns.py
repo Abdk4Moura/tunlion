@@ -211,6 +211,7 @@ class NetnsMesh(LocalMesh):
         self.partitioned = d
 
     def do_heal(self, st):
+        self._watch_heal(st)
         self._cut(self.partitioned, "-D")
         self.partitioned = None
 

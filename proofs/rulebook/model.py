@@ -60,6 +60,11 @@ class Dev:
     held: frozenset = frozenset()
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
     was: str = ""                    # a removed device: the history it was removed from
+    # Of the earlier incarnations in `held`, the names of those reset while they
+    # held an owner credential: that credential stays live until the owner
+    # removes the old device (by that name).
+    held_creds: frozenset = frozenset()
+    reset_cred: bool = False         # the last reset was of a device holding an owner credential (its screen says it stays listed)
 
     @property
     def ghost(self) -> bool:
@@ -83,6 +88,7 @@ class State:
     # from memory are the names of devices it has had a verified link to
     # (names_svc `remember`, `merge_known`).
     met: frozenset = frozenset()
+    cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -225,9 +231,13 @@ def r_remove(s, d):
     _need(is_member(s, d) or s.d(d).hist == DELEGATED, f"{d} is not a member")
     by = remover(s, d)
     _need(by, "removing needs another online owner-key device")
-    g = frozenset(x for x in s.grants if d not in x)
+    # Its grants stay in the stores: a device that has not heard of the removal
+    # still honours them; one that has refuses the removed device first (_why).
+    g = s.grants
+    # The credential held on the device is cut with it.
+    cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)
     # The removal is the remover's own until a live link carries it (spread).
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g,
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g, cut_creds=cut,
                    knows=s.knows | {(by, ("out", d))})
 
 
@@ -240,6 +250,7 @@ def r_grant(s, a, b):
 
 def r_revoke(s, a, b):
     _need((a, b) in s.grants, "no such grant")
+    _need(is_member(s, a) and is_member(s, b), "a removed device's grant is not the owner's to revoke")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     return replace(s, grants=s.grants - {(a, b)})
 
@@ -279,9 +290,25 @@ def r_reset_device(s, d):
     g = frozenset(x for x in s.grants if d not in x)
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0,
-                                                 held=s.d(d).held | ({s.d(d).name} if s.d(d).hist not in (GROUP, REVOKED) else set()))),
+    was = s.d(d)
+    keeps = was.hist not in (GROUP, REVOKED)
+    cred = was.hist == PRIMARY
+    return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0,
+                                         held=was.held | ({was.name} if keeps else set()),
+                                         held_creds=was.held_creds | ({was.name} if cred else set()),
+                                         reset_cred=cred)),
                    grants=g, knows=knows, met=met)
+
+
+def r_remove_ghost(s, d):
+    """The owner removes an OLD device a reset left behind, by the name it is
+    listed under: one that held an owner credential (live until now, cut with
+    it). Its name is freed with it."""
+    _need(s.d(d).held_creds, f"{d} left no owner credential behind")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    old = min(s.d(d).held_creds)
+    x = s.d(d)
+    return replace(s.with_dev(d, replace(x, held=x.held - {old}, held_creds=x.held_creds - {old})), cut_creds=s.cut_creds + 1)
 
 
 def _probe(s, a, b):
@@ -299,6 +326,7 @@ RULES = {
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
     "remove": (("d",), r_remove),
+    "remove_ghost": (("d",), r_remove_ghost),
     "grant": (("a", "b"), r_grant),
     "revoke": (("a", "b"), r_revoke),
     "restart": (("d",), r_restart),
@@ -357,6 +385,19 @@ def believes_member(s: State, v) -> bool:
     return h in MEMBER or (h == REVOKED and not knows_of(s, v, ("out", v)))
 
 
+def counts(s: State, v, x) -> bool:
+    """v's store holds x's enrolment and no removal of it: v counts x a member
+    (the gate's answer, whatever the listing shows). Pure."""
+    return s.d(x).hist in MEMBER | {REVOKED} and knows_of(s, v, x) and not knows_of(s, v, ("out", x))
+
+
+def heard_alike(s: State) -> bool:
+    """Every online device that counts itself a member holds the same facts:
+    no signed change made across a partition is still unheard. Pure."""
+    seen = [frozenset(f for w, f in s.knows if w == v) for v in s.labels if s.d(v).online and believes_member(s, v)]
+    return len(set(seen)) <= 1
+
+
 def lists(s: State, v, x) -> bool:
     """v's store holds x's enrolment and no removal of it. A member through a
     group key lists one of the owner's devices only once it has had a link to
@@ -364,7 +405,7 @@ def lists(s: State, v, x) -> bool:
     from the store, cli device_names::enrolled_members_here). Pure."""
     if joined_as(s, v) == GROUP and joined_as(s, x) in OWNER_DEVICE and frozenset((v, x)) not in s.met:
         return False
-    return s.d(x).hist in MEMBER | {REVOKED} and knows_of(s, v, x) and not knows_of(s, v, ("out", x))
+    return counts(s, v, x)
 
 
 def spread(s: State) -> State:
@@ -495,7 +536,11 @@ def expect(s: State) -> dict:
             # A device that joined with a group key is a member, nothing more:
             # no L3 reach, no name, until a grant gives it some (F54: the
             # product's answer, found by the group_join journey).
-            reach = a in on and b in on and not separated(s, a, b) and GROUP not in (s.d(a).hist, s.d(b).hist)
+            # Each end dials only a device its store counts a member: a removal
+            # neither has heard of (made across a partition) leaves them linked.
+            reach = (a in viewers and b in viewers and not separated(s, a, b)
+                     and counts(s, a, b) and counts(s, b, a)
+                     and GROUP not in (joined_as(s, a), joined_as(s, b)))
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
             # while a partition cuts the link, because the responder serves
@@ -541,7 +586,15 @@ def expect(s: State) -> dict:
     # What the viewers' listings add up to, with every member itself: a
     # removed device still listed by a viewer that has not heard is counted.
     counted = sorted(set(members) | {b for k, v in listing.items() if v for b in [k.split(">")[1]]})
+    # `owner list` on an owner-key device: `credentials: N/M live`. The phrase,
+    # each owner-key device and each reset owner device not yet removed are live;
+    # each credential a removal cut counts in the total. Unobservable while a
+    # partition or an offline member keeps a viewer from hearing the others.
+    live = 1 + sum(1 for _, x in s.devs if x.hist == PRIMARY) + sum(len(x.held_creds) for _, x in s.devs)
+    heard = not s.partition and all(s.d(l).online for l in members)
+    creds = {a: f"{live}/{live + s.cut_creds}" for a in on if s.d(a).hist == PRIMARY} if heard else {}
     return {
+        "creds": creds,
         "members": counted,
         "owner_actions": owner_actions,
         "listing": listing, "notice": notice, "ignored": ignored,
@@ -549,6 +602,8 @@ def expect(s: State) -> dict:
         "names": names,
         "exec": execs, "send": sends,
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+        # A reset device that held an owner credential says it stays listed.
+        "reset_says": {l: s.d(l).reset_cred for l in ls if s.d(l).hist == FRESH},
         # A look (status, devices, id, ...) makes nothing on a fresh device.
         "looks_empty": {l: True for l in ls if s.d(l).hist == FRESH},
     }
@@ -557,15 +612,20 @@ def expect(s: State) -> dict:
 def _why(s, a, b, need_grant):
     """The outcome of an action from a to b, with the real reason."""
     # A device is told it was removed (its own standing). A removed PEER is
-    # known as removed only to a device of the mesh that cut it; one outside
-    # the mesh holds no record of it, so it answers "not-member".
-    if s.d(a).hist == REVOKED or (s.d(b).hist == REVOKED and is_member(s, a)):
+    # known as removed only to a device of the mesh whose store holds the
+    # removal; one outside the mesh holds no record of it, so it answers
+    # "not-member". A device that has not heard of a removal (made across a
+    # partition) still counts the removed device, or itself, a member.
+    if (s.d(a).hist == REVOKED and knows_of(s, a, ("out", a))) or (believes_member(s, a) and knows_of(s, a, ("out", b))):
         return "revoked"
-    if s.d(b).hist == REVOKED:
+    if s.d(b).hist == REVOKED and not believes_member(s, a):
         return "not-member"
     # A delegated device holds its own grant toward the device that invited it
     # and nothing toward anyone else: to every other device it is no member.
-    held = lambda x, other: is_member(s, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
+    # `x` is held by `other` when other's store counts it a member.
+    # (A device outside the mesh's gossip, a delegated one, goes by membership.)
+    counted = lambda other, x: counts(s, other, x) if believes_member(s, other) else is_member(s, x)
+    held = lambda x, other: (believes_member(s, x) and counted(other, x)) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
     # A reset device's name still names its earlier self, a member that is
     # gone: an action addressed to it finds no live link.
     if s.d(b).hist == FRESH and s.d(b).ghost and is_member(s, a):

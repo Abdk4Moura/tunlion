@@ -162,7 +162,20 @@ impl Store {
         self.objects.insert(h, s);
     }
 
-    pub fn root(&self) -> &Hash {
+    /// The objects `keep` names, as a store of their own, without checking
+    /// them again: each was checked when this store took it. What a peer
+    /// would hold of this store (gossip judges a shown set as the peer will).
+    pub fn subset(&self, keep: impl Fn(&Hash) -> bool) -> Store {
+        let mut out = Store::new(self.root);
+        for (h, s) in &self.objects {
+            if keep(h) {
+                out.append(*h, s.clone());
+            }
+        }
+        out
+    }
+
+        pub fn root(&self) -> &Hash {
         &self.root
     }
     pub fn len(&self) -> usize {

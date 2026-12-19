@@ -54,6 +54,45 @@ class Dev:
         return bool(self.addr)
 
 
+# After a heal, a device that had not heard a removal hears it over the first
+# link that comes back, in one exchange, and closes its link to the removed
+# device: the cut is bounded by that link coming up plus one exchange, not by
+# any period. Seconds, at the daemon log's resolution (one second).
+EXCHANGE_BOUND_S = 2
+_TS = r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) "
+_UP = re.compile(_TS + r"link verdict \S+ -> Up ")
+_PID_NAME = re.compile(r"pid=(\S+) name=\"([^\"]*)\"(?: verified=Some\(\"([^\"]*)\"\))?")
+_CLOSED = re.compile(_TS + r".*closed the link to '([^']+)'")
+
+
+def _epoch(ts):
+    import calendar
+    return calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def heal_cut(before, after, cut_name):
+    """From one device's daemon log, the lines `before` and `after` a heal:
+    (link_up, cut) in epoch seconds. `cut` is the first line after the heal
+    closing the link to `cut_name` (named, or by a link id the log tied to
+    that name); `link_up` the last link verdict to Up at or before it (the
+    link that carried the removal). Either is None when it is not in the log.
+    Pure."""
+    pids = set()
+    for line in before + after:
+        for pid, name, verified in _PID_NAME.findall(line):
+            if cut_name in (name, verified):
+                pids.add(pid)
+    up = cut = None
+    for line in after:
+        um = _UP.match(line)
+        if um and cut is None:
+            up = _epoch(um.group(1))
+        cm = _CLOSED.match(line)
+        if cut is None and cm and (cut_name in cm.group(2) or cm.group(2) in pids):
+            cut = _epoch(cm.group(1))
+    return (up if cut is not None else None), cut
+
+
 class LocalMesh:
     mode = "userspace"
 
@@ -122,7 +161,15 @@ class LocalMesh:
                                input=stdin, text=True, capture_output=True, timeout=timeout)
             return r.returncode, r.stdout + r.stderr
         except subprocess.TimeoutExpired as e:
-            return 124, (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else "timeout"
+            return 124, self._timed_out(e, timeout)
+
+    @staticmethod
+    def _timed_out(e, timeout):
+        """What a command that ran past its bound printed, kept: the words say
+        where it stopped (a grant that never returned read only "timeout").
+        TimeoutExpired carries bytes even for a text run."""
+        text = lambda b: b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
+        return f"no exit after {timeout} s; it printed: " + (text(e.stdout) + text(e.stderr) or "nothing")
 
     def popen(self, d, args):
         return subprocess.Popen(self.prefix(d) + [self.bin_of(d), *args], env=self.env(d), text=True,
@@ -264,10 +311,16 @@ class LocalMesh:
         import pty
         pid, fd = pty.fork()
         if pid == 0:
-            os.environ.update(self.env(d))
-            os.environ.pop("TUNLION_NONINTERACTIVE", None)
-            argv = self.prefix(d) + [self.bin_of(d), *args]
-            os.execvp(argv[0], argv)
+            # A child that cannot start the command ends here: falling out of
+            # this branch would run the rest of the oracle in the child.
+            try:
+                os.environ.update(self.env(d))
+                os.environ.pop("TUNLION_NONINTERACTIVE", None)
+                argv = self.prefix(d) + [self.bin_of(d), *args]
+                os.execvp(argv[0], argv)
+            except BaseException as e:
+                os.write(2, f"cannot start: {e}\n".encode())
+            os._exit(127)
         return pid, fd
 
     @staticmethod
@@ -545,10 +598,25 @@ class LocalMesh:
         self._kill(dev)
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
+        # The device that held an owner credential says, on its own screen, that
+        # the credential stays listed until another owner device removes it.
+        self.last["reset_says"] = {d: "owner credential stays listed" in out}
         dev.phrase = None
         dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
         # A fresh device again: its leftovers are gone.
+
+    def do_remove_ghost(self, st, d):
+        """The owner removes the OLD device a reset left behind, by the name it
+        was listed under."""
+        owner = self.owner_of(st)
+        self._ceremony(owner, ["remove", min(st.d(d).held_creds)], r"now\? \[y/N\]", "remove of the reset device's old self")
+
+    @staticmethod
+    def _creds(out):
+        """`credentials:  N/M live` of `owner list`, as "N/M" (None when the screen has none)."""
+        got = re.search(r"credentials:\s+(\d+)/(\d+) live", out)
+        return f"{got.group(1)}/{got.group(2)}" if got else None
 
     # probes
     def do_exec(self, st, a, b):
@@ -695,14 +763,13 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
+            # `owner list` on each owner-key device that is online: the
+            # credentials it counts live and in all.
+            if want.get("creds"):
+                obs["creds"] = {v: self._creds(self.run(self.devs[v], ["owner", "list"])[1]) for v in want["creds"] if v in up}
             if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
                 del obs["members"]      # an offline member cannot report: not observable, not compared
-            l3, dns = {}, {}
-            for a in up:
-                for b in up:
-                    if a != b:
-                        l3[f"{a}>{b}"] = self._l3(a, b, names)
-                        dns[f"{a}>{b}"] = self._dns(a, b, names)
+            l3, dns = self._probe_pairs(up, names)
             obs["l3"], obs["dns"] = l3, dns
             # One membership: what each viewer's own listing says, and what its
             # daemon said about each device on the way (the notice that a link
@@ -718,6 +785,7 @@ class LocalMesh:
             # link or name to wait on at all).
             if time.time() > deadline or (oracle.settled(want, l3, names)
                                           and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])
+                                          and all(want["creds"].get(v) == c for v, c in (obs.get("creds") or {}).items())
                                           and all(obs["listing"][k] == want["listing"][k]
                                                   for k in obs["listing"] if k in want.get("listing", {}))):
                 break
@@ -728,6 +796,9 @@ class LocalMesh:
         if os.environ.get("RULEBOOK_VIEWS"):
             obs["views"] = self._views(up, names)
         obs.update({k: v for k, v in self.last.items()})
+        cuts = self._heal_cuts()
+        if cuts:
+            obs["heal_cut"] = cuts
         return obs
 
     def _join_listing_after(self, st, up, key_label, want):
@@ -753,6 +824,56 @@ class LocalMesh:
                 return took
             if took > m.JOIN_SETTLE_BOUND:
                 return took
+
+    def _probe_pairs(self, up, names):
+        """`l3` and `dns` for every ordered pair of `up`, all at once: a poll
+        costs one probe's time (a cut pair waits out its timeout), not the sum,
+        so a settle is read to within one probe."""
+        from concurrent.futures import ThreadPoolExecutor
+        pairs = [(a, b) for a in up for b in up if a != b]
+        if not pairs:
+            return {}, {}
+        with ThreadPoolExecutor(max_workers=2 * len(pairs)) as ex:
+            l3 = {f"{a}>{b}": ex.submit(self._l3, a, b, names) for a, b in pairs}
+            dns = {f"{a}>{b}": ex.submit(self._dns, a, b, names) for a, b in pairs}
+            return {k: f.result() for k, f in l3.items()}, {k: f.result() for k, f in dns.items()}
+
+    def _watch_heal(self, st):
+        """A heal is about to happen: note, for every online device that has
+        not heard a removal, what its daemon logged so far, so the observation
+        after the heal can read when its link came back and when it cut the
+        removed device (`heal_cut`)."""
+        self.heal_watch = {"at": time.time(), "pairs": []}
+        removed = {f[1] for _, f in st.knows if isinstance(f, tuple) and f[0] == "out"}
+        for v in st.labels:
+            for d in sorted(removed):
+                if v != d and st.d(v).online and m.believes_member(st, v) and not m.knows_of(st, v, ("out", d)):
+                    self.heal_watch["pairs"].append((v, d, self._log_all(v)))
+
+    def _log_all(self, label):
+        try:
+            with open(os.path.join(self.devs[label].dir, "daemon.log"), errors="replace") as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def _heal_cuts(self):
+        """For each watched pair: when its link came back after the heal and how
+        long after that the removed device was cut (seconds), and whether that
+        is within one exchange (EXCHANGE_BOUND_S)."""
+        w, out = getattr(self, "heal_watch", None), {}
+        if not w:
+            return out
+        self.heal_watch = None
+        for v, d, before in w["pairs"]:
+            after = self._log_all(v)[len(before):]
+            up, cut = heal_cut(before, after, m.host_name(d))
+            out[f"{v}>{d}"] = {
+                "link_up_after_heal_s": None if up is None else round(up - w["at"]),
+                "cut_after_link_up_s": None if up is None or cut is None else cut - up,
+                "within_one_exchange": up is not None and cut is not None and cut - up <= EXCHANGE_BOUND_S,
+            }
+        return out
 
     def _mark_iter(self):
         """A poll of the observation begins: what a daemon logged before the

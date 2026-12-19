@@ -68,6 +68,20 @@ class Stop(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "down did not stop b"):
             mesh._kill(self.dev())
 
+
+class TimedOutCommand(unittest.TestCase):
+    def test_a_command_past_its_bound_keeps_what_it_printed(self):
+        # fuzz (root): the grant b>c ran past 60 s and the red read only
+        # "AssertionError: timeout": its words were dropped.
+        import subprocess, sys
+        with self.assertRaises(subprocess.TimeoutExpired) as c:
+            subprocess.run([sys.executable, "-c", "import sys,time; print('waiting for b', flush=True); time.sleep(5)"],
+                           text=True, capture_output=True, timeout=1)
+        out = LocalMesh._timed_out(c.exception, 1)
+        self.assertIn("no exit after 1 s", out)
+        self.assertIn("waiting for b", out)
+
+
 class CeremonyExit(unittest.TestCase):
     """fuzz seq 8 (bf64641c): a `rename` ceremony asked its question, got its
     yes, ended, and no Rename existed in any device's store. The driver took
@@ -209,3 +223,123 @@ class JoinKeyToken(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerListCredentials(unittest.TestCase):
+    def test_the_live_and_total_counts_are_read_from_the_owner_list_screen(self):
+        out = "Owner keys (mesh 1a613b3eed7e)\n  [rank 3] phrase   recovery-phrase    c3a30dfab04108a3 (live)\n  objects:      10\n  credentials:  2/3 live\n"
+        self.assertEqual(LocalMesh._creds(out), "2/3")
+        self.assertIsNone(LocalMesh._creds("Error: no store\n"))
+
+
+class RemoveOwner(unittest.TestCase):
+    """A device with an owner key is removed by ANOTHER owner device: the model
+    needs one (`r_remove`: others online), so the driver must not pick the
+    target as the signer. With setup c, code_join a, owner_add a, remove a the
+    first owner by label is a: the driver asked a to remove a, got no name for
+    it, and the failure showed up as a TypeError inside a forked terminal child
+    that went on running the oracle."""
+
+    def mesh(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.devs = {l: type("Dev", (), {"label": l})() for l in "abc"}
+        return mesh
+
+    def state(self):
+        from . import model as m
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_owner_that_removes_a_device_is_another_one(self):
+        from . import model as m
+        s = self.state()
+        self.assertEqual(m.signer(s), "a", "the first owner device by label")
+        self.assertEqual(m.remover(s, "a"), "c", "not the one being removed")
+        mesh = self.mesh()
+        asked = []
+        mesh._ceremony = lambda owner, argv, q, what: asked.append(owner)
+        mesh._name_seen = lambda owner, d: "dev-a"
+        mesh.do_remove(m.apply(s, "partition", {"d": "a"}), "a")
+        self.assertEqual(asked, [mesh.devs["c"]], "the driver removes from the model's remover")
+
+    def test_no_other_owner_refuses_the_removal_in_the_model(self):
+        from . import model as m
+        s = m.apply(m.initial(["a", "b", "c"]), "setup", {"d": "c"})
+        self.assertIsNone(m.remover(s, "c"))
+        with self.assertRaises(m.Refused):
+            m.apply(s, "remove", {"d": "c"})
+
+
+class ChildThatCannotExec(unittest.TestCase):
+    def test_a_terminal_child_that_cannot_start_the_command_exits_it_does_not_run_the_oracle(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.env = lambda d: {}
+        mesh.prefix = lambda d: []
+        mesh.bin_of = lambda d: "/nonexistent/tunlion"
+        pid, fd = mesh._pty(object(), ["x"])
+        try:
+            ended, status, text = LocalMesh._finish(pid, fd, 5)
+        finally:
+            os.close(fd)
+        self.assertTrue(ended)
+        self.assertEqual(status, 127, text)
+
+
+class OnePollCostsOneProbe(unittest.TestCase):
+    """The settle after a heal read 60 to 77 s. Part of it was the instrument:
+    each poll probed the six ordered pairs one after another, and a pair that
+    is cut waits out its 8 s probe, so one poll took about 35 s and a settle
+    could only be read in steps of that size. A poll costs one probe's time,
+    however many pairs are cut."""
+
+    def test_the_pairs_of_one_poll_are_probed_together(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh._l3 = mesh._dns = lambda a, b, names: (time.sleep(0.5), True)[1]
+        started = time.time()
+        l3, dns = mesh._probe_pairs(["a", "b", "c"], {})
+        took = time.time() - started
+        self.assertEqual(len(l3), 6)
+        self.assertEqual(len(dns), 6)
+        self.assertLess(took, 1.5, f"12 probes of 0.5 s took {took:.1f} s: they ran one after another")
+
+
+class HealCut(unittest.TestCase):
+    """After a heal, the cut of a removed device is read from the daemon log of
+    a device that had not heard of it: when the link that carried the removal
+    came Up, when it closed its link to the removed device. Lines from the
+    heal replay on build-1 (2026-12-19, run 1)."""
+
+    BEFORE = [
+        '2026-12-19T12:35:30Z link verdict Proving -> Up (heartbeat): pid=CPZ60w name="build-1" verified=Some("dev-a") key=5621 route=direct-quic',
+    ]
+    AFTER = [
+        '2026-12-19T12:35:57Z link opened (built): pid=nP6G name="dev-b" verified=None key=none route=direct-quic direct=false gen=4 age=0s',
+        '2026-12-19T12:36:08Z link verdict Proving -> Up (heartbeat): pid=nP6G name="dev-b" verified=Some("dev-b") key=9efa route=direct-quic',
+        '2026-12-19T12:36:09Z gossip trace recv objs n=1 link=nP6G ms=44419',
+        '2026-12-19T12:36:09Z closed the link to \'dev-a\': frozen or removed in access store (device revoked)',
+    ]
+
+    def test_the_link_back_and_the_cut_are_read(self):
+        from .real import heal_cut
+        up, cut = heal_cut(self.BEFORE, self.AFTER, "dev-a")
+        self.assertEqual(cut - up, 1)
+
+    def test_a_cut_named_by_link_id_is_the_cut_of_that_device(self):
+        from .real import heal_cut
+        after = self.AFTER[:2] + ["2026-12-19T12:36:10Z closed the link to 'CPZ60w': frozen or removed in access store (device revoked)"]
+        up, cut = heal_cut(self.BEFORE, after, "dev-a")
+        self.assertEqual(cut - up, 2)
+
+    def test_no_cut_is_none(self):
+        from .real import heal_cut
+        self.assertEqual(heal_cut(self.BEFORE, self.AFTER[:2], "dev-a"), (None, None))
+
+    def test_the_oracle_holds_the_cut_to_one_exchange(self):
+        from . import model as m, oracle
+        s = m.initial(["a", "b"])
+        late = {"a>b": {"link_up_after_heal_s": 20, "cut_after_link_up_s": 40, "within_one_exchange": False}}
+        self.assertEqual([b["what"] for b in oracle.compare(s, {"heal_cut": late})], ["heal_cut a>b"])
+        ok = {"a>b": {"link_up_after_heal_s": 20, "cut_after_link_up_s": 1, "within_one_exchange": True}}
+        self.assertEqual(oracle.compare(s, {"heal_cut": ok}), [])
