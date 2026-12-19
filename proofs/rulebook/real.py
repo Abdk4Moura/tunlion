@@ -240,10 +240,10 @@ class LocalMesh:
     def owner_of(self, state, but=None):
         """An online owner-key device, the first by label; `but` is the one it
         must not be (a device is removed by another owner device)."""
-        for l in state.labels:
-            if l != but and state.d(l).hist == m.PRIMARY and state.d(l).online:
-                return self.devs[l]
-        raise Unsupported("no online owner-key device")
+        l = m.signer(state, but)
+        if l is None:
+            raise Unsupported("no online owner-key device")
+        return self.devs[l]
 
     def apply(self, name, args, before):
         self.last = {}

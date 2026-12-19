@@ -67,6 +67,7 @@ class State:
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
     cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
+    unheard: frozenset = frozenset() # (viewer, device, name): a rename the viewer has not heard; it shows `name` until the heal
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -99,6 +100,24 @@ def primaries_online(s: State, but=None):
 
 def separated(s: State, a, b) -> bool:
     return (a in s.partition) != (b in s.partition)
+
+
+def signer(s: State, but=None):
+    """The owner-key device an owner action is signed on: the first online
+    one by label, never `but` (a device is removed by another owner device).
+    The person is at that device; the real driver signs there too
+    (`real.LocalMesh.owner_of`). None when there is none."""
+    return next((l for l in s.labels if l != but and s.d(l).hist == PRIMARY and s.d(l).online), None)
+
+
+def shown_name(s: State, viewer, d) -> str:
+    """The name `viewer` lists `d` by: the signed name it last heard (a rename
+    it is cut off from reaches it with the heal), `-<key>` added when an
+    earlier incarnation of `d` still holds the name."""
+    for v, x, name in s.unheard:
+        if (v, x) == (viewer, d):
+            return name
+    return s.d(d).name + (NAME_SUFFIX if s.d(d).ghost and d != viewer else "")
 
 
 def told_of_removal(s: State, remover, d) -> bool:
@@ -160,7 +179,7 @@ def r_legacy_join(s, d):
     _need([x for x in p if s.d(x).version == PREVIOUS], "no previous-build owner-key device to make the invitation")
     # The invitation is made on the owner device the person is at: the first
     # online owner-key device, as the real driver picks it (`owner_of`).
-    inviter = next(x for x in s.labels if s.d(x).hist == PRIMARY and s.d(x).online)
+    inviter = signer(s)
     return s.with_dev(d, replace(s.d(d), hist=DELEGATED, name=host_name(d), inviter=inviter))
 
 
@@ -185,7 +204,18 @@ def r_rename(s, d):
     _need(s.d(d).hist in OWNER_DEVICE, f"{d} is not one of the owner's devices")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
-    return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
+    # Signed on one owner device; a viewer cut off from it hears with the heal.
+    by = signer(s)
+    held = {(v, x) for v, x, _ in s.unheard}
+    late = frozenset((v, d, shown_name(s, v, d)) for v in s.labels
+                     if v != d and separated(s, v, by) and (v, d) not in held)
+    return replace(s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False)),
+                   unheard=s.unheard | late)
+
+
+def _forget(s, d):
+    """Names `d` has not heard and names not heard of `d`: gone with `d`'s record."""
+    return frozenset(u for u in s.unheard if d not in u[:2])
 
 
 def r_remove(s, d):
@@ -194,7 +224,7 @@ def r_remove(s, d):
     _need(others, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
     cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)    # the credential held on the device is cut with it
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut)
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut, unheard=_forget(s, d))
 
 
 def r_grant(s, a, b):
@@ -233,7 +263,7 @@ def r_partition(s, d):
 
 def r_heal(s):
     _need(s.partition, "not partitioned")
-    return replace(s, partition=frozenset())
+    return replace(s, partition=frozenset(), unheard=frozenset())
 
 
 def r_reset_device(s, d):
@@ -245,7 +275,8 @@ def r_reset_device(s, d):
     g = frozenset(x for x in s.grants if d not in x)
     was = s.d(d)
     return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0, ghost=was.hist != GROUP,
-                                         ghost_cred=was.hist == PRIMARY, ghost_name=was.name if was.hist == PRIMARY else "")), grants=g)
+                                         ghost_cred=was.hist == PRIMARY, ghost_name=was.name if was.hist == PRIMARY else "")), grants=g,
+                   unheard=_forget(s, d))
 
 
 def r_remove_ghost(s, d):
@@ -388,7 +419,7 @@ def expect(s: State) -> dict:
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
     # A group-key member's name is whatever it calls itself, no owner signed one.
     named = [b for b in members if s.d(b).hist != GROUP]
-    names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in named} for a in on}
+    names = {a: {b: shown_name(s, a, b) for b in named} for a in on}
     # ONE membership: every purpose asks the engine and gets the answer the
     # others get. A member is listed by every member's `devices`, is never met
     # with "a device of another owner" and never has its l3-announce ignored as
