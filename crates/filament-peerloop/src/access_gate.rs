@@ -947,7 +947,9 @@ pub fn decide_for(
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
+    // A busy store is refused as busy, in its own words: it says nothing about
+    // the peer, and "does not know yours" sent the owner after a sound enrolment.
+    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::Busy))
 }
 
 /// What the owner's grants say about the accounts `peer` may log in as for a

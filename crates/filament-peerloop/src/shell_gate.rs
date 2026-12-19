@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// A temporary session's veto on a busy store: an ADMISSION refuses
-    /// (`NoChain`) while a writer holds the lock, the snapshot's outcome
+    /// (`Busy`) while a writer holds the lock, the snapshot's outcome
     /// is not the store's yet, while a recheck keeps its last answer
     /// from the published snapshot.
     #[tokio::test]
@@ -469,8 +469,8 @@ mod tests {
         let held = hold_lock(&rig);
         assert_eq!(
             crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
-            Some(tunlion_access::Reason::NoChain),
-            "an admission refuses on a busy store"
+            Some(tunlion_access::Reason::Busy),
+            "an admission refuses on a busy store, as busy"
         );
         assert_eq!(
             crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb),

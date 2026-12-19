@@ -563,6 +563,7 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
         Reason::Cascade => Code::Expired,
         Reason::Never => Code::Revoked,
         Reason::Lockdown => Code::Lockdown,
+        Reason::Busy => Code::Busy,
         Reason::OwnerShell => Code::OwnerShell,
         _ => Code::NotGranted,
     }
