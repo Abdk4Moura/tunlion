@@ -1051,6 +1051,13 @@ impl Transport for DirectTransport {
             .await
     }
 
+    async fn recv_datagrams(&self, out: &mut Vec<bytes::Bytes>, max: usize) -> Result<()> {
+        self.primary_datagrams()
+            .ok_or_else(|| anyhow!("only a primary stream owns the datagram receive lane"))?
+            .recv_ip_batch(out, max)
+            .await
+    }
+
     fn max_datagram_size(&self) -> Option<usize> {
         self.conn.max_datagram_size()
     }

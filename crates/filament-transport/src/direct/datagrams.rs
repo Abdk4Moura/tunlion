@@ -158,6 +158,30 @@ impl PrimaryDatagrams {
         }
     }
 
+    /// [`recv_ip`](Self::recv_ip) for a burst: wait for one packet, then take
+    /// every other already queued, up to `max`, under the one lock.
+    pub(super) async fn recv_ip_batch(&self, out: &mut Vec<Bytes>, max: usize) -> Result<()> {
+        let mut ip = self.ip.lock().await;
+        let start = out.len();
+        while out.len() == start {
+            let (queued, packet) = ip.recv().await.ok_or_else(|| anyhow!("primary datagram lane closed"))?;
+            self.keep_fresh(queued, packet, out);
+        }
+        while out.len() - start < max {
+            let Ok((queued, packet)) = ip.try_recv() else { break };
+            self.keep_fresh(queued, packet, out);
+        }
+        Ok(())
+    }
+
+    fn keep_fresh(&self, queued: std::time::Instant, packet: Bytes, out: &mut Vec<Bytes>) {
+        if queued.elapsed() <= RX_MAX_SOJOURN {
+            out.push(packet);
+        } else {
+            self.counters.rx_stale.fetch_add(1, Relaxed);
+        }
+    }
+
     pub(super) fn take_ack(&self) -> Option<HeartbeatAck> {
         self.acks.lock().ok()?.try_recv().ok()
     }

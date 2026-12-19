@@ -876,6 +876,14 @@ pub trait Transport: Send + Sync {
     fn datagram_report(&self) -> Option<serde_json::Value> {
         None
     }
+    /// Await at least one inbound IP packet and append it, with any others
+    /// already waiting, up to `max` in all, to `out`. One wake and one lock
+    /// for a burst instead of one per packet. Default: one `recv_datagram`.
+    async fn recv_datagrams(&self, out: &mut Vec<bytes::Bytes>, max: usize) -> Result<()> {
+        let _ = max;
+        out.push(self.recv_datagram().await?);
+        Ok(())
+    }
     /// Largest packet that fits in one datagram now (`None` = unsupported).
     fn max_datagram_size(&self) -> Option<usize> {
         None

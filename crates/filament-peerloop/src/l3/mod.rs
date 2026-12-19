@@ -39,6 +39,9 @@ use filament_transport::net::Transport;
 
 pub use crate::dns;
 
+/// Packets the datagram-to-TUN pump takes from its link per wake.
+const PUMP_BATCH: usize = 64;
+
 type PumpLinks = Arc<std::sync::Mutex<HashMap<String, (String, Arc<dyn Transport>, Arc<std::sync::atomic::AtomicU64>)>>>;
 pub mod exit_route;
 mod names_svc;
@@ -1007,16 +1010,25 @@ impl L3 {
             m.insert(pid.to_string(), (petname.to_string(), t.clone(), tun_err.clone()));
         }
         let handle = tokio::spawn(async move {
+            // One timer for the pump's life. A `sleep` inside the select was a
+            // new timer registered and cancelled for every packet, on the
+            // runtime's shared timer wheel.
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut batch: Vec<bytes::Bytes> = Vec::with_capacity(PUMP_BATCH);
             loop {
                 tokio::select! {
-                    r = t_reader.recv_datagram() => match r {
-                        Ok(pkt) => {
-                            gate.received(&pump_pid);
-                            if gate.inbound(&pump_pid, &pkt) {
-                                if tun.send(&pkt).await.is_ok() {
-                                    gate.delivered(&pump_pid);
-                                } else {
-                                    tun_err.fetch_add(1, Ordering::Relaxed);
+                    r = t_reader.recv_datagrams(&mut batch, PUMP_BATCH) => match r {
+                        Ok(()) => {
+                            for pkt in batch.drain(..) {
+                                gate.received(&pump_pid);
+                                if gate.inbound(&pump_pid, &pkt) {
+                                    if tun.send(&pkt).await.is_ok() {
+                                        gate.delivered(&pump_pid);
+                                    } else {
+                                        tun_err.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
@@ -1024,7 +1036,7 @@ impl L3 {
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
                     // for datagrams) is noticed even if read_datagram never errors.
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    _ = tick.tick() => {
                         if link_lost(&pump_verdicts, &pump_pid) { break; }
                     }
                 }
