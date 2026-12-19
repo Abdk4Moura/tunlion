@@ -827,22 +827,24 @@ pub fn superseded_daemon_links(
 }
 
 /// [`superseded_daemon_links`] with each link's route: (sid, key, daemon,
-/// lan). A LAN link proving a key never retires another LAN link of that key:
-/// two daemons that discovered each other dial at once and hold two local
-/// links, each end proves them in its own order, so "the earlier one" names a
-/// different connection on each end and both die. Which of the two stays is
-/// the LAN duplicate rule's alone (`lan_glue::lan_duplicates_for`, the link
-/// the lower key dialed), the one answer both ends compute. Pure.
+/// lan). A proof never retires a LAN link of that key, whatever route proved
+/// it. Each end proves its links in its own order, so "the earlier one" names
+/// a different connection on each end: two daemons that discovered each other
+/// dial at once and hold two local links, and a direct link may prove the key
+/// a moment after the LAN one. Retiring by that order left the two ends with
+/// no link in common, and both died. Which LAN link stays is the LAN duplicate
+/// rule's alone (`lan_glue::lan_duplicates_for`, the link the lower key
+/// dialed), the one answer both ends compute; a LAN link otherwise ends only
+/// with its own liveness. Pure.
 pub fn superseded_daemon_links_lan(
     links: &[(String, Option<[u8; 32]>, bool, bool)],
     proven: &str,
     key: &[u8; 32],
 ) -> Vec<String> {
-    let proven_lan = links.iter().any(|(sid, _, _, lan)| sid == proven && *lan);
     let plain: Vec<(String, Option<[u8; 32]>, bool)> = links.iter().map(|(s, k, d, _)| (s.clone(), *k, *d)).collect();
     superseded_daemon_links(&plain, proven, key)
         .into_iter()
-        .filter(|old| !(proven_lan && links.iter().any(|(sid, _, _, lan)| sid == old && *lan)))
+        .filter(|old| !links.iter().any(|(sid, _, _, lan)| sid == old && *lan))
         .collect()
 }
 
@@ -882,6 +884,22 @@ mod superseded_daemon_links_tests {
             ("wan-old".to_string(), Some(k), true, false),
         ];
         assert_eq!(superseded_daemon_links_lan(&links, "lan-new", &k), ["wan-old"]);
+    }
+
+    /// A link of any other route proving the key does not retire a LAN link
+    /// either: the far end keeps that LAN link (its duplicate rule chose it),
+    /// so retiring it here left the two ends holding no link in common. Seen
+    /// in exec gate R: boxb retired its LAN link when a direct link proved
+    /// boxa's key a moment later, boxa kept it, and the exec placed on it died.
+    #[test]
+    fn a_link_of_another_route_never_supersedes_a_lan_link() {
+        let k = [7u8; 32];
+        let links = vec![
+            ("wan-new".to_string(), Some(k), true, false),
+            ("lan-old".to_string(), Some(k), true, true),
+            ("wan-old".to_string(), Some(k), true, false),
+        ];
+        assert_eq!(superseded_daemon_links_lan(&links, "wan-new", &k), ["wan-old"]);
     }
 }
 
