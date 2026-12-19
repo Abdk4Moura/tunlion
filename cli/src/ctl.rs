@@ -71,7 +71,7 @@ use tunlion_client::parse_warm_pty_end;
 
 #[allow(unused_imports)]
 pub use imp::{
-    try_read, daemon_present, daemon_responds, forward_probe, serve_at, serve_read_at, read_sock_path, try_access_sync,
+    try_read, daemon_present, daemon_responds, forward_probe, serve_at, serve_read_at, read_sock_path, try_access_sync, notify_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
     try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown, try_stream,
@@ -204,6 +204,10 @@ mod imp {
     #[allow(dead_code)]
     pub async fn try_access_sync() -> Option<Value> {
         client().try_access_sync().await
+    }
+
+    pub async fn notify_access_sync() -> bool {
+        client().notify_access_sync().await
     }
 
     pub async fn try_reload() -> Option<Value> {

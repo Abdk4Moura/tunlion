@@ -741,6 +741,18 @@ mod imp {
             serde_json::from_str(&reply).ok()
         }
 
+        /// The same `access-sync`, for a writer that is not done yet: the
+        /// daemon starts the members' fanout when the request arrives, so this
+        /// returns once the request is written, without waiting for the
+        /// members' confirmations (the daemon's reply to a closed socket is
+        /// dropped). `false` when no daemon took the request.
+        pub async fn notify_access_sync(&self) -> bool {
+            let Ok(mut s) = ControlStream::connect(&self.path()).await else { return false };
+            let Ok(mut line) = serde_json::to_vec(&json!({ "op": "access-sync" })) else { return false };
+            line.push(b'\n');
+            s.write_all(&line).await.is_ok() && s.flush().await.is_ok()
+        }
+
         /// Ask a running `up` daemon to RELOAD onto a freshly `tunlion update`d binary
         /// with no manual restart and no sudo. The daemon gracefully shuts down (the
         /// same path a `systemctl restart` / SIGTERM takes, which cleanly closes the
@@ -1113,6 +1125,33 @@ mod tests {
             parsed(srv.await.unwrap()),
             json!({"op": "reconfigure", "key": "lockdown", "value": "on", "approval": null})
         );
+    }
+
+    /// A writer that is not done yet tells the daemon with the same
+    /// `access-sync` request and returns once it is written: it never waits
+    /// for the reply, which comes only when every member has confirmed.
+    #[tokio::test]
+    async fn notify_access_sync_writes_the_request_and_does_not_wait_for_a_reply() {
+        let p = scratch_sock("notify-sync");
+        let mut listener = ControlListener::bind(&p, Access::Owner).unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap();
+            let line = read_line(&mut s, 1 << 20).await.unwrap();
+            let _ = seen_tx.send(line);
+            // Hold the connection open and silent, as a daemon waiting on
+            // its members does.
+            let _ = done_rx.await;
+        });
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), Client::at(&p).notify_access_sync())
+            .await
+            .expect("returned without a reply");
+        assert!(sent, "a listening daemon took the request");
+        assert_eq!(parsed(seen_rx.await.unwrap()), json!({"op": "access-sync"}));
+        let _ = done_tx.send(());
+        srv.await.unwrap();
+        assert!(!Client::at(scratch_sock("notify-none")).notify_access_sync().await, "no daemon: false");
     }
 
     /// A refusal carries the daemon's reason through; `refused:` is the
