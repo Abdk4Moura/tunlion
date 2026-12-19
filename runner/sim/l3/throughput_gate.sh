@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # The L3 throughput gate, with every datagram drop attributed.
 #
-# Two tunlion daemons (owner in qa, a joined peer in qb) with the kernel L3
-# overlay, paired through a local signaling server in a third namespace (qsw)
-# that bridges them, so no host firewall or forwarding is involved. netem adds
+# Two tunlion daemons with the kernel L3 overlay (pair.sh). netem adds
 # RTT_MS of round trip (half on each end). A kernel WireGuard pair on its own
 # veth (wa, wb) with the same netem gives the reference.
 #
@@ -18,12 +16,12 @@ set -u
 RTT=${1:-20}; RATIO=${2:-0.5}
 BIN=$(readlink -f "${BIN:?set BIN to the tunlion binary}")
 PY=${PY:-python3}
-HERE=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$HERE/../../.." && pwd)
 W=$(mktemp -d /var/tmp/l3gate.XXXXXX)
+. "$(dirname "$0")/pair.sh"
 say() { printf '\n=== %s\n' "$*"; }
 down() {
-  for n in qa qb qsw wa wb; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; done; sleep 1
-  for n in qa qb qsw wa wb; do ip netns pids $n 2>/dev/null | xargs -r kill -9 2>/dev/null; ip netns del $n 2>/dev/null; done
+  pair_down
+  for n in wa wb; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; ip netns del $n 2>/dev/null; done
 }
 [ "${KEEP:-0}" = 1 ] || trap down EXIT
 down
@@ -49,45 +47,13 @@ echo "  WireGuard median: $WG Mbit/s"
 for n in wa wb; do ip netns pids $n | xargs -r kill; ip netns del $n; done
 
 say "two tunlion daemons, kernel L3, RTT ${RTT} ms"
-ip netns add qsw; ip netns add qa; ip netns add qb
-ip -n qsw link add br0 type bridge; ip -n qsw addr add 10.204.0.1/24 dev br0
-ip -n qsw link set br0 up; ip -n qsw link set lo up
-i=2
-for n in qa qb; do
-  ip link add $n-v netns $n type veth peer name sw-$n netns qsw
-  ip -n qsw link set sw-$n master br0; ip -n qsw link set sw-$n up
-  ip -n $n addr add 10.204.0.$i/24 dev $n-v; ip -n $n link set $n-v up; ip -n $n link set lo up
-  i=$((i + 1))
-done
-URL=http://10.204.0.1:8079
-( cd "$SRC/backend" && ip netns exec qsw env PORT=8079 FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 FIL_CLAIM_LIMIT=1000000 \
-    setsid "$PY" app.py >"$W/backend.log" 2>&1 < /dev/null & )
-for _ in $(seq 1 60); do ip netns exec qa curl -fsS "$URL/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
-A() { ip netns exec qa env TUNLION_CONFIG_DIR="$W/a" HOME="$W/ha" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@"; }
-B() { ip netns exec qb env TUNLION_CONFIG_DIR="$W/b" HOME="$W/hb" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@"; }
-ready() { "$@" addr --json 2>/dev/null | python3 -c 'import json,sys; l=json.load(sys.stdin).get("l3") or {}; sys.exit(0 if l.get("state")=="ready" and l.get("mode")=="kernel" else 1)'; }
-mkdir -p "$W/a" "$W/b" "$W/ha" "$W/hb"
-A set server "$URL" >/dev/null 2>&1
-A setup --posture files --primary-device --name owner --phrase-out "$W/phrase.txt" --yes >"$W/setup.log" 2>&1 || { echo "SETUP: owner setup failed"; exit 2; }
-A set l3-mode kernel >/dev/null 2>&1
-( A up >"$W/a.log" 2>&1 </dev/null & )
-for _ in $(seq 1 60); do ready A && break; sleep 2; done
-ready A || { echo "SETUP: owner L3 not ready"; tail -20 "$W/a.log"; exit 2; }
-A add --for device --name peer --expires 1h --out "$W/peer.key" --yes >/dev/null 2>&1
-B set server "$URL" >/dev/null 2>&1
-B join --invite-file "$W/peer.key" --name peer --yes >"$W/join.log" 2>&1 || { echo "SETUP: join failed"; exit 2; }
-B set l3-mode kernel >/dev/null 2>&1
-( B up --dir "$W/drop" >"$W/b.log" 2>&1 </dev/null & )
-for _ in $(seq 1 60); do ready B && break; sleep 2; done
-ready B || { echo "SETUP: peer L3 not ready"; tail -20 "$W/b.log"; exit 2; }
-VA=$(A addr --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
+pair_up || exit 2
 # iperf3 holds [::]:5201 before the port is published, so the daemon's expose
 # proxy cannot take it and traffic crosses the L3 plane itself.
 ip netns exec qa iperf3 -s -D -p 5201; sleep 0.5
 A grant peer connect --yes >/dev/null 2>&1
 A expose 5201 --peer peer --yes >/dev/null 2>&1
-for _ in $(seq 1 60); do ip netns exec qb ping -6 -c1 -W1 "$VA" >/dev/null 2>&1 && break; sleep 1; done
-for n in qa qb; do netem $n $n-v; done
+netem_on "$RTT"
 sleep 2
 
 snap() { # tag
