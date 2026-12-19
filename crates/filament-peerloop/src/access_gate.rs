@@ -2203,7 +2203,7 @@ mod tests {
         let lock = m.dir.join("access").join("access.lock");
         // One process holds the lock and is the one killed (flock(1) would
         // leave its command holding the inherited descriptor).
-        let mut holder = std::process::Command::new("sh")
+        let mut holder = crate::process::command("sh")
             .arg("-c")
             .arg("exec 9>\"$0\"; flock 9; echo held; exec sleep 60")
             .arg(&lock)

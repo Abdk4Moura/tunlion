@@ -11840,7 +11840,7 @@ async fn an_adoption_without_its_pending_is_refused_whatever_name_the_peer_claim
 /// chooses. The one roster read it keeps is the link's display info.
 #[test]
 fn adopt_direct_reads_no_roster_name() {
-    let src = include_str!("direct.rs");
+    let src = tunlion_source_scan::source!("direct.rs");
     let start = src.find("pub fn adopt_direct(").expect("adopt_direct");
     let rest = &src[start..];
     let end = ["\n    pub fn ", "\n    fn ", "\n    pub(super) fn ", "\n    pub(crate) fn "]
