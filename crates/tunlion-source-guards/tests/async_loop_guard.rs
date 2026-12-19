@@ -1,7 +1,9 @@
 //! Async event-loop code must not call blocking utun helpers (`utun_helper::client_*`
 //! or `apply_dns`) or open state stores inline (`PersistentAccessStore::open` /
 //! `DeviceStore::open`). All such work runs on dedicated blocking workers or
-//! `held_reads` / `priority_lane`.
+//! `held_reads` / `priority_lane`. The owner-ask book's push read
+//! (`owner_ask::link::due_frames`: a stat, the book's file lock, a read and an
+//! fsynced write) is the same class.
 
 const NEEDLES: &[&str] = &[
     "utun_helper::client_",
@@ -16,6 +18,7 @@ const NEEDLES: &[&str] = &[
     "tun::add_route(",
     "tun::add_addr(",
     "tun::del_route(",
+    "due_frames(",
 ];
 
 const LOOP_DIRS: &[&str] = &[
