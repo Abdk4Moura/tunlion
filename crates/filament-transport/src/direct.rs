@@ -1773,12 +1773,20 @@ pub fn race_rank(path: RacePath, preferred_direction: bool) -> u8 {
 }
 
 /// The least the race holds a relayed connection for a direct one before it
-/// takes the relayed one: one lost Initial on the direct path, whose first
-/// retransmit quinn sends about 1 s in (its 333 ms initial RTT estimate
-/// times three). A direct handshake that completed by then is waited for in
-/// any case (`pick_preferred`'s `best_answered`), so this only covers a
-/// direct path whose first flight was lost.
-pub const RELAY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+/// takes the relayed one (4 RTT of the relayed connection when that is
+/// longer). A direct handshake that completed by then is waited for in any
+/// case (`pick_preferred`'s `best_answered`), so the grace only decides a
+/// direct path whose first flight was lost and is not resent yet: quinn's
+/// first PTO is about 1 s (333 ms initial RTT estimate), so any grace under
+/// that hands such a pair to the relay, and only about 1 s covers one lost
+/// flight. It was 1 s; since a relayed link upgrades itself to direct, make
+/// before break with no cut, about 6 s later (step 3b), the cheaper side of
+/// the trade is the relay: a model of the race (both ends dial, three flights
+/// each, quinn's PTO schedule) puts the relay first on 0.1 % of pairs at 1 %
+/// loss on the direct path and 2 % at 5 % loss, each for those few seconds,
+/// while every relayed cold send saves about 750 ms. 250 ms covers the
+/// scheduling noise between the two ends' races.
+pub const RELAY_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long the race holds a connection over `path` with this `rtt`,
 /// waiting for a better one, before taking it. Pure.
