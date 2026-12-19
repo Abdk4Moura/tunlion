@@ -2761,7 +2761,7 @@ impl Conn {
         let key = crate::access_gate::peer_device_key(link)
             .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
         format!(
-            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s {}",
             link.name,
             link.verified_name,
             key.as_deref().unwrap_or("none"),
@@ -2769,7 +2769,18 @@ impl Conn {
             link.direct,
             link.generation,
             link.established_at.map_or(0, |t| t.elapsed().as_secs()),
+            link.transport.as_deref().map_or_else(|| "conn=none".to_string(), Self::transport_tag),
         )
+    }
+
+    /// Which transport object a log line is about: the quinn connection's
+    /// stable id (the same id the transport's own close lines print) and its
+    /// source id. Printed by link install, the verdict lines, placement,
+    /// drop_link, a refused adoption and the l2 close, so any log ties those
+    /// events to one object, or shows that they were about two.
+    pub(crate) fn transport_tag(t: &dyn Transport) -> String {
+        let conn = t.quic_connection().map_or_else(|| "-".to_string(), |c| c.stable_id().to_string());
+        format!("conn={conn} src={:?}", t.source_id())
     }
 
     /// A link was filed. Noted once, at info in the log (`LogSink::note`), by
@@ -2832,8 +2843,9 @@ impl Conn {
         }
         let events = self.sources.clear_for_unlink(pid);
         self.log.debug(&format!(
-            "  drop_link({pid}) ordered by {}",
-            std::panic::Location::caller()
+            "  drop_link({pid}) ordered by {} ({})",
+            std::panic::Location::caller(),
+            self.links.get(pid).and_then(|l| l.transport.as_deref()).map_or_else(|| "conn=none".to_string(), Self::transport_tag),
         ));
         // The hint is scoped to the sid's link/session. A replacement or a
         // peer-left must not pin direct off for whatever reuses this sid later;

@@ -11951,3 +11951,15 @@ async fn a_link_whose_transport_closed_reads_down_before_the_next_observation() 
     assert_eq!(conn.link_liveness(pid), Liveness::Down, "the closed transport still reads {:?}", conn.link_liveness(pid));
     assert!(!conn.link_liveness(pid).usable_for_continuity());
 }
+
+/// Every line that is about a link names its transport object, so a log ties
+/// the install, the verdicts, the placement and the drop to one connection
+/// (or shows they were about two).
+#[tokio::test]
+async fn a_links_facts_name_its_transport() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "tagged";
+    conn.links.insert(pid.to_string(), direct_link(pid, "test-b", "test-b", FakeQuic::flowing()));
+    let facts = conn.link_facts(pid, conn.links.get(pid).unwrap());
+    assert!(facts.contains("conn=") && facts.contains("src="), "the link's facts name no transport: {facts}");
+}

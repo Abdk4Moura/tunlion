@@ -2211,14 +2211,16 @@ impl Conn {
     pub fn adopt_direct(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) -> DirectAdoption {
         let Some(source) = t.source_id() else {
             self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no source identity"
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no source identity ({})",
+                Conn::transport_tag(t.as_ref())
             ));
             t.force_close();
             return DirectAdoption::Rejected;
         };
         let Some(attempt) = t.attempt_id() else {
             self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no attempt identity"
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no attempt identity ({})",
+                Conn::transport_tag(t.as_ref())
             ));
             t.force_close();
             return DirectAdoption::Rejected;
@@ -2239,7 +2241,8 @@ impl Conn {
         }
         if self.direct.retired_attempts.contains_key(&attempt) {
             self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt retired"
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt retired ({})",
+                Conn::transport_tag(t.as_ref())
             ));
             t.force_close();
             return DirectAdoption::Rejected;
@@ -2258,14 +2261,16 @@ impl Conn {
             Some(pending) if pending.attempt == attempt => {}
             Some(_) => {
                 self.log.debug(&format!(
-                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: ready attempt does not match pending"
+                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: ready attempt does not match pending ({})",
+                    Conn::transport_tag(t.as_ref())
                 ));
                 t.force_close();
                 return DirectAdoption::Rejected;
             }
             None => {
                 self.log.debug(&format!(
-                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no pending for this attempt"
+                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no pending for this attempt ({})",
+                    Conn::transport_tag(t.as_ref())
                 ));
                 t.force_close();
                 return DirectAdoption::Rejected;
@@ -2278,7 +2283,8 @@ impl Conn {
         let auth = self.direct_pending.get(pid).map(|pending| pending.auth.clone());
         if !self.direct_attempt_authorized(pid, attempt, auth.as_ref()) {
             self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked"
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked ({})",
+                Conn::transport_tag(t.as_ref())
             ));
             t.force_close();
             return DirectAdoption::Rejected;
@@ -2304,7 +2310,8 @@ impl Conn {
             });
         if live_different_attempt_primary && !supersedes_live_primary {
             self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: live primary attempt is different"
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: live primary attempt is different ({})",
+                Conn::transport_tag(t.as_ref())
             ));
             t.force_close();
             return DirectAdoption::Rejected;

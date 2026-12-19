@@ -1185,6 +1185,9 @@ fn note_reader_exit(peer_id: &str, primary: bool, reason: &str, frames: u64, dea
 #[allow(clippy::too_many_arguments)]
 fn reader_task(
     peer_id: String,
+    // The quinn connection's stable id, printed on this link's close lines so
+    // a log ties its events to one connection (`Conn::transport_tag`).
+    conn_id: usize,
     source: SourceId,
     mut recv: RecvStream,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
@@ -1252,7 +1255,7 @@ fn reader_task(
                 if is_clean_close(&e) {
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
-                        "l2: link closed cleanly peer={peer_id} primary={primary} frames={frames} ({e})"
+                        "l2: link closed cleanly peer={peer_id} conn={conn_id} src={source:?} primary={primary} frames={frames} ({e})"
                     ));
                     break;
                 }
@@ -1299,7 +1302,7 @@ fn reader_task(
                 if is_clean_close(&e) {
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
-                        "l2: link closed cleanly mid-frame peer={peer_id} primary={primary} frames={frames} ({e})"
+                        "l2: link closed cleanly mid-frame peer={peer_id} conn={conn_id} src={source:?} primary={primary} frames={frames} ({e})"
                     ));
                     break;
                 }
@@ -1528,6 +1531,7 @@ pub fn make_transport_unread(
     }
     let reader = reader_task(
         peer_id,
+        conn.stable_id(),
         source,
         recv,
         tx,
