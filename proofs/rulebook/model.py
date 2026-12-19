@@ -58,6 +58,7 @@ class Dev:
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
     ghost_cred: bool = False         # reset while holding an owner credential: that credential stays live until the old device is removed
     ghost_name: str = ""             # the name the old device is listed by, and removed by
+    prior: str = ""                  # a removed device: the history it had, which a viewer that has not heard still sees
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,12 @@ def cut_off(s: State, viewer, signer) -> bool:
     lies between them. It hears it with the heal (gossip on the healed links).
     Every signed change asks this: a rename, a removal."""
     return separated(s, viewer, signer)
+
+
+def hist_seen(s: State, d) -> str:
+    """The history a viewer that counts `d` sees: a removed device it has not
+    heard of keeps the one it had (a group member stays one)."""
+    return s.d(d).prior if s.d(d).hist == REVOKED and s.d(d).prior else s.d(d).hist
 
 
 def counts(s: State, viewer, d) -> bool:
@@ -241,7 +248,7 @@ def r_remove(s, d):
     late = frozenset((v, d) for v in s.labels if cut_off(s, v, by) and is_member(s, v))
     g = s.grants if late else frozenset(x for x in s.grants if d not in x)
     cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)    # the credential held on the device is cut with it
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut, unheard=_forget(s, d),
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, prior=s.d(d).hist)), grants=g, cut_creds=cut, unheard=_forget(s, d),
                    unheard_cut=s.unheard_cut | late)
 
 
@@ -296,7 +303,7 @@ def r_reset_device(s, d):
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
     was = s.d(d)
-    return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0, ghost=was.hist != GROUP,
+    return replace(s.with_dev(d, replace(was, hist=FRESH, name="", prior="", reset_clean=True, renames=0, ghost=was.hist != GROUP,
                                          ghost_cred=was.hist == PRIMARY, ghost_name=was.name if was.hist == PRIMARY else "")), grants=g,
                    unheard=_forget(s, d), unheard_cut=frozenset(u for u in s.unheard_cut if d not in u))
 
@@ -432,7 +439,7 @@ def expect(s: State) -> dict:
             # product's answer, found by the group_join journey).
             # Each end dials only a device it counts a member.
             agree = counts(s, a, b) and counts(s, b, a)
-            group = GROUP in (s.d(a).hist, s.d(b).hist)
+            group = GROUP in (hist_seen(s, a), hist_seen(s, b))
             reach = a in on and b in on and agree and not separated(s, a, b) and not group
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
@@ -446,7 +453,7 @@ def expect(s: State) -> dict:
     # A name is one device's: a reset device's earlier self is still a member
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
     # A group-key member's name is whatever it calls itself, no owner signed one.
-    names = {a: {b: shown_name(s, a, b) for b in ls if counts(s, a, b) and s.d(b).hist != GROUP} for a in on}
+    names = {a: {b: shown_name(s, a, b) for b in ls if counts(s, a, b) and hist_seen(s, b) != GROUP} for a in on}
     # ONE membership: every purpose asks the engine and gets the answer the
     # others get. A member is listed by every member's `devices`, is never met
     # with "a device of another owner" and never has its l3-announce ignored as

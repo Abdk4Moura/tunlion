@@ -13,7 +13,8 @@
       "says": "Is this key a member of this mesh, and if not why (in the mesh, frozen, removed, outside): ONE answer from the owner's signed objects.",
       "model": [
         "is_member",
-        "counts"
+        "counts",
+        "hist_seen"
       ],
       "code": [
         "crates/filament-peerloop/src/access_store.rs::standing_of",
