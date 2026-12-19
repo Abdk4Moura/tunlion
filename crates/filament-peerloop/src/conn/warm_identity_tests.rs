@@ -11796,3 +11796,64 @@ async fn the_overlay_route_rides_route_links_answer_and_follows_it_down() {
     assert!(installed(&mut st, &conn).is_empty());
     assert_eq!(st.routed(&key), Some("lan-1"));
 }
+
+/// A promotion whose attempt has lost its pending (nothing retired it) is
+/// adopted. Whatever the store holds and whatever name the roster gives the
+/// peer, the adoption is refused, the transport closed, and the serving link
+/// keeps the trust it had: none.
+async fn adopt_without_pending(fleet_rv: bool, devices: Vec<(String, String)>, claimed: &str) {
+    let host = Arc::new(TestHost { fleet_rv, devices, ..TestHost::default() });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    conn.direct_ok = true;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-ceremony";
+    conn.roster.insert(pid.into(), json!({ "id": pid, "name": claimed, "uid": "uid-ceremony" }));
+    let webrtc: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    code_link(&mut conn, pid, webrtc.clone());
+    let attempt = armed_promotion(&mut conn, pid, PromoteRole::Follow, soon());
+    conn.direct_pending.remove(pid);
+    conn.promote.entries.get_mut(pid).expect("the promotion").handed = true;
+    let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+    let verdict = conn.adopt_direct(pid, quic.clone(), "direct-quic");
+    let case = format!("fleet_rv={fleet_rv} claimed={claimed}");
+    assert_eq!(verdict, DirectAdoption::Rejected, "{case}");
+    assert!(quic.is_dead(), "{case}: the refused transport was left open");
+    let l = conn.link(pid).expect("the serving link");
+    assert!(!l.trusted, "{case}: the link was made trusted");
+    assert!(!l.direct, "{case}: the serving link was replaced");
+    assert!(l.transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &webrtc)), "{case}");
+    assert!(conn.promote.entries.contains_key(pid), "{case}: the promotion was consumed");
+}
+
+#[tokio::test]
+async fn an_adoption_without_its_pending_is_refused_whatever_name_the_peer_claims() {
+    // A paired label, with a fleet secret: was born trusted, OwnerDevice.
+    adopt_without_pending(true, vec![("boxa".into(), "pair-secret-a".into())], "boxa").await;
+    // An unknown name, with a fleet secret.
+    adopt_without_pending(true, vec![("boxa".into(), "pair-secret-a".into())], "nobody").await;
+    // No fleet secret at all: was born trusted, OwnerDevice, for any name.
+    adopt_without_pending(false, vec![], "nobody").await;
+}
+
+/// Guard: `adopt_direct` decides trust from the pending that authenticated
+/// the transport and the store, never from the roster, whose `name` the peer
+/// chooses. The one roster read it keeps is the link's display info.
+#[test]
+fn adopt_direct_reads_no_roster_name() {
+    let src = include_str!("direct.rs");
+    let start = src.find("pub fn adopt_direct(").expect("adopt_direct");
+    let rest = &src[start..];
+    let end = ["\n    pub fn ", "\n    fn ", "\n    pub(super) fn ", "\n    pub(crate) fn "]
+        .iter()
+        .filter_map(|m| rest[1..].find(m))
+        .min()
+        .expect("the next fn")
+        + 1;
+    let body = &rest[..end];
+    assert!(!body.contains(concat!("[\"na", "me\"]")), "adopt_direct reads a roster name");
+    let reads: Vec<usize> = body.match_indices(".roster").map(|(i, _)| i).collect();
+    assert_eq!(reads.len(), 1, "adopt_direct reads the roster more than once");
+    let after = &body[reads[0]..];
+    let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
+    assert!(info, "the one roster read is not the link's display info");
+}
