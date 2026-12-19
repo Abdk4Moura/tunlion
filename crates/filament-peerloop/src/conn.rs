@@ -2503,6 +2503,12 @@ impl Conn {
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
+    /// Test entry for a ladder giving up on `pid` (`retire_sid`).
+    #[cfg(test)]
+    pub(crate) fn retire_sid_for_test(&mut self, pid: &str) {
+        self.retire_sid(pid);
+    }
+
     /// `retire_sid` without raising the level: the retirement window stays
     /// what the sid's history earned. For a ladder stop that says nothing
     /// about the path (the sid left, or never offered).
