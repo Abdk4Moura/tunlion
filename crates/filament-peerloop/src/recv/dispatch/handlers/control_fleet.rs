@@ -210,7 +210,7 @@ impl RecvLoop<'_> {
                 l3s,
                 l3v,
             );
-            conn.retire_link(&dup, crate::conn::DropReason::Refused);
+            let _ = conn.retire_link(&dup, crate::conn::DropReason::Refused);
             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
         }
     }
@@ -407,7 +407,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     Ok(ok)
@@ -483,7 +483,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     // Frozen or removed in the access store: refused BEFORE any
@@ -568,7 +568,7 @@ impl RecvLoop<'_> {
                                 l3v,
                             );
                             // Drop first: its close releases a sync task parked in a write.
-                            conn.retire_link(&dup, crate::conn::DropReason::Refused);
+                            let _ = conn.retire_link(&dup, crate::conn::DropReason::Refused);
                             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
                         }
                         if dropped_self {
@@ -947,7 +947,7 @@ impl RecvLoop<'_> {
                             super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
-                            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                            let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         }
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }

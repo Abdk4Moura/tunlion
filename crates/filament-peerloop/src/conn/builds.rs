@@ -2,7 +2,7 @@
 use super::test_inline;
 use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
 use super::{
-    Conn, DirectAuthDomain, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
+    Conn, DirectAuthDomain, DropOutcome, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
     close_dropped_link,
     ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
 };
@@ -1126,7 +1126,7 @@ impl Conn {
                             .get(&pid)
                             .is_none_or(|l| Some(l.generation) == plan.prior_generation)
                         {
-                            self.retire_link(&pid, DropReason::Replaced);
+                            let _ = self.retire_link(&pid, DropReason::Replaced);
                         }
                     }
                 }
@@ -1359,7 +1359,7 @@ impl Conn {
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
         self.retire_sid(&victim);
-        self.retire_link(&victim, DropReason::Replaced);
+        let _ = self.retire_link(&victim, DropReason::Replaced);
         true
     }
 
@@ -2095,7 +2095,7 @@ impl Conn {
                     "dropping peer (connection {why} after completion, nothing left to fetch)"
                 ),
             ));
-            self.retire_link(pid, DropReason::VerdictDown);
+            let _ = self.retire_link(pid, DropReason::VerdictDown);
             return Ok(was_active);
         }
         // The sid left signaling while this attempt was stuck. A rebuild
@@ -2141,7 +2141,9 @@ impl Conn {
                 // the direct dial below then builds alongside as a candidate
                 // (the in-flight build is never cancelled by the ladder).
                 let staged = self.direct.buffered_offers.remove(pid);
-                self.retire_link(pid, DropReason::StuckLadder);
+                if let DropOutcome::Kept(why) = self.retire_link(pid, DropReason::StuckLadder) {
+                    self.log.debug(&format!("tunlion: LADDER-DIRECT peer={pid}: the incumbent stays ({why}); the direct dial builds beside it"));
+                }
                 if was_active {
                     self.note_active(pid);
                 }
@@ -2248,7 +2250,7 @@ impl Conn {
         } else {
             self.retire_sid_holding_level(pid);
         }
-        self.retire_link(pid, DropReason::StuckLadder);
+        let _ = self.retire_link(pid, DropReason::StuckLadder);
         self.builds.departed.remove(pid);
         self.builds.sdp_heard.remove(pid);
         self.builds.no_offer_once.remove(pid);

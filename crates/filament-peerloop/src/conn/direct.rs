@@ -1440,7 +1440,7 @@ impl Conn {
         if link_dead {
             // The link is already dead, so destroying it loses nothing. Its
             // PENDING is a different matter, see `supersede`.
-            self.retire_link(pid, DropReason::VerdictDown);
+            let _ = self.retire_link(pid, DropReason::VerdictDown);
         }
         // A stale pending must not BLOCK a fresh attempt, but REMOVING it here
         // would disarm the fallback, and the two are not the same thing.
@@ -2157,7 +2157,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REPLACE peer={pid}: a newer authorized attempt supersedes the live binding"
             ));
-            self.retire_link(pid, DropReason::ReplacementProven);
+            let _ = self.retire_link(pid, DropReason::ReplacementProven);
             if was_active {
                 self.active = Some(pid.to_string());
             }

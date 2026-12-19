@@ -1030,6 +1030,20 @@ impl DropReason {
     }
 }
 
+/// What a request to drop a link did. A gated reason against a link that
+/// answers is refused, and the caller is told so instead of going on as if
+/// the link were gone (audit H3).
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// The link left and is being closed.
+    Closing,
+    /// The link stays: why.
+    Kept(&'static str),
+    /// There was no such link.
+    Absent,
+}
+
 pub struct Conn {
     pub transport_context: filament_transport::TransportContext,
     pub server: String,
@@ -2299,7 +2313,7 @@ impl Conn {
                 .links
                 .get(&old_sid)
                 .and_then(|l| l.expected_secret.clone());
-            self.drop_link(&old_sid, DropReason::Replaced);
+            let _ = self.drop_link(&old_sid, DropReason::Replaced);
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
@@ -2389,7 +2403,7 @@ impl Conn {
             if active_deferred {
                 if let Some(old) = self.active.clone() {
                     if old != peer_id {
-                        self.drop_link(&old, DropReason::PeerGone);
+                        let _ = self.drop_link(&old, DropReason::PeerGone);
                     }
                 }
             }
@@ -2618,7 +2632,13 @@ impl Conn {
     /// missing. This is that instrument: no runtime cost, and it cannot drift
     /// from the call sites the way a manual audit does.
     #[track_caller]
-    pub fn drop_link(&mut self, pid: &str, reason: DropReason) {
+    pub fn drop_link(&mut self, pid: &str, reason: DropReason) -> DropOutcome {
+        if !self.links.contains_key(pid) {
+            // Nothing to drop, but what goes with a link (its builds and
+            // intents) still goes.
+            let _ = self.unlink(pid, &format!("{reason:?}"));
+            return DropOutcome::Absent;
+        }
         // The one teardown rule: a link the manager holds Up is never
         // dropped for silence, replacement or ladder reasons. The immediate
         // set (see `DropReason::immediate`) is exactly Refused (security
@@ -2633,13 +2653,14 @@ impl Conn {
             self.log.debug(&format!(
                 "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
             ));
-            return;
+            return DropOutcome::Kept("the link answers");
         }
         // The link's queued events are discarded with its stream.
         let (old, _events) = self.unlink(pid, &format!("{reason:?}"));
         if let Some(old) = old {
             close_dropped_link(old);
         }
+        DropOutcome::Closing
     }
 
     /// Manager entry for callers outside the link state machine: applies the
@@ -2647,8 +2668,8 @@ impl Conn {
     /// (`drop_link_stays_inside_the_link_manager`) keeps direct `drop_link`
     /// calls inside the state machine's own modules.
     #[track_caller]
-    pub fn retire_link(&mut self, pid: &str, reason: DropReason) {
-        self.drop_link(pid, reason);
+    pub fn retire_link(&mut self, pid: &str, reason: DropReason) -> DropOutcome {
+        self.drop_link(pid, reason)
     }
 
     /// Drop a link cut by a revocation, delivering `frame` (the
@@ -3589,7 +3610,7 @@ impl Conn {
             Some(PrincipalKind::Delegated { .. })
         ) {
             let name = self.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
-            self.drop_link(&pid, DropReason::OwnerCut);
+            let _ = self.drop_link(&pid, DropReason::OwnerCut);
             if let Some(peer) = grace_peer {
                 tokio::spawn(async move {
                     tokio::time::sleep(DROP_CLOSE_GRACE).await;
@@ -3603,7 +3624,7 @@ impl Conn {
             return false;
         }
         let was_active = self.is_active(&pid);
-        self.drop_link(&pid, DropReason::OwnerCut);
+        let _ = self.drop_link(&pid, DropReason::OwnerCut);
         if was_active {
             // C21: informed waits, a peer that declared `brb` gets its
             // promised window (plus slack); an unannounced vanish gets the
@@ -3780,7 +3801,11 @@ impl Conn {
     /// itself.
     async fn replace_responder(&mut self, from: &str, offer: &Value) -> Result<()> {
         let bound = self.links.get(from).and_then(|l| l.expected_secret.clone());
-        self.drop_link(from, DropReason::Replaced);
+        if let DropOutcome::Kept(why) = self.drop_link(from, DropReason::Replaced) {
+            self.log.debug(&format!(
+                "tunlion: REPLACE-RESPONDER peer={from}: the incumbent stays ({why}); the responder for the newer offer builds beside it"
+            ));
+        }
         self.ensure_responder(from, offer).await?;
         if let (Some(bound), Some(link)) = (bound, self.links.get_mut(from)) {
             if link.expected_secret.is_none() {

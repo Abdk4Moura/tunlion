@@ -463,7 +463,7 @@ impl RecvLoop<'_> {
                         if let Some(mine) = ports.identity.local_device_cert() {
                             for old in conn.arbiter_link_ready(&pid, &mine.device_pub) {
                                 log.debug(&format!("  link arbiter: closing {old}, the device keeps another link"));
-                                conn.retire_link(&old, crate::conn::DropReason::Refused);
+                                let _ = conn.retire_link(&old, crate::conn::DropReason::Refused);
                             }
                         }
                         identity_nonces.remove(&pid);
@@ -621,9 +621,9 @@ impl RecvLoop<'_> {
                                 ));
                                 // Drop first: its close releases a sync task parked in a write.
                                                                 #[cfg(any(test, feature = "test-hooks"))]
-                                conn.retire_link(&pid, crate::conn::DropReason::TestRepro);
+                                let _ = conn.retire_link(&pid, crate::conn::DropReason::TestRepro);
                                 #[cfg(not(any(test, feature = "test-hooks")))]
-                                conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
+                                let _ = conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
                                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                             } else if test_hooks::suppress_delivery_ack() {
                                 log.say(&log.paint(

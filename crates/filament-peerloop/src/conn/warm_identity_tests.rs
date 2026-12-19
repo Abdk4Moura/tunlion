@@ -1753,7 +1753,7 @@ async fn a_same_uid_new_sid_cannot_take_the_code_receive_slot() {
     assert!(active, "the confirmed sid could not take its own slot");
 
     // The S1 link dies and releases the slot; the same install returns on S2.
-    conn.drop_link("sid-s1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-s1", DropReason::VerdictDown);
     assert!(conn.active.is_none());
     let active = conn
         .maybe_adopt(&json!({ "id": "sid-s2", "name": "user@s", "uid": "uid-u" }), true)
@@ -1824,7 +1824,7 @@ async fn drop_link_closes_the_direct_connection() {
     let mut l = direct_link("sid-1", "x", "user@x", t.clone());
     l.workers = vec![w.clone()];
     conn.links.insert("sid-1".into(), l);
-    conn.drop_link("sid-1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-1", DropReason::VerdictDown);
     assert!(!conn.links.contains_key("sid-1"));
     // Not at once: a last frame written before the drop must get out first.
     assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
@@ -2401,7 +2401,7 @@ async fn drop_link_clears_digest_deferral_and_counters() {
     assert!(conn.digest.digest_deferred.contains_key("sid-idle"));
     assert_eq!(conn.digest.room_digest_absent.get("sid-idle"), Some(&2));
 
-    conn.drop_link("sid-idle", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-idle", DropReason::VerdictDown);
     assert!(!conn.digest.digest_deferred.contains_key("sid-idle"));
     assert!(!conn.digest.room_digest_absent.contains_key("sid-idle"));
     assert!(!conn.digest.channel_digest_absent.contains_key("sid-idle"));
@@ -2763,7 +2763,7 @@ async fn a_transport_hint_is_cleared_with_its_link_or_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-scoped";
     conn.direct.webrtc_only.insert(pid.to_string());
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.direct.webrtc_only.contains(pid), "drop_link kept the hint");
     conn.direct.webrtc_only.insert(pid.to_string());
     conn.on_known_peer_left(&json!({ "id": pid, "channel": "chan" }));
@@ -4344,7 +4344,7 @@ async fn ladder_marks_end_with_their_link() {
     answering_link(&mut conn, pid).await;
     conn.builds.no_offer_once.insert(pid.to_string());
     conn.builds.detour_attempts.insert(pid.to_string(), 3);
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.no_offer_once.contains(pid), "the no-offer count outlived its link");
     assert!(!conn.builds.detour_attempts.contains_key(pid), "the start rung outlived its link");
     answering_link(&mut conn, pid).await;
@@ -4354,7 +4354,7 @@ async fn ladder_marks_end_with_their_link() {
     conn.builds.detour_attempts.insert(pid.to_string(), 2);
     conn.direct_pending
         .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2), "a pending detour lost its rung");
 }
 
@@ -4678,7 +4678,7 @@ async fn dropping_a_link_cancels_a_pending_candidate() {
     let pid = "sid-drop";
     conn.builds.builds.insert(pid.to_string(), build_state(11));
     conn.note_binding(pid, ("peer".into(), "secret".into()));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.builds.contains_key(pid), "a dropped peer kept its build");
     assert!(!conn.builds.pending_bindings.contains_key(pid));
 }
@@ -5320,7 +5320,7 @@ async fn a_replaced_link_cannot_forward_queued_events() {
     tx.send(Ev::Control(pid.to_string(), json!({ "type": "stale" })))
         .unwrap();
     let retired_attempt = conn.links[pid].attempt;
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.pump_builds();
     let forwarded: Vec<Ev> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(
@@ -6499,7 +6499,7 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
             bytes: 0,
         },
     );
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(conn.resil.upgrade_probe.contains_key(pid));
@@ -6874,7 +6874,7 @@ async fn lan_binding_dedups_and_drives_revocation_only_for_its_device() {
     t.force_close();
     conn.observe_heartbeats();
     assert!(!conn.has_link_to("dev"), "a dead LAN link still deduped");
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(conn.links.contains_key("sid-other-device"));
     assert!(conn.links.contains_key("sid-fleet"));
@@ -6897,7 +6897,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
     ));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&attempt));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
@@ -7407,7 +7407,7 @@ async fn replay_precedes_real_departure_paths_and_fences_replacement() {
     assert!(!conn.on_peer_left(&json!({"id": pid})));
     assert!(matches!(conn.stage_event(rx.try_recv().unwrap()), Some((Ev::Chunk(..), _))));
     let (Ev::PeerLeft(deferred), _) = conn.stage_event(rx.try_recv().unwrap()).unwrap() else { panic!("expected staged departure") };
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     let newer = Rec::new("newer", &log);
     conn.links.insert(pid.into(), delegated_link(pid, newer));
     assert!(!conn.on_peer_left(&deferred));
@@ -7582,7 +7582,7 @@ async fn ready_after_drop_does_not_resurrect() {
         conn.adopt_direct(pid, t.clone(), "direct-quic"),
         DirectAdoption::Adopted { .. }
     ));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(matches!(
         conn.adopt_direct(pid, t, "direct-quic"),
@@ -9457,7 +9457,7 @@ fn two_early_deaths(conn: &mut Conn) {
     for (pid, lived) in [("sid-d1", 23_000), ("sid-d2", 26_000)] {
         conn.roster.insert(pid.into(), mac_entry(pid));
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(lived)));
-        conn.drop_link(pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(pid, DropReason::VerdictDown);
     }
 }
 
@@ -9514,7 +9514,7 @@ async fn an_unknown_name_is_not_cooled() {
 async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.links.insert("sid-d1".into(), mac_direct("sid-d1", FlapQuic::lost_after(23_000)));
-    conn.drop_link("sid-d1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-d1", DropReason::VerdictDown);
     conn.roster.insert("sid-d2".into(), mac_entry("sid-d2"));
     conn.start_direct("sid-d2", "s-mac").await;
     assert!(
@@ -9525,7 +9525,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let _ = conn.take_direct_pending("sid-d2");
 
     conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
-    conn.drop_link("sid-d2", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-d2", DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(&mac_key()).copied().expect("no flap record");
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
@@ -9569,10 +9569,10 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
         let mut cli = mac_direct(&pid, FlapQuic::lost_after(20_000));
         cli.peer_daemon = false;
         conn.links.insert(pid.clone(), cli);
-        conn.drop_link(&pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(&pid, DropReason::VerdictDown);
         let pid = format!("sid-q{i}");
         conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
-        conn.drop_link(&pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(&pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
@@ -9656,7 +9656,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
 
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(&mac_key()).copied().unwrap();
     assert_eq!(st.level, 2, "probation did not re-cool on one early death");
     let now = filament_transport::clock::now_ms();
@@ -9963,7 +9963,7 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     assert!(conn.resil.upgrade_probe.contains_key(pid));
     // The WebRTC link dies; the tick finds no link and no build and drops
     // the prober.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
@@ -10003,7 +10003,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     conn.start_direct(pid, "s-mac").await;
     assert!(conn.resil.flap_committed.contains(pid));
     // The link dies; the tick drops the prober with it.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the prober was dropped");
@@ -10076,7 +10076,7 @@ async fn a_departed_peer_is_not_a_strike() {
     for pid in ["sid-a1", "sid-a2", "sid-a3"] {
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(20_000)));
         conn.on_known_peer_left(&json!({ "id": pid, "channel": "channel-of-s-mac" }));
-        conn.drop_link(pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.is_empty(), "a departure counted as a strike");
     assert!(conn.resil.departed.is_empty(), "departure marks leaked");
@@ -10857,7 +10857,7 @@ async fn drop_of_older_link_keeps_newer_in_flight_build() {
             beside_incumbent: false,
         },
     );
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid), "the old link was not dropped");
     assert!(
         conn.builds.builds.contains_key(pid),
@@ -10928,7 +10928,7 @@ async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() 
         ),
         "premise: the impostor link stands at verdict Up"
     );
-    conn.retire_link(pid, DropReason::Refused);
+    let _ = conn.retire_link(pid, DropReason::Refused);
     assert!(
         !conn.links.contains_key(pid),
         "an Up impostor link was not dropped at once"
@@ -11274,7 +11274,7 @@ async fn a_teardown_releases_the_rescue_hold() {
     conn.links.insert(pid.into(), incumbent);
     assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
     assert!(conn.resil.rescue_hold.contains_key(pid), "premise: displaced link held");
-    conn.drop_link(pid, DropReason::Refused);
+    let _ = conn.drop_link(pid, DropReason::Refused);
     assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived the teardown");
 }
 
@@ -11661,7 +11661,7 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
         "the fall to Down names its cause: {down:?}"
     );
 
-    conn.drop_link("sid-mac", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-mac", DropReason::VerdictDown);
     let closed = info_lines(&log);
     assert_eq!(closed.len(), 1, "a close is said once: {closed:?}");
     assert!(closed[0].contains("link closed") && closed[0].contains("VerdictDown") && closed[0].contains(&key_name), "{closed:?}");
@@ -11828,7 +11828,7 @@ async fn the_overlay_route_rides_route_links_answer_and_follows_it_down() {
     assert_eq!(st.routed(&key), Some("lan-1"), "the route followed to the live link");
 
     // The link leaves altogether: still on the live one, nothing to move.
-    conn.drop_link("q-1", DropReason::VerdictDown);
+    let _ = conn.drop_link("q-1", DropReason::VerdictDown);
     assert!(installed(&mut st, &conn).is_empty());
     assert_eq!(st.routed(&key), Some("lan-1"));
 }
@@ -11892,4 +11892,21 @@ fn adopt_direct_reads_no_roster_name() {
     let after = &body[reads[0]..];
     let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
     assert!(info, "the one roster read is not the link's display info");
+}
+
+/// A drop is never silent about its outcome (audit H3): a gated reason
+/// against a link that answers is refused and says so, the link stays; an
+/// immediate reason closes it; a pid with no link is Absent.
+#[tokio::test]
+async fn a_drop_says_whether_the_link_stays() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("p".into(), direct_link("p", "bravo", "bravo", FakeQuic::flowing()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_liveness("p").answering(), "premise: the link answers");
+    assert_eq!(conn.drop_link("p", DropReason::StallTeardown), crate::conn::DropOutcome::Kept("the link answers"));
+    assert!(conn.links.contains_key("p"), "a refused drop keeps the link");
+    assert_eq!(conn.drop_link("p", DropReason::Refused), crate::conn::DropOutcome::Closing);
+    assert!(!conn.links.contains_key("p"));
+    assert_eq!(conn.drop_link("p", DropReason::Refused), crate::conn::DropOutcome::Absent);
 }

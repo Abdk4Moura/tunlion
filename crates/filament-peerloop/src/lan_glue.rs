@@ -355,7 +355,7 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                 }
                 UnverifiedAdmit::AdmitEvicting(oldest) => {
                     log.debug(&format!("lan: {LAN_UNVERIFIED_TOTAL} unverified fleet links: closing the oldest, {oldest}"));
-                    conn.retire_link(&oldest, crate::conn::DropReason::Refused);
+                    let _ = conn.retire_link(&oldest, crate::conn::DropReason::Refused);
                 }
             }
         }

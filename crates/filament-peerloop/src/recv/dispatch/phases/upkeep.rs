@@ -37,7 +37,7 @@ impl RecvLoop<'_> {
         // is carried out.
         for pid in std::mem::take(&mut conn.arbiter_closes) {
             log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
-            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+            let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
         }
         // Link self-heal (#3): drop links whose transport has DIED so the KnownPeer
         // re-dial (re-pushed on signaling reconnect + periodic sync) can rebuild
@@ -74,7 +74,7 @@ impl RecvLoop<'_> {
                 let held = fleet_unlisted_hellos.remove(&pid).is_some();
                 let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
                 // Drop first: its close releases a sync task parked in a write.
-                conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
+                let _ = conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
                 if unadmitted {
                     conn.retire_sid_unadmitted(&pid);
                 }

@@ -223,7 +223,7 @@ impl Conn {
                 self.log.debug(&format!(
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
-                self.drop_link(pid, DropReason::VerdictDown);
+                let _ = self.drop_link(pid, DropReason::VerdictDown);
                 if let Some(binding) = binding {
                     self.redial_direct(pid, &binding).await;
                 }
