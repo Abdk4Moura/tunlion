@@ -1104,7 +1104,10 @@ impl Transport for DirectTransport {
         if let Some(s) = self.relay_socket.get().cloned() {
             tokio::spawn(async move {
                 if let Err(e) = s.check().await {
-                    crate::hooks::debug(&format!("tunlion: relay allocation {} gone: {e}", s.relayed()));
+                    // The socket decides whether the refusal is a loss
+                    // (`refusal_says_gone`); this line only reports it.
+                    let what = if s.lost() { "gone" } else { "check refused, allocation kept" };
+                    crate::hooks::debug(&format!("tunlion: relay allocation {} {what}: {e}", s.relayed()));
                 }
             });
         }

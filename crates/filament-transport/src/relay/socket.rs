@@ -23,9 +23,14 @@
 //!   permissions, refreshes the allocation at half its lifetime, rebinds
 //!   channels and permissions before they lapse, and releases the allocation.
 //!
-//! Loss of the allocation latches [`RelaySocket::lost`]: a refresh or rebind the
-//! server refused or never answered, or the server's port refusing our packets.
-//! The link above reads it as a dead path (4.7).
+//! Loss of the allocation latches [`RelaySocket::lost`]: the server saying the
+//! allocation is not there (437), a request it never answered, the server's
+//! port refusing our packets, or the allocation's granted lifetime running out
+//! with no refresh accepted. Any other refusal (expired credentials above all:
+//! a request after the REST credential's expiry is refused, while the
+//! allocation keeps relaying until its lifetime ends) says nothing about the
+//! allocation, and latches nothing ([`refusal_says_gone`]). The link above
+//! reads a latch as a dead path (4.7).
 //!
 //! No ECN (a TURN server does not carry it between its legs), one datagram per
 //! send and receive (no GSO or GRO), and `may_fragment` is true unless the
@@ -616,11 +621,37 @@ async fn bind_one(
     Ok(())
 }
 
-/// Refresh the allocation; any failure latches it lost.
+/// Does this failed request say the allocation is gone? The one place that
+/// decides it. Gone: the server says there is no such allocation (437
+/// Allocation Mismatch), it never answered, or our socket to it failed. Any
+/// other refusal was a refusal of the REQUEST: above all the 400 or 401 a
+/// request gets once the REST credential it is signed with has expired,
+/// while the allocation it names keeps relaying until its granted lifetime
+/// ends. Rotation moves links off such an allocation before then; read as
+/// lost, a check made during the move killed the link it was moving (R4).
+pub(crate) fn refusal_says_gone(e: &TurnError) -> bool {
+    match e {
+        TurnError::Refused { code, .. } => *code == 437,
+        TurnError::Timeout { .. } | TurnError::Io(_) => true,
+        TurnError::Protocol(_) => false,
+    }
+}
+
+/// Latch the socket lost when `e` says the allocation is gone.
+fn latch_if_gone(sock: &RelaySocket, what: &str, e: &TurnError) {
+    if refusal_says_gone(e) {
+        sock.mark_lost(format!("{what}: {e}"));
+    }
+}
+
+/// Refresh the allocation. A refusal latches it lost only when it says the
+/// allocation is gone ([`refusal_says_gone`]); an accepted refresh moves its
+/// expiry (`expires`) to the lifetime granted.
 async fn refresh_once(
     sock: &RelaySocket,
     session: &mut Session,
     lifetime: Duration,
+    expires: &mut tokio::time::Instant,
 ) -> Result<(), TurnError> {
     let attrs: Vec<Box<dyn Setter + Send>> = vec![Box::new(Lifetime(lifetime))];
     match transact(sock, session, METHOD_REFRESH, attrs).await {
@@ -628,9 +659,12 @@ async fn refresh_once(
             sock.mark_lost("refresh granted no lifetime".into());
             Err(TurnError::Protocol("refresh granted no lifetime".into()))
         }
-        Ok(_) => Ok(()),
+        Ok(res) => {
+            *expires = tokio::time::Instant::now() + granted_lifetime(&res).unwrap_or(lifetime);
+            Ok(())
+        }
         Err(e) => {
-            sock.mark_lost(format!("refresh: {e}"));
+            latch_if_gone(sock, "refresh", &e);
             Err(e)
         }
     }
@@ -652,6 +686,9 @@ async fn control(
     let mut repermit =
         tokio::time::interval_at(tokio::time::Instant::now() + REPERMIT_EVERY, REPERMIT_EVERY);
     let mut permitted: HashSet<IpAddr> = HashSet::new();
+    // When the server lets the allocation go unless a refresh is accepted
+    // first: a refusal that is not a loss leaves it relaying until then.
+    let mut expires = tokio::time::Instant::now() + lifetime;
     loop {
         tokio::select! {
             cmd = rx.recv() => {
@@ -676,7 +713,7 @@ async fn control(
                         let _ = done.send(r.map(|_| ()));
                     }
                     Cmd::Check(done) => {
-                        let _ = done.send(refresh_once(&s, &mut session, lifetime).await);
+                        let _ = done.send(refresh_once(&s, &mut session, lifetime, &mut expires).await);
                     }
                     Cmd::Release(done) => {
                         // Lost from the moment it is given up, answered or not.
@@ -690,7 +727,12 @@ async fn control(
             }
             _ = refresh.tick() => {
                 let Some(s) = sock.upgrade() else { return };
-                let _ = refresh_once(&s, &mut session, lifetime).await;
+                let _ = refresh_once(&s, &mut session, lifetime, &mut expires).await;
+            }
+            _ = tokio::time::sleep_until(expires) => {
+                let Some(s) = sock.upgrade() else { return };
+                s.mark_lost("the allocation's lifetime ran out with no refresh accepted".into());
+                return;
             }
             _ = rebind.tick() => {
                 let Some(s) = sock.upgrade() else { return };
@@ -698,7 +740,7 @@ async fn control(
                     s.channels.lock().expect("channels").by_peer.iter().map(|(p, n)| (*p, *n)).collect();
                 for (peer, number) in bound {
                     if let Err(e) = transact(&s, &mut session, METHOD_CHANNEL_BIND, channel_bind_attrs(number, peer)).await {
-                        s.mark_lost(format!("channel rebind for {peer}: {e}"));
+                        latch_if_gone(&s, &format!("channel rebind for {peer}"), &e);
                     }
                 }
             }
@@ -707,7 +749,7 @@ async fn control(
                 if !permitted.is_empty() {
                     let ips: Vec<IpAddr> = permitted.iter().copied().collect();
                     if let Err(e) = transact(&s, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await {
-                        s.mark_lost(format!("permission refresh: {e}"));
+                        latch_if_gone(&s, "permission refresh", &e);
                     }
                 }
             }

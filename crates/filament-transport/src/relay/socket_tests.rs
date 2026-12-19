@@ -218,3 +218,22 @@ async fn a_dropped_allocation_latches_lost_on_the_next_check() {
     );
     srv.close().await.expect("close");
 }
+
+/// Only a loss latches a socket lost. A request refused for its credentials
+/// (the fixture answers 400 once the REST credential expired, coturn 401 or
+/// 438) is a refusal of the request: the allocation keeps relaying until its
+/// lifetime ends, and rotation moves links off it first. Read as a loss, the
+/// check a Suspect verdict made during that move killed the link (R4).
+#[test]
+fn only_a_loss_latches_a_socket_lost() {
+    use super::socket::refusal_says_gone;
+    use super::turn_client::TurnError;
+    let refused = |code| TurnError::Refused { method: "Refresh", code, reason: String::new() };
+    assert!(refusal_says_gone(&refused(437)), "allocation mismatch: it is gone");
+    assert!(refusal_says_gone(&TurnError::Timeout { method: "Refresh" }), "no answer");
+    assert!(refusal_says_gone(&TurnError::Io("refused".into())), "the server's port refused us");
+    for code in [400, 401, 438, 403, 486] {
+        assert!(!refusal_says_gone(&refused(code)), "{code} refuses the request, not the allocation");
+    }
+    assert!(!refusal_says_gone(&TurnError::Protocol("bad integrity".into())));
+}
