@@ -24,8 +24,16 @@ observes it per viewer.
   does not see names, credentials, rename counts, which devices a grant joins
   or what any device shows. It checks that the model's rules are total and
   loop-free, not that the product agrees.
-* Nothing ran every action order against the product. A fact that no action
-  changes in the model (credentials, standing) is not explored at all.
+* One exhaustive walk runs on the product's own store and engine:
+  `access_store::tests::a_live_credential_is_always_held_on_a_device_in_good_standing`
+  (crates/filament-peerloop) applies every order of 10 owner ledger actions
+  (enrol, credential add, remove, freeze and credential remove, each for two
+  devices) to depth 3: 1111 orders, 176 distinct stores, about 1.5 s. It runs
+  in the peerloop shard of `test.yml` under a 60 s nextest budget
+  (`.config/nextest.toml`). It checks one claim: a credential the engine counts
+  live is held on a device in good standing. Unfreeze is not among its actions.
+* Nothing else runs every action order against the product. The mesh actions
+  (joins, partitions, grants, renames) are reached only by the random sequences.
 
 ## The audit: every fact a person is shown
 
@@ -82,7 +90,5 @@ compared. (`dec` is the MAPPING decision the divergence is stamped with.)
    not yet removed, and each removed one as cut); the reset line. Red first.
 2. `freeze`/`unfreeze`, `never`, `grants` list, standing after a reset,
    routes.
-3. An exhaustive bounded exploration of the real ledger (every order of
-   enrol, credential add, remove, credential remove, freeze, unfreeze for 3
-   devices to depth 4) against: a credential is live only if its holder is
-   enrolled and not removed.
+3. The exhaustive ledger walk (above) runs at depth 3 without unfreeze: add
+   unfreeze, and depth 4 if it stays inside the budget.
