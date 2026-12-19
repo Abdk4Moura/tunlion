@@ -2433,6 +2433,24 @@ fn history_within_retention(store: &Store, now: u64) -> BTreeSet<Hash> {
     keep
 }
 
+/// The engine gossip judges a store with: the store alone (no local state,
+/// no local device) at the store's own clock. What a device accepts from a
+/// peer and what it shows one are both judged by it.
+fn gossip_bridge(store: &Store, now: u64) -> (BridgeOutput, u64) {
+    let empty_local = LocalState::default();
+    let eval_now = effective_now(now, store, None, &empty_local);
+    (bridge_store(store, None, &empty_local, BTreeMap::new(), BTreeMap::new(), Vec::new(), eval_now), eval_now)
+}
+
+/// Whether a History object is the mesh's to hold and pass on: only one an
+/// owner-enrolled device wrote (a key member's or an outsider's own record
+/// stays on it). The one rule for both ends of an exchange: a device shows a
+/// peer only the history the peer accepts, or the two fingerprints never
+/// agree and an `access-sync` waiting on that peer never returns.
+fn history_is_held(engine: &Engine, s: &Signed) -> bool {
+    s.signer.device_key().is_some_and(|dk| engine.owner_enrolled(&device_id(&dk)))
+}
+
 fn object_visible_to_scope(
     store: &Store,
     h: &Hash,
@@ -2511,8 +2529,15 @@ fn insert_needs(
 /// reach our fingerprint, so anti-entropy goes round for ever and a change it
 /// applied is never confirmed by its fingerprint equalling ours.
 pub fn visible_set_at(store: &Store, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
-    let retained = (scope == GossipPeerScope::OwnerEnrolled)
-        .then(|| history_within_retention(store, now));
+    let retained = (scope == GossipPeerScope::OwnerEnrolled).then(|| {
+        let kept = history_within_retention(store, now);
+        if kept.is_empty() {
+            return kept;
+        }
+        let (b, eval_now) = gossip_bridge(store, now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, eval_now.min(i64::MAX as u64) as i64);
+        kept.into_iter().filter(|h| store.get(h).is_some_and(|s| history_is_held(&engine, s))).collect()
+    });
     let mut creds: BTreeMap<&PublicKey, Vec<Hash>> = BTreeMap::new();
     let mut records: BTreeMap<KeyId, Vec<Hash>> = BTreeMap::new();
     for (h, s) in store.iter() {
@@ -3211,17 +3236,7 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
     max_outsider_per_signer: usize,
     verifier: &dyn Verifier,
 ) -> Vec<&'a Vec<u8>> {
-    let empty_local = LocalState::default();
-    let eval_now = effective_now(now, store, None, &empty_local);
-    let b = bridge_store(
-        store,
-        None,
-        &empty_local,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        Vec::new(),
-        eval_now,
-    );
+    let (b, eval_now) = gossip_bridge(store, now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, eval_now.min(i64::MAX as u64) as i64);
 
     let mut held_creds: BTreeSet<PublicKey> = BTreeSet::new();
@@ -3294,7 +3309,7 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
 
         let allow = match scope {
             GossipPeerScope::OwnerEnrolled | GossipPeerScope::KeyJoined(_) => match &decoded.object {
-                Object::History { .. } => signer_owner_enrolled,
+                Object::History { .. } => history_is_held(&engine, &decoded),
                 // Owner asks never come by gossip.
                 Object::OwnerAsk { .. } => false,
                 Object::Left { .. } => signer_member || signer_is_cred,
