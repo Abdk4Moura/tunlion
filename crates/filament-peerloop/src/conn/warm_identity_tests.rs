@@ -5967,22 +5967,26 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     );
 }
 
-/// The DoS guard: a link that is SERVING bytes is never torn down for an
-/// offer that merely claims a new peer connection; it keeps the old
-/// renegotiation path and its transport.
+/// A link that is SERVING bytes is never torn down for an offer from an
+/// EARLIER peer connection than the one it answered (a late copy of a
+/// connection the peer already replaced); it keeps the old renegotiation path
+/// and its transport. An offer from a LATER connection is the peer replacing
+/// this one, see
+/// `a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_serving`;
+/// a link whose peer answers is kept by `drop_link`'s gate either way.
 #[tokio::test]
 async fn a_serving_link_never_gets_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-serving";
-    let first = offer_from(&conn, pid, 1).await;
+    let first = offer_from(&conn, pid, 2).await;
     conn.ensure_responder(pid, &first["data"]).await.expect("responder");
     conn.apply_signal(pid, first["data"].clone()).await;
     let old = conn.links[pid].peer.clone().expect("responder");
     let serving: Arc<dyn Transport> = Rec::new("serving", &log);
     conn.links.get_mut(pid).unwrap().transport = Some(serving.clone());
 
-    let second = offer_from(&conn, pid, 2).await;
+    let second = offer_from(&conn, pid, 1).await;
     conn.apply_signal(pid, second["data"].clone()).await;
     let link = &conn.links[pid];
     assert!(
@@ -5994,6 +5998,38 @@ async fn a_serving_link_never_gets_a_fresh_responder() {
         "the serving transport was replaced"
     );
     assert!(!serving.is_dead(), "the serving transport was closed");
+}
+
+/// The owner's Mac and dovm, 2026-12-19: a fleet WebRTC link was Up, the
+/// path dropped, and dovm (the offerer) rebuilt its peer connection, closing
+/// the old one; the close never reached the Mac, so nothing latched the Mac's
+/// data channel dead and its link still read as serving. Every later offer
+/// from dovm carried a newer `pc` tag and went to the OLD responder as a
+/// renegotiation, which `next_remote_fingerprint` refuses (each peer
+/// connection has its own DTLS certificate): no answer, no candidates, for
+/// as long as that dead link stayed, across every new Mac session. A newer
+/// tag from the same (server-stamped) sid is the peer saying it abandoned the
+/// connection this link rides, so it gets a fresh responder that answers.
+#[tokio::test]
+async fn a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_serving() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-offerer-rebuilt";
+    let first = offer_from(&conn, pid, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let old = conn.links[pid].peer.clone().expect("first responder");
+    // The far end vanished without a close: the transport is not latched dead.
+    let stale: Arc<dyn Transport> = Rec::new("stale", &log);
+    conn.links.get_mut(pid).unwrap().transport = Some(stale.clone());
+
+    let second = offer_from(&conn, pid, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let new = conn.links[pid].peer.clone().expect("a responder for the newer connection");
+    assert!(!Arc::ptr_eq(&old, &new), "the newer offer went to the abandoned responder");
+    assert_eq!(new.remote_pc().await, Some(2));
+    let local = new.raw_pc().local_description().await.expect("the newer offer was never answered");
+    assert_eq!(local.sdp_type.to_string(), "answer");
 }
 
 /// An untagged sender (a browser, an older build) keeps the renegotiation

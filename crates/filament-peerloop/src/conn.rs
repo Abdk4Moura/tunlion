@@ -169,6 +169,16 @@ pub(super) enum DirectIntent {
 fn new_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
     matches!((answered, offered), (Some(a), Some(o)) if a != o)
 }
+/// An offer from a LATER peer connection than the one this responder
+/// answered. The tag is the sender's own generation counter, which only
+/// rises within its session, and `from` is stamped by the server, so a newer
+/// tag is that sid saying it replaced the connection this link rides (an
+/// offerer installs a rebuilt connection by closing the old one). Each peer
+/// connection has its own DTLS certificate, so the old responder can never
+/// take the newer offer: `next_remote_fingerprint` refuses it.
+fn newer_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
+    matches!((answered, offered), (Some(a), Some(o)) if o > a)
+}
 /// How long `drop_link` lets a dropped link's last frames reach the peer
 /// before it closes the QUIC connection under them.
 pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -3709,18 +3719,27 @@ impl Conn {
         // The initiator rebuilt its peer connection on the same sid (a
         // rotation): its offer carries a new `pc` tag. Applying it to the
         // responder that answered the OLD connection is a renegotiation across
-        // two different DTLS endpoints, which never connects. Rebuild a fresh
-        // responder for it instead, unless the link is already serving bytes.
+        // two different DTLS endpoints, which the fingerprint guard refuses:
+        // the offer is never answered. Rebuild a fresh responder for it
+        // instead. A link that reads as serving keeps its responder only for
+        // an offer that is not from a LATER connection: "serving" is this
+        // end's belief (a data channel is latched dead only by a read or a
+        // stalled write), and a newer tag says the peer already closed it.
+        // Refusing that offer left the owner's Mac unanswerable to dovm and
+        // build-1 for hours (2026-12-19). The teardown still goes through
+        // `drop_link`'s gate, which never drops a link whose peer answers.
         let serving = self
             .links
             .get(from)
             .and_then(|l| l.transport.as_ref())
             .is_some_and(|t| !t.is_dead());
-        if !serving
-            && peer.polite
-            && is_offer_data(&data)
-            && new_peer_connection(peer.remote_pc().await, data["pc"].as_u64())
-        {
+        let fresh = if peer.polite && is_offer_data(&data) {
+            let (answered, offered) = (peer.remote_pc().await, data["pc"].as_u64());
+            new_peer_connection(answered, offered) && (!serving || newer_peer_connection(answered, offered))
+        } else {
+            false
+        };
+        if fresh {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
