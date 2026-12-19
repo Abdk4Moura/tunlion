@@ -2518,9 +2518,25 @@ impl Conn {
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
-    /// The sid `pid` sent us the signal payload `data`.
+    /// The sid `pid` sent us the signal payload `data`. It is there either way,
+    /// so a departure noted for it is void. Only a signal that STARTS
+    /// something from the peer (an offer, a transport-offer or hint, a PAKE
+    /// or any other control) is contact that lifts a retirement: an answer or
+    /// a candidate only continues one of our own attempts, and a peer that
+    /// answers after the attempt was abandoned (a tunlion-core client ~20 s
+    /// late, 2026-12-19) otherwise lifted the retirement its exhausted ladder
+    /// earned after every rung, so the ladder never ended.
     pub fn note_sid_signal(&mut self, pid: &str, data: &Value) {
-        let _ = data;
+        let continues_ours = data["type"].as_str() == Some("candidate")
+            || (data["type"].as_str() == Some("description")
+                && data["description"]["type"].as_str() == Some("answer"));
+        if continues_ours && self.sid_retired(pid) {
+            self.builds.departed.remove(pid);
+            self.log.debug(&format!(
+                "tunlion: retired sid {pid} sent a late answer or candidate; still retired (only a new attempt from it lifts that)"
+            ));
+            return;
+        }
         self.note_sid_contact(pid);
     }
 
