@@ -900,6 +900,7 @@
     "reset_empty": "rules",
     "looks_empty": "rules",
     "creds": "owner_authority",
-    "reset_says": "owner_authority"
+    "reset_says": "owner_authority",
+    "heal_cut": "link_sync"
   }
 }

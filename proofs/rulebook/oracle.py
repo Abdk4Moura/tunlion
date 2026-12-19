@@ -77,6 +77,11 @@ def compare(state: m.State, observed: dict) -> list:
         if dev in want["owner_actions"] and sorted(acts) != sorted(want["owner_actions"][dev]):
             bad.append({"what": f"owner_actions {dev}", "model": want["owner_actions"][dev], "real": acts})
     bad += views_disagree(observed.get("views") or {})
+    # After a heal, a device that had not heard a removal cuts the removed
+    # device within one exchange of its link coming back.
+    for k, v in sorted((observed.get("heal_cut") or {}).items()):
+        if not v.get("within_one_exchange"):
+            bad.append({"what": f"heal_cut {k}", "model": "cut within one exchange of the link coming back", "real": v})
     for b in bad:
         b.setdefault("decision", decision_of(b["what"]))
     return bad

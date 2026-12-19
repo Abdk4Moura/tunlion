@@ -269,3 +269,35 @@ class OnePollCostsOneProbe(unittest.TestCase):
         self.assertEqual(len(l3), 6)
         self.assertEqual(len(dns), 6)
         self.assertLess(took, 1.5, f"12 probes of 0.5 s took {took:.1f} s: they ran one after another")
+
+
+class HealCut(unittest.TestCase):
+    """After a heal, the cut of a removed device is read from the daemon log of
+    a device that had not heard of it: when a link came back, when it closed
+    its link to the removed device."""
+
+    BEFORE = ["2026-12-19T12:03:41Z gossip trace send fp n=0 link=OLD ms=42871"]
+
+    def test_the_link_back_and_the_cut_are_read(self):
+        from .real import heal_cut
+        after = [
+            "2026-12-19T12:03:50Z gossip trace send fp n=0 link=OLD ms=52000",
+            "2026-12-19T12:06:00Z gossip trace send fp n=0 link=NEW ms=181154",
+            "2026-12-19T12:06:01Z · closed the link to 'dev-a': frozen or removed in access store (device revoked)",
+        ]
+        up, cut = heal_cut(self.BEFORE, after, "dev-a")
+        self.assertEqual(cut - up, 1)
+
+    def test_no_cut_is_none(self):
+        from .real import heal_cut
+        up, cut = heal_cut(self.BEFORE, ["2026-12-19T12:06:00Z gossip trace recv fp n=0 link=NEW ms=1"], "dev-a")
+        self.assertIsNotNone(up)
+        self.assertIsNone(cut)
+
+    def test_the_oracle_holds_the_cut_to_one_exchange(self):
+        from . import model as m, oracle
+        s = m.initial(["a", "b"])
+        late = {"a>b": {"link_up_after_heal_s": 20, "cut_after_link_up_s": 40, "within_one_exchange": False}}
+        self.assertEqual([b["what"] for b in oracle.compare(s, {"heal_cut": late})], ["heal_cut a>b"])
+        ok = {"a>b": {"link_up_after_heal_s": 20, "cut_after_link_up_s": 1, "within_one_exchange": True}}
+        self.assertEqual(oracle.compare(s, {"heal_cut": ok}), [])
