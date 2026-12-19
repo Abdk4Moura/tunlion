@@ -81,6 +81,7 @@ impl Conn {
                 endpoint: None,
                 punch_sock: None,
                 peer_relay: Default::default(),
+                relay_only: false,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),

@@ -1642,6 +1642,7 @@ fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPe
         endpoint: None,
         punch_sock: None,
         peer_relay: Default::default(),
+        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2578,6 +2579,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2670,6 +2672,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2724,6 +2727,7 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
                 endpoint: None,
                 punch_sock: None,
                 peer_relay: Default::default(),
+                relay_only: false,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2805,6 +2809,7 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2998,6 +3003,7 @@ fn armed_promotion(
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -3037,6 +3043,7 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -3760,6 +3767,7 @@ fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectP
         endpoint: None,
         punch_sock: None,
         peer_relay: Default::default(),
+        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -10100,7 +10108,7 @@ async fn a_failed_joined_upgrade_uncommits() {
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     conn.links.insert(pid.into(), l);
-    conn.answer_upgrade_probe(pid, None).await;
+    conn.answer_upgrade_probe(pid, None, false).await;
     assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
     assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
     conn.mark_probe_failed(pid);
@@ -10126,7 +10134,7 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
     conn.links.insert(pid.into(), l);
     conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
     assert!(conn.direct.cooldown_hinted.contains(pid));
-    conn.answer_upgrade_probe(pid, Some("fleet-rv")).await;
+    conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
     assert!(
         conn.direct_pending.get(pid).is_some_and(|p| p.probe),
         "the probe of a cooling fleet sibling armed nothing here"

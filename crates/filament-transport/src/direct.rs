@@ -770,9 +770,11 @@ impl Transport for DirectTransport {
         // verify-before-upgrade can confirm + cut over. In FLAKY mode the lift is
         // granted only for the first few KB (it connects + looks alive for a beat),
         // then it re-freezes, exercising the no-flap guard (verify must DISCARD it).
+        // These hooks model the DIRECT path: a link relayed through TURN
+        // rides none of them.
         #[cfg(feature = "test-hooks")]
         let unblocked = match direct_unblock_after_ms() {
-            Some(after) => self.born_ms >= after,
+            Some(after) => self.born_ms >= after && !self.relayed.load(std::sync::atomic::Ordering::Relaxed),
             None => false,
         };
         #[cfg(feature = "test-hooks")]
@@ -817,8 +819,10 @@ impl Transport for DirectTransport {
         // catch. Parking here (not erroring) mimics a wire that silently drops
         // data: the sender just stops making progress. One-shot via FROZE_ONCE,
         // so the ladder's fresh re-dial (rung c) streams normally and recovers.
+        // The freeze models the DIRECT path failing: a link relayed through
+        // TURN does not ride it.
         #[cfg(feature = "test-hooks")]
-        if let Some(limit) = freeze_after_bytes() {
+        if let Some(limit) = freeze_after_bytes().filter(|_| !self.relayed.load(std::sync::atomic::Ordering::Relaxed)) {
             // Engage the freeze the first time THIS transport crosses the byte
             // threshold AND no transport has frozen yet (one episode per process).
             if !self.frozen.load(std::sync::atomic::Ordering::Relaxed) {

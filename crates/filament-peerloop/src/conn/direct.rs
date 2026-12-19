@@ -286,6 +286,13 @@ pub struct DirectPending {
     /// candidate. A re-emitted offer can carry it after the first one did not
     /// (trickle), so the race's relay leg reads it when it comes.
     pub peer_relay: filament_transport::relay::leg::PeerRelay,
+    /// Rung (d) over QUIC (design step 3): this attempt races only the relay.
+    /// The direct path connected but carried nothing through every repair, so
+    /// it must not win again: the offer carries only the relay candidate (and
+    /// says so), and the race dials no direct candidate and punches nothing.
+    /// Always a probe (`UpgradeProbe::relay_only`): it dials beside the
+    /// wedged link and replaces it through the upgrade's make-before-break.
+    pub relay_only: bool,
 }
 
 /// A transport-offer held until its peer has a pending or a link:
@@ -472,6 +479,9 @@ struct GatherJob {
     /// one (STUN servers do not expire, unlike TURN credentials), so a punch
     /// socket's STUN needs no config fetch first.
     stun_urls: Option<Vec<String>>,
+    /// Rung (d) over QUIC: offer only the relay candidate
+    /// (`DirectPending::relay_only`).
+    relay_only: bool,
 }
 
 /// How long the offer waits for the punch socket's STUN answer once the
@@ -504,6 +514,7 @@ async fn gather_and_offer(job: GatherJob) {
         wake,
         relay_pool,
         stun_urls,
+        relay_only,
     } = job;
     // #1 (parallelism): gather the host/public candidates (incl. the
     // /api/whoami HTTP) and the rung-2 STUN srflx CONCURRENTLY. Both are
@@ -528,6 +539,9 @@ async fn gather_and_offer(job: GatherJob) {
     // No second copy of the rule exists to desynchronize.
     let (cands, server_public, srflx) = match local_cands {
         Some(cands) => (cands, None, None),
+        // Rung (d) over QUIC: no direct candidate, server-asserted address or
+        // srflx; the relay candidate below is the whole offer.
+        None if relay_only => (Vec::new(), None, None),
         None => {
             let srflx_fut = async {
                 #[cfg(feature = "sim")]
@@ -615,6 +629,10 @@ async fn gather_and_offer(job: GatherJob) {
     // tear down its relay link unilaterally.
     if probe {
         offer["probe"] = json!(true);
+    }
+    // Rung (d) over QUIC: the peer races only the relay too.
+    if relay_only {
+        offer["relay_only"] = json!(true);
     }
     let _ = sio
         .emit("signal", json!({ "to": pid, "data": offer.clone() }))
@@ -1416,7 +1434,7 @@ impl Conn {
     /// The relay leg's allocation pool for a new direct attempt: started (once) here,
     /// from the cached `/api/config` when there is one. None for a
     /// same-machine peer, under `--no-relay`, or in the simulator.
-    fn relay_pool_for(&self, is_local: bool) -> Option<filament_transport::relay::pool::RelayPool> {
+    pub(super) fn relay_pool_for(&self, is_local: bool) -> Option<filament_transport::relay::pool::RelayPool> {
         if is_local || self.host.relay_forbidden() {
             return None;
         }
@@ -1447,6 +1465,9 @@ impl Conn {
         intent: DirectIntent,
     ) {
         let probe = intent == DirectIntent::Probe;
+        // Rung (d) over QUIC: a probe the stall ladder armed to race only the
+        // relay (`UpgradeProbe::relay_only`).
+        let relay_only = probe && self.resil.upgrade_probe.get(pid).is_some_and(|u| u.relay_only);
         // Gate on the per-session flag, not the bare env check: the L2/ssh
         // acceptor (`up --shell`) sets `direct_ok` true even with the env unset,
         // so it answers the initiator's transport-offer (rung-1 direct-QUIC over
@@ -1735,6 +1756,7 @@ impl Conn {
                 probe,
                 cancel: cancel_emitter.clone(),
                 peer_relay: Default::default(),
+                relay_only,
             },
         );
         self.direct.direct_gathering
@@ -1758,6 +1780,7 @@ impl Conn {
             done: self.direct.direct_gathered.clone(),
             wake: self.tx.clone(),
             relay_pool: self.relay_pool_for(is_local),
+            relay_only,
             stun_urls: super::builds::lock_ice(&self.builds.ice_cache)
                 .cfg
                 .as_ref()
@@ -1897,6 +1920,10 @@ impl Conn {
         let relay_pool = self.direct.relay_pool.clone();
         let peer_relay = p.peer_relay.clone();
         let relay_peer_ips = peer_ips(&peer_cands, peer_srflx.as_deref(), p.peer_server_public.as_deref());
+        // Rung (d) over QUIC: the race dials no direct candidate and punches
+        // nothing (`DirectPending::relay_only`).
+        let relay_only = p.relay_only;
+        let peer_cands = if relay_only { Vec::new() } else { peer_cands };
         let peer_srflx_addr = peer_srflx
             .as_deref()
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
@@ -1961,7 +1988,7 @@ impl Conn {
             // rung-2: UDP hole-punch, as a leg of the same race (design 8.10).
             // Only with a punch socket bound and a peer srflx to punch toward;
             // on failure (e.g. symmetric NAT) the other legs decide.
-            if holepunch::holepunch_enabled() {
+            if holepunch::holepunch_enabled() && !relay_only {
                 if let (Some(sock), Some(peer_srflx)) = (punch_sock, peer_srflx_addr) {
                     // TRACE, direct/hole-punch detail.
                     log.trace(&format!("tunlion: hole-punching to {peer_srflx} beside the direct candidates"));
@@ -1969,8 +1996,9 @@ impl Conn {
                 }
             }
             // An upgrade probe looks for a direct path beside a link that is
-            // already relayed: a relay leg would only win it back.
-            if relay_pool.started() && !is_probe {
+            // already relayed: a relay leg would only win it back. A
+            // relay-only probe (rung d) races nothing else.
+            if relay_pool.started() && (!is_probe || relay_only) {
                 legs.extend(filament_transport::relay::leg::race_legs(
                     relay_pool,
                     peer_relay,
@@ -2031,12 +2059,19 @@ impl Conn {
     /// plain fleet dial is held back by the peer's cooldown hint, so without
     /// the probe the answer armed nothing and the peer's probe timed out every
     /// cycle (#892 gate F4-F6).
-    pub async fn answer_upgrade_probe(&mut self, pid: &str, fleet_rv: Option<&str>) {
+    pub async fn answer_upgrade_probe(&mut self, pid: &str, fleet_rv: Option<&str>, relay_only: bool) {
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
         if !self.links.contains_key(pid) {
             return;
+        }
+        // The peer's stall ladder moves our direct link to the relay (rung d
+        // over QUIC): answer with a relay-only probe of our own, so both ends
+        // race only the relay and replace the link through the upgrade's
+        // make-before-break.
+        if relay_only {
+            self.arm_relay_rescue(pid);
         }
         // #892: this end's own flap cooldown holds for answers too; the
         // peer's prober backs off and asks again once it has ended.

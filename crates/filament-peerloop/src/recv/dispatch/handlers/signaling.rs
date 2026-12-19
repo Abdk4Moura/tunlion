@@ -927,7 +927,8 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
             if data["probe"].as_bool() == Some(true) {
-                conn.answer_upgrade_probe(&from, ports.identity.fleet_rv().as_deref()).await;
+                let relay_only = data["relay_only"].as_bool() == Some(true);
+                conn.answer_upgrade_probe(&from, ports.identity.fleet_rv().as_deref(), relay_only).await;
             }
             // A dial on the meeting place of a device forgotten here: it
             // can never be matched, so refuse it now, by name.

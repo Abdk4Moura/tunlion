@@ -95,7 +95,11 @@ UPGRADE_VERIFY_IDLE_MS="${UPGRADE_VERIFY_IDLE_MS:-900}"  # idle guard during ver
 # built at the first stall (about 2 s in, on both ends), so 80MB finished before
 # the heal (UNBLOCK_MS) and the prober's verify window and the upgrade was not
 # observable (2 of 8 U runs). The assertions are unchanged.
-BIG_BYTES="${BIG_BYTES:-240000000}"
+# 800MB since the relay phase is relayed QUIC (rung d over QUIC): it moves
+# about 70 MiB/s through the loopback coturn, where the WebRTC relay crawled,
+# so 240MB finished about 3 s into the relay phase, before the heal, and there
+# was no transfer left for the upgrade to land in. The assertions are unchanged.
+BIG_BYTES="${BIG_BYTES:-800000000}"
 RUNS="${RUNS:-2}"                          # determinism: repeat the whole gate
 RETRIES="${RETRIES:-10}"                   # re-seats for the independently-flaky initial dial
 

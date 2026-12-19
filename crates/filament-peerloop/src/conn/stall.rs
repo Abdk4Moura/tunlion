@@ -222,6 +222,9 @@ pub struct UpgradeProbe {
     /// before this end adopted it: answered `path-promoted` at the adoption
     /// (`perform_upgrade`), `path-declined` if the upgrade fails first.
     pub handoff_asked: bool,
+    /// Rung (d) over QUIC: this probe races only the relay, to move a wedged
+    /// direct link onto relayed QUIC (`Conn::escalate_to_quic_relay`).
+    pub relay_only: bool,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -256,6 +259,7 @@ impl UpgradeProbe {
             retiring: None,
             fleet_dial: None,
             handoff_asked: false,
+            relay_only: false,
         }
     }
 }
@@ -778,6 +782,9 @@ impl Conn {
     /// is already at the ceiling, so the ladder can't re-fire until progress
     /// resumes and resets it).
     pub(super) async fn escalate_to_relay(&mut self, pid: &str) {
+        if self.escalate_to_quic_relay(pid).await {
+            return;
+        }
         // Latch the whole connection onto relay-only ICE: the re-establish below
         // and every later (re)establish for this session now forces TURN.
         self.relay_only = true;
@@ -861,7 +868,10 @@ impl Conn {
     /// before `finish_upgrade_switch` released it. Read by the prober tick
     /// and by the answer to a peer's probe.
     pub(super) fn served_on_relay(&self, pid: &str) -> bool {
-        self.resil.relay_committed.contains(pid) || self.on_relayed_quic(pid) || self.switch_pending(pid)
+        self.resil.relay_committed.contains(pid)
+            || self.on_relayed_quic(pid)
+            || self.switch_pending(pid)
+            || self.resil.upgrade_probe.get(pid).is_some_and(|u| u.relay_only)
     }
 
     /// The pid's link is a QUIC link over a TURN allocation.
@@ -883,6 +893,56 @@ impl Conn {
             .draining
             .get(&source)
             .is_some_and(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Rung (d) for a CLI-to-CLI link (design step 3): move the wedged direct
+    /// link onto the same QUIC link relayed through TURN, and build no WebRTC
+    /// link. Taken when the link is a direct (QUIC) one to a peer that is not
+    /// WebRTC-only, its pair binding is known, and this process holds a relay
+    /// allocation. It is the upgrade's make-before-break with the legs
+    /// reversed: a probe that races only the relay dials beside the wedged
+    /// link (which its heartbeat may keep Up), the peer answers with one of
+    /// its own (the offer says `relay_only`), and the winner is verified,
+    /// adopted, gets the sends moved onto it at a frame boundary, and the
+    /// wedged link is released once quiet. False when not taken: the WebRTC
+    /// escalation runs as before.
+    async fn escalate_to_quic_relay(&mut self, pid: &str) -> bool {
+        if self.direct.webrtc_only.contains(pid)
+            || self.host.relay_forbidden()
+            || !net::upgrade_prober_enabled()
+        {
+            return false;
+        }
+        let Some(l) = self.links.get(pid) else { return false };
+        let Some(binding) = l.expected_secret.clone().filter(|_| l.direct) else {
+            return false;
+        };
+        // An allocation ready now (the pool keeps one ahead of time): with
+        // none (no TURN server configured, or none answered) there is no relay
+        // to race on, and the WebRTC escalation runs.
+        if !self.relay_pool_for(false).is_some_and(|p| p.current().is_some()) {
+            return false;
+        }
+        self.log.debug(&format!(
+            "tunlion: RELAY-QUIC-ESCALATE peer={pid}: racing only the relay beside the wedged link"
+        ));
+        self.arm_relay_rescue(pid);
+        let _ = self.take_direct_pending(pid);
+        self.start_upgrade_probe(pid, &binding.1).await;
+        true
+    }
+
+    /// Arm (or re-arm) the relay-only probe of rung (d) over QUIC for `pid`.
+    pub(super) fn arm_relay_rescue(&mut self, pid: &str) {
+        let up = self
+            .resil
+            .upgrade_probe
+            .entry(pid.to_string())
+            .or_insert_with(UpgradeProbe::armed);
+        if up.standby.is_none() && up.retiring.is_none() {
+            up.relay_only = true;
+            up.next_at = Some(Instant::now());
+        }
     }
 
     /// The peer asked to move a send on link `pid` onto its new path
@@ -1650,11 +1710,21 @@ fn release_retiring(retiring: RetiringLink) {
             Self::release_retiring_when_quiet(retiring).await;
             released.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        self.log.critical(&self.log.paint(
-            Tone::Ok,
-            &format!("  upgraded back to a direct path (route: {route}), relay released once nothing rides it"),
-        ));
+        if crate::route_kind::RouteKind::is_relay(&route) {
+            // Rung (d) over QUIC: the wedged direct link moved onto the relay.
+            self.log.critical(&self.log.paint(
+                Tone::Warn,
+                &format!("  moved to the relay (route: {route}), the stalled direct link released once nothing rides it"),
+            ));
+        } else {
+            self.log.critical(&self.log.paint(
+                Tone::Ok,
+                &format!("  upgraded back to a direct path (route: {route}), relay released once nothing rides it"),
+            ));
+        }
         self.resil.upgrade_probe.remove(pid);
+        // Now on relayed QUIC: look for the way back to direct.
+        self.arm_relayed_upgrade(pid);
     }
 
     /// P5 (GAP-6): build the post-upgrade DIRECT link from a verified standby
