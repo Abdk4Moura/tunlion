@@ -33,8 +33,9 @@ kernel L3 overlay carry 1,453 and 96 Mbit/s, at 1.6 times WireGuard's CPU per GB
 at 0 ms. A bare quinn stream with the same handshake and configuration carries
 2,558 and 1,494 Mbit/s. So the gap is not QUIC's ceiling: it is the L3 packet
 path (per-packet TUN I/O, datagrams dropped without a signal at three places, a
-single-core connection), and at 20 ms it is a collapse that needs finding before
-any optimisation. Section 3 is honest about what cannot be matched: kernel
+single-core connection), and at 20 ms it was a collapse. Both the collapse
+(five causes, 3 to 747 Mbit/s, 5.4.1) and the MTU black hole (5.3) are now
+fixed in tunlion, ahead of the extraction. Section 3 is honest about what cannot be matched: kernel
 WireGuard's size of trusted code, its formal analysis, its silence when idle,
 and wire interop with WireGuard peers (which the WireGuard link kind gives
 instead).
@@ -80,7 +81,7 @@ section 6, not for today's code.
 | Audit and formal analysis | Noise IK, symbolic and computational proofs (Tamarin, CryptoVerif) of the protocol, verified implementations of its primitives. | TLS 1.3 has published proofs; QUIC-TLS has analyses; the hybrid group is new. Our MAC over the exporter is our own construction and has no proof beyond our model (`proofs/`). | Cannot match today. Worth doing: a Tamarin or ProVerif model of the exporter MAC binding and the WireGuard PSK export. |
 | Roaming | Either end may change address; the peer learns the new endpoint from the next authenticated packet. | QUIC v1 lets only the client migrate; quinn rebinds the whole endpoint; our role is whoever won the race (`docs/design/quic-over-turn.md` 4.3). A move the link cannot follow is a new generation through the race. | Partial match. NAT rebinding of the client end is followed in place (`Roamed`); everything else costs a re-race (about one RTT plus the handshake, `quic-over-turn.md` 14: relayed cold send within 250 ms of direct). |
 | Silence when idle | Sends nothing when idle unless persistent keepalive is set; no timers run. | 7 s QUIC keepalive (`transport/direct/handshake.rs:126`) and a 2 s heartbeat (`link_liveness.rs:5`), always. | Cannot match while the verdict needs a heartbeat. An idle mode is possible (5.6) and is an owner decision: on a NATed path WireGuard also needs a keepalive (25 s is the usual value), so the gap is the heartbeat, not the NAT. |
-| Interop with WireGuard | Native. | None at the wire. | Cannot: the QUIC link is not WireGuard. Interop is the WireGuard link kind's job, behind the same interface (4.3). The QUIC link can offer MASQUE CONNECT-IP interop instead (5.2). |
+| Interop with WireGuard | Native. | None at the wire. | Cannot: the QUIC link is not WireGuard. Interop is the WireGuard link kind's job, behind the same interface (4.3). The QUIC link offers MASQUE CONNECT-IP interop instead, as a first-class mode (5.2). |
 | NAT traversal and relay | None of its own: a fixed endpoint or a third party (Tailscale's DERP and wireguard-go). | The race over direct, punched and relayed paths, make before break. | Beat. This is the extraction's reason to exist. |
 | Post-quantum | Optional PSK only; no PQ key exchange in the protocol. | X25519MLKEM768 on every handshake, refused otherwise (`transport/direct/handshake.rs:62-67`). | Beat. |
 | Streams | None. | Reliable multiplexed streams on the same link. | Beat. |
@@ -368,43 +369,91 @@ the verdict's timings (`link_liveness.rs` tests), routes kept across a repair
 
 ## 5. L3 over QUIC
 
-### 5.1 Framing today and the choice
+### 5.1 Framing: CONNECT-IP's, everywhere
 
 Today an IP packet is a QUIC DATAGRAM frame (RFC 9221) whose payload is the bare
 packet; the receiver tells IP from a heartbeat by the first nibble (4, 6 or 15;
-`transport/direct/datagrams.rs:21-38`, `transport/heartbeat.rs:1-3`). That
-costs zero bytes of framing and works because both ends are ours.
+`transport/direct/datagrams.rs:21-38`, `transport/heartbeat.rs:1-3`).
 
-Keep it as the native framing. It is the smallest possible, and the version
-nibble is a real discriminator (IP defines it, and nibble 15 is never a valid IP
-version).
+Interop with standard MASQUE clients and proxies is a goal (owner decision,
+2026-12-19), so the overlay's datagram framing becomes CONNECT-IP's (RFC 9484
+over HTTP Datagrams, RFC 9297) on every link, native or not:
 
-### 5.2 MASQUE CONNECT-IP as a second profile
+```
+QUIC DATAGRAM payload = Quarter Stream ID (varint) || Context ID (varint) || payload
+  Quarter Stream ID: the CONNECT-IP request stream's ID divided by 4
+  Context ID 0:      payload is one full IP packet (RFC 9484 section 6)
+  Context ID 2:      payload is one heartbeat frame (our extension, below)
+```
 
-RFC 9484 (CONNECT-IP) carries IP packets in HTTP Datagrams (RFC 9297) over
-HTTP/3: each datagram is prefixed by the quarter stream ID of the CONNECT request
-(a varint, 1 to 8 bytes, usually 1) and a context ID (a varint, 0 for a full IP
-packet, so 1 byte). Address assignment and routes travel as capsules
-(ADDRESS_ASSIGN, ROUTE_ADVERTISEMENT) on the request stream.
+One parser in the L3 engine, one format on the wire, whichever peer is on the
+other end. The cost is 2 bytes per packet (both varints are one byte for the
+first request stream and context IDs under 64), which `DATAGRAM_OVERHEAD` and
+the link's starting MTU absorb (5.3).
 
-What it would buy: a standard client or proxy (anything that speaks CONNECT-IP
-over HTTP/3) could reach a node, and a node could use a standard MASQUE proxy as
-a relay. What it costs:
+Heartbeats move from the version-nibble trick to their own context ID. RFC 9297
+says a receiver drops a datagram whose context ID it does not know, so a
+standard client that never negotiated context 2 never sees one, and a tunlion
+peer registers it with a capsule (below). The nibble discriminator goes away;
+nothing on the wire depends on IP's version field anymore.
 
-- an HTTP/3 layer (QPACK, SETTINGS, extended CONNECT, capsules) inside the
-  trusted code base, for every link or for a separate listener;
-- 2 bytes per packet, which is nothing;
-- a different trust model: a standard client authenticates the server by a
-  certificate and itself by HTTP means. Our links authenticate by the hybrid
-  handshake plus the exporter MAC and never trust a certificate. An interop
-  listener therefore needs its own authentication rule and its own access
-  decision, and must never be the same code path as a peer link.
+### 5.2 CONNECT-IP as a first-class mode
 
-Recommendation: do not use CONNECT-IP between our own nodes. Specify it as an
-optional ingress profile on the standalone project (a listener that terminates
-CONNECT-IP and hands packets to the same L3 engine), built only if interop with
-MASQUE clients is wanted. The L3 engine's input is "an IP packet from peer P",
-so the profile is an adapter, not a second data plane.
+A link runs in one of two modes, chosen by ALPN in the QUIC handshake. Both
+carry the same datagram framing into the same L3 engine.
+
+| | Native mode (ALPN `tunlion/1`) | CONNECT-IP mode (ALPN `h3`) |
+| --- | --- | --- |
+| Peer | another tunlion node | any RFC 9484 client or proxy |
+| Request stream | one bidirectional stream opened at link start, carrying the capsules below; tunlion's own streams (verbs, control) beside it | a real HTTP/3 extended CONNECT (`:protocol = connect-ip`), with `SETTINGS_H3_DATAGRAM` and `SETTINGS_ENABLE_CONNECT_PROTOCOL`; QPACK with the static table only |
+| Datagrams | 5.1 | 5.1 |
+| Addressing | `ADDRESS_ASSIGN` with the peer's key-derived overlay address; `ROUTE_ADVERTISEMENT` with the prefixes it may reach | the same capsules, the same meaning |
+| Extra capsules | tunlion extension capsule types: the signed `l3-announce`, the heartbeat context registration | none sent unless the client signalled support; a standard client skips unknown capsule types (RFC 9297 section 3.2) |
+| Server authentication | none by certificate: the exporter MAC (7.1) | a certificate (next section) |
+| Client authentication | the exporter MAC and the signed announce | next section |
+
+Why not make native links real HTTP/3: tunlion's verbs are QUIC streams with
+their own framing (4.4); expressing them as HTTP requests would touch every verb
+for no interop gain. Sharing the datagram framing and the capsules is what lets
+one L3 engine serve both.
+
+### 5.2.1 How a standard client proves who it is, and gets its scope
+
+A standard CONNECT-IP client knows TLS and HTTP, not tunlion's handshake. So in
+CONNECT-IP mode:
+
+- **The node proves itself with a certificate.** Either a WebPKI certificate for
+  a name the owner controls, or a self-signed one whose SPKI hash the client is
+  configured with (the enrolment output carries it). The TLS handshake still
+  offers and requires X25519MLKEM768 (7.1); a client that cannot do it is
+  refused, as a peer is.
+- **The client proves itself bound to this TLS session.** Two standard options,
+  both enrolled the same way:
+  1. a TLS client certificate (mutual TLS), whose public key is the client's
+     identity; or
+  2. the Concealed HTTP Authentication Scheme (RFC 9729): the client signs a
+     value derived from the TLS exporter with its key and sends it in the
+     `Authorization` header of the CONNECT request. It is the same idea as the
+     exporter MAC: a relay that terminates TLS cannot replay it.
+  Bearer tokens are not accepted: they are not bound to the session.
+- **Enrolment.** The owner adds a client the way a device is added: an
+  invitation names it, and the enrolment records its public key (Ed25519 or
+  ECDSA P-256, the keys standard clients hold) in the access store as a device
+  of kind `connect-ip-client`. Its overlay address is derived from that key by
+  the same hash (`crates/filament-overlay/src/lib.rs:86`), so address = key holds
+  for it too.
+- **Scope.** The access engine decides for it exactly as for any device: the
+  grants that name it say which addresses, ports and prefixes it may reach.
+  `ROUTE_ADVERTISEMENT` advertises only granted prefixes, and the L3 gate
+  enforces them per packet (7.2), keyed by the identity the handshake proved.
+  A client with no grant gets an address and no routes, and every packet it
+  sends that needs a decision is dropped and counted.
+- **What it cannot do.** It has no tunlion verbs (no streams beyond the
+  CONNECT request), signs no announce, and cannot act as an owner or a
+  relay for others. It is a leaf.
+
+The same applies to a standard MASQUE proxy used as a relay: the node is then
+the client, and the proxy's own auth rules decide.
 
 ### 5.3 MTU and path MTU
 
@@ -433,25 +482,31 @@ What limits it today is configuration and timing:
   inner TCP to shrink. Small packets (ping, DNS, SSH keystrokes) pass, bulk
   transfers stall: the classic MTU black hole.
 
-The design:
+As fixed in tunlion (branch `work/l3-mtu-ptb`, 2026-12-19):
 
-1. **One MTU source.** The L3 engine sets the TUN MTU from the link, not a
-   constant: `min over routed links of max_datagram()`, floored at 1280 for
-   IPv6. A link that cannot carry 1280 (the 1200-byte case) needs one of the
-   two remedies below; until then it carries no full-size route.
-2. **Never drop silently.** A packet over the link's current `max_datagram`
-   gets an ICMPv6 Packet Too Big (or ICMPv4 Fragmentation Needed for DF
-   packets) written back into the TUN, with the link's current size, so the
-   inner stack's PMTUD adjusts. This is what a router does, and the kernel
-   WireGuard device does the equivalent by its fixed MTU.
-3. **Start high where we can.** On a direct path whose underlay MTU is known
-   (the race already exchanged addresses; the interface MTU is local), set
-   quinn's `initial_mtu` to the probed value instead of 1200, and keep
-   discovery for the rest. On the 1200-only relay case, either lower the TUN MTU
-   for routes over that link (not possible per route on one TUN, so the ICMP
-   path of 2 carries it), or fragment inside the tunnel (a 2-fragment
-   reassembly for oversize packets, as some VPNs do). The ICMP path first; the
-   fragmentation only if a gate shows the ICMP path is not enough.
+1. **One MTU source.** `L3_MTU` (1280) is the TUN MTU and the size every link
+   starts able to carry: quinn's `initial_mtu` is `L3_MTU + DATAGRAM_OVERHEAD`
+   (1280 + 38 = 1318 bytes of UDP payload, 1366 on the wire over IPv6), in
+   `transport/direct/handshake.rs`. Path MTU discovery still raises it, and
+   black-hole detection still lowers it to 1200 on a path that cannot carry
+   1366.
+2. **The relay that refuses DONT-FRAGMENT.** quinn turns discovery off on such a
+   socket and keeps the size it started with, which is now 1318. Fragmenting on
+   the relay's far leg is permitted there, which is what refusing DF means.
+3. **Never drop silently.** `peerloop/l3/too_big.rs` decides each packet
+   against its link's current `max_datagram_size`, as a router would:
+   - IPv6: ICMPv6 Packet Too Big with the link's size;
+   - IPv4 with DF set: ICMP fragmentation needed;
+   - IPv4 without DF: fragmented here;
+   - IPv6 over a link that fell below 1280: dropped and counted, since IPv6
+     has no answer a host may act on there.
+   The counts are in `addr --json`, at `l3.access.too_big`.
+
+Gates: two transport tests (a full-size datagram at handshake completion on a
+direct link and over an in-process TURN server that refuses DF; red at 1162
+bytes), and `runner/sim/l3/mtu_gate.sh` at 0 and 20 ms. Before the fix a
+1400-byte DF ping got no answer (0 of 3, no error); after it the sender gets
+"Packet too big".
 
 ### 5.4 Congestion control for tunneled traffic
 
@@ -476,15 +531,44 @@ The design:
   removes the standing queue. quinn 0.11 has no sojourn-time drop; it is a small
   upstream change (or a queue in front of `send_datagram` that only hands quinn
   what fits the current window).
-- **Outer controller.** Keep BBR for streams. For a datagram-dominated
-  connection, a delay-based controller is the better fit, since loss inside the
-  tunnel is the inner flow's signal; measure BBR against CUBIC and against a
-  rate-only pacer under the netem rig before choosing. Do not turn congestion
-  control off for datagrams: on a shared bottleneck that is unfair to everything
-  else, and it is not allowed by RFC 9221.
+- **Outer controller.** CUBIC, since 2026-12-19: quinn 0.11's BBR held a tunnel
+  link's window at its initial size (5.4.1). Revisit BBR, and a delay-based
+  controller for datagram-dominated links, once the BBR defect is fixed
+  upstream (a fix would ride our quinn fork until then). Do not turn
+  congestion control off for datagrams: on a shared bottleneck that is unfair
+  to everything else, and RFC 9221 does not allow it.
 - **ECN.** Propagate the inner packet's ECN codepoint to the outer packet and
   CE marks back (RFC 6040 style), on direct paths where quinn validated ECN.
   Not on relayed paths (`quic-over-turn.md` 4.2: coturn does not carry marks).
+
+### 5.4.1 The 20 ms collapse: what it was, and what was fixed
+
+Found with per-link drop counters (`addr --json`, `l3.datagrams`: what was
+handed to quinn, dropped inside quinn either way, dropped at the pump's queue,
+stale there, failed at the TUN, the TUN's own queue drops, quinn's path loss
+and window) and the kernel's UDP and softnet counters, on the section 9 rig
+(branch `work/l3-datagram-drops`, gate `runner/sim/l3/throughput_gate.sh`).
+Five causes, each found once the one before it was removed:
+
+| # | Cause | Evidence | Fix |
+| --- | --- | --- | --- |
+| 1 | quinn 0.11's BBR kept the window of a tunnel link at about its initial window | sender window 11 to 16 KB for whole transfers while datagrams queued behind it; 3 to 5 Mbit/s at 20 ms | CUBIC (quinn's, unchanged). BBR's defect is to be reported upstream with this repro |
+| 2 | the pump's 256-slot queue overflowed on bursts | `rx_queue_full` equal to the inner retransmits, run for run | a queue bounded by time (25 ms sojourn, counted as `rx_stale`), 8192 packets as a memory backstop |
+| 3 | the TUN's 500-packet queue overflowed while the reader was behind | TUN `tx_dropped` 352 in one run | 2000 packets |
+| 4 | the UDP socket buffer was 416 KiB, not the 8 MiB asked for: Linux caps `SO_RCVBUF` at `net.core.rmem_max` without saying so | receiver UDP `RcvbufErrors` matching quinn's lost packets | `SO_RCVBUFFORCE` (the daemon has CAP_NET_ADMIN), said once when it cannot |
+| 5 | the pump woke, locked and armed a new timer per packet | `rx_stale` drops under host load after 1 to 4 | one wake and one lock per burst of up to 64, one timer for the pump's life |
+
+Result on the netns rig at 20 ms (median of 3, same-run kernel WireGuard):
+3 Mbit/s before, 747 Mbit/s after, against WireGuard's 1,278 (58 %). The
+gate asks for 50 %. build-1 was heavily shared during these runs (load
+average 40 to 150 on 20 threads), so absolute numbers moved between runs;
+each gate run measures WireGuard and the overlay in the same minutes.
+
+What remains, by the same counters: at 0 ms the pump's one-packet TUN writes
+are the ceiling (`rx_stale` under load), and quinn's own datagram receive
+buffer drops when its reader falls behind (`rx_dropped_in_quinn`). Both are
+section 6's batching and offload work (vnet header coalescing, a batch
+datagram API in our quinn fork).
 
 ### 5.5 The kernel interface
 
@@ -499,12 +583,9 @@ Windows (Wintun) keep their devices; the offloads are Linux-only.
 ### 5.6 Idle
 
 Two timers run on every link: the QUIC keepalive (7 s) and the heartbeat (2 s).
-An idle mode, if wanted: on a link that carried no stream or datagram for N
-seconds, stop the heartbeat, keep only the NAT keepalive on NATed paths (none on
-a public-to-public path), and report the verdict as idle rather than Up. The
-first packet afterwards restarts the heartbeat; if the link is gone, the
-first packet's loss and the race replace it. This trades the 6 s detection of a
-silent loss for silence. It is a product decision (section 10).
+Decision (2026-12-19): the heartbeat stays on idle links. The 6 s detection of a
+silent loss is worth more than silence; this is the one property in section 3
+the QUIC link knowingly does not match.
 
 ## 6. The performance plan
 
@@ -658,8 +739,9 @@ keyed by the link's proven peer.
 - A public API invites use without the access layer. The engine must default to
   drop when no filter is installed (the gate already fails closed with no store,
   `peerloop/l3/gate.rs:10-13`).
-- A MASQUE ingress (5.2) is a new authentication surface and gets its own
-  review before it exists.
+- CONNECT-IP mode (5.2) is a new authentication surface (certificates,
+  client certificates or RFC 9729 signatures, enrolment of standard clients)
+  and gets its own security review before it ships.
 
 ## 8. Staged plan
 
@@ -672,11 +754,11 @@ runs each, median reported. "WG" below means that same-day number.
 | 0 | This document and its bench (`qlbench`, `qle-bench.sh`, section 9) | Baseline recorded. |
 | 1 | Link interface crate and the adapter (4.4 step 1) | Every existing gate green; bench within noise of step 0; no wire change. |
 | 2 | Callers on the interface, quinn leaks deleted, one stream per sid (4.4 step 2) | As 1, plus the source guard that nothing above the link names quinn. |
-| 3 | L3 correctness: first find the 20 ms collapse (9.3, point 2) by counting drops at each of the three points; then MTU from the link, ICMP Packet Too Big instead of a silent drop, `initial_mtu` from the known path, time-bounded datagram queue, no silent drop anywhere (5.3, 5.4) | The daemons at 20 ms carry at least 50 % of WG's one-stream rate (today 7 %); No full-size packet dropped silently (counted); a 1200-byte-only relay path carries a bulk TCP transfer to completion; on the 20 ms rig, ping under a saturating TCP flow within 5 ms of idle ping; single-stream TCP retransmits per GB at most a tenth of step 0. |
+| 3 (done in tunlion, 2026-12-19: 5.3, 5.4.1) | L3 correctness: first find the 20 ms collapse (9.3, point 2) by counting drops at each of the three points; then MTU from the link, ICMP Packet Too Big instead of a silent drop, `initial_mtu` from the known path, time-bounded datagram queue, no silent drop anywhere (5.3, 5.4) | The daemons at 20 ms carry at least 50 % of WG's one-stream rate (today 7 %); No full-size packet dropped silently (counted); a 1200-byte-only relay path carries a bulk TCP transfer to completion; on the 20 ms rig, ping under a saturating TCP flow within 5 ms of idle ping; single-stream TCP retransmits per GB at most a tenth of step 0. |
 | 4 | Packet path: vnet header offloads, batched TUN I/O, batch datagram send, pooled buffers, suite by CPU (6.1, 6.2, 6.4, 6.5) | One-stream TCP at least 50 % of WG; CPU per GB at most 2x WG; idle ping within 0.1 ms of WG. |
 | 5 | Multi-core: flow-hashed connections per peer, multi-queue TUN (6.6) | Four-stream TCP at least 80 % of WG; no inner-flow reordering (retransmits per GB not above step 4). |
 | 6 | The move: the crates in 4.1 go to their own repository; tunlion pins a version (4.4 step 3) | Byte-identical wire trace of establish, upgrade and rotation against step 5; the new repository builds and tests alone. |
-| 7 | Optional: MASQUE CONNECT-IP ingress (5.2) | Interop with one independent CONNECT-IP client; its own security review first. |
+| 7 | CONNECT-IP framing on every link (5.1), then CONNECT-IP mode with enrolment and scope for standard clients (5.2) | Native links unchanged in behaviour after the framing switch (all gates); one independent CONNECT-IP client and one independent proxy interoperate; a client with no grant reaches nothing; its own security review first. |
 | 8 | Optional: kernel data path, if upstream in-kernel QUIC answers 6.8's three questions | One-stream TCP at least 90 % of WG. |
 
 Throughout: relay gates (T2/T3, R4/R5, U1) green; the verdict's timings
@@ -784,23 +866,25 @@ An earlier measurement on a 4-core rig (`docs/adr-0001-wireguard-as-l3-data-plan
 2026-07-25) found 479 against 1218 Mbit/s at MTU 1280. Today's 0 ms numbers
 agree in shape (about half); the 20 ms collapse was not measured then.
 
-## 10. Open questions
+## 10. Decisions and open questions
 
-1. **Idle silence (5.6).** Keep the 2 s heartbeat always, or stop it on idle
-   links and accept slower detection of a silent loss on those links?
-2. **MASQUE CONNECT-IP (5.2).** Is interop with standard MASQUE clients a goal?
-   If not, it stays out of the trusted code base.
-3. **The quinn changes.** Steps 3 to 5 need a sojourn-time datagram queue, a
-   batch datagram send, and possibly crypto off the connection lock. Upstream
-   them, or carry a fork?
-4. **Default L3 plane.** With both link kinds behind one interface, which kind
-   carries L3 by default where both work: kernel WireGuard (faster today on a
-   direct path) or the QUIC link (one link for streams and packets, PQ on every
-   handshake)? The WireGuard document answers what it can carry; the choice is
-   per path and is a policy above the interface.
-5. **Formal analysis.** Commission a Tamarin or ProVerif model of the exporter
-   MAC binding (and the WireGuard PSK derivation) before the extraction is
-   published as a standalone project?
-6. **The MTU black hole on 1200-byte relay paths (5.3)** exists today, not only
-   after extraction. Fix it now in tunlion (step 3 of section 8 does not depend
-   on the extraction)?
+Decided by the owner (2026-12-19):
+
+1. **CONNECT-IP interop is a goal.** The datagram framing is CONNECT-IP's on
+   every link, and CONNECT-IP mode is first-class (5.1, 5.2).
+2. **quinn changes go upstream**, with our fork carried meanwhile, as with the
+   WebRTC fork (the time-bounded datagram queue, the batch datagram send, and
+   any crypto-off-the-lock work in 6.6).
+3. **The idle heartbeat stays** (5.6).
+4. **The default link kind for L3** is decided after the WireGuard prototype's
+   numbers on this document's rig.
+5. **The MTU black hole and the 20 ms collapse are fixed in tunlion now**,
+   ahead of the extraction (section 8 step 3).
+
+Open:
+
+1. **Formal analysis.** Commission a Tamarin or ProVerif model of the exporter
+   MAC binding (and the WireGuard PSK derivation, and the RFC 9729 binding in
+   CONNECT-IP mode) before the standalone project is published?
+2. **The server certificate in CONNECT-IP mode**: a WebPKI name the owner holds,
+   or a pinned self-signed key per node (5.2.1)?
