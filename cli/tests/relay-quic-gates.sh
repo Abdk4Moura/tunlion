@@ -30,6 +30,20 @@
 #                  with no cut and no resume: it moves to the direct link at a
 #                  frame boundary (crate::handoff), and neither end releases the
 #                  relay while a send still rides it.
+#   R5 loss      : two daemons on the relay (direct blocked), a send riding
+#                  their link; the TURN server goes away mid-send and comes
+#                  back: the end whose allocation the link rides notices within
+#                  1.5 s (the server's port refusing it, not a heartbeat
+#                  timeout), a new allocation is made within 3 s of the relay
+#                  being back, and the send completes byte-exact, never
+#                  restarted from zero (what was in flight on the lost
+#                  allocation resumes at the acked offset). The link's
+#                  replacement time is printed, not asserted: it is bounded by
+#                  how a link one end dropped is re-established.
+#   R4 rotation  : the same, with 12 s TURN credentials: each allocation is
+#                  replaced at 80 % of its credential's life, make before
+#                  break: the link moves onto the fresh allocation mid-send with
+#                  no cut and no resume, and the old allocation is released.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (1 s), not
@@ -67,7 +81,7 @@ hashof() { sha256sum "$1" | cut -d' ' -f1; }
 [ -x "$BIN" ] || { echo "build first: cargo build --release -p tunlion"; exit 2; }
 [ -x "$TURN_BIN" ] || { echo "build the fixture first: cargo build --release -p tunlion-transport --example turn_fixture"; exit 2; }
 TURN_FIXTURE_SECRET="$TURN_SECRET" "$TURN_BIN" "$TURN_PORT" >"$WORK/turn.log" 2>&1 &
-FIX_PIDS+=($!)
+TURN_PID=$!; FIX_PIDS+=($!)
 _ceremony_wait "$WORK/turn.log" "turn fixture on" 15 || { echo "turn fixture did not start"; cat "$WORK/turn.log"; exit 2; }
 
 # The fixture backend hands the TURN fixture out in /api/config.
@@ -278,6 +292,117 @@ else
   bad "T3 relayed cold send waited for rung 1 (${RELAYED} ms vs ${WITH} ms direct)"
 fi
 
+
+# ---- step 4: allocation loss and rotation (design 4.6, 4.7) ---------------
+# Two daemons on the relay with direct blocked, and a 2 GB send riding their
+# link: $1 cell. Sets LA LB (daemon log offsets) and CELL_SEND (the send pid).
+relay_session() {
+  local cell="$1" UENV="$UENV TUNLION_TRANSPORTS=direct,relay"
+  # No LAN: the direct-block hook covers the race's direct candidates, and a
+  # LAN link would carry the send past the relay under test.
+  touch "$BLOCK"
+  mkdir -p "$WORK/${cell}drop" "$WORK/${cell}Adrop"
+  LA=$(wc -l <"$DA/daemon.log" 2>/dev/null || echo 0); LB=$(wc -l <"$DB/daemon.log" 2>/dev/null || echo 0)
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$WORK/${cell}drop" --server "$SERVER" >"$WORK/$cell-upB.log" 2>&1
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$WORK/${cell}Adrop" --server "$SERVER" >"$WORK/$cell-upA.log" 2>&1
+  wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb".*route=relay via' 30 || true
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DA" $UENV timeout 240 "$BIN" -v send "$HUGE" --to boxb --server "$SERVER" >"$WORK/$cell-send.log" 2>&1 &
+  CELL_SEND=$!; FIX_PIDS+=("$CELL_SEND")
+  touch "$WORK/$cell-send.log"
+  wait_line "$WORK/$cell-send.log" 1 'warm' 10 || true
+}
+relay_session_end() {
+  local cell="$1"
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/$cell-upA.log" 2>&1
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/$cell-upB.log" 2>&1
+  rm -f "$WORK/${cell}drop/huge.bin"
+}
+# wait_line over both daemons' logs: $1 $2 first file and line, $3 $4 second,
+# $5 regex, $6 seconds. A link rides either end's allocation, and the end
+# whose allocation it rides is the one that sees what happens to it.
+wait_line2() {
+  local end=$((SECONDS + $6)) line left rc=1 tfd tpid
+  exec {tfd}< <(tail -n +"$2" -F "$1" 2>/dev/null & tail -n +"$4" -F "$3" 2>/dev/null & wait)
+  tpid=$!
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    IFS= read -r -t "$left" -u "$tfd" line || break
+    if [[ $line =~ $5 ]]; then rc=0; break; fi
+  done
+  pkill -P "$tpid" 2>/dev/null; kill "$tpid" 2>/dev/null
+  exec {tfd}<&-
+  return $rc
+}
+cut_or_resumed() { grep "interrupted\|resuming at\|warm link ended\|warm link died" "$WORK/$1-send.log" >/dev/null && echo yes || echo no; }
+head -c 2000000000 /dev/urandom >"$HUGE"; H_HUGE=$(hashof "$HUGE")
+
+say "R5: a lost relay allocation is noticed at once and replaced, the send completes"
+relay_session r5
+kill "$TURN_PID" 2>/dev/null; wait "$TURN_PID" 2>/dev/null
+L0=$(date +%s%N)
+R5_NOTICED=""
+# The end whose allocation the link rides notices: from the server's port
+# refusing it, at the next packet, not at a heartbeat timeout.
+if wait_line2 "$DA/daemon.log" "$((LA + 1))" "$DB/daemon.log" "$((LB + 1))" 'relay allocation (lost|.* gone)|TURN server .* refused' 10; then
+  R5_NOTICED=$(( ($(date +%s%N) - L0) / 1000000 ))
+fi
+LRA=$(wc -l <"$DA/daemon.log"); LRB=$(wc -l <"$DB/daemon.log")
+TURN_FIXTURE_SECRET="$TURN_SECRET" "$TURN_BIN" "$TURN_PORT" >"$WORK/turn2.log" 2>&1 &
+TURN_PID=$!; FIX_PIDS+=($!)
+_ceremony_wait "$WORK/turn2.log" "turn fixture on" 15 || true
+B0=$(date +%s%N)
+R5_REALLOC=""
+# A new allocation once the relay is back: about a second (retry backoff),
+# not a whole retry interval.
+if wait_line2 "$DA/daemon.log" "$((LRA + 1))" "$DB/daemon.log" "$((LRB + 1))" 'relay allocated ' 10; then
+  R5_REALLOC=$(( ($(date +%s%N) - B0) / 1000000 ))
+fi
+# The link's replacement, measured (any route): bounded today by how a link
+# dropped at one end is re-established, not by the relay.
+R5_MS=""
+if wait_line2 "$DA/daemon.log" "$((LRA + 1))" "$DB/daemon.log" "$((LRB + 1))" 'verdict Proving -> Up' 40; then
+  R5_MS=$(( ($(date +%s%N) - L0) / 1000000 ))
+fi
+wait "$CELL_SEND"; R5_RC=$?
+R5_ZERO=$(grep -q "resuming at 0 B" "$WORK/r5-send.log" && echo yes || echo no)
+echo "  loss noticed ${R5_NOTICED:-never} ms after it; reallocated ${R5_REALLOC:-never} ms after the relay was back; link replaced ${R5_MS:-never} ms after the loss (measured); send rc=$R5_RC; cut or resumed: $(cut_or_resumed r5); restarted from zero: $R5_ZERO"
+if [ -n "$R5_NOTICED" ] && [ "$R5_NOTICED" -le 1500 ] && [ -n "$R5_REALLOC" ] && [ "$R5_REALLOC" -le 3000 ] \
+   && [ "$R5_RC" -eq 0 ] && [ "$R5_ZERO" = no ] \
+   && [ -f "$WORK/r5drop/huge.bin" ] && [ "$(hashof "$WORK/r5drop/huge.bin")" = "$H_HUGE" ]; then
+  ok "R5 loss noticed in ${R5_NOTICED} ms, reallocated in ${R5_REALLOC} ms, send byte-exact"
+else
+  bad "R5 relay allocation loss"
+  tail -n +"$((LA + 1))" "$DA/daemon.log" | grep "relay\|DIRECT-\|verdict" | tail -8
+  tail -n +"$((LB + 1))" "$DB/daemon.log" | grep "relay\|DIRECT-\|verdict" | tail -8
+fi
+relay_session_end r5
+
+say "R4: allocations rotate before their credentials expire, mid-send, with no cut"
+backend_stop "${BACKEND_PID:-}"
+# 12 s credentials: each allocation rotates about 9.6 s after it is made, well
+# inside the 2 GB send however fast this host moves it.
+FIL_TURN_TTL=12 start_backend
+relay_session r4
+R4_ROT=no; R4_MOVED=no; R4_REL=no
+wait_line "$DA/daemon.log" "$((LA + 1))" 'relay allocation rotated' 40 && R4_ROT=yes
+wait_line "$DA/daemon.log" "$((LA + 1))" 'moved onto a fresh relay allocation' 30 && R4_MOVED=yes
+R4_RUNNING=no; kill -0 "$CELL_SEND" 2>/dev/null && R4_RUNNING=yes
+wait_line "$DA/daemon.log" "$((LA + 1))" 'relay allocation .* released' 60 && R4_REL=yes
+wait "$CELL_SEND"; R4_RC=$?
+R4_CUT=$(cut_or_resumed r4)
+echo "  rotated: $R4_ROT; link moved: $R4_MOVED (send still running: $R4_RUNNING); old allocation released: $R4_REL; send rc=$R4_RC; cut or resumed: $R4_CUT"
+if [ "$R4_ROT" = yes ] && [ "$R4_MOVED" = yes ] && [ "$R4_RUNNING" = yes ] && [ "$R4_REL" = yes ] \
+   && [ "$R4_CUT" = no ] && [ "$R4_RC" -eq 0 ] \
+   && [ -f "$WORK/r4drop/huge.bin" ] && [ "$(hashof "$WORK/r4drop/huge.bin")" = "$H_HUGE" ]; then
+  ok "R4 allocation rotated mid-send, link moved, no cut, byte-exact"
+else
+  bad "R4 allocation rotation"
+  tail -n +"$((LA + 1))" "$DA/daemon.log" | grep "relay allocation\|RELAY-\|moved\|DIRECT-CONNECT" | tail -12
+fi
+relay_session_end r4
+rm -f "$HUGE"
 echo
 echo "================ RESULT: $PASS passed, $FAIL failed ================"
 [ -n "$FAILED" ] && echo "failed:$FAILED"
