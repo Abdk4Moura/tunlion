@@ -54,6 +54,38 @@ class Dev:
         return bool(self.addr)
 
 
+# After a heal, a device that had not heard a removal hears it over the first
+# link that comes back, in one exchange, and closes its link to the removed
+# device: the cut is bounded by that link coming up plus one exchange, not by
+# any period. Seconds, at the daemon log's resolution (one second).
+EXCHANGE_BOUND_S = 2
+_TRACE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) gossip trace \w+ \w+ n=\d+ link=(\S+)")
+_CLOSED = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) .*closed the link to '([^']+)'")
+
+
+def _epoch(ts):
+    import calendar
+    return calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def heal_cut(before, after, cut_name):
+    """From one device's daemon log, the lines `before` and `after` a heal:
+    (link_up, cut) in epoch seconds. `link_up` is the first gossip line on a
+    link the log had not used before the heal (a link that came back); `cut`
+    the first line closing the link to `cut_name`. Either is None when it is
+    not in the log. Pure."""
+    old = {m.group(2) for m in map(_TRACE.match, before) if m}
+    up = cut = None
+    for line in after:
+        tm = _TRACE.match(line)
+        if up is None and tm and tm.group(2) not in old:
+            up = _epoch(tm.group(1))
+        cm = _CLOSED.match(line)
+        if cut is None and cm and cut_name in cm.group(2):
+            cut = _epoch(cm.group(1))
+    return up, cut
+
+
 class LocalMesh:
     mode = "userspace"
 
@@ -757,6 +789,9 @@ class LocalMesh:
         if os.environ.get("RULEBOOK_VIEWS"):
             obs["views"] = self._views(up, names)
         obs.update({k: v for k, v in self.last.items()})
+        cuts = self._heal_cuts()
+        if cuts:
+            obs["heal_cut"] = cuts
         return obs
 
     def _join_listing_after(self, st, up, key_label, want):
@@ -795,6 +830,43 @@ class LocalMesh:
             l3 = {f"{a}>{b}": ex.submit(self._l3, a, b, names) for a, b in pairs}
             dns = {f"{a}>{b}": ex.submit(self._dns, a, b, names) for a, b in pairs}
             return {k: f.result() for k, f in l3.items()}, {k: f.result() for k, f in dns.items()}
+
+    def _watch_heal(self, st):
+        """A heal is about to happen: note, for every online device that has
+        not heard a removal, what its daemon logged so far, so the observation
+        after the heal can read when its link came back and when it cut the
+        removed device (`heal_cut`)."""
+        self.heal_watch = {"at": time.time(), "pairs": []}
+        removed = {f[1] for _, f in st.knows if isinstance(f, tuple) and f[0] == "out"}
+        for v in st.labels:
+            for d in sorted(removed):
+                if v != d and st.d(v).online and m.believes_member(st, v) and not m.knows_of(st, v, ("out", d)):
+                    self.heal_watch["pairs"].append((v, d, self._log_all(v)))
+
+    def _log_all(self, label):
+        try:
+            with open(os.path.join(self.devs[label].dir, "daemon.log"), errors="replace") as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def _heal_cuts(self):
+        """For each watched pair: when its link came back after the heal and how
+        long after that the removed device was cut (seconds), and whether that
+        is within one exchange (EXCHANGE_BOUND_S)."""
+        w, out = getattr(self, "heal_watch", None), {}
+        if not w:
+            return out
+        self.heal_watch = None
+        for v, d, before in w["pairs"]:
+            after = self._log_all(v)[len(before):]
+            up, cut = heal_cut(before, after, m.host_name(d))
+            out[f"{v}>{d}"] = {
+                "link_up_after_heal_s": None if up is None else round(up - w["at"]),
+                "cut_after_link_up_s": None if up is None or cut is None else cut - up,
+                "within_one_exchange": up is not None and cut is not None and cut - up <= EXCHANGE_BOUND_S,
+            }
+        return out
 
     def _mark_iter(self):
         """A poll of the observation begins: what a daemon logged before the
