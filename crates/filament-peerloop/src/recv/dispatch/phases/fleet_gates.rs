@@ -110,7 +110,7 @@ impl RecvLoop<'_> {
                 }
                 fleet_unverified_said.insert((p.clone(), generation));
                 let t = conn.transport_of(&p);
-                let exporter = t.as_ref().is_some_and(|t| t.channel_binding().is_some());
+                let exporter = t.as_ref().is_some_and(|t| t.proof_exporter().is_some());
                 let dc = t
                     .as_ref()
                     .is_some_and(|t| t.as_any().is::<net::DataChannelTransport>());

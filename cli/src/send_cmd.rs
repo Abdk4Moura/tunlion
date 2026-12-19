@@ -1240,7 +1240,7 @@ pub(crate) async fn send_cmd(
                             if let Some(t) = conn.transport_of(&p) {
                                 if let fleet_session::Action::Send(msg) = fleet_sess.greet(
                                     &p,
-                                    t.channel_binding(),
+                                    t.proof_exporter(),
                                     link_nonce,
                                     |cb| fleet::make_hello(cb, &display_name()),
                                 ) {
@@ -2657,7 +2657,7 @@ pub(crate) async fn send_cmd(
                 // plausible but unproven, and rig-to-rig variance is larger than
                 // the effect. Settle the measurement before revisiting it.
                 if fleet_target && !fleet_sess.proved(&pid) {
-                    match fleet_sess.greet(&pid, t.channel_binding(), link_nonce, |cb| {
+                    match fleet_sess.greet(&pid, t.proof_exporter(), link_nonce, |cb| {
                         fleet::make_hello(cb, &display_name())
                     }) {
                         fleet_session::Action::Send(msg) => {
@@ -2949,7 +2949,7 @@ pub(crate) async fn send_cmd(
                     if fleet_target && !fleet_sess.proved(&pid) =>
                 {
                     let tr = conn.transport_of(&pid);
-                    let exporter = tr.as_ref().and_then(|t| t.channel_binding());
+                    let exporter = tr.as_ref().and_then(|t| t.proof_exporter());
                     // H1: with no exporter, the nonce is bound to this link's
                     // DTLS fingerprints (same rule as the daemon's in/out_binding).
                     let link_fps = crate::link_fingerprints(&conn, &pid).await;

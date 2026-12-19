@@ -917,7 +917,7 @@ fn out_binding(
     theirs: &HashMap<String, Vec<u8>>,
     fps: Option<&(String, String)>,
 ) -> Option<Vec<u8>> {
-    t.channel_binding()
+    t.proof_exporter()
         .or_else(|| theirs.get(pid).and_then(|n| nonce_binding(t, fps, n)))
 }
 
@@ -930,7 +930,7 @@ fn in_binding(
     ours: &HashMap<String, Vec<u8>>,
     fps: Option<&(String, String)>,
 ) -> Option<Vec<u8>> {
-    t.channel_binding()
+    t.proof_exporter()
         .or_else(|| ours.get(pid).and_then(|n| nonce_binding(t, fps, n)))
 }
 

@@ -332,7 +332,7 @@ pub(super) fn nonce_prefix(nonce: &[u8]) -> String {
 /// What a hello on this transport is bound to: the transport's own exporter,
 /// or (a DataChannel) the DTLS fingerprint pair plus a nonce.
 pub(super) fn cb_kind(t: &Arc<dyn Transport>) -> &'static str {
-    if t.channel_binding().is_some() {
+    if t.proof_exporter().is_some() {
         "exporter"
     } else {
         "dtls"
@@ -419,7 +419,7 @@ pub(super) fn fleet_hello_context(
     resets: u32,
     v: &Value,
 ) -> String {
-    let exporter = t.is_some_and(|t| t.channel_binding().is_some());
+    let exporter = t.is_some_and(|t| t.proof_exporter().is_some());
     let dc = t.is_some_and(|t| t.as_any().is::<net::DataChannelTransport>());
     let cb_from = match (cb, exporter) {
         (false, _) => "none",

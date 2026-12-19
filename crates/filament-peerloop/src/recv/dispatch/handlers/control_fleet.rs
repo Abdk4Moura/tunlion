@@ -224,7 +224,7 @@ impl RecvLoop<'_> {
         // its TTL, each over THIS link's DTLS fingerprint pair.
         let hello_cbs: Vec<Vec<u8>> = match hello_t.as_ref() {
             None => Vec::new(),
-            Some(t) => match t.channel_binding() {
+            Some(t) => match t.proof_exporter() {
                 Some(x) => vec![x],
                 None => fleet_bind::verify_candidates(
                     bind_ours.get(&pid).map(|n| n.as_slice()),

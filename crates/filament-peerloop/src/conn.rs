@@ -454,7 +454,7 @@ pub fn proof_holds(link: &Link) -> bool {
     let Some((proven, _)) = &link.identity_proven_fps else {
         return false;
     };
-    let now = link.transport.as_ref().and_then(|t| t.channel_binding()).map(|b| exporter_fps(&b));
+    let now = link.transport.as_ref().and_then(|t| t.proof_exporter()).map(|b| exporter_fps(&b));
     if proven.starts_with("EXPORTER ") {
         now.as_deref() == Some(proven.as_str())
     } else {
@@ -479,7 +479,7 @@ pub async fn transport_proof_fps(
     t: Option<&Arc<dyn Transport>>,
     peer: Option<&filament_transport::net::Peer>,
 ) -> Option<(String, String)> {
-    if let Some(binding) = t.and_then(|t| t.channel_binding()) {
+    if let Some(binding) = t.and_then(|t| t.proof_exporter()) {
         let b = exporter_fps(&binding);
         return Some((b.clone(), b));
     }

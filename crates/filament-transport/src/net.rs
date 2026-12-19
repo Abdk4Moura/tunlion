@@ -889,12 +889,18 @@ pub trait Transport: Send + Sync {
         None
     }
     /// This link's channel binding: a value unique to THIS end-to-end connection
-    /// that a MITM/relay terminating the transport cannot reproduce (the RFC-5705
-    /// TLS exporter for direct-QUIC). The L3 `l3-announce` signs over it so a
-    /// genuine announce captured on one link can't be replayed onto another.
-    /// `None` for transports that expose no binding (they can't carry L3 today).
+    /// that both ends hold alike and no other connection shares. The link
+    /// arbiter names a link by it. `None` for transports that expose none.
     fn channel_binding(&self) -> Option<Vec<u8>> {
         None
+    }
+    /// This link's exporter for proofs both ends derive from the transport
+    /// session (`fleet-hello`, `l3-announce`, identity proofs): the RFC-5705
+    /// TLS exporter on direct-QUIC. A WebRTC DataChannel answers `None`: its
+    /// proof binding is the DTLS fingerprint pair plus the per-link nonce
+    /// challenge, never its key-exchange transcript.
+    fn proof_exporter(&self) -> Option<Vec<u8>> {
+        self.channel_binding()
     }
     /// Is this transport currently gathering ICE candidates (an ICE
     /// restart in flight)? Deferred peer-left reaping must not discharge
@@ -1183,9 +1189,16 @@ impl DataChannelTransport {
 
 #[async_trait]
 impl Transport for DataChannelTransport {
-    /// The key exchange's transcript hash, which both ends hold alike.
+    /// The key exchange's transcript hash, which both ends hold alike: the
+    /// link's name for the arbiter.
     fn channel_binding(&self) -> Option<Vec<u8>> {
         Some(self.binding.to_vec())
+    }
+
+    /// A DataChannel proves with the DTLS fingerprint pair plus the per-link
+    /// nonce challenge, not with its key-exchange transcript.
+    fn proof_exporter(&self) -> Option<Vec<u8>> {
+        None
     }
 
     fn heartbeat_ready(&self) -> bool {

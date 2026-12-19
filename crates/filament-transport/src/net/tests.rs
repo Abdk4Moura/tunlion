@@ -216,6 +216,19 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
     dc_transport(Arc::new(raw), sealed_pair().0)
 }
 
+/// A WebRTC DataChannel names its link by the key-exchange transcript, but
+/// proves `fleet-hello`/`l3-announce` with the DTLS fingerprint pair and the
+/// per-link nonce challenge: its arbitration binding is not a proof exporter.
+#[tokio::test]
+async fn a_data_channels_arbitration_binding_is_not_a_proof_exporter() {
+    let (t, _, _) = real_data_channel_transport().await;
+    assert_eq!(t.channel_binding(), Some(vec![7u8; 32]), "the link arbiter still names every link by its own binding");
+    assert!(
+        t.proof_exporter().is_none(),
+        "a DataChannel's proof binding is the DTLS fingerprint pair plus the challenge nonce"
+    );
+}
+
 /// The production `DataChannelTransport` around a raw channel that the link
 /// key exchange keyed with `sealer`.
 fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>, SourceId, DcLatches) {

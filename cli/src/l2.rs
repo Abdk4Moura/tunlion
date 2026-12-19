@@ -352,7 +352,7 @@ async fn verify_fleet_identity_inner(
             format!("cannot verify '{expected}': this device's own key is unavailable"),
         )
     })?;
-    let cb = t.channel_binding().ok_or_else(|| {
+    let cb = t.proof_exporter().ok_or_else(|| {
         anyhow!("cannot verify '{expected}': this link exposes no channel binding")
     })?;
     let owner = crate::fleet::my_owner_pub()
@@ -1407,7 +1407,7 @@ async fn bring_up_to_known_in_span(
                 // the connect: keep this candidate's direct-QUIC race going (it
                 // has the binding), and the per-candidate timer rotates if that
                 // never lands. Nothing is sent over the unproven channel.
-                if fleet_mode && t.channel_binding().is_none() {
+                if fleet_mode && t.proof_exporter().is_none() {
                     crate::ui::debug(&format!(
                         "fleet: data channel to a candidate for '{peer_name}' cannot be bound to a certificate; waiting for its direct path",
                         peer_name = peer_name.address_form()

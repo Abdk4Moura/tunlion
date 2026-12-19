@@ -224,7 +224,7 @@ impl RecvLoop<'_> {
                     .collect();
                 for p in due {
                     let Some(t) = conn.transport_of(&p) else { continue };
-                    if t.channel_binding().is_some() {
+                    if t.proof_exporter().is_some() {
                         continue;
                     }
                     let Some(c) = bind_challenge.get_mut(&p) else { continue };

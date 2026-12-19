@@ -262,6 +262,9 @@ impl Transport for HandoffTransport {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         self.current().channel_binding()
     }
+    fn proof_exporter(&self) -> Option<Vec<u8>> {
+        self.current().proof_exporter()
+    }
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.current().remote_addr()
     }

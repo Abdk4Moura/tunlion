@@ -328,7 +328,7 @@ impl RecvLoop<'_> {
                 fleet_pending.contains(&pid),
                 crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()),
                 fleet_verified.contains(&pid),
-                t.channel_binding().is_some(),
+                t.proof_exporter().is_some(),
                 conn.link(&pid)
                     .and_then(|l| l.expected_secret.as_ref().map(|(n, _)| n.clone())),
             ));
