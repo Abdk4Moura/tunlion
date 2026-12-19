@@ -718,9 +718,13 @@ class LocalMesh:
                     if lab and r.get("tier") in ("FLEET", "KEY"):
                         seen[lab] = re.sub(r" \(key [0-9a-f ]+\)$", "", r.get("name", ""))
                         members.add(lab)
-                if seen or st.d(v).hist in m.MEMBER:
-                    seen[v] = st.d(v).name if st.d(v).hist in m.MEMBER else seen.get(v)
-                    members.add(v) if st.d(v).hist in m.MEMBER else None
+                # A viewer is never in its own list: it names itself by the
+                # name it answers as while it counts itself a member (a
+                # removal it has not heard included: model.counts).
+                own = m.counts(st, v, v)
+                if seen or own:
+                    seen[v] = st.d(v).name if own else seen.get(v)
+                    members.add(v) if own else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
             # `owner list` on each owner-key device that is online: the

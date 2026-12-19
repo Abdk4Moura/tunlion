@@ -418,7 +418,7 @@ def expect(s: State) -> dict:
     ls = s.labels
     # Listed as a member by some device: a member, or a removed device a
     # device cut off from the removal still counts.
-    members = [l for l in ls if is_member(s, l) or any(x == l and v != l for v, x in s.unheard_cut)]
+    members = [l for l in ls if is_member(s, l) or any(x == l and s.d(v).online for v, x in s.unheard_cut)]
     # The viewers: online devices that count themselves members.
     on = [l for l in ls if s.d(l).online and counts(s, l, l)]
     l3, dns, links, execs, sends = {}, {}, {}, {}, {}
