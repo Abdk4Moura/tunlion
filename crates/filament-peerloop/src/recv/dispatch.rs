@@ -116,7 +116,7 @@ pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
     OwedArm, OwedStep,
-    fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, LinkedFleetOffer,
+    fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, redial_offer_binding, LinkedFleetOffer,
 };
 pub(crate) use gates::{consented_identity_peer, file_offer_gate};
 pub use gates::{offer_has_consent, overlay_key_refused, refuse_forgotten_dial};
@@ -2136,6 +2136,10 @@ mod expiry_redrive_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/linked_fleet_offer_tests.rs"]
 mod linked_fleet_offer_tests;
+
+#[cfg(test)]
+#[path = "dispatch/tests/redial_offer_tests.rs"]
+mod redial_offer_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/inventory.rs"]

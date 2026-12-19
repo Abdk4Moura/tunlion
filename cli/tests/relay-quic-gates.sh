@@ -44,6 +44,12 @@
 #                  replaced at 80 % of its credential's life, make before
 #                  break: the link moves onto the fresh allocation mid-send with
 #                  no cut and no resume, and the old allocation is released.
+#   L1 relink    : two daemons linked; one end loses the link while the
+#                  other cannot say so (boxb's daemon is stopped until boxa's
+#                  verdict is Down and boxa drops it), then boxb resumes: the
+#                  pair is linked again within 5 s (a few round trips plus the
+#                  dial), not at the next warm-hold tick. Whoever dials, the
+#                  other end answers at once.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (250 ms,
@@ -198,6 +204,21 @@ wait_line() {
   exec {tfd}<&-
   return $rc
 }
+# wait_line over both daemons' logs: $1 $2 first file and line, $3 $4 second,
+# $5 regex, $6 seconds. A link rides either end's allocation, and the end
+# whose allocation it rides is the one that sees what happens to it.
+wait_line2() {
+  local end=$((SECONDS + $6)) line left rc=1 tfd tpid
+  exec {tfd}< <(tail -n +"$2" -F "$1" 2>/dev/null & tail -n +"$4" -F "$3" 2>/dev/null & wait)
+  tpid=$!
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    IFS= read -r -t "$left" -u "$tfd" line || break
+    if [[ $line =~ $5 ]]; then rc=0; break; fi
+  done
+  pkill -P "$tpid" 2>/dev/null; kill "$tpid" 2>/dev/null
+  exec {tfd}<&-
+  return $rc
+}
 # The daemons link to each other over the relay; the send then rides boxa's
 # daemon link (the warm path), the link the daemons' prober upgrades.
 U1_RELAYED=no
@@ -294,6 +315,67 @@ else
 fi
 
 
+say "L1: a link one end lost is linked again within 5 s"
+mkdir -p "$WORK/l1drop" "$WORK/l1Adrop"
+LA=$(wc -l <"$DA/daemon.log" 2>/dev/null || echo 0); LB=$(wc -l <"$DB/daemon.log" 2>/dev/null || echo 0)
+env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug TUNLION_TRANSPORTS=direct,relay "$BIN" up --detach --dir "$WORK/l1drop" --server "$SERVER" >"$WORK/l1-upB.log" 2>&1
+env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug TUNLION_TRANSPORTS=direct,relay "$BIN" up --detach --dir "$WORK/l1Adrop" --server "$SERVER" >"$WORK/l1-upA.log" 2>&1
+L1_UP=no; L1_DOWN=no; L1_MS=""
+wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb"' 30 && L1_UP=yes
+BPID=$(cat "$DB/up.pid" 2>/dev/null)
+if [ "$L1_UP" = yes ] && [ -n "$BPID" ]; then
+  LA1=$(wc -l <"$DA/daemon.log")
+  kill -STOP "$BPID"
+  # boxa alone decides the link is gone and drops it.
+  wait_line "$DA/daemon.log" "$((LA1 + 1))" 'verdict .*-> Down.*name="boxb"' 30 && L1_DOWN=yes
+  LA2=$(wc -l <"$DA/daemon.log"); LB2=$(wc -l <"$DB/daemon.log")
+  kill -CONT "$BPID"; L0=$(date +%s%N)
+  # Linked again = each end's latest verdict for the other is Up, and no
+  # verdict leaves Up for 3 s after: a link that comes up and dies at once (a
+  # glare loser, a stale connection) is not a re-link. Both logs are read as
+  # they are written, under one 60 s bound.
+  L1_MS=$(
+    exec {tfd}< <(exec timeout 60 bash -c 'tail -n "+$1" -F "$2" 2>/dev/null & tail -n "+$3" -F "$4" 2>/dev/null & wait' _ \
+      "$((LA2 + 1))" "$DA/daemon.log" "$((LB2 + 1))" "$DB/daemon.log")
+    tpid=$!
+    upA=no; upB=no; since=""
+    while :; do
+      if [ -n "$since" ]; then
+        left=$(( 3000 - ($(date +%s%N) - since) / 1000000 ))
+        if [ "$left" -le 0 ]; then echo $(( (since - L0) / 1000000 )); break; fi
+        IFS= read -r -t "$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))" -u "$tfd" line
+        rc=$?
+        if [ "$rc" -gt 128 ]; then continue; fi
+        [ "$rc" -eq 0 ] || break
+      else
+        IFS= read -r -u "$tfd" line || break
+      fi
+      case $line in
+        *'link verdict '*'name="boxb"'*) [[ $line == *'-> Up '* ]] && upA=yes || upA=no ;;
+        *'link verdict '*'name="boxa"'*) [[ $line == *'-> Up '* ]] && upB=yes || upB=no ;;
+        *) continue ;;
+      esac
+      if [ "$upA" = yes ] && [ "$upB" = yes ]; then
+        [ -n "$since" ] || since=$(date +%s%N)
+      else
+        since=""
+      fi
+    done
+    kill "$tpid" 2>/dev/null
+    exec {tfd}<&-
+  )
+fi
+echo "  linked: $L1_UP; boxa dropped the link alone: $L1_DOWN; linked again ${L1_MS:-never} ms after boxb resumed"
+if [ "$L1_UP" = yes ] && [ "$L1_DOWN" = yes ] && [ -n "$L1_MS" ] && [ "$L1_MS" -le 5000 ]; then
+  ok "L1 a one-sided link loss relinked in ${L1_MS} ms"
+else
+  bad "L1 a one-sided link loss was not relinked within 5 s"
+  tail -n +"$((LA + 1))" "$DA/daemon.log" | grep "verdict\|buffering\|warm-hold\|DIRECT-CONNECT\|redial" | tail -10
+  tail -n +"$((LB + 1))" "$DB/daemon.log" | grep "verdict\|buffering\|warm-hold\|DIRECT-CONNECT\|redial" | tail -10
+fi
+env TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/l1-upA.log" 2>&1
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/l1-upB.log" 2>&1
+
 # ---- step 4: allocation loss and rotation (design 4.6, 4.7) ---------------
 # Two daemons on the relay with direct blocked, and a 2 GB send riding their
 # link: $1 cell. Sets LA LB (daemon log offsets) and CELL_SEND (the send pid).
@@ -320,21 +402,6 @@ relay_session_end() {
   env TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/$cell-upA.log" 2>&1
   env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/$cell-upB.log" 2>&1
   rm -f "$WORK/${cell}drop/huge.bin"
-}
-# wait_line over both daemons' logs: $1 $2 first file and line, $3 $4 second,
-# $5 regex, $6 seconds. A link rides either end's allocation, and the end
-# whose allocation it rides is the one that sees what happens to it.
-wait_line2() {
-  local end=$((SECONDS + $6)) line left rc=1 tfd tpid
-  exec {tfd}< <(tail -n +"$2" -F "$1" 2>/dev/null & tail -n +"$4" -F "$3" 2>/dev/null & wait)
-  tpid=$!
-  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
-    IFS= read -r -t "$left" -u "$tfd" line || break
-    if [[ $line =~ $5 ]]; then rc=0; break; fi
-  done
-  pkill -P "$tpid" 2>/dev/null; kill "$tpid" 2>/dev/null
-  exec {tfd}<&-
-  return $rc
 }
 cut_or_resumed() { grep "interrupted\|resuming at\|warm link ended\|warm link died" "$WORK/$1-send.log" >/dev/null && echo yes || echo no; }
 head -c 2000000000 /dev/urandom >"$HUGE"; H_HUGE=$(hashof "$HUGE")

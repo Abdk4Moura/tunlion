@@ -230,6 +230,16 @@ impl Conn {
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
+                // The Suspect verdict's probe for direct was built alongside
+                // this link and has nothing left to upgrade. Kept, it held
+                // the peer's pending: the redial below started nothing, the
+                // peer's re-dial offers fed the probe, and the link came back
+                // only after the probe ran out its budget (gate L1). A
+                // relay-only probe (rung d) stays: it is the dial that
+                // replaces a link on a lost allocation (gate R5).
+                if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
+                    let _ = self.take_direct_pending(pid);
+                }
                 if let Some(binding) = binding {
                     self.redial_direct(pid, &binding).await;
                 }
