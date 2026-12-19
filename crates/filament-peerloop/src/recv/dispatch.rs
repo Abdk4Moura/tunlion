@@ -1297,7 +1297,7 @@ async fn recv_run(
     // admitted and not dropped: the roster usually arrives first, but when a
     // sibling's hello wins that race the link must not be lost for good. Each
     // accepted roster replays these through the same verification.
-    let fleet_unlisted_hellos: std::collections::HashMap<String, DeferredControl> =
+    let fleet_unlisted_hellos: std::collections::HashMap<String, ([u8; 32], DeferredControl)> =
         Default::default();
     // Brokered meeting places we have joined: channel -> its one-time secret.
     // Kept so a peer arriving on one is proved by that secret, exactly as a

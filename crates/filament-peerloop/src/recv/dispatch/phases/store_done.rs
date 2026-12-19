@@ -156,6 +156,7 @@ impl RecvLoop<'_> {
         // Store writes a peer asked for, finished off the loop (StoreLane):
         // apply what they mean for the loop's state.
         loop_budget.enter("store-lane");
+        let mut propagation = std::collections::BTreeMap::new();
         for done in store_lane
             .take_done()
             .into_iter()
@@ -1126,21 +1127,17 @@ impl RecvLoop<'_> {
                     }
                     // A membership change reached this device's store: the
                     // owner's statement of who is a member moved. Sweep NOW, so
-                    // a sibling the owner removed loses its link at once, and
-                    // re-try the fleet hellos held for not being a member yet.
+                    // a sibling the owner removed loses its link at once.
                     // Only a change of decisions sets these in motion: audit
                     // records gossiped in are held, and nothing more.
                     if changed_decisions {
                         *revocation_sweep_now = true;
-                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
-                            if conn.links.contains_key(&hp) {
-                                let _ = tx.send(hv.into_event(&hp));
-                            }
-                        }
                     }
-                    let mut sends: Vec<(String, Value)> =
+                    let sends: Vec<(String, Value)> =
                         outgoing.into_iter().map(|m| (pid.clone(), m)).collect();
-                    sends.extend(propagate_to);
+                    // Coalesce completed store writes to the newest scoped
+                    // fingerprint per link. Replies are not coalesced.
+                    propagation.extend(propagate_to);
                     spawn_send_controls(conn, gossip_sent_fp, gossip_owed, sends);
                     if let Some((dev, kind, seq)) = tamper_alert {
                         log.critical(&format!(
@@ -1474,6 +1471,20 @@ impl RecvLoop<'_> {
                 }
             }
         }
+
+        spawn_send_controls(conn, gossip_sent_fp, gossip_owed, propagation.into_iter().collect());
+        // All publishers take this path, including a local access-sync and
+        // an auth-key redemption. Keep hellos for unrelated keys parked.
+        fleet_unlisted_hellos.retain(|pid, (key, hello)| {
+            if !conn.links.contains_key(pid) {
+                return false;
+            }
+            if !access_cache.mesh_vouches_now(key) {
+                return true;
+            }
+            let _ = tx.send(hello.clone().into_event(pid));
+            false
+        });
 
         // The sender's reconnect ladder ran out while a completion of its
         // bytes was running. Now that none is, fail as the exhaustion would

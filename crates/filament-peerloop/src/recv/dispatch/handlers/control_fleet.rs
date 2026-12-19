@@ -393,10 +393,10 @@ impl RecvLoop<'_> {
                         );
                         fleet_unlisted_hellos.insert(
                             pid.clone(),
-                            DeferredControl {
+                            (ok.device_pub, DeferredControl {
                                 value: v.clone(),
                                 source: event_source,
-                            },
+                            }),
                         );
                     }
                     Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {

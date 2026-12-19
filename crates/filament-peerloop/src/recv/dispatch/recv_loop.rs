@@ -115,7 +115,7 @@ pub(super) struct FleetLinks {
     /// link ends (`fleet_gates`).
     pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
-    pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
+    pub(super) fleet_unlisted_hellos: HashMap<String, ([u8; 32], DeferredControl)>,
     /// Links whose fleet hello was refused for a key this store did not know
     /// yet (pid -> that key): greeted again when the key's enrolment arrives
     /// (phases/upkeep.rs `regreet_enrolled`).

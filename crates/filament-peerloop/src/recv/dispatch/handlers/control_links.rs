@@ -422,11 +422,15 @@ impl RecvLoop<'_> {
                 let changed_decisions = crate::access_store::any_changes_decisions(ps.store(), &step.inserted);
                 // A redemption this gossip brought is enrolled here at once
                 // when this is an owner device (the key carried the consent).
-                if changed_decisions {
-                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                let enrolled_here = if changed_decisions {
+                    let enrolled = crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now);
+                    for dk in &enrolled {
                         log.say(&crate::authkey_access::owned_enrol_line(&dk));
                     }
-                }
+                    !enrolled.is_empty()
+                } else {
+                    false
+                };
                 let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
@@ -460,7 +464,7 @@ impl RecvLoop<'_> {
                 let propagate_to = if inserted > 0 {
                     let others = gossip_propagation_peers(
                         connected,
-                        &pid,
+                        if enrolled_here { "" } else { &pid },
                         &newly_cut_devices,
                         changed_decisions,
                     );
@@ -795,7 +799,6 @@ impl RecvLoop<'_> {
     }
 }
 
-
 pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
     conn: &mut Conn,
     pid: &str,
@@ -837,8 +840,11 @@ pub(in crate::recv::dispatch) fn gossip_propagation_peers(
     let eligible = connected
         .into_iter()
         .filter(|(pid, key)| pid != source && !cut.contains(key));
-    let _ = changed_decisions;
-    eligible.take(2).collect()
+    if changed_decisions {
+        eligible.collect()
+    } else {
+        eligible.take(2).collect()
+    }
 }
 
 /// Whether a gossip message carries state this peer has not sent before: a
