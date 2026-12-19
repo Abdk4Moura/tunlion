@@ -182,17 +182,26 @@ PY
 then ok "gateM3: each sibling is indexed with NO pair secret (never paired)"
 else bad "gateM3: a sibling record is missing or carries a pair secret"; fi
 
+# link_life NODE PEER: what NODE's daemon log says of its links to PEER (by
+# name or key): every open, close, verdict, re-dial and drop, so a failed
+# reach names which end dropped the link and by which rule.
+link_life() {
+  local key; key=$(access_key "$WORK/$2" 2>/dev/null | cut -c1-20)
+  echo "-- $1's links to $2 (key $key) --"
+  grep -aE "link (opened|closed)|link verdict|warm-hold|drop_link|retir|duplicate|superseded|DIRECT-ADOPT" "$WORK/up-$1.log" 2>/dev/null \
+    | grep -aE "\"$2\"|$key" | tail -40 | sed "s/^/   $1| /"
+}
 say "R: reach between siblings"
 fs_cli 45 as_node bravo reach charlie --json; rc=$(fs_rc)
 if [ "$rc" = 0 ] && fs_out | grep -qE '"ok": ?true'; then ok "gateR1: bravo reaches charlie (rc=0, ok:true)"
-else bad "gateR1: bravo reach charlie rc=$rc: $(fs_out | tail -5)"; fi
+else bad "gateR1: bravo reach charlie rc=$rc: $(fs_out | tail -5)"; link_life bravo charlie; link_life charlie bravo; fi
 fs_cli 45 as_node bravo reach charlie; rc=$(fs_rc)
 if [ "$rc" = 0 ] && ! fs_out | grep -q "not in this release"; then ok "gateR2: human reach works and no longer says 'not in this release'"
 else bad "gateR2: bravo reach charlie (human) rc=$rc: $(fs_out | tail -4)"; fi
 if [ "$MIXED" = 0 ]; then
   fs_cli 45 as_node charlie reach bravo --json; rc=$(fs_rc)
   if [ "$rc" = 0 ] && fs_out | grep -qE '"ok": ?true'; then ok "gateR3: charlie reaches bravo (rc=0, ok:true)"
-  else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; fi
+  else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; link_life charlie bravo; link_life bravo charlie; fi
 fi
 
 say "T: transfer is the receiving engine's decision (checked BEFORE any grant names bravo)"
