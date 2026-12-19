@@ -40,6 +40,19 @@ class TerminalCommandEnds(unittest.TestCase):
 
 
 
+class TimedOutCommand(unittest.TestCase):
+    def test_a_command_past_its_bound_keeps_what_it_printed(self):
+        # fuzz (root): the grant b>c ran past 60 s and the red read only
+        # "AssertionError: timeout": its words were dropped.
+        import subprocess, sys
+        with self.assertRaises(subprocess.TimeoutExpired) as c:
+            subprocess.run([sys.executable, "-c", "import sys,time; print('waiting for b', flush=True); time.sleep(5)"],
+                           text=True, capture_output=True, timeout=1)
+        out = LocalMesh._timed_out(c.exception, 1)
+        self.assertIn("no exit after 1 s", out)
+        self.assertIn("waiting for b", out)
+
+
 class CeremonyExit(unittest.TestCase):
     """fuzz seq 8 (bf64641c): a `rename` ceremony asked its question, got its
     yes, ended, and no Rename existed in any device's store. The driver took

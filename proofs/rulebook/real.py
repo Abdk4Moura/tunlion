@@ -122,7 +122,15 @@ class LocalMesh:
                                input=stdin, text=True, capture_output=True, timeout=timeout)
             return r.returncode, r.stdout + r.stderr
         except subprocess.TimeoutExpired as e:
-            return 124, (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else "timeout"
+            return 124, self._timed_out(e, timeout)
+
+    @staticmethod
+    def _timed_out(e, timeout):
+        """What a command that ran past its bound printed, kept: the words say
+        where it stopped (a grant that never returned read only "timeout").
+        TimeoutExpired carries bytes even for a text run."""
+        text = lambda b: b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
+        return f"no exit after {timeout} s; it printed: " + (text(e.stdout) + text(e.stderr) or "nothing")
 
     def popen(self, d, args):
         return subprocess.Popen(self.prefix(d) + [self.bin_of(d), *args], env=self.env(d), text=True,
