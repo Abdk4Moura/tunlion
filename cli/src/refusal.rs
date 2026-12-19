@@ -634,7 +634,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 14] = [
+    const ALL: [Code; 15] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
