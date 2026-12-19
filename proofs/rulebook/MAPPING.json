@@ -15,6 +15,7 @@
         "is_member",
         "believes_member",
         "lists",
+        "counts",
         "joined_as"
       ],
       "code": [
@@ -578,7 +579,8 @@
         "told_of_removal",
         "spread",
         "knows_of",
-        "concerns"
+        "concerns",
+        "heard_alike"
       ],
       "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked), who is told on return, and which enrolments and removals a device's store holds (spread: pooled over live links, kept while it has none; a removed device is told when a device that knows refuses its link): an owner action reaches every member it has a live link to (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
       "code": [
