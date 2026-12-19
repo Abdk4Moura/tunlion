@@ -355,6 +355,7 @@ impl RecvLoop<'_> {
                     let mut state = l3_status_json.clone();
                     if let (Some(o), Some(m)) = (state.as_object_mut(), l3.as_ref()) {
                         o.insert("access".into(), m.access_report());
+                        o.insert("datagrams".into(), m.datagram_report());
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
                 } else if matches!(&req.kind, ReqKind::ReloadExpose) {

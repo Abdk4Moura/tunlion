@@ -870,6 +870,12 @@ pub trait Transport: Send + Sync {
     async fn recv_datagram(&self) -> Result<bytes::Bytes> {
         anyhow::bail!("transport has no L3 datagram support")
     }
+    /// Where this link's datagrams went: handed over, refused, dropped inside
+    /// the QUIC stack, dropped at the pump's queue. `None` for a transport
+    /// that does not count them.
+    fn datagram_report(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// Largest packet that fits in one datagram now (`None` = unsupported).
     fn max_datagram_size(&self) -> Option<usize> {
         None
