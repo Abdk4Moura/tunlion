@@ -92,7 +92,9 @@
         {
           "surface": "crates",
           "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
-          "allow": ["crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"],
+          "allow": [
+            "crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"
+          ],
           "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
         },
         {
@@ -884,6 +886,20 @@
           "why": "an action state decided from the ceiling by hand"
         }
       ]
+    },
+    "link_keep": {
+      "says": "Which of the links to one device stays: ONE choice by ONE end. keep() over the links both ends hold: Up first, then the best path class, then the lowest channel binding (inputs both ends share; the verdict only removes a link). The keeper is the lower device key: it announces the kept link with link-keep on that link and closes the rest only after the follower's ack; the follower switches to it and never closes a link on its own. No rule keeps or drops a link by a pid, by who dialed, or by the order this end proved keys in.",
+      "model": [
+        "link_keep",
+        "link_keeper"
+      ],
+      "code": [
+        "crates/filament-peerloop/src/link_arbiter.rs::keep",
+        "crates/filament-peerloop/src/link_arbiter.rs::is_keeper",
+        "crates/filament-peerloop/src/link_arbiter.rs::on_frame"
+      ],
+      "guard": "crates/filament-peerloop/src/link_arbiter/tests.rs::two_arbiters_converge_on_one_link",
+      "second_sources": []
     }
   },
   "observations": {
