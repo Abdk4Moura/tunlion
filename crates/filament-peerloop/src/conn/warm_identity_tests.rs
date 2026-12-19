@@ -1833,6 +1833,36 @@ async fn drop_link_closes_the_direct_connection() {
     assert_eq!(w.closes.load(Ordering::Relaxed), 1, "worker QUIC left open");
 }
 
+/// The engine's stop closes every WebRTC peer connection it holds, not only
+/// the transports. A link still connecting (an attempt the far end answered
+/// late, or never) has a peer connection and no transport; stop used to
+/// close transports only, so in a process that outlives its engine (the
+/// tunlion-core app restarts its engine on every network change) that peer
+/// connection lived on with its TURN allocations, refreshing them for hours
+/// after their credentials expired (coturn on dovm, 2026-12-19).
+#[tokio::test]
+async fn exit_closes_a_connecting_peer_connection() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-still-connecting";
+    let offer = offer_from(&conn, pid, 1).await;
+    conn.ensure_responder(pid, &offer["data"]).await.expect("responder");
+    conn.apply_signal(pid, offer["data"].clone()).await;
+    let peer = conn.links[pid].peer.clone().expect("a connecting responder");
+    assert!(conn.links[pid].transport.is_none(), "fixture: no transport yet");
+    conn.close_links_for_exit();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while peer.raw_pc().connection_state()
+        != webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the connecting peer connection outlived the engine's stop (state {:?})",
+            peer.raw_pc().connection_state()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn exit_closes_every_direct_connection_at_once() {
     let (mut conn, _far, _rx) = test_conn().await;
