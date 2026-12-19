@@ -46,8 +46,9 @@
 #                  no cut and no resume, and the old allocation is released.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
-#                  the relay's own setup and the race's relay grace (1 s), not
-#                  rung 1's whole 5 s budget more: within 1500 ms of direct.
+#                  the relay's own setup and the race's relay grace (250 ms,
+#                  RELAY_GRACE), not rung 1's whole 5 s budget more: within
+#                  750 ms of direct.
 #
 # The TURN server is `turn::server` in process (examples/turn_fixture.rs) with
 # coturn's REST credential rule; the fixture backend hands it out through
@@ -286,8 +287,8 @@ else
 fi
 
 say "T3: the relay races beside rung 1, not after its budget"
-if [ -n "$RELAYED" ] && [ -n "$WITH" ] && [ "$RELAYED" -le $((WITH + 1500)) ]; then
-  ok "T3 relayed cold send within 1500 ms of direct (${RELAYED} ms vs ${WITH} ms)"
+if [ -n "$RELAYED" ] && [ -n "$WITH" ] && [ "$RELAYED" -le $((WITH + 750)) ]; then
+  ok "T3 relayed cold send within 750 ms of direct (${RELAYED} ms vs ${WITH} ms)"
 else
   bad "T3 relayed cold send waited for rung 1 (${RELAYED} ms vs ${WITH} ms direct)"
 fi
