@@ -1146,6 +1146,10 @@ fn add_remote_owner_device_key(
     let signed = sign(ps, obj)?;
     require_phrase_signed(ps.store(), &signed.0)?;
     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
+    if let Some(dir) = ps.dir().parent() {
+        let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::DoNotWait);
+    }
     Ok((signed, pub_bytes))
 }
 
@@ -1209,6 +1213,8 @@ fn add_local_owner_device_key(
     // does not count, unless the phrase declared it.
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner key"))?;
     ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
+    let _ = tunlion_client::tell_daemon_access_changed(config_dir, tunlion_client::Confirm::DoNotWait);
     let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
         format!(
             "owner key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
@@ -1811,7 +1817,12 @@ fn record_own_declaration(config_dir: &Path, ps: &mut PersistentAccessStore, sel
     let Some(obj) = own_declaration_due(ps.store(), ps.local_state(), self_dev, &key_pub, now_utc_secs()) else {
         return false;
     };
-    matches!(ps.insert_signed(&self_declaration(obj, &kp)), Ok(Inserted::New(_)))
+    let new = matches!(ps.insert_signed(&self_declaration(obj, &kp)), Ok(Inserted::New(_)));
+    if new {
+        // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
+        let _ = tunlion_client::tell_daemon_access_changed(config_dir, tunlion_client::Confirm::DoNotWait);
+    }
+    new
 }
 
 /// Pure: the declaration the owner-device key `key_pub` held on `self_dev`
@@ -1948,6 +1959,10 @@ fn record_signed_object(
     let s = Signed::sign(obj, signer_pk.clone(), sign);
     if matches!(ps.insert_signed(&s)?, Inserted::New(_)) {
         *inserted_count += 1;
+        // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
+        if let Some(dir) = ps.dir().parent() {
+            let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::DoNotWait);
+        }
     }
     Ok(())
 }

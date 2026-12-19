@@ -291,9 +291,96 @@ pub fn body_of<'a>(text: &'a str, fn_head: &str, close: &str) -> &'a str {
     &rest[..end]
 }
 
+/// A function with a body in a source file: its name, and the 0-based lines
+/// of its head and of the `}` that closes its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnSpan {
+    pub name: String,
+    pub head: usize,
+    pub end: usize,
+}
+
+/// The name a line declares a function by, when it is a function head:
+/// `fn name` after any of `pub`/`pub(..)`, `const`, `async`, `unsafe` and
+/// `extern "C"`.
+fn fn_head_name(line: &str) -> Option<String> {
+    let mut t = line.trim_start();
+    loop {
+        if let Some(rest) = t.strip_prefix("pub(") {
+            t = rest.split_once(')').map(|(_, r)| r.trim_start())?;
+        } else if let Some(rest) = ["pub ", "const ", "async ", "unsafe ", "extern \"C\" "]
+            .iter()
+            .find_map(|q| t.strip_prefix(q))
+        {
+            t = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let rest = t.strip_prefix("fn ")?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Every function with a body in `text` (nested ones too), by line. A head
+/// whose declaration ends in `;` before its body opens (a trait method with
+/// no default) has no body and is left out; a `;` inside `(..)` or `[..]`
+/// (`[u8; 32]`) does not end it.
+pub fn fn_spans(text: &str) -> Vec<FnSpan> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(name) = fn_head_name(line) else { continue };
+        let mut depth = 0i32;
+        let mut body = None;
+        'head: for l in lines.iter().skip(i) {
+            let code = l.split("//").next().unwrap_or("");
+            for c in code.chars() {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    '{' if depth <= 0 => {
+                        body = Some(true);
+                        break 'head;
+                    }
+                    ';' if depth <= 0 => {
+                        body = Some(false);
+                        break 'head;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if body == Some(true) {
+            out.push(FnSpan { name, head: i, end: block_end_line(&lines, i) });
+        }
+    }
+    out
+}
+
+/// The innermost function in `spans` whose head-to-end lines hold `line`.
+pub fn enclosing_fn(spans: &[FnSpan], line: usize) -> Option<&FnSpan> {
+    spans.iter().filter(|f| f.head <= line && line <= f.end).max_by_key(|f| f.head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Functions are found with their bodies, a trait method without one is
+    /// not, a `;` in an array type does not end a head, and the innermost
+    /// function holds a line in a nested one.
+    #[test]
+    fn functions_are_found_by_their_bodies() {
+        let src = "trait T {\n    fn no_body(&self);\n}\npub(crate) async fn outer(k: [u8; 32]) {\n    fn inner() {\n        x();\n    }\n    y();\n}\n";
+        let spans = fn_spans(src);
+        let names: Vec<&str> = spans.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["outer", "inner"]);
+        assert_eq!((spans[0].head, spans[0].end), (3, 8));
+        assert_eq!(enclosing_fn(&spans, 5).unwrap().name, "inner");
+        assert_eq!(enclosing_fn(&spans, 7).unwrap().name, "outer");
+        assert!(enclosing_fn(&spans, 1).is_none());
+    }
 
     /// A scanned file's name uses `/` whatever the platform's separator, so
     /// an allow-list entry such as `crates/x/src/y.rs` matches on Windows. The

@@ -196,10 +196,15 @@ else
 fi
 pc_us; pc_t0=$pc_now
 pc_stamp() { while IFS= read -r l; do pc_us; printf '+%sms %s\n' "$(( (pc_now - pc_t0) / 1000 ))" "$l"; done; }
+# The stampers run as process substitutions, after the command: read their
+# files only once they have ended, not after a sleep that a loaded box outruns.
+exec {pc_o}> >(tee "$WORK/PC.out" | pc_stamp >"$WORK/PC.out.t"); pc_opid=$!
+exec {pc_e}> >(pc_stamp >"$WORK/PC.err"); pc_epid=$!
 timeout 6 "${G_ENV[@]}" "$BIN" --server "$SERVER" -v forward "alpha:$COUNTER_PORT" --stdio \
-  </dev/null > >(tee "$WORK/PC.out" | pc_stamp >"$WORK/PC.out.t") 2> >(pc_stamp >"$WORK/PC.err")
+  </dev/null >&"$pc_o" 2>&"$pc_e"
 pc_rc=$?
-sleep 0.3
+exec {pc_o}>&- {pc_e}>&-
+wait "$pc_opid" "$pc_epid" 2>/dev/null
 if grep -q "TICK-" "$WORK/PC.out"; then
   ok "gatePC: forward --stdio streamed from the owner before the end"
 else

@@ -52,10 +52,18 @@ fn members_here() -> Vec<([u8; 32], String)> {
 
 /// Tell the daemon here the store changed, wait for the members to confirm,
 /// and say who was not told. With no daemon here nobody is told by this
-/// device now: say so.
+/// device now: say so. Told through the one notifier,
+/// [`tunlion_client::tell_daemon_access_changed`].
 pub(crate) async fn after_change() {
     let members = members_here();
-    let words = match crate::ctl::try_access_sync().await {
+    let dir = crate::platform::Paths::config_dir();
+    let reply = tokio::task::spawn_blocking(move || {
+        tunlion_client::tell_daemon_access_changed(&dir, tunlion_client::Confirm::Wait)
+    })
+    .await
+    .ok()
+    .flatten();
+    let words = match reply {
         Some(reply) => not_told_words(&members, &keys_of(&reply, "confirmed")),
         None if members.is_empty() => None,
         None => not_told_words(&members, &[]).map(|w| format!("{w}; no daemon runs here to tell them now")),

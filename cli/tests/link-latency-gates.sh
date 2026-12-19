@@ -109,7 +109,7 @@ for ((i = 1; i <= LOG_GRANTS; i++)); do
     || fixture_die "setup: grant $i of $LOG_GRANTS failed"
 done
 access_confirm "$DA" >>"$WORK/grant.log" 2>&1 || fixture_die "setup: confirming the grants failed"
-access_store_reached "$DA" "$WORK/m2" 120 "$WORK/up-m2.log" || fixture_die "setup: m2 never held the grants"
+access_store_reached "$DA" "$WORK/m2" 120 "$WORK/up-m2.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
 echo "## access log: $(stat -c %s "$DA/access/objects.log") bytes at the owner, $(stat -c %s "$WORK/m2/access/objects.log") at m2"
 access_link_up "$WORK/m1" "$WORK/m2" || fixture_die "setup: m1 has no direct link to m2"
 M1_ENV=(env TUNLION_CONFIG_DIR="$WORK/m1")

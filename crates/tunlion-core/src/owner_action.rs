@@ -483,7 +483,7 @@ pub(crate) fn answer(
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("it was not recorded: {e}")))?;
     // The daemon running here decides on the store: tell it what changed.
-    let _ = tunlion_client::tell_daemon_access_changed(dir);
+    let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
     // A removal says how many items it re-signed: every object after the
     // removal itself. Other actions say whether their one item was ticked.
     let ticked = match req.kind {
