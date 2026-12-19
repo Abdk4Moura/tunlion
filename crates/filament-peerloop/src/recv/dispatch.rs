@@ -2303,6 +2303,42 @@ mod member_presence_tests {
     use super::unlinked_member_presences;
     use serde_json::json;
 
+    /// dovm, 2026-12-19: a member presence whose retry ladder was exhausted
+    /// (`STALL-LADDER-EXHAUSTED`, the sid retired) was dialled again by the
+    /// warm-hold tick ten seconds later through `dial_unlinked_members`, whose
+    /// `maybe_adopt` is a Contact and lifted the retirement it never checked:
+    /// a fresh five-rung ladder toward a sid that never answers, forever
+    /// (one peer-connection build every ~17 s on the owner daemon). A retired
+    /// member stays retired for its window; the presence is not contact.
+    #[tokio::test]
+    async fn a_member_presence_whose_ladder_gave_up_is_not_dialled_again_in_its_window() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut conn = crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        );
+        let pid = "sid-never-answers";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_for_test(pid);
+        assert!(conn.sid_retired(pid));
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(conn.sid_retired(pid), "the member dial lifted the retirement of a sid its ladder gave up on");
+        assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "a retired member was dialled again");
+    }
+
     /// One way to link a member the registry vouches for: the warm tick and a
     /// registry that learned members both call `dial_unlinked_members`, and
     /// neither adopts access-channel presences by its own loop.
