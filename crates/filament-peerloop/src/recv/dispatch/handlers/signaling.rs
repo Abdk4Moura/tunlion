@@ -979,12 +979,31 @@ impl RecvLoop<'_> {
                 // know this peer's (name,secret), create the pending
                 // now so the buffered offer is replayed immediately.
                 // The link's own key finds the pairing, not the name it shows.
-                let known = conn
-                    .links
-                    .get(&from)
-                    .and_then(crate::access_gate::peer_device_key)
-                    .and_then(|k| host.pairing_for_key(&k))
-                    .map(|p| (p.label, p.secret));
+                // A link that is gone (a one-sided loss dropped it) names
+                // no key, so the offer's meeting place (`ch`, else the
+                // sender's roster channel) names the device, and an offer
+                // for a device warm-hold holds is answered now, not at the
+                // next warm-hold tick (`redial_offer_binding`).
+                let meeting = data["ch"]
+                    .as_str()
+                    .or_else(|| conn.roster.get(&from).and_then(|v| v["channel"].as_str()))
+                    .map(String::from);
+                let known = redial_offer_binding(
+                    conn.links
+                        .get(&from)
+                        .and_then(crate::access_gate::peer_device_key)
+                        .and_then(|k| host.pairing_for_key(&k))
+                        .map(|p| (p.label, p.secret)),
+                    meeting.and_then(|ch| {
+                        conn.store_devices().into_iter().find(|(_, s)| host.channel_of(s) == ch)
+                    }),
+                    // A daemon keeps every online paired device warm (the
+                    // auto tier), and an offer on the device's own pair
+                    // channel is that device online: the tier itself can
+                    // lag, as it is synced from roster presence, which a
+                    // dropped link's peer may not have re-sent yet.
+                    |name| daemon || conn.warm_hold.should_connect(name),
+                );
                 // The re-arm below can take this peer's arm slot and
                 // still start nothing: `start_direct` declines a peer it
                 // already holds a live transport to. A one-shot fleet
@@ -1004,6 +1023,9 @@ impl RecvLoop<'_> {
                         FLEET_ARM_COOLDOWN,
                     ) {
                         fleet_arm_at.insert(from.clone(), now);
+                        log.debug(&format!(
+                            "answering re-dial transport-offer from {from} at once ('{name}')"
+                        ));
                         conn.start_direct(&from, &secret).await;
                         rearm_armed_nothing = !conn.direct_pending.contains_key(&from);
                     } else {

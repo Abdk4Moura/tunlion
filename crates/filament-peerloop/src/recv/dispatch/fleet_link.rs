@@ -10,6 +10,35 @@ pub fn fleet_presence_allowed(is_fleet_channel: bool) -> bool {
     cfg!(feature = "fleet") && is_fleet_channel
 }
 
+/// The pair binding a re-dial transport-offer is answered on, when this end
+/// holds no direct pending for its sender: the one place that decides
+/// whether such an offer starts our attempt at once or is buffered.
+///
+/// A link that still exists names its own device (`link`, read from the
+/// link's verified key). A link that is gone is the case that matters: after
+/// a one-sided loss (this end's verdict went Down and the link was dropped)
+/// the peer re-dials and its offers used to be buffered here ("no pending
+/// yet") until the warm-hold tick started an attempt 10 to 30 s later, on
+/// both ends, so re-establishment took 14 to 36 s. The offer names its
+/// meeting place (`ch`, the channel of the pair secret it dials on; else the
+/// sender's roster channel), and that names a device we hold (`roster`); when
+/// this end wants a link to that device (`wanted`: warm-hold holds it, and a
+/// daemon holds every online paired device), the
+/// offer is answered NOW by starting the attempt it belongs to, event
+/// driven. A device we do not want a link to, or a sender we cannot name,
+/// is buffered as before.
+///
+/// Answering grants nothing the warm-hold dial would not: it arms the same
+/// `start_direct` on the same held secret, and the link is born only from a
+/// handshake that proves that secret.
+pub fn redial_offer_binding(
+    link: Option<(String, String)>,
+    roster: Option<(String, String)>,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    link.or_else(|| roster.filter(|(name, _)| wanted(name)))
+}
+
 /// What the receive dispatch does with a transport-offer from a peer whose
 /// pending (if any) is decided by `linked_fleet_offer_action`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
