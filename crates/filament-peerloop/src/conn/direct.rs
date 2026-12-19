@@ -2079,35 +2079,33 @@ impl Conn {
         // adoption matches and consumes only that exact reservation. A LAN
         // ready with no reservation fails closed like every other route.
         // Validate attempt ownership BEFORE reading pending state or mutating
-        // any state. A promotion-held standby is the only no-pending owner.
-        if let Some(pending) = self.direct_pending.get(pid) {
-            if pending.attempt != attempt {
+        // any state. The pending is the only record of which secret
+        // authenticated this transport (device, fleet, ceremony or LAN), so an
+        // attempt without its pending is refused: nothing else may stand in
+        // for it, least of all a name the peer chose. A promotion keeps its
+        // ephemeral pending until this adoption consumes it.
+        match self.direct_pending.get(pid) {
+            Some(pending) if pending.attempt == attempt => {}
+            Some(_) => {
                 self.log.debug(&format!(
                     "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: ready attempt does not match pending"
                 ));
                 t.force_close();
                 return DirectAdoption::Rejected;
             }
-        } else if !self
-            .promote.entries
-            .get(pid)
-            .is_some_and(|promotion| promotion.attempt == Some(attempt))
-        {
-            self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no attempt ownership"
-            ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            None => {
+                self.log.debug(&format!(
+                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no pending for this attempt"
+                ));
+                t.force_close();
+                return DirectAdoption::Rejected;
+            }
         }
         // Final side-effect-free authorization gate BEFORE any promotion or link
         // mutation. Unknown provenance fails closed. A revoked old device binding
         // cannot be laundered through a surviving pending or promotion, while a
         // newer same-pid re-pair proven by the current store survives.
-        let auth = self
-            .direct_pending
-            .get(pid)
-            .map(|pending| pending.auth.clone())
-            .or_else(|| self.promote.entries.get(pid).and_then(|promotion| promotion.auth.clone()));
+        let auth = self.direct_pending.get(pid).map(|pending| pending.auth.clone());
         if !self.direct_attempt_authorized(pid, attempt, auth.as_ref()) {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked"
@@ -2165,63 +2163,36 @@ impl Conn {
             }
         }
         let lan = route == filament_transport::lan::ROUTE_LAN;
-        let pend = self.take_pending_for_adoption(pid, attempt);
+        // Ownership above guarantees the pending: what authenticated this
+        // transport is read from it, never inferred.
+        let Some(pend) = self.take_pending_for_adoption(pid, attempt) else {
+            t.force_close();
+            return DirectAdoption::Rejected;
+        };
         // Only a DEVICE binding may key workers, exactly as the upgrade path
         // does. Deriving this from `pending.secret` handed a fleet rendezvous
         // secret (or an ephemeral ceremony secret) a worker key it must never
         // have.
-        let tkey = pend.as_ref().and_then(|pending| pending.auth.transport_key());
+        let tkey = pend.auth.transport_key();
         // Keep the exact device reservation for revocation/dedup. A fleet LAN
         // reservation carries no device binding; its shared RV must never be
         // stored here as one.
-        let lan_device_binding = pend.as_ref().and_then(|pending| {
-            if pending.auth.domain == DirectAuthDomain::Lan {
-                pending.auth.device_binding.clone()
-            } else {
-                None
-            }
-        });
-        // Read the fleet flag BEFORE the secret moves out of the pending.
-        //
-        // FAIL SAFE WITH NO PENDING. Only the DIALER holds a `DirectPending`, so
-        // `unwrap_or(false)` meant the ACCEPTING side of a fleet dial was born
-        // `trusted: true` + OwnerDevice, which is the exact escalation the Fleet
-        // intent exists to prevent, reachable by anyone holding the fleet secret.
-        // It was caught live: a device whose transfer grant had been REVOKED still
-        // delivered a file, because the acceptor had granted it owner-equivalence
-        // at link birth.
-        //
-        // With no pending we cannot see which secret authenticated the MAC, so we
-        // infer from what we know: a peer we hold a PAIR secret for is a paired
-        // device (only it could have produced that MAC); anything else, while we
-        // have a fleet secret at all, is treated as a fleet link and stays
-        // untrusted until `fleet-hello` names it.
-        let fleet = match pend.as_ref() {
-            Some(p) => {
-                let stale_device_binding = p.auth.domain == DirectAuthDomain::Device
-                    && self.store_fleet_rv_present()
-                    && !p.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
-                        !secret.is_empty()
-                            && !self.store_secret_revoked(secret)
-                            && self.store_devices().iter().any(|(n, held)| {
-                                n.eq_ignore_ascii_case(name) && held == secret
-                            })
-                    });
-                p.fleet || stale_device_binding
-            }
-            None => {
-                let claimed = self
-                    .roster
-                    .get(pid)
-                    .and_then(|v| v["name"].as_str().map(str::to_string))
-                    .unwrap_or_default();
-                let paired = !claimed.is_empty()
-                    && self.store_devices().iter().any(|(n, secret)| {
-                        !secret.is_empty() && n.eq_ignore_ascii_case(&claimed) && !self.store_secret_revoked(secret)
-                    });
-                self.store_fleet_rv_present() && !paired
-            }
+        let lan_device_binding = if pend.auth.domain == DirectAuthDomain::Lan {
+            pend.auth.device_binding.clone()
+        } else {
+            None
         };
+        // Read the fleet flag BEFORE the secret moves out of the pending.
+        let stale_device_binding = pend.auth.domain == DirectAuthDomain::Device
+            && self.store_fleet_rv_present()
+            && !pend.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
+                !secret.is_empty()
+                    && !self.store_secret_revoked(secret)
+                    && self.store_devices().iter().any(|(n, held)| {
+                        n.eq_ignore_ascii_case(name) && held == secret
+                    })
+            });
+        let fleet = pend.fleet || stale_device_binding;
         // A code-path promotion is authenticated by the one-time ceremony
         // secret, which the transfer DISCARDS. On WebRTC that peer is an
         // untrusted link that must be asked for consent; the direct link that
@@ -2230,11 +2201,8 @@ impl Conn {
         // the race (gate 15 measured it the moment same-host promotion started
         // working), and `trusted` is also what admits `pair-intro`, l2 and
         // mount opens. It keeps the trust the WebRTC link had: none.
-        let ephemeral = pend.as_ref().is_some_and(|p| p.ephemeral);
-        let (name, secret) = match pend {
-            Some(p) => p.secret,
-            None => ("peer".to_string(), String::new()),
-        };
+        let ephemeral = pend.ephemeral;
+        let (name, secret) = pend.secret;
         let info = self
             .roster
             .get(pid)
