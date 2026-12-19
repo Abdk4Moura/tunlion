@@ -117,6 +117,17 @@ thread_local! {
 }
 
 /// The store opens the calling thread has made so far.
+thread_local! {
+    /// How many times this thread translated a whole store for the engine
+    /// (`bridge_store`). What a guard counts to hold a listing to one.
+    static BRIDGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`bridge_store`] runs on this thread so far.
+pub fn bridges_in_process() -> u64 {
+    BRIDGES.with(|n| n.get())
+}
+
 pub fn opens_in_process() -> u64 {
     OPENS.with(|n| n.get())
 }
@@ -408,6 +419,7 @@ pub fn bridge_store(
     overlays: Vec<AccessPrefix>,
     now: u64,
 ) -> BridgeOutput {
+    BRIDGES.with(|n| n.set(n.get() + 1));
     let creds = credential_keys(store);
     // An `Answer` makes a grant only while its request's state is `Accepted`
     // by it (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). The gate is built without

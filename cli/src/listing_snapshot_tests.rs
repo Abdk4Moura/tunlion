@@ -290,3 +290,21 @@ fn an_owners_own_device_is_the_one_the_store_enrolled_not_the_one_a_certificate_
     assert!(!crate::device_names::owner_device_named("dev-01"), "paired only: not one of the owner's devices");
     assert!(!crate::device_names::owner_device_named("nobody"), "unknown");
 }
+
+/// One listing translates the store for the engine ONCE: names, standings,
+/// memberships and caps of every row come from that one bridge. Each row
+/// used to bridge it again (several times: its name, its standing, its
+/// caps), with every redeem's proof checked per bridge: `devices --json`
+/// cost dovm's daemon 4 s of a core under a 15 s poller (2026-12-19).
+#[test]
+fn a_device_listing_bridges_the_store_once() {
+    use filament_peerloop::access_store::bridges_in_process;
+    let _cfg = crate::tests::scratch_config_dir("listing-one-bridge");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let before = bridges_in_process();
+    let rows = Listing::new().run(|| crate::dispatch::devices_json_rows_from(None));
+    let bridged = bridges_in_process() - before;
+    assert_eq!(rows.len(), DEVICES + 2);
+    assert_eq!(bridged, 1, "one listing of {} devices bridged the store {bridged} times", rows.len());
+}
