@@ -3,7 +3,10 @@
 //! `DeviceStore::open`). All such work runs on dedicated blocking workers or
 //! `held_reads` / `priority_lane`. The owner-ask book's push read
 //! (`owner_ask::link::due_frames`: a stat, the book's file lock, a read and an
-//! fsynced write) is the same class.
+//! fsynced write) is the same class, and so is the book work an inbound
+//! owner-ask frame does (`on_ask`, `on_withdraw`, `on_reply`, `on_ack`,
+//! `note_flood`): the handler hands it to a task, it neither runs it nor
+//! awaits it on the loop.
 
 const NEEDLES: &[&str] = &[
     "utun_helper::client_",
@@ -19,6 +22,15 @@ const NEEDLES: &[&str] = &[
     "tun::add_addr(",
     "tun::del_route(",
     "due_frames(",
+    // The owner-ask book (access/owner-asks.json) on an inbound frame: each
+    // takes the book's file lock, reads it and writes it back fsynced.
+    "link::on_ask(",
+    "link::on_withdraw(",
+    "link::on_reply(",
+    "link::on_ack(",
+    "link::note_flood(",
+    "book::update(",
+    "book::load(",
 ];
 
 const LOOP_DIRS: &[&str] = &[
@@ -26,6 +38,9 @@ const LOOP_DIRS: &[&str] = &[
 ];
 
 const LOOP_FILES: &[&str] = &[
+    // The control-frame handlers run on the loop: an owner-ask frame's book
+    // work goes to `spawn_owner_ask_frame`, never inline nor awaited here.
+    "crates/filament-peerloop/src/recv/dispatch/handlers/control.rs",
     "crates/filament-peerloop/src/l3/mod.rs",
     "crates/filament-peerloop/src/send/engine.rs",
 ];
