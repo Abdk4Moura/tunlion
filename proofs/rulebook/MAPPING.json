@@ -12,7 +12,8 @@
     "membership": {
       "says": "Is this key a member of this mesh, and if not why (in the mesh, frozen, removed, outside): ONE answer from the owner's signed objects.",
       "model": [
-        "is_member"
+        "is_member",
+        "counts"
       ],
       "code": [
         "crates/filament-peerloop/src/access_store.rs::standing_of",
@@ -570,9 +571,10 @@
       "model": [
         "told_of_removal",
         "shown_name",
-        "_forget"
+        "_forget",
+        "cut_off"
       ],
-      "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked) and who is told on return, and who hears a signed rename (shown_name: a viewer cut off from the signer shows the name it last heard until the heal): an owner action reaches every member (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
+      "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked) and who is told on return, and who hears a signed change (cut_off: a viewer cut off from the signer shows the name it last heard, and counts a removed device a member, until the heal): an owner action reaches every member (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
       "code": [
         "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello",
         "crates/filament-peerloop/src/access_store.rs::make_fingerprint_asking_msg",

@@ -68,6 +68,7 @@ class State:
     set_up: bool = False
     cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
     unheard: frozenset = frozenset() # (viewer, device, name): a rename the viewer has not heard; it shows `name` until the heal
+    unheard_cut: frozenset = frozenset()  # (viewer, device): a removal the viewer has not heard; it counts the device a member until the heal
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -102,6 +103,19 @@ def separated(s: State, a, b) -> bool:
     return (a in s.partition) != (b in s.partition)
 
 
+def cut_off(s: State, viewer, signer) -> bool:
+    """Whether `viewer` cannot hear a change `signer` signs now: a partition
+    lies between them. It hears it with the heal (gossip on the healed links).
+    Every signed change asks this: a rename, a removal."""
+    return separated(s, viewer, signer)
+
+
+def counts(s: State, viewer, d) -> bool:
+    """Whether `viewer` counts `d` a member: it is one, or it was removed by
+    a signer `viewer` was cut off from and the heal has not come."""
+    return is_member(s, d) or (viewer, d) in s.unheard_cut
+
+
 def signer(s: State, but=None):
     """The owner-key device an owner action is signed on: the first online
     one by label, never `but` (a device is removed by another owner device).
@@ -124,7 +138,7 @@ def told_of_removal(s: State, remover, d) -> bool:
     """Whether `d` hears of its removal by `remover` as it happens (over
     their live link), before s applies it. Otherwise it is told when it
     returns. Pure."""
-    return s.d(d).online and not separated(s, remover, d)
+    return s.d(d).online and not cut_off(s, d, remover)
 
 
 # --------------------------------------------------------------------- rules
@@ -208,7 +222,7 @@ def r_rename(s, d):
     by = signer(s)
     held = {(v, x) for v, x, _ in s.unheard}
     late = frozenset((v, d, shown_name(s, v, d)) for v in s.labels
-                     if v != d and separated(s, v, by) and (v, d) not in held)
+                     if v != d and cut_off(s, v, by) and (v, d) not in held)
     return replace(s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False)),
                    unheard=s.unheard | late)
 
@@ -220,11 +234,15 @@ def _forget(s, d):
 
 def r_remove(s, d):
     _need(is_member(s, d) or s.d(d).hist == DELEGATED, f"{d} is not a member")
-    others = [x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online]
-    _need(others, "removing needs another online owner-key device")
-    g = frozenset(x for x in s.grants if d not in x)
+    by = signer(s, but=d)
+    _need(by, "removing needs another online owner-key device")
+    # A device cut off from the signer still counts `d` a member, and honours
+    # its grants, until the heal (then `heal` drops them).
+    late = frozenset((v, d) for v in s.labels if cut_off(s, v, by) and is_member(s, v))
+    g = s.grants if late else frozenset(x for x in s.grants if d not in x)
     cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)    # the credential held on the device is cut with it
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut, unheard=_forget(s, d))
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, cut_creds=cut, unheard=_forget(s, d),
+                   unheard_cut=s.unheard_cut | late)
 
 
 def r_grant(s, a, b):
@@ -236,6 +254,7 @@ def r_grant(s, a, b):
 
 def r_revoke(s, a, b):
     _need((a, b) in s.grants, "no such grant")
+    _need(is_member(s, a) and is_member(s, b), "a grant of a removed device is no longer the owner's to revoke")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     return replace(s, grants=s.grants - {(a, b)})
 
@@ -263,7 +282,10 @@ def r_partition(s, d):
 
 def r_heal(s):
     _need(s.partition, "not partitioned")
-    return replace(s, partition=frozenset(), unheard=frozenset())
+    # Everyone hears what was signed while cut off: names, and removals (whose
+    # grants end with them).
+    g = frozenset(x for x in s.grants if not any(s.d(l).hist == REVOKED for l in x))
+    return replace(s, partition=frozenset(), unheard=frozenset(), unheard_cut=frozenset(), grants=g)
 
 
 def r_reset_device(s, d):
@@ -276,7 +298,7 @@ def r_reset_device(s, d):
     was = s.d(d)
     return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0, ghost=was.hist != GROUP,
                                          ghost_cred=was.hist == PRIMARY, ghost_name=was.name if was.hist == PRIMARY else "")), grants=g,
-                   unheard=_forget(s, d))
+                   unheard=_forget(s, d), unheard_cut=frozenset(u for u in s.unheard_cut if d not in u))
 
 
 def r_remove_ghost(s, d):
@@ -394,8 +416,11 @@ def expect(s: State) -> dict:
     """What every consumer must observe in state `s`. Each key is the
     invariant it checks; a consumer omits keys it cannot observe."""
     ls = s.labels
-    members = [l for l in ls if is_member(s, l)]
-    on = [l for l in members if s.d(l).online]
+    # Listed as a member by some device: a member, or a removed device a
+    # device cut off from the removal still counts.
+    members = [l for l in ls if is_member(s, l) or any(x == l and v != l for v, x in s.unheard_cut)]
+    # The viewers: online devices that count themselves members.
+    on = [l for l in ls if s.d(l).online and counts(s, l, l)]
     l3, dns, links, execs, sends = {}, {}, {}, {}, {}
     for a in ls:
         for b in ls:
@@ -405,21 +430,23 @@ def expect(s: State) -> dict:
             # A device that joined with a group key is a member, nothing more:
             # no L3 reach, no name, until a grant gives it some (F54: the
             # product's answer, found by the group_join journey).
-            reach = a in on and b in on and not separated(s, a, b) and GROUP not in (s.d(a).hist, s.d(b).hist)
+            # Each end dials only a device it counts a member.
+            agree = counts(s, a, b) and counts(s, b, a)
+            group = GROUP in (s.d(a).hist, s.d(b).hist)
+            reach = a in on and b in on and agree and not separated(s, a, b) and not group
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
             # while a partition cuts the link (the responder serves each
             # remembered device that is still a member, names_svc merge_known),
             # so dns ignores the partition; L3 does not.
-            dns[k] = a in on and b in on and GROUP not in (s.d(a).hist, s.d(b).hist)
+            dns[k] = a in on and b in on and counts(s, a, b) and not group
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
     # A name is one device's: a reset device's earlier self is still a member
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
     # A group-key member's name is whatever it calls itself, no owner signed one.
-    named = [b for b in members if s.d(b).hist != GROUP]
-    names = {a: {b: shown_name(s, a, b) for b in named} for a in on}
+    names = {a: {b: shown_name(s, a, b) for b in ls if counts(s, a, b) and s.d(b).hist != GROUP} for a in on}
     # ONE membership: every purpose asks the engine and gets the answer the
     # others get. A member is listed by every member's `devices`, is never met
     # with "a device of another owner" and never has its l3-announce ignored as
@@ -429,7 +456,7 @@ def expect(s: State) -> dict:
         for b in ls:
             if a == b:
                 continue
-            listing[f"{a}>{b}"] = b in members
+            listing[f"{a}>{b}"] = counts(s, a, b)
             if b in on:
                 notice[f"{a}>{b}"] = False
                 ignored[f"{a}>{b}"] = False
@@ -463,14 +490,16 @@ def _why(s, a, b, need_grant):
     """The outcome of an action from a to b, with the real reason."""
     # A device is told it was removed (its own standing). A removed PEER is
     # known as removed only to a device of the mesh that cut it; one outside
-    # the mesh holds no record of it, so it answers "not-member".
-    if s.d(a).hist == REVOKED or (s.d(b).hist == REVOKED and is_member(s, a)):
+    # the mesh holds no record of it, so it answers "not-member". A device cut
+    # off from the removal has heard of neither until the heal (`counts`).
+    if (s.d(a).hist == REVOKED and not counts(s, a, a)) or (s.d(b).hist == REVOKED and counts(s, a, a) and not counts(s, a, b)):
         return "revoked"
-    if s.d(b).hist == REVOKED:
+    if s.d(b).hist == REVOKED and not counts(s, a, b):
         return "not-member"
     # A delegated device holds its own grant toward the device that invited it
     # and nothing toward anyone else: to every other device it is no member.
-    held = lambda x, other: is_member(s, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
+    # `x` is held by `other` when `other` counts it a member.
+    held = lambda x, other: counts(s, other, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
     if not held(a, b) or not held(b, a):
         return "not-member"
     if not s.d(a).online:

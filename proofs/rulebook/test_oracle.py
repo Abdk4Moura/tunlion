@@ -372,7 +372,7 @@ class RemoveUnderPartition(unittest.TestCase):
         self.assertTrue(want["listing"]["c>a"])
         self.assertTrue(want["dns"]["a>b"], "a has not heard: it still resolves the names it holds")
         self.assertIn("a", want["members"], "c still lists it")
-        self.assertEqual(want["exec"]["b>a"], "offline", "b knows, but no link crosses the partition")
+        self.assertEqual(want["exec"]["b>a"], "revoked", "b, the signer, knows")
 
     def test_the_cut_reaches_everyone_with_the_heal(self):
         want = m.expect(self.run_(*self.CUT, ("heal", {})))
