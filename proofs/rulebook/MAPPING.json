@@ -897,7 +897,9 @@
       "code": [
         "crates/filament-peerloop/src/link_arbiter.rs::keep",
         "crates/filament-peerloop/src/link_arbiter.rs::is_keeper",
-        "crates/filament-peerloop/src/link_arbiter.rs::on_frame"
+        "crates/filament-peerloop/src/link_arbiter.rs::on_frame",
+      "crates/filament-peerloop/src/conn/arbiter_glue.rs::close_duplicate",
+      "crates/filament-peerloop/src/conn/arbiter_glue.rs::on_link_close"
       ],
       "guard": "crates/filament-peerloop/src/link_arbiter/tests.rs::two_arbiters_converge_on_one_link",
       "second_sources": [
