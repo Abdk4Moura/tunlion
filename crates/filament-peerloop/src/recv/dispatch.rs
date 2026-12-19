@@ -2282,6 +2282,19 @@ pub(in crate::recv::dispatch) async fn dial_unlinked_members(
     );
     for p in waiting {
         let pid = p["id"].as_str().unwrap_or_default().to_string();
+        // A presence is not the sid making contact. One whose retry ladder
+        // gave up stays retired for its window (2 minutes, doubling per
+        // re-retirement to 30): `maybe_adopt` is a Contact and would lift the
+        // retirement, and this runs on every warm-hold tick, which restarted a
+        // fresh five-rung ladder ten seconds after each exhaustion, forever,
+        // toward a sid that never answers. Contact from the sid itself
+        // (`note_sid_contact`) or a new sid still dials at once.
+        if conn.sid_retired(&pid) {
+            log.debug(&format!(
+                "member {pid} not dialled: its retry ladder gave up and it is retired until its window ends or it signals"
+            ));
+            continue;
+        }
         let r = conn.maybe_adopt(&p, true).await;
         peer_step(true, &pid, "member adoption", r, log)?;
     }
