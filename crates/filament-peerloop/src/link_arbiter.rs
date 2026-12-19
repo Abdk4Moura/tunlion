@@ -76,11 +76,16 @@ pub struct Arbiter {
     announced: Option<(Binding, u64)>,
     /// Keeper: the announce the follower acked.
     acked: Option<(Binding, u64)>,
+    /// Keeper: when the unacked keep last went out (ms), for the re-announce.
+    sent_at: Option<u64>,
 }
+
+/// How long the keeper waits for an ack before it sends the keep again.
+pub const REANNOUNCE_MS: u64 = 2_000;
 
 impl Arbiter {
     pub fn new(keeper: bool) -> Arbiter {
-        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None }
+        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None, sent_at: None }
     }
 
     /// The link work goes on now.
@@ -141,11 +146,23 @@ impl Arbiter {
         }
     }
 
-    /// The keeper's periodic re-announce of an unacked keep (a lost frame).
-    pub fn reannounce(&mut self) -> Vec<Action> {
+    /// The keeper's re-announce of an unacked keep (a lost frame), at most
+    /// once per [`REANNOUNCE_MS`] (`now_ms` is the caller's clock): the first
+    /// call after an announce only starts the wait.
+    pub fn reannounce(&mut self, now_ms: u64) -> Vec<Action> {
         match (&self.announced, &self.acked) {
             (Some(a), acked) if self.keeper && acked.as_ref() != Some(a) => {
-                vec![Action::Send { on: a.0.clone(), frame: Frame::Keep { binding: a.0.clone(), epoch: a.1 } }]
+                match self.sent_at {
+                    Some(at) if now_ms.saturating_sub(at) < REANNOUNCE_MS => Vec::new(),
+                    None => {
+                        self.sent_at = Some(now_ms);
+                        Vec::new()
+                    }
+                    Some(_) => {
+                        self.sent_at = Some(now_ms);
+                        vec![Action::Send { on: a.0.clone(), frame: Frame::Keep { binding: a.0.clone(), epoch: a.1 } }]
+                    }
+                }
             }
             _ => Vec::new(),
         }
@@ -169,6 +186,7 @@ impl Arbiter {
                 self.epoch += 1;
                 self.announced = Some((k.clone(), self.epoch));
                 self.acked = None;
+                self.sent_at = None;
                 out.push(Action::Send { on: k.clone(), frame: Frame::Keep { binding: k.clone(), epoch: self.epoch } });
             }
             self.set_primary(k.clone(), &mut out);

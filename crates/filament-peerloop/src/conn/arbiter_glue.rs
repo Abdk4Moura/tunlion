@@ -120,7 +120,8 @@ impl Conn {
     pub fn arbiter_tick(&mut self) {
         let keys: Vec<[u8; 32]> = self.arbiters.keys().copied().collect();
         for key in keys {
-            let actions = self.arbiters.get_mut(&key).map(|a| a.reannounce()).unwrap_or_default();
+            let now = filament_transport::clock::now_ms();
+            let actions = self.arbiters.get_mut(&key).map(|a| a.reannounce(now)).unwrap_or_default();
             let closes = self.arbiter_act(key, actions);
             self.arbiter_closes.extend(closes);
         }

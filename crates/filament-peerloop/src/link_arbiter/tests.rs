@@ -37,6 +37,7 @@ struct Run {
     /// A close by the keeper took the follower's only link (it held that one
     /// and no other): the window the per-end rules left (pty-resume V1).
     orphaned: bool,
+    now: u64,
 }
 
 impl Run {
@@ -106,8 +107,16 @@ impl Run {
             while let Some(ev) = self.queue.pop_front() {
                 self.step(ev);
             }
-            // The keeper re-announces an unacked keep, as on each heartbeat.
-            let out = self.ends[0].reannounce();
+            // The keeper re-announces an unacked keep, a re-announce interval
+            // apart (the first call after an announce only starts the wait).
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                self.now += REANNOUNCE_MS;
+                out = self.ends[0].reannounce(self.now);
+                if !out.is_empty() {
+                    break;
+                }
+            }
             if out.is_empty() || rounds > 50 {
                 break;
             }
@@ -132,6 +141,7 @@ fn scenario(seed: u64, loss: u64) -> Run {
         loss,
         follower_closed: false,
         orphaned: false,
+        now: 0,
     };
     for link in 0..n {
         run.insert(Ev::Ready { at: 0, link });
@@ -213,4 +223,18 @@ fn the_kept_link_is_up_then_best_path_then_lowest_binding() {
     assert_eq!(keep(&[h(9, 1, true), h(1, 1, true)]).unwrap().binding, vec![1]);
     assert!(keep(&[]).is_none());
     assert!(is_keeper(&[0; 32], &[1; 32]) && !is_keeper(&[1; 32], &[0; 32]));
+}
+
+/// An unacked keep goes out again at most once per re-announce interval,
+/// however often the loop asks (it asks every pass).
+#[test]
+fn an_unacked_keep_is_re_announced_at_most_once_per_interval() {
+    let mut a = Arbiter::new(true);
+    let first = a.on_ready(Held { binding: vec![1], rank: 0, up: true });
+    assert!(first.iter().any(|x| matches!(x, Action::Send { .. })));
+    let mut sends = 0;
+    for t in 0..10_000u64 {
+        sends += a.reannounce(t).len();
+    }
+    assert_eq!(sends as u64, (10_000 - 1) / REANNOUNCE_MS, "re-announced {sends} times in 10 s");
 }
