@@ -10315,6 +10315,29 @@ async fn adopt_direct_rejects_and_drops_cut_peer() {
     assert!(direct_t.is_dead(), "cut peer transport must be closed after refusal");
 }
 
+#[tokio::test]
+async fn a_refused_direct_candidate_is_told_on_its_own_transport() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-refused-candidate";
+    let incumbent = Rec::new("incumbent", &log);
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", incumbent.clone()));
+    let candidate = Rec::new("candidate", &log);
+    assert_eq!(conn.adopt_direct(pid, candidate.clone(), "direct-quic"), DirectAdoption::Rejected);
+    tokio::task::yield_now().await;
+    assert_eq!(&*log.lock().unwrap(), &["candidate:link-revoked"]);
+    assert!(incumbent.is_alive(), "the incumbent was not refused");
+}
+
+#[test]
+fn the_incumbent_and_rescue_decisions_tell_the_candidate() {
+    let builds = tunlion_source_scan::source!("builds.rs");
+    let parked = builds.split_once("RESCUE-PARKED peer=").unwrap().1;
+    let refused = builds.split_once("the incumbent link is up").unwrap().1;
+    assert!(parked.split("return;").next().unwrap().contains("notify_parked_rescue("));
+    assert!(refused.split("return;").next().unwrap().contains("refuse_built_candidate("));
+}
+
 /// #941: a WebRTC link's path is its ICE-selected pair. The peer's address
 /// is kept for a host, server-reflexive or peer-reflexive candidate, the
 /// same as a direct-QUIC link's; never for a pair either end relays, whose
