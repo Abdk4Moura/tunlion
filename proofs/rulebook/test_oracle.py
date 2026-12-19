@@ -396,3 +396,19 @@ class RemoveUnderPartition(unittest.TestCase):
         self.assertFalse(want["listing"]["b>a"])
         self.assertTrue(want["listing"]["c>a"], "c, cut off from b, has not heard")
         self.assertEqual(want["exec"]["a>b"], "revoked", "a was told: it is linked to b")
+
+
+class RemovedGroupMemberUnderPartition(unittest.TestCase):
+    def test_a_group_member_removed_unheard_still_has_no_l3(self):
+        # sim fuzz (dst_rulebook): setup a, group_join b, code_join c, partition a,
+        # remove b. c has not heard; b is still a group member to it, and a
+        # group member has no L3 reach and no signed name.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "b"}), ("code_join", {"d": "c"}),
+                           ("partition", {"d": "a"}), ("remove", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        want = m.expect(s)
+        self.assertFalse(want["l3"]["b>c"])
+        self.assertFalse(want["l3"]["c>b"])
+        self.assertNotIn("b", want["names"]["c"])
+        self.assertTrue(want["listing"]["c>b"], "still listed: it has not heard")
