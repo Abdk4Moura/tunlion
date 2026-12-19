@@ -190,3 +190,10 @@ jobs:
           name: turn-stream-evidence
           path: ${{ runner.temp }}/turn-stream-evidence
           if-no-files-found: warn
+      # On a failed gate, its kept work dir (the daemon logs) is the evidence:
+      # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-turn-stream-${{ github.run_attempt }}
