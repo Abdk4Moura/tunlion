@@ -251,3 +251,21 @@ class ChildThatCannotExec(unittest.TestCase):
             os.close(fd)
         self.assertTrue(ended)
         self.assertEqual(status, 127, text)
+
+
+class OnePollCostsOneProbe(unittest.TestCase):
+    """The settle after a heal read 60 to 77 s. Part of it was the instrument:
+    each poll probed the six ordered pairs one after another, and a pair that
+    is cut waits out its 8 s probe, so one poll took about 35 s and a settle
+    could only be read in steps of that size. A poll costs one probe's time,
+    however many pairs are cut."""
+
+    def test_the_pairs_of_one_poll_are_probed_together(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh._l3 = mesh._dns = lambda a, b, names: (time.sleep(0.5), True)[1]
+        started = time.time()
+        l3, dns = mesh._probe_pairs(["a", "b", "c"], {})
+        took = time.time() - started
+        self.assertEqual(len(l3), 6)
+        self.assertEqual(len(dns), 6)
+        self.assertLess(took, 1.5, f"12 probes of 0.5 s took {took:.1f} s: they ran one after another")
