@@ -11929,3 +11929,25 @@ fn adopt_direct_reads_no_roster_name() {
     let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
     assert!(info, "the one roster read is not the link's display info");
 }
+
+/// A transport that has closed is Down NOW: the close is an event on the
+/// transport, and every reader of the verdict (placement included) sees it
+/// without waiting for the loop's next observation, or for a heartbeat that
+/// would never be answered. Before, the stored verdict read Up until the
+/// next pass retired it.
+#[tokio::test]
+async fn a_link_whose_transport_closed_reads_down_before_the_next_observation() {
+    use crate::link_manager::liveness::Liveness;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "closing";
+    let quic = FakeQuic::flowing();
+    let mut link = direct_link(pid, "test-b", "test-b", quic.clone());
+    link.established_at = Some(Instant::now());
+    conn.links.insert(pid.to_string(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_liveness(pid) != Liveness::Down, "premise: a live link is not Down");
+    quic.force_close();
+    assert_eq!(conn.link_liveness(pid), Liveness::Down, "the closed transport still reads {:?}", conn.link_liveness(pid));
+    assert!(!conn.link_liveness(pid).usable_for_continuity());
+}

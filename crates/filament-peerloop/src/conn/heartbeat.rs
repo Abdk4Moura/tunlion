@@ -245,6 +245,14 @@ impl Conn {
         let Some(t) = link.transport.as_deref() else {
             return Liveness::Dialing;
         };
+        // A transport that has closed is Down now. The close is an event on
+        // the transport; the stored verdict only moves when the loop next
+        // observes, and a request placed in between (an exec on a link whose
+        // connection just ended) would read the verdict of a link that is
+        // gone and wait for a heartbeat that can never be answered.
+        if Self::transport_severed(t) {
+            return Liveness::Down;
+        }
         self.heartbeat.verdict(pid, link.transport_id, t)
     }
 
