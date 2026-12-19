@@ -2352,6 +2352,45 @@ mod member_presence_tests {
         assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "a retired member was dialled again");
     }
 
+    fn member_conn(sio: filament_signal::Client) -> crate::conn::Conn {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::conn::Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            std::sync::Arc::new(crate::host::NoLog),
+            std::sync::Arc::new(crate::host::NoHost),
+        )
+    }
+
+    /// The rule book's heal (setup b, owned_join c, owned_join a, partition b,
+    /// remove a, heal): a partition that heals elsewhere makes no event on
+    /// this device, so a member whose ladders gave up during it is found again
+    /// only by a dial. A member retired four times (a 30 minute window) is
+    /// still dialled once the heal-detection bound has passed since its last
+    /// retirement: the bound on finding a healed path, whatever the ladders
+    /// earned.
+    #[tokio::test]
+    async fn a_member_retired_longer_than_the_heal_bound_is_dialled_again() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-healed";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 4, crate::conn::RETIRED_SID_TTL + std::time::Duration::from_secs(1));
+        assert!(conn.sid_retired(pid), "within its 30 minute window");
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a member past the heal bound was left retired: a healed path is never found");
+    }
+
     /// One way to link a member the registry vouches for: the warm tick and a
     /// registry that learned members both call `dial_unlinked_members`, and
     /// neither adopts access-channel presences by its own loop.

@@ -2515,6 +2515,14 @@ impl Conn {
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
+    /// Test entry for a sid retired `level` times before, the last time `ago`.
+    #[cfg(test)]
+    pub(crate) fn retire_sid_ago_for_test(&mut self, pid: &str, level: u32, ago: Duration) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let at = Instant::now().checked_sub(ago).expect("a past instant");
+        self.digest.retired_at.insert(pid.to_string(), (at, level));
+    }
+
     /// Test entry for a ladder giving up on `pid` (`retire_sid`).
     #[cfg(test)]
     pub(crate) fn retire_sid_for_test(&mut self, pid: &str) {
