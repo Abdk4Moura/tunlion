@@ -2,9 +2,10 @@
 
 > Status: approved design (2026-12-18). The owner decided every question in
 > section 8; the decisions are recorded there. Implementation follows the plan
-> in section 9, one PR per step. Steps 1, 2, 2b and 3b have shipped (#1343 to
-> #1346, #1349 to #1353); sections 11 and 12 record what 2b and 3b changed
-> and measured.
+> in section 9, one PR per step. Steps 1 to 4 have shipped (#1343 to #1346,
+> #1349 to #1353, #1356, #1357) and the relay grace was shortened (#1358);
+> sections 11 to 14 record what changed and what was measured. Steps 5 (the
+> real fleet) and 6 (deleting WebRTC for CLI links) wait for the owner.
 
 Paths are relative to the repository. `transport/` is
 `crates/filament-transport/src/`, `peerloop/` is `crates/filament-peerloop/src/`.
@@ -206,22 +207,24 @@ As shipped:
 
 - The relay candidate in the offer carries `addr`, `via` (the route label)
   and `r2r` (whether that relay forwards between its own allocations).
-- Our allocation accepts from the peer's plain socket and from its relayed
-  address, at most one of each. Which one a connection is comes from its
-  source address, so both ends rank it alike.
+- Our allocation accepts the peer's one relay connection, whichever shape
+  the peer dialed.
 - Before the race, our allocation installs one permission per peer IP from
   the offer (host, server-reflexive, server-asserted). They go one per
   request because a relay refuses a whole request for one address it will
   not relay to.
 - A relay view receives by those IPs and pins the first address it hears
   from (`RelaySocket::view_from`).
-- Our shared endpoint dials the peer's relayed address.
-- Our allocation dials the peer's relayed address only when both relays have
-  `r2r`.
+- Each end dials one relay connection: from its allocation to the peer's
+  relayed address when both relays have `r2r` (relay to relay), else from
+  its shared endpoint (half relay).
 
-Both shapes are candidates in the same race (4.4). Both are `relay` to
-`path_rank`. Within the race, half relay (one hop) ranks above relay to relay
-(two hops).
+Both shapes are one class in the race (4.4), ranked by direction only, so
+there is at most one relay connection per direction and the winner is
+unique (#1358). #1350 first ranked the half relay above relay to relay and
+dialed both. The accepting end then had to tell the shapes apart by source
+address, which it cannot do before the peer's candidate arrives, and the two
+ends could take different connections. Both are `relay` to `path_rank`.
 
 **One allocation per daemon, not per link.** An allocation can serve many peers
 through many channels (channel numbers 0x4000 to 0x4FFF). The daemon holds one
@@ -404,8 +407,7 @@ best first:
 | --- | --- |
 | Direct: rung 1's candidates | `direct-quic` |
 | Punched | `holepunched` |
-| HalfRelay: our plain socket to the peer's relayed address, or the reverse; one TURN hop | `relay via <relay>` |
-| RelayToRelay: two hops | `relay via <relay>` |
+| Relay: relay to relay when both relays carry it, else the half relay; one per end | `relay via <relay>` |
 
 A connection of rank 0 (direct, preferred direction) is taken at once.
 Otherwise the race holds the best so far and takes it at the end of its grace,
@@ -704,8 +706,8 @@ step builds and tests on build-1 or CI.
 | 2. Candidate and race | server and leg order (coturn first), TCP/TLS legs through `turn_bridge` with a non-ICE trigger; a per-attempt allocation offered as a `relay` candidate and raced as rung 3 after rung 1 and rung 2 (relay to relay on a capable server); `path_rank`; route words. Split out to 2b: hole-punching on by default with the gates it changes, the Cloudflare half-relay shape, and the daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
 | 2b. Beside rung 1 (done, section 11) | The relay raced beside rung 1 with a grace (#1349); the half-relay shape and relay order (#1350); hole-punching on by default as a leg of the same race, with the gates it changes (#1351). | M | relay-quic-gates T3 (relayed cold send within 1.5 s of direct), P1, T4; the half-relay Rust gate |
 | 3b. Relayed to direct (done, section 12) | A relayed QUIC link upgrades itself to direct when a direct path appears, make before break, one link at a time (#1352). A send riding it moves at a frame boundary through the handoff, and no end releases the relay under a send (#1353). Then `RELAY_GRACE` can shrink. | M | relay-quic-gates U1: direct blocked then unblocked, the link is direct within 30 s, mid-send, no cut, no resume, byte-exact |
-| 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
-| 4. Loss and rotation | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. | M | 7.4 green; R8 green |
+| 3. Rung (d) on QUIC (done, section 13) | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. As shipped (#1356): a relay-only probe beside the wedged link, through the upgrade's make-before-break; `--relay` is unchanged so far. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
+| 4. Loss and rotation (done, section 13) | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. As shipped (#1357): rotation and loss detection; server failover is the pool's relay order on a fresh allocation. | M | 7.4 green; R8 green |
 | 5. Real fleet | Section 7.5 on the Mac and pop-os, coturn then Cloudflare. | S | Every check in 7.5 passes |
 | 6. Delete WebRTC for CLI links | The rows of 4.8: no WebRTC build for a peer not in `webrtc_only`, `establish_relay_rescue` and the relay-only ICE latch for CLI peers, `TUNLION_DIRECT`, CLI-only promotion paths, DataChannel liveness readers on CLI links; the guard tests of section 5. | L | Full gate suite green; guard tests in; browser gates (turn-stream, web shell) unchanged |
 | 7. Proof and sim | `proofs/link_manager_model.py` and the sim gain the relay path and `path_rank`. | S | Model check green |
@@ -808,3 +810,60 @@ Measured 2026-12-19 on build-1 with `relay-quic-gates.sh` U1 (ci-test builds). T
 | Send result | byte-exact | byte-exact | byte-exact |
 
 The 6 s is the prober's first probe (`TUNLION_UPGRADE_FIRST_MS`, 5 s) plus the 2.5 s verify window. With the upgrade in place, `RELAY_GRACE` (4.4) can shrink: a direct path whose first flight was lost no longer leaves a link on the relay for its lifetime, only until the next probe.
+
+## 13. Steps 3 and 4 results
+
+**Step 3 (#1356).** Rung (d) for a CLI-to-CLI link no longer builds WebRTC.
+- It arms a probe that races only the relay (`UpgradeProbe::relay_only`) and dials beside the wedged link. The link's heartbeat may keep it Up, so a plain re-dial would yield to it.
+- The probe's offer carries only the relay candidate and says `relay_only`. The peer answers with a relay-only probe of its own.
+- The winner goes through the upgrade's switch: verify, adopt, move sends at a frame boundary, release once quiet. Then it is armed for the upgrade back to direct.
+- With no allocation the WebRTC escalation runs as before.
+
+Gate: `runner/sim/relay_upgrade_test.sh` (capability-ci, real coturn) gained (a2), "the relay route is relayed QUIC, no WebRTC link built". Red: `quic_relay=0 webrtc_build=1`. Green: 21 of 21 over two rounds, no re-seats.
+
+**Step 4 (#1357).**
+- **Rotation, no cut.** The pool rotates at 80 % of a credential's life (a REST username is its expiry; otherwise an hour) and publishes the fresh allocation while the old one carries. Links riding the old one move by the same relay-only switch, and the old allocation is released once none rides it.
+- **Loss.** A link riding an allocation of ours is dead the moment the allocation is lost. A link going Suspect asks the server about its allocation. Allocation retries start at 1 s and double to 20 s.
+
+Measured on build-1 (relay-quic-gates R4, R5):
+
+| | Before | #1357 |
+| --- | --- | --- |
+| Rotation (8 s credentials, mid-send) | never rotated | link moved mid-send, no cut, old allocation released (3 full runs, 3 R4-only runs) |
+| Loss noticed by the end whose allocation the link rides | 27 ms (port refused) | 30 to 60 ms (port refused); at the verdict's Suspect when the server is silent |
+| New allocation after the relay is back | 20 s retry | 33 to 1015 ms |
+| Link replaced after the loss | 14 s | 14 to 36 s (not relay-bound, see below) |
+| The send | byte-exact | byte-exact, resumed at the acked offset, never from zero |
+
+Two findings changed the switch for every path:
+- **The answer.** An end answers `path-promoted` once it is draining the path the ask came on, whatever the new path is.
+- **The release.** A held path is released only after nothing crosses it for longer than a move may pause the sender (the verify window plus 6 s). A 500 ms quiet read the barrier's own pause as idle.
+
+Open after step 4:
+- **A sudden loss resumes the send rather than moving it.** Packets in flight on the lost allocation are gone, and connection migration (4.3) stays out.
+- **The link's replacement after a one-sided loss waits on warm-hold**, so it took 14 to 36 s. The end that sees the loss drops the link, and its close goes out over the dead path. Then both ends buffer each other's re-dial offers ("no pending yet") until warm-hold starts one. A daemon that buffers a re-dial offer on a meeting place it holds a binding for should answer it at once. That is general link lifecycle, and the next fix.
+
+## 14. Relay grace
+
+`RELAY_GRACE` (4.4) only decides a direct path whose first flight was lost and not yet resent; a direct handshake that completed is waited for in any case. quinn resends at about 1 s (333 ms initial RTT estimate). So 1 s covered one lost flight, and any grace under that does not. 250 ms and 500 ms behave the same.
+
+A model of the race (both ends dial, three flights each, quinn's PTO schedule; a model, not a field measurement) gives the share of pairs where the relay wins over a working but lossy direct path:
+
+| Direct-path loss | Grace 250 ms | Grace 1000 ms |
+| --- | --- | --- |
+| 1 % | 0.10 % | 0.000 % |
+| 2 % | 0.36 % | 0.001 % |
+| 5 % | 2.1 % | 0.02 % |
+| 10 % | 7.4 % | 0.29 % |
+
+Such a pair rides the relay until the upgrade moves it to direct, about 6 s later (U1: 5.6 to 6.5 s), with no cut.
+
+Measured on build-1 (relay-quic-gates T2/T3, ci-test builds), with the grace at 250 ms (#1358; three timing runs, then two full runs):
+
+| | Grace 1 s | Grace 250 ms |
+| --- | --- | --- |
+| Relayed cold send (direct blocked) | 1526, 1535, 1989 ms | 792, 726, 723, 778, 767 ms |
+| Direct cold send | 502, 541, 524 ms | 531, 533, 487, 510, 503 ms |
+| Relayed minus direct | 1024, 994, 1465 ms | 261, 193, 236, 268, 264 ms |
+
+T3 now asserts a relayed cold send within 750 ms of direct.
