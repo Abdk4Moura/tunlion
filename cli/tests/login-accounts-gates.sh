@@ -116,6 +116,12 @@ else
     "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_L2=1 RUNTIME_DIRECTORY="$RRT" \
       TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
       "$BIN" up --detach --dir "$RDROP" --server "$SERVER" --shell-user "$ME,nobody" >"$WORK/upR.log" 2>&1
+    # A member is reached only over the link boxa's daemon holds, and that
+    # link died with the acceptor this one replaces. `up --detach` returns
+    # when this daemon is ready, not when boxa's daemon has linked to it: an
+    # exec in between finds no link (rc 6). Block on the event that the link
+    # answers again.
+    access_link_up "$DA" "$DB" || echo "## the link to the root acceptor is not up"
   }
   stop_root_acceptor() {
     "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" RUNTIME_DIRECTORY="$RRT" \
