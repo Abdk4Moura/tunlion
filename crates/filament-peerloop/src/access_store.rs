@@ -682,6 +682,39 @@ fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Op
     }
 }
 
+/// A redeem's proof under one auth key's public key: an Ed25519 check,
+/// made once per process for the same bytes. The answer is a fact about
+/// immutable inputs (the key, the signed message, the proof), and every
+/// derivation from the store bridges it again: unmemoized, listing devices
+/// re-ran every proof per row and cost dovm's daemon 4 s of a core each time.
+fn redeem_proof_holds(public: &[u8; 32], msg: &[u8], proof: &[u8; 64]) -> bool {
+    type Key = ([u8; 32], [u8; 64], Vec<u8>);
+    /// Bounded: a store holds a bounded number of redeems; past this the memo
+    /// starts over rather than grow.
+    const MAX_REMEMBERED: usize = 4096;
+    static CHECKED: std::sync::Mutex<Option<std::collections::HashMap<Key, bool>>> = std::sync::Mutex::new(None);
+    let key: Key = (*public, *proof, msg.to_vec());
+    if let Some(known) = CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()) {
+        return known;
+    }
+    #[cfg(test)]
+    REDEEM_PROOFS_CHECKED.with(|n| n.set(n.get() + 1));
+    let holds = UnparsedPublicKey::new(&ED25519, public).verify(msg, proof).is_ok();
+    let mut g = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= MAX_REMEMBERED {
+        map.clear();
+    }
+    map.insert(key, holds);
+    holds
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ed25519 checks of redeem proofs made by this thread.
+    static REDEEM_PROOFS_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn convert_object(
     store: &Store,
     obj: &Object,
@@ -803,7 +836,7 @@ fn convert_object(
                 .about(&Ref::AuthKey(*key_id))
                 .find_map(|(_, ak)| match &ak.object {
                     Object::AuthKey { public, .. } | Object::OwnedKey { public, .. }
-                        if UnparsedPublicKey::new(&ED25519, public).verify(&msg, proof).is_ok() =>
+                        if redeem_proof_holds(public, &msg, proof) =>
                     {
                         Some(hash_id(public))
                     }
@@ -8414,6 +8447,58 @@ mod tests {
     /// A device enrolled only by an owner key held on a device that is then
     /// frozen stops being a member, so its links close with the freeze,
     /// although no freeze names it. A device the owner enrolled stays.
+    /// Listing devices cost dovm's daemon 4 s of a core every 15 s (a local
+    /// poller runs `devices --json`): each row derives names and standings
+    /// from the store, every derivation bridges the whole store, and every
+    /// bridge checked every redeem's Ed25519 proof again, 84% of the burst.
+    /// A proof over immutable bytes is checked once per process.
+    #[test]
+    fn a_redeem_proof_is_checked_once_however_often_the_store_is_bridged() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let root = owner_fingerprint(&phrase.signing_key().public_key());
+        let (_, mac) = gen_ed25519();
+        let (okmac_kp, okmac_pub) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let key_id: KeyId = [0x33; 8];
+        let dir = TempDir::new("redeem-once");
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase.signing_key().public_key(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None, name: None }),
+            sign_phrase(&phrase, Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
+            }),
+            sign_ed(&okmac_kp, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        const RUNNERS: u64 = 5;
+        for n in 0..RUNNERS {
+            let (_, runner) = gen_ed25519();
+            let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, n, 50)).as_ref().try_into().unwrap();
+            ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: n, at: 50, proof })).unwrap();
+        }
+        let bridge = || bridge_store(ps.store(), Some(&rec), ps.local_state(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+        let before = REDEEM_PROOFS_CHECKED.with(|n| n.get());
+        let first = bridge();
+        let after_first = REDEEM_PROOFS_CHECKED.with(|n| n.get()) - before;
+        assert!(after_first <= RUNNERS, "the first bridge checks each proof at most once ({after_first})");
+        for _ in 0..20 {
+            let again = bridge();
+            assert_eq!(again.objects.len(), first.objects.len());
+        }
+        let total = REDEEM_PROOFS_CHECKED.with(|n| n.get()) - before;
+        assert_eq!(total, after_first, "bridging the same store again re-checked redeem proofs: {total} checks for {RUNNERS} proofs");
+    }
+
     #[test]
     fn links_close_for_every_device_the_engine_cuts() {
         let dir = TempDir::new("sweep-enrolled-by-frozen");
