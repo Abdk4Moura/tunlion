@@ -9288,9 +9288,11 @@ mod tests {
             holders: &[([u8; 32], [u8; 32], &'static str)],
             srv: &[u8; 32],
             visited: &mut usize,
+            distinct: &mut std::collections::HashSet<Hash>,
             violations: &mut Vec<String>,
         ) {
             *visited += 1;
+            distinct.insert(store.fingerprint());
             let b = bridge_store(store, Some(srv), &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
             let e = Engine::new(&b.objects, &b.local, &b.world, 100);
             for (k, dev, name) in holders {
@@ -9309,11 +9311,14 @@ mod tests {
                     continue;
                 }
                 path.push(label);
-                walk(&next, path, depth - 1, actions, phrase, verifier, holders, srv, visited, violations);
+                walk(&next, path, depth - 1, actions, phrase, verifier, holders, srv, visited, distinct, violations);
                 path.pop();
             }
         }
-        walk(&base, &mut Vec::new(), 3, &actions, &phrase, &verifier, &holders, &srv, &mut visited, &mut violations);
+        let mut distinct = std::collections::HashSet::new();
+        walk(&base, &mut Vec::new(), 3, &actions, &phrase, &verifier, &holders, &srv, &mut visited, &mut distinct, &mut violations);
+        // The counts the rule book's COVERAGE.md reports (`--nocapture` shows them).
+        eprintln!("ledger exploration: {visited} orders, {} distinct stores, depth 3, {} actions", distinct.len(), actions.len());
         assert!(visited > 1_000, "explored only {visited} states");
         assert!(violations.is_empty(), "{} states visited; first violations:\n{}", visited, violations.join("\n"));
     }

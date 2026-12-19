@@ -14,3 +14,10 @@ windows-console = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(tunlion) & test(/^platform::stdin::windows_tests::console_(mode_is_restored_when_a_console_is_available|surrogate_pair_is_one_line)$/)'
 test-group = 'windows-console'
+
+# The exhaustive walk of the owner's ledger (every order of its actions to depth
+# 3, on the real store and engine): a budget, so a deeper walk or a slower store
+# fails here instead of stretching the peerloop shard unnoticed.
+[[profile.default.overrides]]
+filter = 'package(tunlion-peerloop) & test(=access_store::tests::a_live_credential_is_always_held_on_a_device_in_good_standing)'
+slow-timeout = { period = "60s", terminate-after = 1 }
