@@ -249,9 +249,17 @@ impl RecvLoop<'_> {
             bind_epoch.insert(pid.clone(), e);
             bind_source.insert(pid.clone(), e.source);
         }
-        // No exporter on this transport: open the challenge. Our nonce
-        // goes out now; anything we SEND waits until theirs arrives.
-        if t.channel_binding().is_none() {
+        let exchange = crate::recv::fleet::fleet_exchange(
+            conn.link(&pid).is_some_and(|l| l.direct),
+            crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()),
+            fleet_pending.contains(&pid),
+            !fleet_verified.contains(&pid) || fleet_standing.hello_owed(&pid, installed),
+            ports.identity.fleet_rv().is_some(),
+            access_cache.self_member_now(),
+        );
+        // A relayed/WebRTC link opens the challenge. Our nonce goes out now;
+        // anything we SEND waits until theirs arrives.
+        if exchange.send_nonce {
             // Generate ONCE per link, not per ChannelReady. This fires
             // again on every re-establish and re-announce, and a fresh
             // nonce here would invalidate the one the peer is already
@@ -330,43 +338,40 @@ impl RecvLoop<'_> {
         // Also when the peer is verified but we have not greeted it on
         // THIS binding: its hello for the new binding can be verified
         // before our rotation is processed, and the peer needs ours.
-        if cfg!(feature = "fleet")
-            && (!fleet_verified.contains(&pid) || fleet_standing.hello_owed(&pid, installed))
-            && ports.identity.fleet_rv().is_some()
-            && (fleet_pending.contains(&pid)
-                || crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()))
-        {
+        if exchange.send_hello {
             // Mark it, so the L3 gate and the drop-cleanup track this link
             // even when it arrived via warm-hold rather than presence.
             if cfg!(feature = "fleet") {
                 fleet_pending.insert(pid.clone());
             }
-            if let Some(sign_cb) = signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref()) {
-                match ports
-                    .identity
-                    .make_fleet_hello(&sign_cb, &ports.env.display_name)
-                {
-                    Ok(hello) => {
-                        let sent = t.send_control(&hello).await.is_ok();
-                        // Stamped only once it went out, so a failed
-                        // send stays owed and the next ChannelReady
-                        // retries it.
-                        if let (true, Some(e)) = (sent, installed) {
-                            fleet_standing.greeted(&pid, e);
+            if exchange.hello_now {
+                if let Some(sign_cb) = signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref()) {
+                    match ports
+                        .identity
+                        .make_fleet_hello(&sign_cb, &ports.env.display_name)
+                    {
+                        Ok(hello) => {
+                            let sent = t.send_control(&hello).await.is_ok();
+                            // Stamped only once it went out, so a failed
+                            // send stays owed and the next ChannelReady
+                            // retries it.
+                            if let (true, Some(e)) = (sent, installed) {
+                                fleet_standing.greeted(&pid, e);
+                            }
+                            fleet_step(
+                                log.as_ref(),
+                                daemon,
+                                fleet_trace.as_deref(),
+                                &conn,
+                                &pid,
+                                "sent-hello",
+                                if sent { "channel-ready" } else { "send-failed" },
+                                cb_kind(&t),
+                                "none",
+                            );
                         }
-                        fleet_step(
-                            log.as_ref(),
-                            daemon,
-                            fleet_trace.as_deref(),
-                            &conn,
-                            &pid,
-                            "sent-hello",
-                            if sent { "channel-ready" } else { "send-failed" },
-                            cb_kind(&t),
-                            "none",
-                        );
+                        Err(e) => log.debug(&format!("fleet-hello not sent to {pid}: {e}")),
                     }
-                    Err(e) => log.debug(&format!("fleet-hello not sent to {pid}: {e}")),
                 }
             }
         }

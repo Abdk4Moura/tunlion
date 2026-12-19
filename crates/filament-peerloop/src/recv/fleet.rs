@@ -65,6 +65,84 @@ pub fn link_is_shaped(trusted: bool, bound_secret: Option<&str>, pairings: &[cra
     !trusted && !secret_is_pairing(pairings, bound_secret)
 }
 
+/// What a ready link does with the fleet hello/nonce exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetExchange {
+    /// Send our `l3-nonce` challenge on this link.
+    pub send_nonce: bool,
+    /// The link owes a `fleet-hello`: mark it fleet-pending and send when the
+    /// link's binding is ready.
+    pub send_hello: bool,
+    /// The link has its own binding now, so our hello goes out on this
+    /// ChannelReady; a relayed/WebRTC link answers the peer's challenge in
+    /// `on_l3_nonce`.
+    pub hello_now: bool,
+}
+
+/// The one hello/nonce exchange decision for a ready link, from what the link
+/// needs: its kind (`direct`, `link_shaped`, `fleet_pending`) and what this
+/// device can present (`fleet_rv`, `mesh_member`).
+///
+/// A direct link has its own exporter, so it sends no nonce; a relayed or
+/// WebRTC link opens the challenge with `l3-nonce` whatever binding the
+/// transport later reports. A fleet-shaped link (`shaped_link`) or one the
+/// peer was seen on the fleet channel owes a fleet-hello while unverified or
+/// while our hello on this binding is still owed (`hello_owed`). The device
+/// must have something to present: the fleet rendezvous secret, or membership
+/// in its access mesh. A group-key joiner has no `fleet_rv` but is a member,
+/// so it greets; a plain device with neither does not start the exchange.
+pub fn fleet_exchange(
+    direct: bool,
+    link_shaped: bool,
+    fleet_pending: bool,
+    hello_owed: bool,
+    fleet_rv: bool,
+    mesh_member: bool,
+) -> FleetExchange {
+    let needs_hello = cfg!(feature = "fleet")
+        && hello_owed
+        && (link_shaped || fleet_pending)
+        && (fleet_rv || mesh_member);
+    FleetExchange {
+        send_nonce: !direct,
+        send_hello: needs_hello,
+        hello_now: needs_hello && direct,
+    }
+}
+
+#[cfg(test)]
+mod fleet_exchange_tests {
+    use super::*;
+
+    #[test]
+    fn a_group_key_joiner_with_no_fleet_rv_still_exchanges_on_a_shaped_link() {
+        let web = fleet_exchange(false, true, false, true, false, true);
+        assert!(web.send_nonce, "the relayed link opens the challenge");
+        assert!(web.send_hello, "the member owes a hello");
+        assert!(!web.hello_now, "the hello answers the peer's challenge");
+        let direct = fleet_exchange(true, true, false, true, false, true);
+        assert!(!direct.send_nonce, "a direct link has its own exporter");
+        assert!(direct.send_hello);
+        assert!(direct.hello_now, "the direct link sends the hello at once");
+    }
+
+    #[test]
+    fn a_device_with_no_credentials_or_a_paired_link_does_not_greet() {
+        let none = fleet_exchange(false, true, false, true, false, false);
+        assert!(none.send_nonce);
+        assert!(!none.send_hello);
+        let paired = fleet_exchange(false, false, false, true, true, true);
+        assert!(paired.send_nonce);
+        assert!(!paired.send_hello, "a paired link proves itself another way");
+        let owed_done = fleet_exchange(true, true, false, false, true, true);
+        assert!(!owed_done.send_nonce);
+        assert!(!owed_done.send_hello, "nothing is owed on a verified link");
+        let pending = fleet_exchange(true, false, true, true, true, false);
+        assert!(pending.send_hello, "the fleet channel itself owes the hello");
+        assert!(pending.hello_now);
+    }
+}
+
 /// Does the access store count the key this hello proves on one of these
 /// bindings one of the owner's own devices? The ONE membership question a
 /// hello is admitted by, read from the snapshot published off the loop. The

@@ -185,3 +185,25 @@ fn signing_binding_reads_the_peer_nonce_map() {
     assert!(body.contains("theirs.get(pid)"));
     assert!(!body.contains("ours"));
 }
+
+/// The ready-link hello/nonce exchange is one decision, from what the link
+/// needs, not from whether a transport exposes a channel binding.
+#[test]
+fn channel_ready_uses_the_one_exchange_decision() {
+    let channel_ready = tunlion_source_scan::source!("../handlers/channel_ready.rs");
+    let old_nonce_gate = concat!("if t.channel_binding()", ".is_none() {");
+    assert!(
+        !channel_ready.contains(old_nonce_gate),
+        "l3-nonce is still gated on channel_binding presence"
+    );
+    let decision = concat!("let exchange = crate::recv::fleet::fleet_ex", "change(");
+    assert_eq!(
+        channel_ready.matches(decision).count(),
+        1,
+        "ChannelReady does not compute the one exchange decision"
+    );
+    let nonce = concat!("if exchange.", "send_nonce {");
+    let hello = concat!("if exchange.", "send_hello {");
+    assert!(channel_ready.contains(nonce), "the l3-nonce send does not use the decision");
+    assert!(channel_ready.contains(hello), "the fleet-hello send does not use the decision");
+}

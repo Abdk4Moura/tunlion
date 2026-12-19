@@ -1058,7 +1058,18 @@ pub fn mesh_members(
     local_state: &LocalState,
     clock_now: u64,
 ) -> BTreeSet<DeviceKey> {
-    let Some(me) = local_device else { return BTreeSet::new() };
+    mesh_members_with_self(store, local_device, local_state, clock_now).1
+}
+
+/// Whether this device is itself a current, uncut member, and the other
+/// members it vouches for. One engine pass for both answers.
+fn mesh_members_with_self(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> (bool, BTreeSet<DeviceKey>) {
+    let Some(me) = local_device else { return (false, BTreeSet::new()) };
     let now = effective_now(clock_now, store, local_device, local_state);
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
@@ -1067,7 +1078,7 @@ pub fn mesh_members(
         engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_join(&id).is_some() && engine.in_mesh(&id)))
     };
     if !member(me) {
-        return BTreeSet::new();
+        return (false, BTreeSet::new());
     }
     let mut named: BTreeSet<DeviceKey> = BTreeSet::new();
     for (_, s) in store.iter() {
@@ -1085,7 +1096,7 @@ pub fn mesh_members(
             _ => {}
         }
     }
-    named.into_iter().filter(|d| d != me && member(d)).collect()
+    (true, named.into_iter().filter(|d| d != me && member(d)).collect())
 }
 
 /// Whether this device's access mesh vouches for `peer` ([`mesh_members`]).
@@ -4069,6 +4080,11 @@ pub struct SharedAccessStore {
     /// members a certificate-free hello may be admitted as one of the owner's
     /// own. Published and cleared together with `mesh_members`.
     owner_devices: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// This device is itself a current, uncut member of its access mesh:
+    /// published with `mesh_members`, read off the loop by the fleet
+    /// exchange (a group-key joiner has no fleet rendezvous secret but is a
+    /// member and still presents its hello).
+    self_member: Arc<std::sync::atomic::AtomicBool>,
     /// This device is itself one of the owner's (not only key-joined):
     /// published with `owner_devices`. A key-joined device holds no overlay
     /// routes whoever it is linked to.
@@ -4117,7 +4133,10 @@ impl SharedAccessStore {
     /// Publish the store's verdicts for the current revision: the members and,
     /// among them, the owner's own devices. One call, so the two never differ.
     pub fn publish_mesh(&self, store: &Store, me: Option<&DeviceKey>, local: &LocalState, now: u64) {
-        self.set_mesh_members(Some(mesh_members(store, me, local, now)));
+        let (self_member, members) = mesh_members_with_self(store, me, local, now);
+        self.set_mesh_members(Some(members));
+        self.self_member
+            .store(self_member, std::sync::atomic::Ordering::Release);
         let owners: BTreeSet<DeviceKey> =
             owner_enrolled_devices(store, me, local, now).into_iter().collect();
         self.self_owner
@@ -4125,6 +4144,16 @@ impl SharedAccessStore {
         *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
         *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(owner_user_keys(store, me, local, now));
+    }
+
+    /// Lock-free read: is this device itself a current, uncut member of its
+    /// access mesh in the last published snapshot? False when unknown or the
+    /// store is inactive. Never touches the store or its file lock.
+    pub fn self_member_now(&self) -> bool {
+        matches!(self.cut_snapshot(), CutSnapshot::Active(_))
+            && self
+                .self_member
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Lock-free read: is `user_pub` an owner key the last published snapshot
@@ -4236,6 +4265,8 @@ impl SharedAccessStore {
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
+            self.self_member
+                .store(false, std::sync::atomic::Ordering::Release);
             *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let mut pguard = self

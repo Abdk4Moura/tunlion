@@ -3701,6 +3701,47 @@ async fn a_fleet_direct_attempt_outlives_its_unbound_webrtc_link() {
     );
 }
 
+/// A fleet-proven WebRTC link must not reap a fleet direct pending either: the
+/// peer can adopt that direct attempt while the link is already proven, and
+/// `adopt_direct` needs its pending. Before this, the proven link retired the
+/// attempt and the peer's valid DirectReady was refused as `attempt retired`.
+#[tokio::test]
+async fn a_fleet_pending_outlives_a_fleet_proven_webrtc_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-fleet-proven";
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    code_link(&mut conn, pid, Rec::new("webrtc", &log));
+    if let Some(l) = conn.link_mut(pid) {
+        l.principal_kind = PrincipalKind::FleetSibling;
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_device_pub = Some([9u8; 32]);
+        l.verified_name = Some("sib".into());
+    }
+    assert!(conn.link(pid).is_some_and(|l| l.fleet_proven()));
+    expired_direct_pending(&mut conn, pid, soon());
+    let attempt = conn.direct_pending[pid].attempt;
+
+    assert!(conn.expired_direct().is_empty(), "a live link armed a fallback");
+    assert!(
+        conn.direct_pending.contains_key(pid),
+        "a fleet-proven WebRTC link reaped the fleet direct race"
+    );
+    assert!(
+        !conn.direct.retired_attempts.contains_key(&attempt),
+        "the direct attempt was retired before its connection could be adopted"
+    );
+
+    // Still bounded by the attempt's own budget.
+    conn.direct_pending.get_mut(pid).unwrap().deadline =
+        Instant::now() - Duration::from_millis(1);
+    assert!(conn.expired_direct().is_empty());
+    assert!(!conn.direct_pending.contains_key(pid), "an expired fleet pending leaked");
+    assert!(
+        conn.direct.retired_attempts.contains_key(&attempt),
+        "an expired fleet attempt was not retired"
+    );
+}
+
 /// The fleet exception must not change the ordinary cleanup: for any other
 /// attempt, a link that landed by another route makes the direct race
 /// redundant and it is retired exactly as before.

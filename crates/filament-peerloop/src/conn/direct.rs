@@ -2886,13 +2886,12 @@ impl Conn {
         // upgrade cutover consuming it.
         // A promotion's pending is EXCLUDED too: it coexists with the serving
         // WebRTC link by design (make-before-break), and its adoption needs it.
-        // A FLEET pending is excluded while its link is still unproven for the
-        // same reason: a fleet-secret WebRTC link exposes no channel binding, so
-        // it can never carry the certificate proof a one-shot dialer must present.
-        // Reaping the direct race here retired the only attempt that could ever
-        // verify that dialer, and adopt_direct then refused the late but valid
-        // QUIC connection as `attempt retired`. The pending still dies at its
-        // deadline (the two filters above/below never leave it parked).
+        // A FLEET pending is excluded while its race is inside budget for the
+        // same reason: a fleet-proven WebRTC link can coexist with the direct
+        // attempt the peer is still adopting, and reaping the pending here made
+        // `adopt_direct` refuse that valid DirectReady as `no pending for this
+        // attempt`. The pending still dies at its deadline (the filters above
+        // and here never leave it parked).
         let linked: Vec<String> = self
             .direct_pending
             .iter()
@@ -2900,10 +2899,10 @@ impl Conn {
                 if p.probe || self.promote.entries.contains_key(*pid) {
                     return false;
                 }
-                let Some(link) = self.links.get(*pid) else {
+                if self.links.get(*pid).is_none() {
                     return false;
-                };
-                !(p.fleet && !link.fleet_proven() && now < p.deadline)
+                }
+                !(p.fleet && now < p.deadline)
             })
             .map(|(pid, _)| pid.clone())
             .collect();
