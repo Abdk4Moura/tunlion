@@ -1428,6 +1428,11 @@ impl Conn {
         if webrtc_only {
             self.direct.webrtc_only.insert(built.peer_id.clone());
         }
+        let born_principal = if binding.as_ref().is_some_and(|(_, s)| !self.store_holds_binding(s)) {
+            PrincipalKind::Delegated { caps: Vec::new() }
+        } else {
+            PrincipalKind::OwnerDevice
+        };
         self.links.insert(
             built.peer_id.clone(),
             Link {
@@ -1461,7 +1466,10 @@ impl Conn {
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
                 identity_proven_fps: None,
-                principal_kind: PrincipalKind::OwnerDevice,
+                // Born on a secret no pairing holds (the fleet rendezvous
+                // secret): no owner-device standing until a verified fleet
+                // hello admits it, as the direct path decides.
+                principal_kind: born_principal,
                 host: self.host.clone(),
             },
         );

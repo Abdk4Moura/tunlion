@@ -11929,3 +11929,45 @@ fn adopt_direct_reads_no_roster_name() {
     let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
     assert!(info, "the one roster read is not the link's display info");
 }
+
+/// A link built on a binding no pairing holds (the fleet rendezvous secret)
+/// is born with no owner-device standing: the empty ceiling, until a verified
+/// fleet hello admits it as a sibling. Only a pairing's secret, which the
+/// store holds, births an owner device, as the direct path already decides.
+#[tokio::test]
+async fn a_link_built_on_a_secret_no_pairing_holds_is_born_a_stranger() {
+    use filament_cap::capability::PrincipalKind;
+    let host = TestHost { devices: vec![("laptop".into(), "pair-secret".into())], fleet_rv: true, ..TestHost::default() };
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
+    for (pid, binding, want) in [
+        ("sid-rv", Some(("fleet: unverified".to_string(), "rv-secret".to_string())), PrincipalKind::Delegated { caps: Vec::new() }),
+        ("sid-paired", Some(("laptop".to_string(), "pair-secret".to_string())), PrincipalKind::OwnerDevice),
+    ] {
+        conn.builds.current_intent.insert(pid.to_string(), 3);
+        let peer = net::Peer::connect(pid.to_string(), conn.my_uid.clone(), true, Vec::new(), false, conn.sio.clone(), conn.tx.clone(), 3)
+            .await
+            .expect("local candidate");
+        let source = peer.source();
+        conn.install_built(
+            BuiltPeer {
+                peer_id: pid.to_string(),
+                generation: 3,
+                source,
+                peer,
+                info: json!({ "id": pid, "name": "peer" }),
+                name: "peer".to_string(),
+                uid: None,
+                carried_secret: binding.clone(),
+                active_on_apply: false,
+                replace: Replace::NeverLive,
+                caller: std::panic::Location::caller(),
+                prior_generation: None,
+            },
+            std::collections::VecDeque::new(),
+            std::collections::VecDeque::new(),
+            binding,
+            false,
+        );
+        assert_eq!(conn.links[pid].principal_kind, want, "{pid}: the principal a built link is born with");
+    }
+}
