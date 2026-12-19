@@ -375,14 +375,27 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
 /// once each hold a link from each side. Both ends keep the same one, the
 /// link the LOWER device key dialed, from facts both hold the same way (the
 /// two verified certificate keys, and which side dialed each link), and drop
-/// the rest. A side holding no link of the kept shape drops nothing, so a
-/// race never leaves the pair with no link. `links` is (pid, we_dialed).
-/// Pure.
-pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<String> {
-    let Some(keep) = links.iter().find(|(_, we_dialed)| *we_dialed == ours_is_lower) else {
+/// the rest. Of several links of that shape (the lower key's re-dial raced
+/// its own first dial), the one with the lowest channel binding, which both
+/// ends of a connection derive alike: never the first by pid, which each end
+/// names its own way. A side holding no link of the kept shape drops nothing,
+/// so a race never leaves the pair with no link. `links` is (pid, we_dialed,
+/// channel binding). Pure.
+pub fn lan_duplicates(links: &[(String, bool, Option<Vec<u8>>)], ours_is_lower: bool) -> Vec<String> {
+    // `None` (a transport with no binding) sorts after every binding.
+    let Some(keep) = links
+        .iter()
+        .filter(|(_, we_dialed, _)| *we_dialed == ours_is_lower)
+        .min_by(|a, b| match (&a.2, &b.2) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        })
+    else {
         return Vec::new();
     };
-    links.iter().filter(|(p, _)| p != &keep.0).map(|(p, _)| p.clone()).collect()
+    links.iter().filter(|(p, _, _)| p != &keep.0).map(|(p, _, _)| p.clone()).collect()
 }
 
 /// The LAN links to the verified sibling `device_pub` this end should drop
@@ -390,7 +403,7 @@ pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<Stri
 /// fleet-hello admitted as that key count: a link that merely carries the
 /// key, or proved it by possession alone, is neither kept nor dropped here.
 pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
-    let mut links: Vec<(String, bool)> = conn
+    let mut links: Vec<(String, bool, Option<Vec<u8>>)> = conn
         .links
         .iter()
         .filter(|(pid, l)| {
@@ -398,7 +411,7 @@ pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]
                 && l.fleet_admitted_key().as_ref() == Some(device_pub)
                 && conn.link_liveness(pid).answering()
         })
-        .map(|(p, _)| (p.clone(), conn.lan_dialed.contains(p)))
+        .map(|(p, l)| (p.clone(), conn.lan_dialed.contains(p), l.transport.as_ref().and_then(|t| t.channel_binding())))
         .collect();
     if links.len() < 2 {
         return Vec::new();
@@ -522,18 +535,37 @@ mod tests {
     /// without that link drops nothing.
     #[test]
     fn duplicate_lan_links_keep_the_one_the_lower_key_dialed() {
-        let ab = ("ab".to_string(), true); // we dialed it
-        let ba = ("ba".to_string(), false); // they dialed it
+        let ab = ("ab".to_string(), true, None); // we dialed it
+        let ba = ("ba".to_string(), false, None); // they dialed it
         // We are lower: keep the link we dialed. They are higher: the same
         // physical link is one they accepted, and they keep it too.
         assert_eq!(lan_duplicates(&[ab.clone(), ba.clone()], true), vec!["ba".to_string()]);
-        let their_ab = ("x".to_string(), false);
-        let their_ba = ("y".to_string(), true);
+        let their_ab = ("x".to_string(), false, None);
+        let their_ba = ("y".to_string(), true, None);
         assert_eq!(lan_duplicates(&[their_ab, their_ba], false), vec!["y".to_string()]);
         // Only the other shape is held here (the kept link is still coming
         // up): nothing is dropped.
         assert!(lan_duplicates(&[ba.clone()], true).is_empty());
-        assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false)], true).is_empty());
+        assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false, None)], true).is_empty());
+    }
+
+    /// Two links of the kept shape (the lower key dialed both: a re-dial
+    /// raced its own first dial). Each end names its links by its own pids,
+    /// so "the first by pid" kept a different connection on each end and both
+    /// died (exec gate R, pty-resume V1). The one kept is the one with the
+    /// lowest channel binding, which both ends of a connection derive alike.
+    #[test]
+    fn two_links_of_the_kept_shape_keep_the_same_connection_on_both_ends() {
+        let (c1, c2) = (Some(vec![1u8; 32]), Some(vec![2u8; 32]));
+        // The lower end dialed both; its pids sort with c2 first.
+        let lower = [("a1".to_string(), true, c2.clone()), ("a2".to_string(), true, c1.clone())];
+        // The higher end accepted both; its pids sort with c1 first.
+        let higher = [("b1".to_string(), false, c1.clone()), ("b2".to_string(), false, c2.clone())];
+        let kept = |links: &[(String, bool, Option<Vec<u8>>)], lower_end: bool| {
+            let dropped = lan_duplicates(links, lower_end);
+            links.iter().find(|(p, _, _)| !dropped.contains(p)).map(|(_, _, cb)| cb.clone()).unwrap()
+        };
+        assert_eq!(kept(&lower, true), kept(&higher, false), "the two ends kept different connections");
     }
 
     /// #932: a fleet sibling (no pair secret) whose addresses we hold is a
