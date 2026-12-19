@@ -128,6 +128,30 @@ class GroupViewerOfOwnerDevices(unittest.TestCase):
         self.assertTrue(m.expect(m.apply(s, "heal", {}))["listing"]["c>b"])
 
 
+class HeldNames(unittest.TestCase):
+    """The names earlier incarnations hold (fresh-mesh ebfc61f0 fuzz)."""
+
+    def run_(self, seq):
+        s = m.initial(["a", "b", "c"])
+        for name, args in seq:
+            s = m.apply(s, name, args)
+        return m.expect(s)
+
+    def test_a_later_reset_of_a_group_member_does_not_release_an_earlier_held_name(self):
+        # (root, 1): the first c, an owner-key device never removed, still holds dev-c.
+        want = self.run_([("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"}),
+                          ("reset_device", {"d": "c"}), ("group_join", {"d": "c"}), ("reset_device", {"d": "c"}),
+                          ("owned_join", {"d": "c"})])
+        self.assertEqual(want["names"]["a"]["c"], "dev-c" + m.NAME_SUFFIX)
+
+    def test_an_earlier_self_holds_the_name_it_was_renamed_to(self):
+        # (user, 2): the earlier b holds dev-b-r1, so the new dev-b clashes with nothing.
+        want = self.run_([("setup", {"d": "c"}), ("code_join", {"d": "b"}), ("partition", {"d": "c"}),
+                          ("rename", {"d": "b"}), ("heal", {}), ("reset_device", {"d": "b"}),
+                          ("owned_join", {"d": "b"})])
+        self.assertEqual(want["names"]["c"]["b"], "dev-b")
+
+
 class JoinSettle(unittest.TestCase):
     def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
         s = m.initial(["a", "b", "c"])

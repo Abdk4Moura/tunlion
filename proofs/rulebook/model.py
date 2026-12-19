@@ -54,9 +54,17 @@ class Dev:
     version: str = "head"
     renames: int = 0
     reset_clean: bool = True         # config dir state after the last reset
-    ghost: bool = False              # an earlier incarnation, reset and not removed, still holds this name
+    # The names earlier incarnations still hold: each one reset while it was
+    # neither a group-key member nor removed keeps the name it had then (its
+    # signed name, a rename included) until the owner removes it.
+    held: frozenset = frozenset()
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
     was: str = ""                    # a removed device: the history it was removed from
+
+    @property
+    def ghost(self) -> bool:
+        """An earlier incarnation still holds a name."""
+        return bool(self.held)
 
 
 @dataclass(frozen=True)
@@ -203,7 +211,7 @@ def r_rename(s, d):
     _need(by, "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
     # The signed name is the signer's own until a live link carries it (spread).
-    t = s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
+    t = s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n))
     return replace(t, knows=t.knows | {(by, ("name", d, n))})
 
 
@@ -271,7 +279,8 @@ def r_reset_device(s, d):
     g = frozenset(x for x in s.grants if d not in x)
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=s.d(d).hist not in (GROUP, REVOKED))),
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0,
+                                                 held=s.d(d).held | ({s.d(d).name} if s.d(d).hist not in (GROUP, REVOKED) else set()))),
                    grants=g, knows=knows, met=met)
 
 
@@ -508,7 +517,7 @@ def expect(s: State) -> dict:
     # A group-key member's name is whatever it calls itself, no owner signed one.
     named = [b for b in members if s.d(b).hist != GROUP]
     # Each viewer shows the signed name its own store holds (spread).
-    names = {a: {b: (name_seen(s, a, b) if b != a else s.d(b).name) + (NAME_SUFFIX if s.d(b).ghost and b != a else "")
+    names = {a: {b: (name_seen(s, a, b) if b != a else s.d(b).name) + (NAME_SUFFIX if s.d(b).name in s.d(b).held and b != a else "")
                  for b in named} for a in on}
     # ONE membership: every purpose asks the engine and gets the answer the
     # others get. A member is listed by every member's `devices`, is never met
