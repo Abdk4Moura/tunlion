@@ -210,7 +210,7 @@ impl RecvLoop<'_> {
                 l3s,
                 l3v,
             );
-            let _ = conn.retire_link(&dup, crate::conn::DropReason::Refused);
+            conn.close_duplicate(&dup);
             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
         }
     }
@@ -568,7 +568,7 @@ impl RecvLoop<'_> {
                                 l3v,
                             );
                             // Drop first: its close releases a sync task parked in a write.
-                            let _ = conn.retire_link(&dup, crate::conn::DropReason::Refused);
+                            conn.close_duplicate(&dup);
                             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
                         }
                         if dropped_self {

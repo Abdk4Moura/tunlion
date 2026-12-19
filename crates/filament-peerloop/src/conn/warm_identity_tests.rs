@@ -12034,3 +12034,43 @@ async fn a_drop_says_whether_the_link_stays() {
     assert!(!conn.links.contains_key("p"));
     assert_eq!(conn.drop_link("p", DropReason::Refused), crate::conn::DropOutcome::Absent);
 }
+
+/// A link the peer closed on purpose and said so (`link-close`: a path
+/// refusal, or a duplicate its keeper closed) is never placed on again, from
+/// the moment the frame arrives: work went on such a link until a heartbeat
+/// or a re-dial replaced it. A close that arrives on another path for the
+/// same pid (a refused candidate beside a live incumbent) leaves the
+/// incumbent alone.
+#[tokio::test]
+async fn a_link_the_peer_closed_is_never_placed_on() {
+    let sib = [9u8; 32];
+    let mut l = lan_proof_only("p", "192.168.1.7", sib, PrincipalKind::OwnerDevice);
+    l.identity_proven_fps = None;
+    l.identity_binding = BindingStrength::None;
+    l.transport = Some(Arc::new(AtAddr { binding: vec![2; 32], ..AtAddr::new("192.168.1.7:4000".parse().unwrap(), true) }));
+    l.admit_fleet([1; 32], sib, u64::MAX);
+    l.verified_name = Some("bravo".into());
+    l.peer_daemon = true;
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("p".into(), l);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(warm_link_for(&conn, "bravo").map(|(p, _)| p).as_deref(), Some("p"), "premise: placed on p");
+    let src = conn.links["p"].source;
+    // A close carried by another path of the same pid: the incumbent stays.
+    conn.on_link_close("p", Some(filament_transport::net::SourceId::next()));
+    assert_eq!(warm_link_for(&conn, "bravo").map(|(p, _)| p).as_deref(), Some("p"), "a candidate's close took the incumbent");
+    conn.on_link_close("p", Some(src));
+    assert!(warm_link_for(&conn, "bravo").is_none(), "work can still go on a link the peer closed");
+}
+
+/// Every path refusal reads back as itself, and only a parked rescue leaves
+/// its link open on the receiver (its sender may still adopt it).
+#[test]
+fn each_path_refusal_reads_back_and_says_whether_it_closes() {
+    use crate::conn::PathRefusal::*;
+    for r in [DirectAdoption, IncumbentUp, RescueParked, HalfOpen, Duplicate] {
+        assert_eq!(crate::conn::PathRefusal::from_frame(&r.frame("n")), Some(r));
+        assert_eq!(r.closes(), r != RescueParked, "{r:?}");
+    }
+}

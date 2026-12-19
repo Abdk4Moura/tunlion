@@ -37,7 +37,7 @@ impl RecvLoop<'_> {
         // is carried out.
         for pid in std::mem::take(&mut conn.arbiter_closes) {
             log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
-            let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
+            conn.close_duplicate(&pid);
         }
         // Link self-heal (#3): drop links whose transport has DIED so the KnownPeer
         // re-dial (re-pushed on signaling reconnect + periodic sync) can rebuild

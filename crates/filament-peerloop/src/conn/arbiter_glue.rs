@@ -119,6 +119,33 @@ impl Conn {
         self.arbiter_closes.extend(closes);
     }
 
+    /// The peer closed `pid` on purpose and said so (a `link-close`: a path
+    /// refusal or a duplicate the keeper closed), on that link itself
+    /// (`source`). The link leaves at once, so placement never picks it again;
+    /// a close carried by another path of the same pid leaves the link be.
+    pub fn on_link_close(&mut self, pid: &str, source: Option<net::SourceId>) {
+        if self.links.get(pid).is_some_and(|l| source.map_or(true, |s| s == l.source)) {
+            self.log.debug(&format!("link-close from {pid}: no work goes on it from now"));
+            let _ = self.retire_link(pid, DropReason::Refused);
+        }
+    }
+
+    /// Close `pid`, a link its device's arbiter does not keep: the peer is
+    /// told which link stays (`link-revoked`, path refusal `duplicate`) and
+    /// acks before the transport closes, so it stops placing work on `pid`
+    /// at once instead of finding it dead.
+    pub fn close_duplicate(&mut self, pid: &str) -> bool {
+        let kept = self
+            .arbiter_entry(pid)
+            .and_then(|(k, _)| self.arbiters.get(&k))
+            .and_then(|a| a.primary().cloned());
+        let mut frame = PathRefusal::Duplicate.frame("");
+        if let Some(b) = kept {
+            frame["kept"] = Value::String(hex::encode(b));
+        }
+        self.drop_link_after_refusal(pid, frame)
+    }
+
     /// The link work for the device `key` goes on, when its arbiter has one.
     pub fn arbiter_primary(&self, key: &[u8; 32]) -> Option<String> {
         let b = self.arbiters.get(key)?.primary()?.clone();

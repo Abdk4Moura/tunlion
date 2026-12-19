@@ -463,7 +463,7 @@ impl RecvLoop<'_> {
                         if let Some(mine) = ports.identity.local_device_cert() {
                             for old in conn.arbiter_link_ready(&pid, &mine.device_pub) {
                                 log.debug(&format!("  link arbiter: closing {old}, the device keeps another link"));
-                                let _ = conn.retire_link(&old, crate::conn::DropReason::Refused);
+                                conn.close_duplicate(&old);
                             }
                         }
                         identity_nonces.remove(&pid);
