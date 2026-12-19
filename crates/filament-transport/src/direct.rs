@@ -1745,22 +1745,27 @@ fn preferred_grace(rtt: std::time::Duration) -> std::time::Duration {
 
 /// The kind of path a connection in the race runs over, best first: rung 1's
 /// candidates from the shared endpoint; a hole-punched socket (rung 2, a
-/// direct path too); one end's plain socket to the other's relayed address
-/// (half relay, one TURN hop, the only shape a relay that cannot forward
-/// between its own allocations carries); relay to relay (two hops) (design
-/// 4.1, 4.4, 8.10). A direct path ranks above a relayed one, as it does for
-/// links (peerloop's `path_rank`; its guard test ties the two orders).
+/// direct path too); a TURN relay, in either shape (design 4.1, 4.4, 8.10).
+/// A direct path ranks above a relayed one, as it does for links
+/// (peerloop's `path_rank`; its guard test ties the two orders).
+///
+/// The two relay shapes are one class, ranked by direction only: each end
+/// dials one relay connection (`relay::leg::race_legs`), so there is at most
+/// one per direction, which is what makes the winner unique. Ranking the half
+/// relay above relay to relay asked the accepting end to tell the shapes
+/// apart by the source address, which it cannot do before the peer's
+/// candidate arrives, and the two ends then ranked one connection
+/// differently and took different ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RacePath {
     Direct = 0,
     Punched = 1,
-    HalfRelay = 2,
-    RelayToRelay = 3,
+    Relay = 2,
 }
 
 impl RacePath {
     pub fn relayed(self) -> bool {
-        matches!(self, RacePath::HalfRelay | RacePath::RelayToRelay)
+        matches!(self, RacePath::Relay)
     }
 }
 

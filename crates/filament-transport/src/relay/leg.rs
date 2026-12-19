@@ -19,6 +19,11 @@
 //!   a sustained flow between two of its own allocations
 //!   (`RelayName::relays_to_itself`: our coturn, not Cloudflare). Dialed only
 //!   when both allocations are on such a relay.
+//!
+//! Each end dials ONE of the two (relay to relay when both relays carry it,
+//! else the half relay) and accepts one, so there is at most one relay
+//! connection per direction and both ends rank them alike (`RacePath::Relay`,
+//! by direction).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -142,10 +147,10 @@ pub fn race_legs(
         }
     };
 
-    // Our allocation accepts: from the peer's plain socket (half relay) and
-    // from its relayed address (relay to relay), at most one each.
+    // Our allocation accepts the peer's one relay connection, whichever shape
+    // it dialed.
     let accept = {
-        let (setup, peer) = (setup.clone(), peer.clone());
+        let setup = setup.clone();
         RaceLeg {
             ready: Box::pin(async move {
                 let o = setup().await?;
@@ -154,33 +159,22 @@ pub fn race_legs(
                     relay: Some(o.path.socket.clone()),
                     endpoint: Some(o.ep),
                     dials: Vec::new(),
-                    accepts: 2,
-                    inbound: Arc::new(move |from| {
-                        // Only the peer's relayed address is relay to relay:
-                        // a packet from it needs the permission its channel
-                        // bind installed, which follows learning it.
-                        if peer.current().is_some_and(|c| c.addr == from) {
-                            (RacePath::RelayToRelay, label)
-                        } else {
-                            (RacePath::HalfRelay, label)
-                        }
-                    }),
+                    accepts: 1,
+                    inbound: Arc::new(move |_| (RacePath::Relay, label)),
                 })
             }),
         }
     };
 
-    // Relay to relay: our relayed address dials the peer's, when both relays
-    // forward between their own allocations.
-    let relay_to_relay = {
-        let (setup, peer) = (setup.clone(), peer.clone());
-        RaceLeg {
-            ready: Box::pin(async move {
-                let o = setup().await?;
-                let cand = peer.within(bound).await?;
-                if !(cand.to_relay && o.path.server.name.relays_to_itself()) {
-                    return None;
-                }
+    // Our one relay connection: relay to relay when both relays forward
+    // between their own allocations (it works whatever either side's NAT
+    // does), else our plain socket to the peer's relayed address (half
+    // relay, which every relay carries). One per end, so one per direction.
+    let dial = RaceLeg {
+        ready: Box::pin(async move {
+            let cand = peer.within(bound).await?;
+            let ours = setup().await;
+            if let Some(o) = ours.filter(|o| cand.to_relay && o.path.server.name.relays_to_itself()) {
                 o.view.receive_from(cand.addr);
                 match tokio::time::timeout(CONTROL_BOUND, o.path.socket.bind(cand.addr)).await {
                     Ok(Ok(())) => {}
@@ -195,22 +189,14 @@ pub fn race_legs(
                 }
                 let label = o.path.route_label();
                 crate::hooks::trace(&format!("tunlion: racing over {label} to {} beside the direct candidates", cand.addr));
-                Some(LegReady {
+                return Some(LegReady {
                     relay: Some(o.path.socket.clone()),
                     endpoint: Some(o.ep),
-                    dials: vec![(cand.addr, RacePath::RelayToRelay, label)],
+                    dials: vec![(cand.addr, RacePath::Relay, label)],
                     accepts: 0,
-                    inbound: Arc::new(move |_| (RacePath::RelayToRelay, label)),
-                })
-            }),
-        }
-    };
-
-    // Half relay: our plain socket (the shared endpoint) dials the peer's
-    // relayed address. Needs only our UDP egress and the peer's permission.
-    let half = RaceLeg {
-        ready: Box::pin(async move {
-            let cand = peer.within(bound).await?;
+                    inbound: Arc::new(move |_| (RacePath::Relay, label)),
+                });
+            }
             crate::hooks::trace(&format!(
                 "tunlion: racing over {} to {} from our socket beside the direct candidates",
                 cand.label, cand.addr
@@ -219,12 +205,12 @@ pub fn race_legs(
                 // The link rides the peer's allocation, not ours.
                 relay: None,
                 endpoint: None,
-                dials: vec![(cand.addr, RacePath::HalfRelay, cand.label)],
+                dials: vec![(cand.addr, RacePath::Relay, cand.label)],
                 accepts: 0,
-                inbound: Arc::new(move |_| (RacePath::HalfRelay, cand.label)),
+                inbound: Arc::new(move |_| (RacePath::Relay, cand.label)),
             })
         }),
     };
 
-    vec![accept, relay_to_relay, half]
+    vec![accept, dial]
 }

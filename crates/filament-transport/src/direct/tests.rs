@@ -774,15 +774,15 @@ async fn a_relayed_connection_yields_to_a_direct_one() {
     };
     // A non-preferred direct connection inside the relay's grace wins over
     // the preferred relayed one held first.
-    let set = vec![after(10, (1, RacePath::RelayToRelay, true)), after(60, (2, RacePath::Direct, false))].into_iter().collect();
+    let set = vec![after(10, (1, RacePath::Relay, true)), after(60, (2, RacePath::Direct, false))].into_iter().collect();
     assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
     // No direct connection: the relayed one at its grace, not the budget.
-    let set = vec![after(10, (1, RacePath::RelayToRelay, false)), after(60_000, (2, RacePath::Direct, true))].into_iter().collect();
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(60_000, (2, RacePath::Direct, true))].into_iter().collect();
     let t0 = std::time::Instant::now();
     assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(1));
     assert!(t0.elapsed() < ms(800), "the relayed connection waited for the budget");
     // Of two relayed connections the preferred direction wins.
-    let set = vec![after(10, (1, RacePath::RelayToRelay, false)), after(40, (2, RacePath::RelayToRelay, true))].into_iter().collect();
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(40, (2, RacePath::Relay, true))].into_iter().collect();
     assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
     // A direct connection whose handshake completed is waited for past the
     // relay's grace (its authentication is slow).
@@ -794,7 +794,7 @@ async fn a_relayed_connection_yields_to_a_direct_one() {
         tokio::time::sleep(ms(600)).await;
         Ok((2, RacePath::Direct, false))
     });
-    let set = vec![after(10, (1, RacePath::RelayToRelay, true)), direct].into_iter().collect();
+    let set = vec![after(10, (1, RacePath::Relay, true)), direct].into_iter().collect();
     assert_eq!(pick(set, best).await, Some(2), "an answered direct connection was dropped for a relayed one");
 }
 
@@ -804,25 +804,20 @@ async fn a_relayed_connection_yields_to_a_direct_one() {
 fn race_rank_puts_every_direct_connection_above_every_relayed_one() {
     for d in [true, false] {
         for r in [true, false] {
-            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::RelayToRelay, r));
+            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Relay, r));
         }
         assert!(race_rank(RacePath::Direct, true) < race_rank(RacePath::Direct, false));
     }
     for d in [true, false] {
         for r in [true, false] {
-            assert!(race_rank(RacePath::HalfRelay, d) < race_rank(RacePath::RelayToRelay, r), "one relay hop before two");
-        }
-    }
-    for d in [true, false] {
-        for r in [true, false] {
             assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Punched, r));
-            assert!(race_rank(RacePath::Punched, d) < race_rank(RacePath::HalfRelay, r), "a punched path is direct");
+            assert!(race_rank(RacePath::Punched, d) < race_rank(RacePath::Relay, r), "a punched path is direct");
         }
     }
     assert_eq!(race_rank(RacePath::Direct, true), 0, "the one connection taken at once");
     let ms = std::time::Duration::from_millis;
-    assert_eq!(hold_grace(RacePath::RelayToRelay, ms(1)), RELAY_GRACE);
-    assert_eq!(hold_grace(RacePath::RelayToRelay, ms(400)), ms(1_600));
+    assert_eq!(hold_grace(RacePath::Relay, ms(1)), RELAY_GRACE);
+    assert_eq!(hold_grace(RacePath::Relay, ms(400)), ms(1_600));
     assert_eq!(hold_grace(RacePath::Direct, ms(1)), preferred_grace(ms(1)));
 }
 

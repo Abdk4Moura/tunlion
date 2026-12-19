@@ -1446,8 +1446,8 @@ mod path_rank_tests {
         let cases = [
             ("direct-quic", RacePath::Direct),
             ("holepunched", RacePath::Punched),
-            ("relay via cloudflare", RacePath::HalfRelay),
-            ("relay via tunlion", RacePath::RelayToRelay),
+            ("relay via cloudflare", RacePath::Relay),
+            ("relay via tunlion", RacePath::Relay),
         ];
         for (la, pa) in cases {
             for (lb, pb) in cases {
