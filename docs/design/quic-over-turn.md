@@ -2,8 +2,9 @@
 
 > Status: approved design (2026-12-18). The owner decided every question in
 > section 8; the decisions are recorded there. Implementation follows the plan
-> in section 9, one PR per step. Steps 1, 2 and 2b have shipped (#1343 to
-> #1346, #1349 to #1351); section 11 records what 2b changed and measured.
+> in section 9, one PR per step. Steps 1, 2, 2b and 3b have shipped (#1343 to
+> #1346, #1349 to #1353); sections 11 and 12 record what 2b and 3b changed
+> and measured.
 
 Paths are relative to the repository. `transport/` is
 `crates/filament-transport/src/`, `peerloop/` is `crates/filament-peerloop/src/`.
@@ -444,7 +445,8 @@ the peer sees our relayed address and nothing else. `direct_permitted` becomes
 "which candidates may be offered", still decided once at `Conn` construction.
 `--no-relay` (`peerloop/host.rs:438-439`) offers no `relay` candidate.
 
-**Upgrade back to direct.** On a relayed link the existing upgrade prober keeps
+**Upgrade back to direct.** (As shipped in 3b, #1352 and #1353; section 12.)
+On a relayed link the existing upgrade prober keeps
 trying direct (`peerloop/conn/stall.rs:177,837`) and a direct winner is installed
 beside it; `link_order` prefers it, and the handoff or `route_link` moves the
 work. Nothing new.
@@ -701,7 +703,7 @@ step builds and tests on build-1 or CI.
 | 1. Relay socket (#1344) | `transport/relay/socket.rs`: control transactions on `turn::proto`, ChannelData data path, `AsyncUdpSocket`, `lost` latch, over the UDP leg. Not wired to any link. | M | 7.1 green; quinn loopback over `turn::server` at least 80 % of the raw rate |
 | 2. Candidate and race | server and leg order (coturn first), TCP/TLS legs through `turn_bridge` with a non-ICE trigger; a per-attempt allocation offered as a `relay` candidate and raced as rung 3 after rung 1 and rung 2 (relay to relay on a capable server); `path_rank`; route words. Split out to 2b: hole-punching on by default with the gates it changes, the Cloudflare half-relay shape, and the daemon-wide allocation; `relay` in `transport-offer`; relay endpoint in `race_connect_labeled`; `path_rank`; `LinkObs.route` replaces `direct`; worker count zero on relay; route labels and `doctor`/`reach`/`devices` (section 6). Hole-punching on by default (8.10). WebRTC still exists behind it. | M | 7.2 R1 to R7 and 7.3 green; existing direct and LAN gates unchanged |
 | 2b. Beside rung 1 (done, section 11) | The relay raced beside rung 1 with a grace (#1349); the half-relay shape and relay order (#1350); hole-punching on by default as a leg of the same race, with the gates it changes (#1351). | M | relay-quic-gates T3 (relayed cold send within 1.5 s of direct), P1, T4; the half-relay Rust gate |
-| 3b. Relayed to direct | A relayed QUIC link upgrades itself to direct when a direct path appears: make before break, through the handoff and stall-ladder machinery, one link at a time. Then `RELAY_GRACE` can shrink. | M | direct blocked then unblocked: the link ends up direct within a bound, no transfer interrupted |
+| 3b. Relayed to direct (done, section 12) | A relayed QUIC link upgrades itself to direct when a direct path appears, make before break, one link at a time (#1352). A send riding it moves at a frame boundary through the handoff, and no end releases the relay under a send (#1353). Then `RELAY_GRACE` can shrink. | M | relay-quic-gates U1: direct blocked then unblocked, the link is direct within 30 s, mid-send, no cut, no resume, byte-exact |
 | 3. Rung (d) on QUIC | The stall ladder's relay rung re-races with only the relay candidate; `--relay` becomes relay-candidate-only; the relay-fallback sim (`TUNLION_TEST_FREEZE_PERSIST`, `transport/direct.rs:122-137`) completes over QUIC relay. | M | relay-fallback gate and stall sims green with no WebRTC build for CLI peers |
 | 4. Loss and rotation | Allocation-loss detection (4.7), make-before-break re-allocation, credential rotation at 80 %, server failover. | M | 7.4 green; R8 green |
 | 5. Real fleet | Section 7.5 on the Mac and pop-os, coturn then Cloudflare. | S | Every check in 7.5 passes |
@@ -787,3 +789,22 @@ reason in the gate:
 - whoami-candidate
 
 Before, `TUNLION_DIRECT_TEST_BLOCK=1` alone left only WebRTC.
+
+## 12. Step 3b results
+
+What shipped (#1352, #1353):
+
+- **Arming.** A link the relay leg won is armed for the upgrade prober at adoption, and when answering a peer's probe. It gets no `relay_committed`: a re-dial of that pid still races direct first. One predicate, `served_on_relay`, says which pids the prober serves: committed to WebRTC's relay, on a relayed QUIC link, or holding the relay it is switching away from until the proven edge. A probe race runs no relay legs.
+- **Moving a send.** A send riding the link (a warm send through the daemon) rides a frame gate (`handoff::HandoffTransport`) registered per link. At the proven edge it moves by the promotion's barrier: `path-promote` on the relay after its last frame, then frames continue on direct once the peer answers `path-promoted`.
+- **The peer's answer.** The peer answers when it reads the direct link: at once, or at its own adoption if it is still verifying. The relay stays a valid source for that link's frames and controls until released (`ResilienceState::draining`). Before that, the exact-source gate dropped the relay's in-flight frames and the ask once an end had adopted direct.
+- **Release.** Each end releases its held relay once nothing has crossed it for 500 ms, or at 30 s.
+
+Measured 2026-12-19 on build-1 with `relay-quic-gates.sh` U1 (ci-test builds). Two daemons link over the relay with direct blocked, a 2 GB send rides the daemon link, then direct is unblocked:
+
+| | Before #1352 | #1352 | #1353 |
+| --- | --- | --- | --- |
+| Link upgraded to direct | never | 5.6 to 6.5 s after direct opened | 5.9 s after direct opened |
+| The send across the switch | stays on the relay | cut, resumed at the acked offset (676 to 702 MiB), nothing resent | moved at a frame boundary, no cut, no resume |
+| Send result | byte-exact | byte-exact | byte-exact |
+
+The 6 s is the prober's first probe (`TUNLION_UPGRADE_FIRST_MS`, 5 s) plus the 2.5 s verify window. With the upgrade in place, `RELAY_GRACE` (4.4) can shrink: a direct path whose first flight was lost no longer leaves a link on the relay for its lifetime, only until the next probe.
