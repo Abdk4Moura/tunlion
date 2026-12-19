@@ -51,6 +51,9 @@ def snapshot(s: m.State):
         "devices": {l: {"hist": d.hist, "name": d.name, "online": d.online} for l, d in s.devs},
         "grants": sorted(map(list, s.grants)),
         "partition": sorted(s.partition),
+        # A signed change some device has not heard yet (a rename or a removal
+        # made across a partition): the devices' stores differ until the heal.
+        "unheard": bool(s.unheard or s.unheard_cut),
     }
 
 
