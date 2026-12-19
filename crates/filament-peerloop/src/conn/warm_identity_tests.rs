@@ -10428,11 +10428,15 @@ async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
                 crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib).is_empty(),
                 "proof-only {proof_pid}, admitted {real_pid}, ours lower: {ours_lower}"
             );
-            // Allowed arm: once a fleet-hello admits it too, one is dropped.
+            // Allowed arm: once a fleet-hello admits it too, one is dropped
+            // (which one is the lowest channel binding's call, the same on
+            // both ends: `lan_duplicates`).
             conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
             conn.observe_heartbeats();
             conn.observe_heartbeats();
-            assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib), vec![real_pid.to_string()]);
+            let dropped = crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib);
+            assert_eq!(dropped.len(), 1, "two admitted links reduce to one: {dropped:?}");
+            assert!(dropped[0] == real_pid || dropped[0] == proof_pid, "{dropped:?}");
         }
     }
 }

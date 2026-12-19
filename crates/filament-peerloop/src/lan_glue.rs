@@ -371,28 +371,27 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
     }
 }
 
-/// Duplicate LAN links to one verified sibling: two that dialed each other at
-/// once each hold a link from each side. Both ends keep the same one, the
-/// link the LOWER device key dialed, from facts both hold the same way (the
-/// two verified certificate keys, and which side dialed each link), and drop
-/// the rest. Of several links of that shape (the lower key's re-dial raced
-/// its own first dial), the one with the lowest channel binding, which both
-/// ends of a connection derive alike: never the first by pid, which each end
-/// names its own way. A side holding no link of the kept shape drops nothing,
-/// so a race never leaves the pair with no link. `links` is (pid, we_dialed,
-/// channel binding). Pure.
+/// Duplicate LAN links to one verified sibling. Both ends must keep the same
+/// one, from facts both hold the same way.
+///
+/// When every link has a channel binding (every QUIC link does), the one kept
+/// is the lowest binding: both ends of a connection derive the same exporter,
+/// so they keep the same connection whoever dialed it and whatever pid each
+/// end gave it. Which side dialed is not such a fact (a link met through a
+/// reused mesh connection is recorded as dialed by neither end), and the
+/// first by pid never is (each end names its links its own way): either
+/// kept a different connection on each end, and both died.
+///
+/// Without bindings, the link the LOWER device key dialed, as before: a side
+/// holding no link of that shape drops nothing, so a race never leaves the
+/// pair with no link. `links` is (pid, we_dialed, channel binding). Pure.
 pub fn lan_duplicates(links: &[(String, bool, Option<Vec<u8>>)], ours_is_lower: bool) -> Vec<String> {
-    // `None` (a transport with no binding) sorts after every binding.
-    let Some(keep) = links
-        .iter()
-        .filter(|(_, we_dialed, _)| *we_dialed == ours_is_lower)
-        .min_by(|a, b| match (&a.2, &b.2) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.0.cmp(&b.0),
-        })
-    else {
+    let keep = if links.iter().all(|(_, _, cb)| cb.is_some()) {
+        links.iter().min_by(|a, b| a.2.cmp(&b.2))
+    } else {
+        links.iter().find(|(_, we_dialed, _)| *we_dialed == ours_is_lower)
+    };
+    let Some(keep) = keep else {
         return Vec::new();
     };
     links.iter().filter(|(p, _, _)| p != &keep.0).map(|(p, _, _)| p.clone()).collect()
@@ -547,6 +546,25 @@ mod tests {
         // up): nothing is dropped.
         assert!(lan_duplicates(&[ba.clone()], true).is_empty());
         assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false, None)], true).is_empty());
+    }
+
+    /// Which side dialed a link is not a fact both ends hold alike: a link
+    /// met through a reused mesh connection is recorded as dialed by neither
+    /// end. The lower end then held no link "of the kept shape" and dropped
+    /// nothing, the higher end dropped one, and the lower end placed an exec
+    /// on the one being dropped (exec gate R on 638fb237). Both ends keep the
+    /// same single link, the lowest channel binding, whoever dialed.
+    #[test]
+    fn both_ends_keep_the_same_single_lan_link_whoever_dialed() {
+        let (c1, c2) = (Some(vec![1u8; 32]), Some(vec![2u8; 32]));
+        let lower = [("a1".to_string(), false, c2.clone()), ("a2".to_string(), false, c1.clone())];
+        let higher = [("b1".to_string(), false, c1.clone()), ("b2".to_string(), false, c2.clone())];
+        let kept = |links: &[(String, bool, Option<Vec<u8>>)], lower_end: bool| -> Vec<Option<Vec<u8>>> {
+            let dropped = lan_duplicates(links, lower_end);
+            links.iter().filter(|(p, _, _)| !dropped.contains(p)).map(|(_, _, cb)| cb.clone()).collect()
+        };
+        assert_eq!(kept(&lower, true), vec![c1.clone()], "the lower end kept more than one link");
+        assert_eq!(kept(&higher, false), vec![c1], "the higher end kept a different link");
     }
 
     /// Two links of the kept shape (the lower key dialed both: a re-dial
