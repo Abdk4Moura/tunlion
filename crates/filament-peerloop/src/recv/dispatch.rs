@@ -2282,16 +2282,17 @@ pub(in crate::recv::dispatch) async fn dial_unlinked_members(
     );
     for p in waiting {
         let pid = p["id"].as_str().unwrap_or_default().to_string();
-        // A presence is not the sid making contact. One whose retry ladder
-        // gave up stays retired for its window (2 minutes, doubling per
-        // re-retirement to 30): `maybe_adopt` is a Contact and would lift the
-        // retirement, and this runs on every warm-hold tick, which restarted a
-        // fresh five-rung ladder ten seconds after each exhaustion, forever,
-        // toward a sid that never answers. Contact from the sid itself
-        // (`note_sid_contact`) or a new sid still dials at once.
-        if conn.sid_retired(&pid) {
+        // A presence is not the sid making contact: `maybe_adopt` is a Contact
+        // and lifts a retirement, and this runs on every warm-hold tick, which
+        // restarted a fresh five-rung ladder ten seconds after each
+        // exhaustion, forever, toward a sid that never answers. So a member
+        // whose ladder gave up waits for the one member-redial decision: its
+        // window, capped at the heal-detection bound, or a local network
+        // change. Contact from the sid itself (`note_sid_contact`) or a new
+        // sid still dials at once.
+        if !conn.member_redial_due(&pid) {
             log.debug(&format!(
-                "member {pid} not dialled: its retry ladder gave up and it is retired until its window ends or it signals"
+                "member {pid} not dialled: its retry ladder gave up; it is dialled again within the heal bound or on a network change"
             ));
             continue;
         }
@@ -2389,6 +2390,40 @@ mod member_presence_tests {
             .await
             .expect("dial");
         assert!(!conn.sid_retired(pid), "a member past the heal bound was left retired: a healed path is never found");
+    }
+
+    /// A local network change (an interface back, a new address) is the one
+    /// local event that a lost path may exist again: a member whose ladder
+    /// gave up a moment ago is dialled at once, not after its window.
+    #[tokio::test]
+    async fn a_local_network_change_dials_a_retired_member_at_once() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-path-back";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 0, std::time::Duration::from_secs(1));
+        conn.network_changed_for_test();
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(!conn.sid_retired(pid), "a network change after the retirement did not dial the member");
+    }
+
+    /// The member-redial decision, every branch. Pure.
+    #[test]
+    fn the_member_redial_decision() {
+        use crate::conn::{member_redial_due, MEMBER_HEAL_BOUND};
+        use std::time::Duration;
+        let at = filament_transport::clock::now();
+        let s = Duration::from_secs(1);
+        assert!(member_redial_due(false, None, None, at), "not retired: dialled");
+        assert!(!member_redial_due(true, None, None, at + MEMBER_HEAL_BOUND), "a digest suppression alone is not redialled here");
+        assert!(!member_redial_due(true, Some((at, 0)), None, at + s), "within its window");
+        assert!(member_redial_due(true, Some((at, 0)), None, at + MEMBER_HEAL_BOUND), "its window passed");
+        assert!(member_redial_due(true, Some((at, 4)), None, at + MEMBER_HEAL_BOUND), "a long window is capped at the heal bound");
+        assert!(member_redial_due(true, Some((at, 4)), Some(at + s), at + s + s), "a network change after the retirement");
+        assert!(!member_redial_due(true, Some((at + s, 4)), Some(at), at + s + s), "a network change before it is not one");
     }
 
     /// One way to link a member the registry vouches for: the warm tick and a

@@ -78,6 +78,10 @@ pub struct ResilienceState {
     /// signal, we re-probe IMMEDIATELY. Polled cheaply each tick (no platform
     /// netlink dependency); the portable best-effort trigger the plan asks for.
     pub iface_snapshot: Vec<String>,
+    /// When the local interface set last changed (`note_network_change`): the
+    /// one local network-change signal, read by the upgrade prober and by the
+    /// member redial (`Conn::member_redial_due`).
+    pub net_changed_at: Option<Instant>,
     /// When each peer's current inbound/outbound transfer became in flight, so
     /// the bytes-moved watchdog measures silence since the transfer began, not
     /// since the link was opened. See `detect_stall`.
@@ -1104,6 +1108,26 @@ impl Conn {
     /// direct dial ALONGSIDE the relay link (warm direct standby) without
     /// disturbing it. Also detects a local interface change (`iface_snapshot`) and
     /// re-probes IMMEDIATELY, the "walked home onto wifi" trigger.
+    /// The one local network-change signal: the interface set (`getifaddrs`,
+    /// the addresses the OS has, overlay excluded) differs from the last
+    /// tick's. A change (wifi to cellular, a new route surfacing a new local
+    /// IP, an interface coming back) is when a path that was gone may exist
+    /// NOW: the upgrade prober re-probes and the member redial dials members
+    /// with no link at once. Records `net_changed_at`; true on a change (the
+    /// first reading is not one).
+    pub fn note_network_change(&mut self) -> bool {
+        let snap = direct::local_ip_snapshot_with_context(&self.transport_context);
+        if snap == self.resil.iface_snapshot {
+            return false;
+        }
+        let changed = !self.resil.iface_snapshot.is_empty();
+        self.resil.iface_snapshot = snap;
+        if changed {
+            self.resil.net_changed_at = Some(Instant::now());
+        }
+        changed
+    }
+
     pub async fn tick_upgrade_prober(&mut self) {
         // Observe verdicts here, not only in the receive loop: processes
         // without one (the one-shot CLI sender) never advance a registry
@@ -1135,6 +1159,9 @@ impl Conn {
         for intent in intents {
             self.act_on_redial(&intent).await;
         }
+        // Read on every tick, ahead of the prober's gates: the member redial
+        // reads it too.
+        let net_changed = self.note_network_change();
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
@@ -1142,25 +1169,17 @@ impl Conn {
         if self.resil.upgrade_probe.is_empty() {
             return;
         }
-        // Network-change trigger: a change to the local interface set is the
-        // strongest "a new direct path may exist NOW" signal we can read without a
-        // platform netlink dependency. On change, reset every armed probe's
-        // backoff to fire immediately (catches the wifi/cellular handoff instantly).
-        let snap = direct::local_ip_snapshot_with_context(&self.transport_context);
-        if snap != self.resil.iface_snapshot {
-            if !self.resil.iface_snapshot.is_empty() {
-                // DEBUG, resilience internal (upgrade-probe trigger).
-                self.log.debug(&self.log.paint(
-                    Tone::Dim,
-                    "  network changed, re-probing for a direct path now",
-                ));
-                for up in self.resil.upgrade_probe.values_mut() {
-                    if up.standby.is_none() {
-                        up.next_at = Some(Instant::now()); // fire ASAP
-                    }
+        if net_changed {
+            // DEBUG, resilience internal (upgrade-probe trigger).
+            self.log.debug(&self.log.paint(
+                Tone::Dim,
+                "  network changed, re-probing for a direct path now",
+            ));
+            for up in self.resil.upgrade_probe.values_mut() {
+                if up.standby.is_none() {
+                    up.next_at = Some(Instant::now()); // fire ASAP
                 }
             }
-            self.resil.iface_snapshot = snap;
         }
 
         let now = Instant::now();
