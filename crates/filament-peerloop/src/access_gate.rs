@@ -1044,6 +1044,13 @@ fn decide_or_busy(
     // command that changed the store sends before it returns). One way to
     // decide, and it never waits on the store's lock or on a write queued
     // behind it.
+    // Except an admission while ANOTHER process holds the store's lock: it
+    // may be writing a revoke or a freeze the daemon has not been told of
+    // (the access-sync it sends comes after the write). Refused at once,
+    // as busy: fail closed, bounded, and it never waits for the lock.
+    if admission && access_store::held_by_another_process(&dir) {
+        return Err(StoreBusy);
+    }
     if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
         return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
     }
@@ -2171,6 +2178,56 @@ mod tests {
         .await;
         assert!(!before, "no grant yet");
         assert!(after, "the grant written through the cache was not decided over");
+    }
+
+    /// While ANOTHER process holds the store's lock it may be writing a
+    /// change (a revoke, a freeze) the daemon has not been told of yet: an
+    /// admission then refuses at once rather than admit on the facts from
+    /// before it. Fail closed, bounded, and it never waits for the lock. (The
+    /// daemon's own writes hold the lock too, and do not stop admissions:
+    /// `an_admission_on_the_loop_does_not_wait_for_the_store`.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_admission_while_another_process_holds_the_lock_refuses_at_once() {
+        use super::test_store::TestMesh;
+        use std::io::BufRead;
+        const ME: [u8; 32] = [0x47; 32];
+        const PEER: [u8; 32] = [0x48; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let lock = m.dir.join("access").join("access.lock");
+        // One process holds the lock and is the one killed (flock(1) would
+        // leave its command holding the inherited descriptor).
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exec 9>\"$0\"; flock 9; echo held; exec sleep 60")
+            .arg(&lock)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh and flock(1)");
+        let mut line = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "held");
+        let (v, took) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let at = std::time::Instant::now();
+            let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+            (v, at.elapsed())
+        })
+        .await;
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(!v.allowed, "admitted while another process held the store's lock");
+        assert!(took < std::time::Duration::from_millis(500), "the refusal waited {took:?}");
+        let v = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell))
+        })
+        .await;
+        assert!(v.allowed, "admitted again once the lock is free");
     }
 
     /// An admission made off the loop on the daemon (the exec-open and

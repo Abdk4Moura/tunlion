@@ -3356,6 +3356,38 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
 
 pub struct AccessLock {
     _file: File,
+    path: PathBuf,
+}
+
+/// The store locks this process holds now, by lock path: a lock that is busy
+/// while this process holds none of it is another process's.
+static HELD_HERE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, usize>>> = std::sync::Mutex::new(None);
+
+fn note_held(path: &Path, delta: isize) {
+    let mut g = HELD_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    let n = map.entry(path.to_path_buf()).or_insert(0);
+    *n = (*n as isize + delta).max(0) as usize;
+    if *n == 0 {
+        map.remove(path);
+    }
+}
+
+/// Does another process hold the store lock under `config_dir` now? It may be
+/// writing a change the daemon has not been told of yet. False while this
+/// process holds it (its own writes), and when the lock is free. A lock that
+/// cannot even be tried counts as held. Never waits.
+pub fn held_by_another_process(config_dir: &Path) -> bool {
+    let lock_path = config_dir.join(ACCESS_DIR).join(LOCK_FILE);
+    let mine = HELD_HERE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&lock_path));
+    if mine {
+        return false;
+    }
+    !matches!(AccessLock::acquire_mode(&lock_path, false), Ok(Some(_)))
 }
 
 
@@ -3543,12 +3575,14 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
-        Ok(Some(AccessLock { _file: file }))
+        note_held(path, 1);
+        Ok(Some(AccessLock { _file: file, path: path.to_path_buf() }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
+        note_held(&self.path, -1);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
