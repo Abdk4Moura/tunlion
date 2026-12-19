@@ -1867,7 +1867,7 @@ pub(crate) async fn send_cmd(
                         "  no word from the receiver for {}s while an offer waits: severing the link to re-dial",
                         t.keepalive_silence_ms().unwrap_or_default() / 1000
                     ));
-                    t.sever();
+                    conn.sever_after_notice(&active).await;
                 }
             }
             let severed = conn
@@ -1906,7 +1906,7 @@ pub(crate) async fn send_cmd(
         conn.tick_upgrade_prober().await;
         let Some(ev) = ev else { continue };
 
-        let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        let Some((ev, event_source)) = conn.stage_event(ev) else { continue };
         // The one place the send loop receives a control frame from a link:
         // say what arrived, so a send that logs "no answer" can be told apart
         // from one whose answers never reached the loop.
@@ -2305,7 +2305,10 @@ pub(crate) async fn send_cmd(
                     // winner posts DirectUpgradeReady (verify-before-upgrade), never
                     // clobbering the serving relay link.
                     if data["probe"].as_bool() == Some(true) {
-                        conn.answer_upgrade_probe(&from, None).await;
+                        // `relay_only`: the peer's stall ladder is moving the
+                        // link onto the relay (rung d over QUIC).
+                        let relay_only = data["relay_only"].as_bool() == Some(true);
+                        conn.answer_upgrade_probe(&from, None, relay_only).await;
                     }
                     // Bug 2: same buffer-and-replay as the recv-side handler.
                     // The receiver's re-dial transport-offer may arrive before
@@ -2704,13 +2707,20 @@ pub(crate) async fn send_cmd(
                             }
                         });
                     } else if is_direct {
+                        // The words reach and doctor use (RouteKind::reach_words),
+                        // so a relayed QUIC link reads "relay (tunlion)".
+                        let label = crate::conn::shown_direct_route(&direct_route, &t);
                         ui::debug(&format!(
                             "    {}",
                             ui::paint(
                                 ui::Tone::Dim,
-                                &format!("route: {}", crate::conn::shown_direct_route(&direct_route, &t))
+                                &format!("route: {}", filament_peerloop::route_kind::RouteKind::reach_words(&label))
                             )
                         ));
+                        // Relay honesty (§3.3) holds on a relayed QUIC link too.
+                        if filament_peerloop::route_kind::RouteKind::is_relay(&label) {
+                            ui::critical(&format!("    {}", relay_banner()));
+                        }
                     }
                     // L1-a: on the `--code` path, run the ephemeral SPAKE2
                     // ceremony BEFORE offering any byte. While auth is pending,
@@ -3410,6 +3420,12 @@ pub(crate) async fn send_cmd(
                             ));
                         }
                     }
+                }
+                Some("link-revoked") if filament_peerloop::conn::PathRefusal::from_frame(&v).is_some() => {
+                    // This is a path decision, not a denial of the transfer.
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        None, conn.reply_transports(&pid, event_source), &v,
+                    ).await;
                 }
                 // The receiver forgot or revoked this device while the send ran
                 // and is closing the link: a refusal (exit 4), not a lost peer.

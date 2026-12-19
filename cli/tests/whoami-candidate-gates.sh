@@ -24,11 +24,17 @@
 # nothing downstream of it was attributable. The namespace-with-a-NAT version is
 # the trustworthy control for the consequence, and is deliberately deferred.
 #
-# WHY THERE IS NO SECOND OPINION TO CATCH A WRONG ANSWER. rung-2's STUN srflx is
-# gated on TUNLION_HOLEPUNCH, default OFF (holepunch.rs). The WebRTC path's STUN
-# list is whatever `{server}/api/config` returns (net.rs `fetch_config`), so the
-# signaling server names its own contradictors. Two sources chosen by one party
-# are one source.
+# WHY THERE IS NO SECOND OPINION TO CATCH A WRONG ANSWER. rung-2's STUN srflx
+# (hole-punching, on by default since the QUIC-over-TURN work, design 8.10)
+# and the WebRTC path's STUN both use the STUN list `{server}/api/config`
+# returns (net.rs `fetch_config`), so the signaling server names its own
+# contradictors. Two sources chosen by one party are one source.
+#
+# Every arm runs with hole-punching off (TUNLION_HOLEPUNCH=0, in run_arm). The
+# gate is about rung 1's candidate set and what the fallback says about it;
+# the punched path races beside rung 1 and, on a host whose STUN view reaches
+# itself, would win the arms that must fall back. Before punching was on by
+# default, the arms ran with it off implicitly.
 #
 # INJECTION POINT. The lie is told by the SERVER, over the wire, at the real
 # trust boundary: a proxy in front of the fixture backend answers /api/whoami
@@ -263,10 +269,10 @@ run_arm() {
   # TUNLION_UID is REQUIRED: without it `is_self_uid` sees two processes of one
   # install and takes the tcp-localhost shortcut, which gathers no public
   # candidate at all - the path under test would be skipped entirely.
-  env TUNLION_CONFIG_DIR="$DA" TUNLION_UID="alpha$$" TUNLION_L2=1 ${ARM_EXTRA:-} \
+  env TUNLION_CONFIG_DIR="$DA" TUNLION_UID="alpha$$" TUNLION_L2=1 TUNLION_HOLEPUNCH=0 ${ARM_EXTRA:-} \
       "$BIN" ${ARM_FLAGS:-} --server "$PROXY" up --dir "$WORK/Adrop" >"$WORK/$label-alpha.log" 2>&1 &
   local ap=$!; FIX_PIDS+=("$ap")
-  env TUNLION_CONFIG_DIR="$DB" TUNLION_UID="bravo$$" TUNLION_L2=1 ${ARM_EXTRA:-} \
+  env TUNLION_CONFIG_DIR="$DB" TUNLION_UID="bravo$$" TUNLION_L2=1 TUNLION_HOLEPUNCH=0 ${ARM_EXTRA:-} \
       "$BIN" ${ARM_FLAGS:-} --server "$PROXY" up --dir "$WORK/Bdrop" >"$WORK/$label-bravo.log" 2>&1 &
   local bp=$!; FIX_PIDS+=("$bp")
   sleep 18

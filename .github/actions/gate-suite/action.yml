@@ -35,6 +35,9 @@ runs:
       run: |
         set -euo pipefail
         bins=(tunlion)
+        if [ "${{ inputs.shard }}" = daemon ]; then
+          bins+=(turn_fixture)
+        fi
         if [ "${{ inputs.shard }}" = core-web ]; then
           bins+=(receive-code send-code join-invitation join-key)
         fi
@@ -106,10 +109,13 @@ runs:
         TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
         TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
         TUNLION_CORE_KEY_BIN: ${{ github.workspace }}/target/ci-test/join-key
+        TURN_FIXTURE: ${{ github.workspace }}/target/ci-test/turn_fixture
       shell: bash
       run: |
         set -uo pipefail
         declare -A EXPECT=(
+          # 12: R1 R2 R3 P1 U1 T1 T4 T2 T3 R5 R4 plus the pairing setup.
+          [cli/tests/relay-quic-gates.sh]=12
           [cli/tests/membership-gates.sh]=8
           [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
@@ -247,6 +253,7 @@ runs:
               cli/tests/scripting-contract-gates.sh
               cli/tests/state-ux-gates.sh
               cli/tests/exec-stream-gates.sh
+              cli/tests/relay-quic-gates.sh
             )
             ;;
           *)

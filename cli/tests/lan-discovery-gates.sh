@@ -41,7 +41,10 @@
 #            Then B's inbound is closed too, so both sides are behind NAT, and
 #            nothing reconnects (both-nat): that case needs a rendezvous.
 #   natrtc   the nat topology, but the first link is WebRTC (the direct-QUIC
-#            race forced to fail, TUNLION_DIRECT_TEST_BLOCK=1; a daemon takes
+#            race forced to fail, TUNLION_DIRECT_TEST_BLOCK=1 with
+#            hole-punching off, TUNLION_HOLEPUNCH=0: the punch now races
+#            beside rung 1 by default and the local STUN server would let it
+#            win, where before the block alone left only WebRTC; a daemon takes
 #            direct QUIC whatever TUNLION_DIRECT says, to avoid glare) over
 #            ICE with a local STUN server that sees B
 #            at its public address: B's server-reflexive candidate is the
@@ -413,7 +416,7 @@ run_scenario() {
   unblock_server
   # natrtc: the direct-QUIC race fails in the learn phase, so the link is
   # WebRTC (on-webrtc checks it).
-  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT_TEST_BLOCK=1; else start_daemons; fi
+  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0; else start_daemons; fi
   if learned; then ok "$name/learn: both sides remembered the other (key + addresses)"; else bad "$name/learn: no lan hello was exchanged"; fi
   if [ "$name" = nat ] || [ "$name" = natrtc ]; then
     if path_kept; then

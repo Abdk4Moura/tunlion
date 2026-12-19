@@ -10,7 +10,9 @@
 #
 # Same host, fixture signaling. TUNLION_TEST_DIRECT_DELAY_MS models a
 # cross-network QUIC race that takes a while to win; TUNLION_DIRECT_TEST_BLOCK
-# models one that never does.
+# with TUNLION_HOLEPUNCH=0 models one that never does (hole-punching is on by
+# default and races beside rung 1, so the block alone no longer stops every
+# QUIC path on a host whose STUN view reaches itself).
 #
 # Gates:
 #   M1  QUIC held back 4 s: the whole file is delivered and its sha256
@@ -139,7 +141,7 @@ fi
 
 # ------------------------------------------------------------------- M3 --
 say "M3: QUIC never comes up, the transfer stays on WebRTC with no stall"
-transfer m3 "$SMALL" TUNLION_DIRECT_TEST_BLOCK=1
+transfer m3 "$SMALL" TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0
 S="$WORK/m3/send.log"
 auth=$(at "$S" "authenticated, sending"); landed=$(at "$S" "delivered \+ verified")
 echo "## m3: authenticated ${auth:-?}s, delivery acked ${landed:-?}s"

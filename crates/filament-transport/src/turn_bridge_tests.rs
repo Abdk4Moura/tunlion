@@ -470,6 +470,21 @@ async fn bridge_sockets_have_a_bounded_send_buffer() {
     assert!(size >= STREAM_SNDBUF as usize / 2, "send buffer {size} is implausibly small");
 }
 
+/// A relayed QUIC link orders the legs itself (`relay::path`): every bridge
+/// proceeds at once, whatever the ICE-era windows say, until the link settles.
+#[test]
+fn a_caller_that_orders_the_legs_is_never_held() {
+    for at in [0, 500, 1500, 10_000] {
+        let v = GateView { caller_orders: true, ..view(at) };
+        assert_eq!(gate(StreamKind::Tcp, &v), Gate::Proceed, "tcp at {at}");
+        assert_eq!(gate(StreamKind::Tls, &v), Gate::Proceed, "tls at {at}");
+        let v = GateView { caller_orders: true, udp_relay: true, tcp_relay: true, ..view(at) };
+        assert_eq!(gate(StreamKind::Tls, &v), Gate::Proceed, "no ICE candidate holds it back");
+        let v = GateView { caller_orders: true, settled: true, ..view(at) };
+        assert_eq!(gate(StreamKind::Tcp, &v), Gate::Suppress, "a settled link still refuses");
+    }
+}
+
 #[test]
 fn a_settled_link_suppresses_both_stream_transports() {
     for at in [0, 1500, 10_000] {

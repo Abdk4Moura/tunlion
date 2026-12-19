@@ -1641,6 +1641,8 @@ fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPe
         racing: false,
         endpoint: None,
         punch_sock: None,
+        peer_relay: Default::default(),
+        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2576,6 +2578,8 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
             racing: false,
             endpoint: None,
             punch_sock: None,
+            peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2667,6 +2671,8 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
             racing: false,
             endpoint: None,
             punch_sock: None,
+            peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2720,6 +2726,8 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
                 racing: false,
                 endpoint: None,
                 punch_sock: None,
+                peer_relay: Default::default(),
+                relay_only: false,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2800,6 +2808,8 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
             racing: false,
             endpoint: None,
             punch_sock: None,
+            peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2860,6 +2870,7 @@ struct Rec {
     name: &'static str,
     log: Arc<std::sync::Mutex<Vec<String>>>,
     alive: AtomicBool,
+    closed: tokio::sync::Notify,
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
@@ -2870,6 +2881,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
             beat_nonce: std::sync::Mutex::new(None),
@@ -2884,6 +2896,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: None,
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -2898,6 +2911,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: Some(net::SourceId::next()),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -2939,6 +2953,11 @@ impl Transport for Rec {
         })
     }
     fn force_close(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.closed.notify_one();
+    }
+    fn sever(&self) {
+        self.log.lock().unwrap().push(format!("{}:severed", self.name));
         self.alive.store(false, Ordering::Relaxed);
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -2992,6 +3011,8 @@ fn armed_promotion(
             racing: true,
             endpoint: None,
             punch_sock: None,
+            peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -3030,6 +3051,8 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
             racing: false,
             endpoint: None,
             punch_sock: None,
+            peer_relay: Default::default(),
+            relay_only: false,
             my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -3446,7 +3469,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     // While handed, another attempt is not adopted and changes nothing.
     let foreign: Arc<dyn Transport> = Rec::with_attempt("foreign", &log, net::AttemptId::next());
     assert_eq!(conn.adopt_direct(pid, foreign.clone(), "direct-quic"), DirectAdoption::Rejected);
-    assert!(foreign.is_dead());
+    await_path_close(&mut conn, pid, foreign.as_ref()).await;
     assert!(!conn.link(pid).expect("the serving link").direct);
     assert!(conn.promote.entries.get(pid).is_some_and(|p| p.handed));
     assert!(conn.direct_pending.contains_key(pid));
@@ -3752,6 +3775,8 @@ fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectP
         racing: false,
         endpoint: None,
         punch_sock: None,
+        peer_relay: Default::default(),
+        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -5416,7 +5441,7 @@ async fn a_revoked_armed_pending_cannot_be_resurrected_by_late_ready() {
         DirectAdoption::Rejected
     ));
     assert!(!conn.links.contains_key(pid), "late ready resurrected a link");
-    assert!(t.is_dead(), "the rejected incoming transport was not closed");
+    await_path_close(&mut conn, pid, t.as_ref()).await;
     assert!(conn.expired_direct().is_empty(), "a revoked pending fell back");
 }
 
@@ -5645,7 +5670,7 @@ async fn revoked_binding_is_rejected_before_adoption_mutation() {
         conn.adopt_direct(pid, incoming.clone(), "direct-quic"),
         DirectAdoption::Rejected
     ));
-    assert!(incoming.is_dead());
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
     let link = &conn.links[pid];
     assert!(Arc::ptr_eq(link.transport.as_ref().unwrap(), &serving));
     assert_eq!(link.generation, 7);
@@ -5951,22 +5976,34 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     );
 }
 
-/// The DoS guard: a link that is SERVING bytes is never torn down for an
-/// offer that merely claims a new peer connection; it keeps the old
-/// renegotiation path and its transport.
+/// A link whose peer still ANSWERS (verdict Up) is never torn down for an
+/// offer its responder refuses: `drop_link`'s gate keeps it, with its peer
+/// and transport. The refusal is logged; the offerer still has the working
+/// link it is answering on. A link whose peer does not answer is replaced,
+/// see `a_refused_offer_is_answered_by_a_fresh_responder`.
 #[tokio::test]
 async fn a_serving_link_never_gets_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-serving";
-    let first = offer_from(&conn, pid, 1).await;
+    let first = offer_from(&conn, pid, 2).await;
     conn.ensure_responder(pid, &first["data"]).await.expect("responder");
     conn.apply_signal(pid, first["data"].clone()).await;
     let old = conn.links[pid].peer.clone().expect("responder");
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    conn.links.get_mut(pid).unwrap().transport = Some(serving.clone());
+    let serving: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    {
+        let l = conn.links.get_mut(pid).unwrap();
+        l.transport = Some(serving.clone());
+        l.trusted = true;
+        l.verified_name = Some("far".into());
+    }
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
+        "fixture: the link must be Up"
+    );
 
-    let second = offer_from(&conn, pid, 2).await;
+    let second = offer_from(&conn, pid, 1).await;
     conn.apply_signal(pid, second["data"].clone()).await;
     let link = &conn.links[pid];
     assert!(
@@ -5980,10 +6017,48 @@ async fn a_serving_link_never_gets_a_fresh_responder() {
     assert!(!serving.is_dead(), "the serving transport was closed");
 }
 
-/// An untagged sender (a browser, an older build) keeps the renegotiation
-/// path: its second offer is applied to the same responder.
+/// The owner's Mac and dovm, 2026-12-19: a fleet WebRTC link was Up, the
+/// path dropped, and dovm (the offerer) rebuilt its peer connection, closing
+/// the old one; the close never reached the Mac, so nothing latched the Mac's
+/// data channel dead and its link still read as serving. Every later offer
+/// from dovm carried a newer `pc` tag and went to the OLD responder as a
+/// renegotiation, which `next_remote_fingerprint` refuses (each peer
+/// connection has its own DTLS certificate): no answer, no candidates, for
+/// as long as that dead link stayed, across every new Mac session. A newer
+/// tag from the same (server-stamped) sid is the peer saying it abandoned the
+/// connection this link rides, so it gets a fresh responder that answers.
 #[tokio::test]
-async fn an_untagged_peer_keeps_the_renegotiation_path() {
+async fn a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_serving() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-offerer-rebuilt";
+    let first = offer_from(&conn, pid, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let old = conn.links[pid].peer.clone().expect("first responder");
+    // The far end vanished without a close: the transport is not latched dead.
+    let stale: Arc<dyn Transport> = Rec::new("stale", &log);
+    conn.links.get_mut(pid).unwrap().transport = Some(stale.clone());
+
+    let second = offer_from(&conn, pid, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let new = conn.links[pid].peer.clone().expect("a responder for the newer connection");
+    assert!(!Arc::ptr_eq(&old, &new), "the newer offer went to the abandoned responder");
+    assert_eq!(new.remote_pc().await, Some(2));
+    let local = new.raw_pc().local_description().await.expect("the newer offer was never answered");
+    assert_eq!(local.sdp_type.to_string(), "answer");
+}
+
+/// Refusal is not silence. An untagged sender (a browser, an older build)
+/// that rebuilt its peer connection sends an offer the old responder must
+/// refuse: a new connection has a new DTLS certificate, and the fingerprint
+/// guard refuses a changed one on a live connection. That refusal used to be
+/// a trace line and nothing else, so the sender waited out its watchdog for
+/// an answer that never came, and retried into the same refusal. Now the
+/// refusal is logged at info and the offer gets a fresh responder that
+/// answers (a link whose peer still answers is kept by `drop_link`'s gate).
+#[tokio::test]
+async fn a_refused_offer_is_answered_by_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-untagged";
     let untag = |mut v: Value| {
@@ -6000,7 +6075,9 @@ async fn an_untagged_peer_keeps_the_renegotiation_path() {
     let second = untag(offer_from(&conn, pid, 2).await);
     conn.apply_signal(pid, second["data"].clone()).await;
     let now = conn.links[pid].peer.clone().expect("responder");
-    assert!(Arc::ptr_eq(&old, &now), "an untagged offer rebuilt the responder");
+    assert!(!Arc::ptr_eq(&old, &now), "the refused offer was left on the old responder, unanswered");
+    let local = now.raw_pc().local_description().await.expect("the refused offer was never answered");
+    assert_eq!(local.sdp_type.to_string(), "answer");
 }
 
 /// The driver loops' shared SDP tail (`deliver_sdp_signal`, called by
@@ -6675,8 +6752,8 @@ async fn live_different_attempt_primary_is_rejected_without_hybrid() {
     assert!(!old_primary.is_dead());
     assert!(!old_worker.is_dead());
     assert!(link.worker_sources.contains(&old_worker_source));
-    assert!(incoming.is_dead());
     assert!(conn.direct_pending.contains_key(pid));
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
 }
 
 /// A LAN reservation carries the exact checked attempt and authenticated
@@ -6918,7 +6995,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
         conn.adopt_direct(fresh_pid, fresh.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(fresh.is_dead());
+    await_path_close(&mut conn, fresh_pid, fresh.as_ref()).await;
     assert!(!conn.links.contains_key(fresh_pid));
 }
 
@@ -7060,7 +7137,7 @@ async fn lan_mismatch_and_forgotten_secret_reject() {
         conn.adopt_direct(pid, incoming.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(incoming.is_dead());
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
     assert!(conn.direct_pending.contains_key(pid));
     assert!(!conn.links.contains_key(pid));
 
@@ -7074,7 +7151,7 @@ async fn lan_mismatch_and_forgotten_secret_reject() {
         conn.adopt_direct(forgotten_pid, forgotten.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(forgotten.is_dead());
+    await_path_close(&mut conn, forgotten_pid, forgotten.as_ref()).await;
     assert!(!conn.links.contains_key(forgotten_pid));
 }
 
@@ -7091,7 +7168,7 @@ async fn unknown_no_reservation_ready_still_fails_closed() {
         conn.adopt_direct(non_lan_pid, non_lan.clone(), "direct-quic"),
         DirectAdoption::Rejected
     ));
-    assert!(non_lan.is_dead());
+    await_path_close(&mut conn, non_lan_pid, non_lan.as_ref()).await;
     assert!(!conn.links.contains_key(non_lan_pid));
 
     let lan_pid = "sid-lan-no-reservation";
@@ -7101,7 +7178,7 @@ async fn unknown_no_reservation_ready_still_fails_closed() {
         conn.adopt_direct(lan_pid, lan.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(lan.is_dead());
+    await_path_close(&mut conn, lan_pid, lan.as_ref()).await;
     assert!(!conn.links.contains_key(lan_pid));
 }
 
@@ -10092,7 +10169,7 @@ async fn a_failed_joined_upgrade_uncommits() {
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     conn.links.insert(pid.into(), l);
-    conn.answer_upgrade_probe(pid, None).await;
+    conn.answer_upgrade_probe(pid, None, false).await;
     assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
     assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
     conn.mark_probe_failed(pid);
@@ -10118,7 +10195,7 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
     conn.links.insert(pid.into(), l);
     conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
     assert!(conn.direct.cooldown_hinted.contains(pid));
-    conn.answer_upgrade_probe(pid, Some("fleet-rv")).await;
+    conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
     assert!(
         conn.direct_pending.get(pid).is_some_and(|p| p.probe),
         "the probe of a cooling fleet sibling armed nothing here"
@@ -10247,6 +10324,53 @@ async fn adopt_direct_rejects_and_drops_cut_peer() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(direct_t.is_dead(), "cut peer transport must be closed after refusal");
+}
+
+#[tokio::test]
+async fn a_refused_direct_candidate_is_told_on_its_own_transport() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-refused-candidate";
+    let incumbent = Rec::new("incumbent", &log);
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", incumbent.clone()));
+    let candidate = Rec::new("candidate", &log);
+    assert_eq!(conn.adopt_direct(pid, candidate.clone(), "direct-quic"), DirectAdoption::Rejected);
+    tokio::task::yield_now().await;
+    assert_eq!(&*log.lock().unwrap(), &["candidate:link-revoked"]);
+    assert!(!candidate.is_dead(), "the notice must precede the close");
+    await_path_close(&mut conn, pid, candidate.as_ref()).await;
+    assert!(incumbent.is_alive(), "the incumbent was not refused");
+}
+
+async fn await_path_close(conn: &mut Conn, pid: &str, candidate: &dyn Transport) {
+    if candidate.is_dead() { return; }
+    let nonce = conn.sources.closing.iter().find(|(_, close)| close.pid == pid).unwrap().0.clone();
+    let source = candidate.source_id().unwrap();
+    conn.stage_event(revoked_ack(pid, source, &nonce));
+    let rec = candidate.as_any().downcast_ref::<Rec>().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), rec.closed.notified()).await.expect("close after ack");
+    assert!(candidate.is_dead());
+}
+
+#[tokio::test]
+async fn a_half_open_link_is_told_before_it_is_severed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-half-open";
+    let link = Rec::new("link", &log);
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", link.clone()));
+    conn.sever_after_notice(pid).await;
+    assert_eq!(&*log.lock().unwrap(), &["link:link-revoked", "link:severed"]);
+    assert!(link.is_dead());
+}
+
+#[test]
+fn the_incumbent_and_rescue_decisions_tell_the_candidate() {
+    let builds = tunlion_source_scan::source!("builds.rs");
+    let parked = builds.split_once("RESCUE-PARKED peer=").unwrap().1;
+    let refused = builds.split_once("the incumbent link is up").unwrap().1;
+    assert!(parked.split("return;").next().unwrap().contains("notify_parked_rescue("));
+    assert!(refused.split("return;").next().unwrap().contains("refuse_built_candidate("));
 }
 
 /// #941: a WebRTC link's path is its ICE-selected pair. The peer's address
@@ -11853,7 +11977,7 @@ async fn adopt_without_pending(fleet_rv: bool, devices: Vec<(String, String)>, c
     let verdict = conn.adopt_direct(pid, quic.clone(), "direct-quic");
     let case = format!("fleet_rv={fleet_rv} claimed={claimed}");
     assert_eq!(verdict, DirectAdoption::Rejected, "{case}");
-    assert!(quic.is_dead(), "{case}: the refused transport was left open");
+    await_path_close(&mut conn, pid, quic.as_ref()).await;
     let l = conn.link(pid).expect("the serving link");
     assert!(!l.trusted, "{case}: the link was made trusted");
     assert!(!l.direct, "{case}: the serving link was replaced");

@@ -460,6 +460,15 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        if let Some(reason) = crate::conn::PathRefusal::from_frame(&v) {
+            let answer = l2::mux::answer_link_revoked(
+                self.l2_muxes.get(&pid),
+                self.conn.reply_transports(&pid, event_source),
+                &v,
+            ).await;
+            self.log.debug(&format!("path refusal from {pid} ({}): {}", reason.wire(), answer.describe()));
+            return Ok(Step::NextPass);
+        }
         // The refusal carries the signed objects that cut this device, when the
         // peer holds them: record them as gossip from that peer (the same
         // verified insert), so this device knows its own standing and not only

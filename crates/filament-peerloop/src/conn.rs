@@ -78,7 +78,7 @@ pub use self::digest::{DigestSurface, DigestTracker};
 use self::digest::DIGEST_ABSENT_IDLE_GRACE;
 pub use self::promote::{PromoteRole, PromoteState, Promotion, PromotionController};
 pub use self::source_routing::{
-    AckWatch, ClosingLink, LinkEvents, PendingSource, RefusalOutcome, SourceRouting,
+    AckWatch, ClosingLink, LinkEvents, PathRefusal, PendingSource, RefusalOutcome, SourceRouting,
     deliver_refusal,
 };
 use self::source_routing::{QueueDrain, ev_weight};
@@ -171,6 +171,16 @@ pub(super) enum DirectIntent {
 fn new_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
     matches!((answered, offered), (Some(a), Some(o)) if a != o)
 }
+/// An offer from a LATER peer connection than the one this responder
+/// answered. The tag is the sender's own generation counter, which only
+/// rises within its session, and `from` is stamped by the server, so a newer
+/// tag is that sid saying it replaced the connection this link rides (an
+/// offerer installs a rebuilt connection by closing the old one). Each peer
+/// connection has its own DTLS certificate, so the old responder can never
+/// take the newer offer: `next_remote_fingerprint` refuses it.
+fn newer_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
+    matches!((answered, offered), (Some(a), Some(o)) if o > a)
+}
 /// How long `drop_link` lets a dropped link's last frames reach the peer
 /// before it closes the QUIC connection under them.
 pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -181,6 +191,47 @@ pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Kept equal to `DROP_CLOSE_GRACE` so a peer that never answers keeps the
 /// transport no longer than an ordinary drop did.
 const REFUSAL_ACK_BUDGET: Duration = DROP_CLOSE_GRACE;
+
+/// The one notified close: write `frame` (a `link-revoked`) on `t`, wait for
+/// the peer's ack within `budget`, then close `closing` and `peer`. A revoked
+/// link (`drop_link_after_refusal`) and a refused candidate (`PathRefusal`)
+/// both end here, so a path is never closed on a peer that was not told.
+/// Runs off the event loop.
+pub(super) struct NotifiedClose {
+    pub(super) pid: String,
+    pub(super) t: Arc<dyn Transport>,
+    pub(super) frame: Value,
+    pub(super) watch: Option<AckWatch>,
+    pub(super) budget: Duration,
+    pub(super) closing: Vec<Arc<dyn Transport>>,
+    pub(super) peer: Option<Arc<Peer>>,
+}
+
+impl NotifiedClose {
+    pub(super) async fn run(self, log: Arc<dyn LogSink>) {
+        let outcome = deliver_refusal(self.t.as_ref(), &self.frame, self.watch, self.budget).await;
+        let why = self.frame["path_refusal"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
+        log.debug(&format!("link-revoked to {}{why}: {}", self.pid, outcome.describe()));
+        for t in self.closing {
+            t.force_close();
+        }
+        if let Some(p) = self.peer {
+            p.mark_closed();
+            p.close().await;
+        }
+    }
+}
+
+fn refusal_nonce() -> String {
+    let mut random = [0u8; 16];
+    match getrandom::getrandom(&mut random) {
+        Ok(()) => hex::encode(random),
+        Err(_) => {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+}
 
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
@@ -1692,6 +1743,7 @@ fn with_link_observations<R>(
                 v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
             },
             direct: l.direct,
+            route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
             idle_ms: if conn.link_liveness(pid).answering() {
                 0
             } else {
@@ -1775,6 +1827,7 @@ impl Conn {
                 rescue_hold: SimHashMap::default(),
                 rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
+                draining: SimHashMap::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
                 upgrade_probe: SimHashMap::default(),
@@ -2709,15 +2762,7 @@ impl Conn {
             close_dropped_link(old);
             return false;
         };
-        let mut random = [0u8; 16];
-        let nonce = match getrandom::getrandom(&mut random) {
-            Ok(()) => hex::encode(random),
-            // No randomness: still unique per process and never reused.
-            Err(_) => {
-                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
-            }
-        };
+        let nonce = refusal_nonce();
         frame["nonce"] = Value::String(nonce.clone());
         // Bind the ack to this cut's nonce and pid. A
         // link whose source is unassigned emits no source-tagged events, so
@@ -2754,19 +2799,16 @@ impl Conn {
         let closing: Vec<Arc<dyn Transport>> =
             old.transport.take().into_iter().chain(std::mem::take(&mut old.workers)).collect();
         drop(old);
-        let log = self.log.clone();
-        let pid = pid.to_string();
-        tokio::spawn(async move {
-            let outcome = deliver_refusal(t.as_ref(), &frame, watch, REFUSAL_ACK_BUDGET).await;
-            log.debug(&format!("link-revoked to {pid}: {}", outcome.describe()));
-            for t in closing {
-                t.force_close();
-            }
-            if let Some(p) = peer {
-                p.mark_closed();
-                p.close().await;
-            }
-        });
+        let close = NotifiedClose {
+            pid: pid.to_string(),
+            t,
+            frame,
+            watch,
+            budget: REFUSAL_ACK_BUDGET,
+            closing,
+            peer,
+        };
+        tokio::spawn(close.run(self.log.clone()));
         true
     }
 
@@ -2831,7 +2873,7 @@ impl Conn {
             if let Some(held) = self.resil.rescue_hold.remove(pid) {
                 close_dropped_link(held.link);
             }
-            if let Some((parked, _)) = self.resil.rescue_parked.remove(pid) {
+            if let Some((parked, _, _)) = self.resil.rescue_parked.remove(pid) {
                 builds::discard_built(parked);
             }
             let link_gen = self.links.get(pid).map(|l| l.generation);
@@ -3745,18 +3787,27 @@ impl Conn {
         // The initiator rebuilt its peer connection on the same sid (a
         // rotation): its offer carries a new `pc` tag. Applying it to the
         // responder that answered the OLD connection is a renegotiation across
-        // two different DTLS endpoints, which never connects. Rebuild a fresh
-        // responder for it instead, unless the link is already serving bytes.
+        // two different DTLS endpoints, which the fingerprint guard refuses:
+        // the offer is never answered. Rebuild a fresh responder for it
+        // instead. A link that reads as serving keeps its responder only for
+        // an offer that is not from a LATER connection: "serving" is this
+        // end's belief (a data channel is latched dead only by a read or a
+        // stalled write), and a newer tag says the peer already closed it.
+        // Refusing that offer left the owner's Mac unanswerable to dovm and
+        // build-1 for hours (2026-12-19). The teardown still goes through
+        // `drop_link`'s gate, which never drops a link whose peer answers.
         let serving = self
             .links
             .get(from)
             .and_then(|l| l.transport.as_ref())
             .is_some_and(|t| !t.is_dead());
-        if !serving
-            && peer.polite
-            && is_offer_data(&data)
-            && new_peer_connection(peer.remote_pc().await, data["pc"].as_u64())
-        {
+        let fresh = if peer.polite && is_offer_data(&data) {
+            let (answered, offered) = (peer.remote_pc().await, data["pc"].as_u64());
+            new_peer_connection(answered, offered) && (!serving || newer_peer_connection(answered, offered))
+        } else {
+            false
+        };
+        if fresh {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
@@ -3776,7 +3827,46 @@ impl Conn {
             }
             return;
         }
+        let offer = is_offer_data(&data).then(|| data.clone());
         match peer.handle_signal(data).await {
+            Err(e) if offer.is_some() && e.downcast_ref::<net::DescriptionRefused>().is_some() => {
+                // Refusal is not silence: the old responder can never take an
+                // offer from another DTLS endpoint, and a trace line left the
+                // sender waiting out its watchdog, then retrying into the same
+                // refusal. Say so, and answer it from a fresh responder
+                // (`drop_link`'s gate keeps a link whose peer still answers).
+                let offer = offer.unwrap_or_default();
+                self.log.note(&format!(
+                    "link {from}: offer refused by the current connection ({e}); answering it from a fresh responder"
+                ));
+                if let Err(e) = self.replace_responder(from, &offer).await {
+                    self.log.note(&format!("link {from}: fresh responder for a refused offer failed: {e}"));
+                    return;
+                }
+                let envelope = json!({ "from": from, "data": offer.clone() });
+                if self.build_pending(from) {
+                    self.stage_signal(&envelope);
+                    return;
+                }
+                if self.hold_for_direct(&envelope) {
+                    return;
+                }
+                let replaced = self
+                    .link(from)
+                    .and_then(|l| l.peer.clone())
+                    .filter(|p| !Arc::ptr_eq(p, &peer));
+                let Some(fresh) = replaced else {
+                    self.log.note(&format!(
+                        "link {from}: kept the current connection, its peer still answers; the refused offer stays unanswered"
+                    ));
+                    return;
+                };
+                {
+                    if let Err(e) = fresh.handle_signal(offer).await {
+                        self.log.note(&format!("link {from}: fresh responder could not take the offer: {e}"));
+                    }
+                }
+            }
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
                 if let Err(e) = self.replace_responder(from, &offer).await {

@@ -960,17 +960,18 @@ pub async fn answer_link_revoked(
     transports: Vec<Arc<dyn Transport>>,
     v: &Value,
 ) -> RevokedAnswer {
-    let Some(mux) = mux else {
-        return RevokedAnswer::NoMux;
-    };
-    let _first = mux.on_link_revoked(v.clone()).await;
+    let path_only = crate::conn::PathRefusal::from_frame(v).is_some();
+    if !path_only {
+        let Some(mux) = mux else { return RevokedAnswer::NoMux };
+        let _first = mux.on_link_revoked(v.clone()).await;
+    }
     let Some(nonce) = v["nonce"].as_str() else {
         return RevokedAnswer::NoNonce;
     };
     if transports.is_empty() {
         return RevokedAnswer::NoTransport;
     }
-    if !mux.claim_ack_nonce(nonce) {
+    if mux.is_some_and(|mux| !mux.claim_ack_nonce(nonce)) {
         return RevokedAnswer::Repeat;
     }
     let ack = json!({ "type": "link-revoked-ack", "nonce": nonce });

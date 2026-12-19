@@ -7,6 +7,92 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// A path decision, not a revocation of the peer's identity or access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRefusal {
+    DirectAdoption,
+    IncumbentUp,
+    RescueParked,
+    HalfOpen,
+}
+
+impl PathRefusal {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::DirectAdoption => "direct-adoption-refused",
+            Self::IncumbentUp => "incumbent-up",
+            Self::RescueParked => "rescue-parked",
+            Self::HalfOpen => "half-open",
+        }
+    }
+
+    pub(super) fn frame(self, nonce: &str) -> Value {
+        serde_json::json!({"type": "link-revoked", "path_refusal": self.wire(), "nonce": nonce})
+    }
+
+    pub fn from_frame(frame: &Value) -> Option<Self> {
+        if frame["type"].as_str() != Some("link-revoked") {
+            return None;
+        }
+        match frame["path_refusal"].as_str()? {
+            "direct-adoption-refused" => Some(Self::DirectAdoption),
+            "incumbent-up" => Some(Self::IncumbentUp),
+            "rescue-parked" => Some(Self::RescueParked),
+            "half-open" => Some(Self::HalfOpen),
+            _ => None,
+        }
+    }
+}
+
+impl Conn {
+    /// Tell the candidate itself, never the incumbent occupying its pid slot.
+    /// Use the same delivery and ack path as an installed link's refusal.
+    pub(super) fn notify_path_refusal(
+        &mut self,
+        pid: &str,
+        t: std::sync::Arc<dyn Transport>,
+        reason: PathRefusal,
+        close: bool,
+        stream: Option<mpsc::UnboundedReceiver<Ev>>,
+    ) {
+        let nonce = super::refusal_nonce();
+        let frame = reason.frame(&nonce);
+        let (ack, signal) = oneshot::channel();
+        self.sources.closing.insert(nonce.clone(), ClosingLink { pid: pid.to_owned(), ack: Some(ack) });
+        let watch = AckWatch { pid: pid.to_owned(), nonce, signal: Some(signal), stream };
+        let notified = super::NotifiedClose {
+            pid: pid.to_owned(),
+            closing: if close { vec![t.clone()] } else { Vec::new() },
+            t,
+            frame,
+            watch: Some(watch),
+            budget: super::REFUSAL_ACK_BUDGET,
+            peer: None,
+        };
+        tokio::spawn(notified.run(self.log.clone()));
+    }
+
+    /// Sever a half-open link (see `DC_PEER_SILENT`), telling the peer first
+    /// through the one notified close. No ack is awaited: a half-open link
+    /// is one whose answers do not reach this end. The latch follows the
+    /// write, so the refusal is never written on a transport already dead.
+    pub async fn sever_after_notice(&self, pid: &str) {
+        let Some(t) = self.transport_of(pid) else { return };
+        let nonce = super::refusal_nonce();
+        let notified = super::NotifiedClose {
+            pid: pid.to_owned(),
+            t: t.clone(),
+            frame: PathRefusal::HalfOpen.frame(&nonce),
+            watch: None,
+            budget: super::REFUSAL_ACK_BUDGET,
+            closing: Vec::new(),
+            peer: None,
+        };
+        notified.run(self.log.clone()).await;
+        t.sever();
+    }
+}
+
 /// A link cut by a revocation whose refusal is still in flight, keyed in
 /// `SourceRouting::closing` by the refusal's nonce. Control-plane only: the
 /// link is gone from `links`, so no Control/PcState/ChannelReady from its
@@ -463,7 +549,8 @@ impl Conn {
         if link.source == source {
             return true;
         }
-        matches!(inner, Ev::Control(..) | Ev::Chunk(..)) && link.worker_sources.contains(&source)
+        matches!(inner, Ev::Control(..) | Ev::Chunk(..))
+            && (link.worker_sources.contains(&source) || self.draining_for(pid, source))
     }
 
     /// Buffer a pre-adoption event for a registered source. Per-source and total
