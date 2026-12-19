@@ -2897,6 +2897,16 @@ impl Conn {
                 t.force_close();
                 n += 1;
             }
+            // Every WebRTC peer connection too, the one place a stop releases
+            // them: a link still connecting has a peer connection and no
+            // transport. Left open, it outlived an engine whose process lives
+            // on (tunlion-core restarts its engine on every network change)
+            // and kept refreshing its TURN allocations, hours past their
+            // credentials. Never awaited here (F8): mark, then close on a task.
+            if let Some(p) = l.peer.clone() {
+                p.mark_closed();
+                tokio::spawn(async move { p.close().await });
+            }
         }
         // A promotion's direct standby is a live QUIC connection too.
         n += self.promote.close_standbys();
