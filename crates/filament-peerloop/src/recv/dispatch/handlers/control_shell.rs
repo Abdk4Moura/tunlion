@@ -554,6 +554,7 @@ impl RecvLoop<'_> {
         v: Value,
     ) -> Result<Step> {
         crate::test_hooks::latmark("exec acceptor-rx");
+        crate::test_hooks::exec_open_hold();
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
         if let Some(cut) = self.cut_key(&pid) {
