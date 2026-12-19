@@ -300,3 +300,49 @@ class OwnerCredentials(unittest.TestCase):
         self.assertFalse(m.expect(member)["reset_says"]["a"])
         bad = oracle.compare(owner, {"reset_says": {"a": False}})
         self.assertEqual([b["what"] for b in bad], ["reset_says a"])
+
+
+class RenameUnderPartition(unittest.TestCase):
+    """fuzz minimal: setup b, group_join c, partition c, rename b. The model
+    said c shows b as dev-b-r1 at once; c is cut off from b, which signed the
+    rename, so it cannot know until the heal. A viewer cut off from the signer
+    keeps the old name, and the new one arrives with the heal."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    CUT = [("setup", {"d": "b"}), ("group_join", {"d": "c"}), ("partition", {"d": "c"}), ("rename", {"d": "b"})]
+
+    def test_a_viewer_cut_off_from_the_signer_keeps_the_old_name(self):
+        want = m.expect(self.run_(*self.CUT))
+        self.assertEqual(want["names"]["c"]["b"], "dev-b")
+        self.assertEqual(oracle.compare(self.run_(*self.CUT), {"names": {"c": {"b": "dev-b"}}}), [])
+
+    def test_the_new_name_arrives_with_the_heal(self):
+        healed = self.run_(*self.CUT, ("heal", {}))
+        self.assertEqual(m.expect(healed)["names"]["c"]["b"], "dev-b-r1")
+        bad = oracle.compare(healed, {"names": {"c": {"b": "dev-b"}}})
+        self.assertEqual([b["what"] for b in bad], ["name c sees b"])
+
+    def test_a_viewer_on_the_signers_side_hears_at_once(self):
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("group_join", {"d": "c"}),
+                      ("partition", {"d": "c"}), ("rename", {"d": "a"}))
+        want = m.expect(s)
+        self.assertEqual(want["names"]["b"]["a"], "dev-a-r1")
+        self.assertEqual(want["names"]["c"]["a"], "dev-a")
+
+    def test_two_renames_under_one_partition_keep_the_name_last_heard(self):
+        s = self.run_(*self.CUT, ("rename", {"d": "b"}))
+        self.assertEqual(m.expect(s)["names"]["c"]["b"], "dev-b")
+        self.assertEqual(m.expect(m.apply(s, "heal", {}))["names"]["c"]["b"], "dev-b-r2")
+
+    def test_the_driver_signs_on_the_device_the_model_names(self):
+        from .real import LocalMesh
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"}))
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.devs = {l: type("D", (), {"label": l})() for l in s.labels}
+        self.assertEqual(mesh.owner_of(s).label, m.signer(s))
+        self.assertEqual(mesh.owner_of(s, but="a").label, m.signer(s, but="a"))
