@@ -80,6 +80,10 @@ pub struct Exceeded {
     /// Length of the longest single busy stretch.
     pub slowest: Duration,
     pub budget: Duration,
+    /// The loop thread's CPU time over the iteration's busy stretches
+    /// (`CLOCK_THREAD_CPUTIME_ID`), `None` where the platform has no such
+    /// clock. Busy time beyond it was the thread waiting, not working.
+    pub cpu: Option<Duration>,
 }
 
 impl Exceeded {
@@ -87,7 +91,7 @@ impl Exceeded {
     /// over the budget), rather than waiting: blocked in a call, or the
     /// thread descheduled on a busy machine? Only the first is a finding.
     pub fn loop_work(&self) -> bool {
-        true
+        self.cpu.is_none_or(|cpu| cpu >= self.budget)
     }
 
     /// `<phase>/<event>[:<detail>]`, the handler label.
@@ -98,10 +102,12 @@ impl Exceeded {
         }
     }
 
-    /// `LOOP-BUDGET-EXCEEDED <busy_ms> <label> slowest_ms=<n> budget_ms=<n>`.
+    /// `LOOP-BUDGET-EXCEEDED <busy_ms> <label> slowest_ms=<n> budget_ms=<n>
+    /// [cpu_ms=<n>]`: `cpu_ms` is the loop thread's own CPU time.
     pub fn line(&self) -> String {
+        let cpu = self.cpu.map(|c| format!(" cpu_ms={}", c.as_millis())).unwrap_or_default();
         format!(
-            "{MARKER} {} {} slowest_ms={} budget_ms={}",
+            "{MARKER} {} {} slowest_ms={} budget_ms={}{cpu}",
             self.busy.as_millis(),
             self.label(),
             self.slowest.as_millis(),
@@ -111,6 +117,21 @@ impl Exceeded {
 }
 
 const NO_EVENT: &str = "none";
+
+/// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`, Linux and macOS).
+fn thread_cpu() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid out-pointer to a timespec on this stack.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        (rc == 0).then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
 
 /// How often the pause clock beats.
 const BEAT: Duration = Duration::from_millis(50);
@@ -192,6 +213,11 @@ pub struct IterationBudget {
     panic: bool,
     record: Option<std::path::PathBuf>,
     open: Option<(Instant, &'static str, u64)>,
+    /// The thread and its CPU time when the open stretch started.
+    open_cpu: Option<(std::thread::ThreadId, Duration)>,
+    /// The loop thread's CPU time over this iteration's busy stretches;
+    /// `None` once a stretch could not be measured.
+    cpu: Option<Duration>,
     clock: Option<Arc<PauseClock>>,
     /// The iteration overlapped a whole-process pause: not judged.
     paused: bool,
@@ -250,6 +276,8 @@ impl IterationBudget {
             panic,
             record: None,
             open: None,
+            open_cpu: None,
+            cpu: Some(Duration::ZERO),
             clock,
             paused: false,
             busy: Duration::ZERO,
@@ -325,6 +353,7 @@ impl IterationBudget {
             self.sim_charge_at_open = crate::sim_rt::loop_charged_ms();
         }
         self.open = Some((self.now(), phase, paused_before));
+        self.open_cpu = thread_cpu().map(|c| (std::thread::current().id(), c));
     }
 
     /// The loop is about to wait for its next event: stop counting.
@@ -357,6 +386,13 @@ impl IterationBudget {
                 }
             }
             self.busy += took;
+            // The thread's own CPU time over the stretch: measurable when it
+            // ended on the thread it started on.
+            let ran = match (self.open_cpu.take(), thread_cpu()) {
+                (Some((thread, at)), Some(now)) if thread == std::thread::current().id() => Some(now.saturating_sub(at)),
+                _ => None,
+            };
+            self.cpu = self.cpu.and_then(|c| ran.map(|r| c + r));
             if took >= self.slowest {
                 self.slowest = took;
                 self.slowest_phase = phase;
@@ -384,7 +420,9 @@ impl IterationBudget {
             detail: self.slowest_detail.take(),
             slowest: self.slowest,
             budget: self.budget,
+            cpu: self.cpu,
         });
+        self.cpu = Some(Duration::ZERO);
         self.busy = Duration::ZERO;
         self.slowest = Duration::ZERO;
         self.slowest_phase = NO_EVENT;

@@ -5,6 +5,26 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    /// Hold the loop in the exec-open handler, for the gate that tells the
+    /// loop's own work from waiting: `TUNLION_TEST_EXEC_OPEN_SPIN_MS` spins
+    /// the thread (work), `TUNLION_TEST_EXEC_OPEN_BLOCK_MS` blocks it (no
+    /// work).
+    pub fn exec_open_hold() {
+        let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let spin = ms("TUNLION_TEST_EXEC_OPEN_SPIN_MS");
+        if spin > 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(spin);
+            let mut n = 0u64;
+            while std::time::Instant::now() < until {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+        }
+        let block = ms("TUNLION_TEST_EXEC_OPEN_BLOCK_MS");
+        if block > 0 {
+            let (_keep, rx) = std::sync::mpsc::channel::<()>();
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(block));
+        }
+    }
     /// `TUNLION_TEST_LATMARK=1`: print `LATMARK <unix us> <pid> <what>` to
     /// stderr at a moment of a served command, so a gate can name the phase
     /// a slow call spent its time in, across the client and both daemons.
@@ -343,6 +363,8 @@ mod off {
     }
     #[inline]
     pub fn latmark(_what: &str) {}
+    #[inline]
+    pub fn exec_open_hold() {}
     /// No hook in a release build: the env is NEVER read, so setting it there
     /// changes nothing (pinned by `the_unheard_hook_is_inert_without_the_feature`).
     #[inline]
