@@ -90,12 +90,6 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
 
-/// Does an object of `kind` change any access decision? The one place this is
-/// said. A History record (what was admitted, signed by the device that
-/// admitted it) is audit only: the engine never reads it. Every cache of a
-/// decision, and of anything derived from the store's decisions, keys on the
-/// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
-/// the record each served command appends recomputes nothing.
 /// Did any of the objects `inserted` (just applied to `store`) change a
 /// decision ([`changes_decisions`])? What a newly applied object sets in
 /// motion beyond being held (a revocation sweep, dialing new members, the
@@ -106,6 +100,12 @@ pub fn any_changes_decisions(store: &Store, inserted: &[Hash]) -> bool {
         .any(|h| store.get(h).is_none_or(|s| changes_decisions(s.object.kind())))
 }
 
+/// Does an object of `kind` change any access decision? The one place this is
+/// said. A History record (what was admitted, signed by the device that
+/// admitted it) is audit only: the engine never reads it. Every cache of a
+/// decision, and of anything derived from the store's decisions, keys on the
+/// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
+/// the record each served command appends recomputes nothing.
 pub fn changes_decisions(kind: Kind) -> bool {
     !matches!(kind, Kind::History)
 }

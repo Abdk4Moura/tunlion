@@ -1175,6 +1175,26 @@ mod audit_record_tests {
         assert!(crate::access_store::any_changes_decisions(ps.store(), &[history[0], grant]));
     }
 
+    /// Gossip that brought only audit records changed nothing the loop's
+    /// facts are drawn from for a decision: it does not make them due. It
+    /// did, after every gossip message applied, so each daemon rebuilt its
+    /// facts a dozen times per warm exec on a two-CPU runner.
+    #[test]
+    fn gossip_that_changed_no_decision_does_not_make_the_facts_due() {
+        let done = |changed_decisions| StoreDone::GossipApplied {
+            pid: "peer".into(),
+            outgoing: Vec::new(),
+            inserted: 1,
+            changed_decisions,
+            newly_cut_devices: Vec::new(),
+            tamper_alert: None,
+            propagate_to: Vec::new(),
+            covers: crate::access_store::PeerCovers::default(),
+        };
+        assert!(!done(false).marks_facts_due(), "audit-only gossip made the facts due");
+        assert!(done(true).marks_facts_due(), "a change of decisions makes the facts due");
+    }
+
     /// The record changes no decision (`access_store::changes_decisions`):
     /// it rides the periodic gossip tick and starts no round of its own. A
     /// round per served exec (fingerprints, buckets, hashes, objects on both
