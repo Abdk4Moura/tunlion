@@ -1,0 +1,10 @@
+config=daemon netem_rtt_ms=20 kernel=6.8.0-149-generic load=18.35 20.96 24.10
+run=1 streams=1 mbps=98 retrans=17 gb=.124 cpu_s=4.5043818738866313 cpu_s_per_gb=36.32 kthread_s=.41 iperf_s=0.4643818738866313 pump_cpu_s=3.63 idle_rate_jps=4
+run=1 streams=4 mbps=98 retrans=92 gb=.123 cpu_s=4.3943586097265703 cpu_s_per_gb=35.72 kthread_s=-.20 iperf_s=0.5543586097265703 pump_cpu_s=4.04 idle_rate_jps=2
+run=1 ping rtt min/avg/max/mdev = 20.395/20.553/23.166/0.407 ms
+run=2 streams=1 mbps=96 retrans=49 gb=.122 cpu_s=4.54371112624139267 cpu_s_per_gb=37.24 kthread_s=.42 iperf_s=0.47371112624139267 pump_cpu_s=3.65 idle_rate_jps=2
+run=2 streams=4 mbps=93 retrans=47 gb=.117 cpu_s=3.94885517080304644 cpu_s_per_gb=33.75 kthread_s=-.04 iperf_s=0.45885517080304644 pump_cpu_s=3.53 idle_rate_jps=1
+run=2 ping rtt min/avg/max/mdev = 20.294/20.384/20.529/0.057 ms
+run=3 streams=1 mbps=96 retrans=20 gb=.121 cpu_s=4.5194237621306428 cpu_s_per_gb=37.35 kthread_s=.44 iperf_s=0.4394237621306428 pump_cpu_s=3.64 idle_rate_jps=3
+run=3 streams=4 mbps=101 retrans=84 gb=.128 cpu_s=5.4169924728784853 cpu_s_per_gb=42.32 kthread_s=.04 iperf_s=0.6469924728784853 pump_cpu_s=4.73 idle_rate_jps=1
+run=3 ping rtt min/avg/max/mdev = 20.384/20.623/22.685/0.417 ms

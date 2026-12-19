@@ -1,0 +1,4 @@
+config=dgram netem_rtt_ms=0 kernel=6.8.0-149-generic load=56.94 42.46 32.32
+run=1 raw-dgram recv_bytes=2666039600 pkts=1904314 secs=10.00 mbps=2133 rx_cpu_s=5.11 sent_pkts=58712064 err=0 size=1400 tx_cpu_s=10.67 cpu_s=15.89 gb=2.666 cpu_s_per_gb=5.96 idle_rate_jps=1
+run=2 raw-dgram recv_bytes=8876857360 pkts=6891970 secs=10.00 mbps=7101 rx_cpu_s=12.70 sent_pkts=9159104 err=0 size=1288 tx_cpu_s=17.25 cpu_s=28.55 gb=8.876 cpu_s_per_gb=3.21 idle_rate_jps=12
+run=3 raw-dgram recv_bytes=3009636112 pkts=2336674 secs=10.00 mbps=2408 rx_cpu_s=6.13 sent_pkts=56372544 err=0 size=1288 tx_cpu_s=11.53 cpu_s=15.90 gb=3.009 cpu_s_per_gb=5.28 idle_rate_jps=0
