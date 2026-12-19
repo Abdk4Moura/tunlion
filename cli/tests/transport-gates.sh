@@ -75,6 +75,21 @@ BIG="$WORK/big.bin";     head -c 5000000 /dev/urandom >"$BIG";  H_BIG=$(hashof "
 # Reuse the shipped --remember handshake over a code; this is the prerequisite
 # for the known-device direct path. WebRTC (flag OFF) for the pairing itself.
 DA="$WORK/devA"; DB="$WORK/devB"; DDROP="$WORK/drop"; mkdir -p "$DA" "$DB" "$DDROP"
+# daemon_up LOG FROM SECS: return once the daemon writing LOG says it is up
+# ("tunlion up, ", printed after its control socket is bound), reading the
+# lines after line FROM as they arrive; fail after SECS seconds.
+daemon_up() {
+  local log=$1 from=$2 secs=$3 line tfd tpid rc=1
+  exec {tfd}< <(exec timeout "$secs" tail -n "+$((from + 1))" -F "$log" 2>/dev/null)
+  tpid=$!
+  while IFS= read -r line <&"$tfd"; do
+    if [[ $line == *"tunlion up, "* ]]; then rc=0; break; fi
+  done
+  kill "$tpid" 2>/dev/null; exec {tfd}<&-
+  return $rc
+}
+# stop_daemon PID: end it and return once it has exited.
+stop_daemon() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; return 0; }
 # enrol OWNER_DIR OWNER_NAME JOINER_DIR JOINER_NAME: give OWNER_DIR a primary
 # identity of its own, then enrol JOINER_DIR into its mesh through the bounded
 # invitation ceremony.
@@ -85,12 +100,13 @@ enrol() {
   env TUNLION_CONFIG_DIR="$od" "$BIN" --server "$SERVER" up --dir "$DDROP" \
       >"$WORK/enrol-$tag-daemon.log" 2>&1 &
   local daemon=$!
-  sleep 3
+  daemon_up "$WORK/enrol-$tag-daemon.log" 0 60 \
+    || { echo "$on's daemon never said it was up"; tail -5 "$WORK/enrol-$tag-daemon.log"; stop_daemon "$daemon"; return 1; }
   env TUNLION_CONFIG_DIR="$od" "$BIN" --server "$SERVER" add --for "$jn" \
       --out "$WORK/inv-$tag.txt" --yes >"$WORK/enrol-$tag-add.log" 2>&1
   env TUNLION_CONFIG_DIR="$jd" "$BIN" --server "$SERVER" join --invite-file "$WORK/inv-$tag.txt" \
       --name "$jn" --no-interactive >"$WORK/enrol-$tag-join.log" 2>&1
-  kill "$daemon" 2>/dev/null; sleep 2
+  stop_daemon "$daemon"
 }
 pair() {
   # `tunlion add` without --for is INTERACTIVE and refuses automation outright:
@@ -203,10 +219,15 @@ neg_case() {
   mkdir -p "$drop"
   TUNLION_CONFIG_DIR="$rd" TUNLION_REJOIN_SECS=4 timeout 45 \
     "$BIN" -v up --dir "$drop" --server "$SERVER" </dev/null >"$WORK/g2$n-recv.log" 2>&1 &
-  local rp=$!; pids+=($rp); sleep 3
+  local rp=$!; pids+=($rp)
+  # The send needs the receiver online: wait until it says it is up.
+  if ! daemon_up "$WORK/g2$n-recv.log" 0 30; then
+    stop_daemon "$rp"
+    bad "GATE 2$n setup: the receiver never said it was up"; return
+  fi
   TUNLION_CONFIG_DIR="$sd" timeout 25 \
     "$BIN" -v send "$SMALL" --to boxb --server "$SERVER" </dev/null >"$WORK/g2$n-send.log" 2>&1
-  sleep 2; kill $rp 2>/dev/null; wait $rp 2>/dev/null
+  stop_daemon "$rp"
   local bytes=0 f
   for f in "$drop"/*; do [ -f "$f" ] && bytes=$((bytes + $(stat -c%s "$f"))); done
   local trusted=no

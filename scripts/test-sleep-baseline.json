@@ -1,5 +1,5 @@
 {
- "total": 567,
+ "total": 565,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -93,7 +93,7 @@
   "cli/tests/state-ux-gates.sh": 2,
   "cli/tests/sync-gates.sh": 2,
   "cli/tests/term-restore-gates.sh": 1,
-  "cli/tests/transport-gates.sh": 5,
+  "cli/tests/transport-gates.sh": 3,
   "cli/tests/turn-stream-gates.sh": 5,
   "cli/tests/turn-stream-shell.cjs": 4,
   "cli/tests/warm-hold-idle-gates.sh": 4,
