@@ -385,6 +385,7 @@ fn self_end_passes(obj: &Object, signer: &PublicKey, me: &DeviceKey) -> bool {
     }
 }
 
+#[derive(Clone)]
 pub struct BridgeOutput {
     pub objects: Vec<AccessObject>,
     pub world: World,
@@ -411,6 +412,67 @@ pub fn engine_from_parts<'a>(
 /// Translate the verified `tunlion_objects::Store` and local state into inputs
 /// for `tunlion_access::Engine`.
 pub fn bridge_store(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    listening: BTreeMap<String, Ports>,
+    interfaces: BTreeMap<String, Interfaces>,
+    overlays: Vec<AccessPrefix>,
+    now: u64,
+) -> BridgeOutput {
+    // Inside a listing (`with_bridge_memo`), the store's plain translation
+    // (no ports, interfaces or overlays asked about) is made once and every
+    // later answer of the listing reads it, at the listing's first `now`.
+    let plain = listening.is_empty() && interfaces.is_empty() && overlays.is_empty();
+    let key = (store as *const Store as usize, store.len(), *store.root(), local_device.copied(), local_state as *const LocalState as usize);
+    if plain {
+        if let Some(hit) = BRIDGE_MEMO.with(|m| match &*m.borrow() {
+            Some(Some((k, out))) if *k == key => Some(out.clone()),
+            _ => None,
+        }) {
+            return hit;
+        }
+    }
+    let out = bridge_store_uncached(store, local_device, local_state, listening, interfaces, overlays, now);
+    if plain {
+        BRIDGE_MEMO.with(|m| {
+            if let Some(slot) = m.borrow_mut().as_mut() {
+                *slot = Some((key, out.clone()));
+            }
+        });
+    }
+    out
+}
+
+type BridgeKey = (usize, usize, Hash, Option<DeviceKey>, usize);
+
+thread_local! {
+    /// `None`: no listing on this thread. `Some(None)`: a listing that has
+    /// not bridged yet. `Some(Some(..))`: its one bridge, by the store it
+    /// translated.
+    static BRIDGE_MEMO: std::cell::RefCell<Option<Option<(BridgeKey, BridgeOutput)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` as one listing: every plain [`bridge_store`] of the same store in
+/// it is the first one's (one translation of the store, not one per
+/// answer). A run inside another keeps the outer one's. Per thread and
+/// synchronous, so it never reaches a decision outside the listing.
+pub fn with_bridge_memo<R>(f: impl FnOnce() -> R) -> R {
+    if BRIDGE_MEMO.with(|m| m.borrow().is_some()) {
+        return f();
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            BRIDGE_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+    BRIDGE_MEMO.with(|m| *m.borrow_mut() = Some(None));
+    let _clear = Clear;
+    f()
+}
+
+fn bridge_store_uncached(
     store: &Store,
     local_device: Option<&DeviceKey>,
     local_state: &LocalState,

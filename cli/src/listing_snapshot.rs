@@ -71,7 +71,9 @@ impl Listing {
         }
         SNAPSHOT.with(|s| *s.borrow_mut() = Some(self.0.clone()));
         let _clear = Clear;
-        f()
+        // One translation of the store for the whole listing, not one per
+        // answer (`access_store::with_bridge_memo`).
+        filament_peerloop::access_store::with_bridge_memo(f)
     }
 }
 
