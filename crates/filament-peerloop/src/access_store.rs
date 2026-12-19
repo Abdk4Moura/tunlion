@@ -117,6 +117,17 @@ thread_local! {
 }
 
 /// The store opens the calling thread has made so far.
+thread_local! {
+    /// How many times this thread translated a whole store for the engine
+    /// (`bridge_store`). What a guard counts to hold a listing to one.
+    static BRIDGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`bridge_store`] runs on this thread so far.
+pub fn bridges_in_process() -> u64 {
+    BRIDGES.with(|n| n.get())
+}
+
 pub fn opens_in_process() -> u64 {
     OPENS.with(|n| n.get())
 }
@@ -374,6 +385,7 @@ fn self_end_passes(obj: &Object, signer: &PublicKey, me: &DeviceKey) -> bool {
     }
 }
 
+#[derive(Clone)]
 pub struct BridgeOutput {
     pub objects: Vec<AccessObject>,
     pub world: World,
@@ -408,6 +420,72 @@ pub fn bridge_store(
     overlays: Vec<AccessPrefix>,
     now: u64,
 ) -> BridgeOutput {
+    // Inside a listing (`with_bridge_memo`), the store is translated once per
+    // store and every answer of the listing reads that translation, at the
+    // listing's first `now`. What an answer adds (the ports, interfaces and
+    // overlays it asks about) is set on its own copy: the translation itself
+    // does not depend on them.
+    let in_listing = BRIDGE_MEMO.with(|m| m.borrow().is_some());
+    if !in_listing {
+        return bridge_store_uncached(store, local_device, local_state, listening, interfaces, overlays, now);
+    }
+    let key = (store as *const Store as usize, store.len(), *store.root(), local_device.copied(), local_state as *const LocalState as usize);
+    let held = BRIDGE_MEMO.with(|m| m.borrow().as_ref().and_then(|map| map.get(&key).cloned()));
+    let mut out = match held {
+        Some(plain) => plain,
+        None => {
+            let plain = bridge_store_uncached(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+            BRIDGE_MEMO.with(|m| {
+                if let Some(map) = m.borrow_mut().as_mut() {
+                    map.insert(key, plain.clone());
+                }
+            });
+            plain
+        }
+    };
+    out.world.listening = listening;
+    out.world.interfaces = interfaces;
+    out.world.overlays = overlays;
+    out
+}
+
+type BridgeKey = (usize, usize, Hash, Option<DeviceKey>, usize);
+
+thread_local! {
+    /// `None`: no listing on this thread. `Some(map)`: the listing's
+    /// translations, one per store it translated.
+    static BRIDGE_MEMO: std::cell::RefCell<Option<std::collections::HashMap<BridgeKey, BridgeOutput>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` as one listing: every [`bridge_store`] of the same store in it
+/// reads the first one's translation (one translation of the store, not one
+/// per answer). A run inside another keeps the outer one's. Per thread and
+/// synchronous, so it never reaches a decision outside the listing.
+pub fn with_bridge_memo<R>(f: impl FnOnce() -> R) -> R {
+    if BRIDGE_MEMO.with(|m| m.borrow().is_some()) {
+        return f();
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            BRIDGE_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+    BRIDGE_MEMO.with(|m| *m.borrow_mut() = Some(Default::default()));
+    let _clear = Clear;
+    f()
+}
+
+fn bridge_store_uncached(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    listening: BTreeMap<String, Ports>,
+    interfaces: BTreeMap<String, Interfaces>,
+    overlays: Vec<AccessPrefix>,
+    now: u64,
+) -> BridgeOutput {
+    BRIDGES.with(|n| n.set(n.get() + 1));
     let creds = credential_keys(store);
     // An `Answer` makes a grant only while its request's state is `Accepted`
     // by it (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). The gate is built without
