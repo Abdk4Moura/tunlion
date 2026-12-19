@@ -7058,6 +7058,69 @@ mod tests {
         assert!(read.outgoing.is_empty(), "nothing is left to send it: {:?}", read.outgoing);
     }
 
+    /// fuzz (rule book, root): setup c, group_join b, exec c>b, grant b>c. The
+    /// grant never returned: its `access-sync` waits for b's fingerprint to
+    /// equal what c shows b, and it never did. The refused exec left a History
+    /// object b signed about itself; b showed it to c (an owner-enrolled peer
+    /// sees history), c refused it (history is held only from an
+    /// owner-enrolled signer), and every exchange offered it again. What a
+    /// peer is shown must be what it accepts, each side scoping the other as
+    /// it really does: the member sees the owner device as owner-enrolled, the
+    /// owner device sees the member as key-joined.
+    #[test]
+    fn a_key_member_and_an_owner_device_converge_when_the_member_holds_its_own_history() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_c_kp, c_dev) = gen_ed25519();
+        let (b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_c = sign_phrase(&phrase, Object::Enrol { device: c_dev, until: None, name: None });
+        let open = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &mesh, &enrol_c] {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let (_dc, mut owner) = open("hist-conv-owner");
+        let (_db, mut member) = open("hist-conv-member");
+        member.append_history(&b_dev, 100, c_dev, "shell", "denied", |m| b_kp.sign(m).as_ref().to_vec()).unwrap();
+        let now = 500;
+        let to_member = GossipPeerScope::KeyJoined(b_dev); // how the owner device scopes the member
+        let to_owner = GossipPeerScope::OwnerEnrolled; // how the member scopes the owner device
+        // The owner device asks (a membership change it confirms); the two
+        // exchange until neither has anything to send.
+        let mut to_b = vec![make_fingerprint_asking_msg(owner.store(), Some(&c_dev), to_member, now)];
+        let mut to_c: Vec<GossipMsg> = Vec::new();
+        let mut converged = false;
+        for _ in 0..16 {
+            for m in std::mem::take(&mut to_b) {
+                let (step, _) = member.apply_gossip(Some(&b_dev), Some(&c_dev), to_owner, m, now).unwrap();
+                to_c.extend(step.outgoing);
+            }
+            for m in std::mem::take(&mut to_c) {
+                let (step, _) = owner.apply_gossip(Some(&c_dev), Some(&b_dev), to_member, m, now).unwrap();
+                converged |= step.peer_covers.converged;
+                to_b.extend(step.outgoing);
+            }
+            if to_b.is_empty() && to_c.is_empty() {
+                break;
+            }
+        }
+        assert!(converged, "the member's own fingerprint never equalled what the owner device shows it");
+        let ask = make_fingerprint_msg(member.store(), Some(&b_dev), to_owner, now);
+        let (step, _) = owner.apply_gossip(Some(&c_dev), Some(&b_dev), to_member, ask, now).unwrap();
+        assert!(step.peer_covers.converged, "a later round agrees too");
+        assert!(step.outgoing.is_empty(), "and leaves nothing to send: {:?}", step.outgoing);
+    }
+
     #[test]
     fn gossip_converges_and_hides_history_from_non_members() {
         let dir_a = TempDir::new("gossip-a");
