@@ -13,6 +13,7 @@ pub enum PathRefusal {
     DirectAdoption,
     IncumbentUp,
     RescueParked,
+    HalfOpen,
 }
 
 impl PathRefusal {
@@ -21,6 +22,7 @@ impl PathRefusal {
             Self::DirectAdoption => "direct-adoption-refused",
             Self::IncumbentUp => "incumbent-up",
             Self::RescueParked => "rescue-parked",
+            Self::HalfOpen => "half-open",
         }
     }
 
@@ -36,6 +38,7 @@ impl PathRefusal {
             "direct-adoption-refused" => Some(Self::DirectAdoption),
             "incumbent-up" => Some(Self::IncumbentUp),
             "rescue-parked" => Some(Self::RescueParked),
+            "half-open" => Some(Self::HalfOpen),
             _ => None,
         }
     }
@@ -67,6 +70,26 @@ impl Conn {
             peer: None,
         };
         tokio::spawn(notified.run(self.log.clone()));
+    }
+
+    /// Sever a half-open link (see `DC_PEER_SILENT`), telling the peer first
+    /// through the one notified close. No ack is awaited: a half-open link
+    /// is one whose answers do not reach this end. The latch follows the
+    /// write, so the refusal is never written on a transport already dead.
+    pub async fn sever_after_notice(&self, pid: &str) {
+        let Some(t) = self.transport_of(pid) else { return };
+        let nonce = super::refusal_nonce();
+        let notified = super::NotifiedClose {
+            pid: pid.to_owned(),
+            t: t.clone(),
+            frame: PathRefusal::HalfOpen.frame(&nonce),
+            watch: None,
+            budget: super::REFUSAL_ACK_BUDGET,
+            closing: Vec::new(),
+            peer: None,
+        };
+        notified.run(self.log.clone()).await;
+        t.sever();
     }
 }
 
