@@ -27,6 +27,9 @@
 # ASSERTS (deterministic; RUNS x):
 #   RUN U (heal -> UPGRADE):
 #     (a) the session FELL to the relay route (the trapdoor we're escaping),
+#     (a2) that relay route is the same QUIC link relayed through TURN (step 3
+#         of docs/design/quic-over-turn.md): rung (d) re-races with only the
+#         relay candidate, and no WebRTC link is ever built between two CLIs,
 #     (b) the prober DETECTED a direct path and UPGRADED back ("upgraded back to a
 #         direct path") within the expected window,
 #     (c) the session stayed intact + byte-EXACT across the upgrade (sha256),
@@ -267,6 +270,9 @@ one_attempt() {
   A_RELAYED=0; grep -hqi "on relay, via a TURN server" "$SENDLOG" "$UPLOG" 2>/dev/null && A_RELAYED=1
   A_UPGRADED=0; grep -hq "upgraded back to a direct path" "$SENDLOG" "$UPLOG" 2>/dev/null && A_UPGRADED=1
   A_NOFLAP=0;  grep -hq "staying on relay (no flap)" "$SENDLOG" "$UPLOG" 2>/dev/null && A_NOFLAP=1
+  # Which relay: a QUIC link over the TURN allocation, or a WebRTC build.
+  A_QUIC_RELAY=0; grep -hq "DIRECT-CONNECT ok (route: relay via" "$SENDLOG" "$UPLOG" 2>/dev/null && A_QUIC_RELAY=1
+  A_WEBRTC=0;  grep -hq "tunlion: ESTABLISH peer=" "$SENDLOG" "$UPLOG" 2>/dev/null && A_WEBRTC=1
 }
 
 # Evidence for a re-seat: what the attempt's two ends said, and what landed in
@@ -333,6 +339,11 @@ for n in $(seq 1 "$RUNS"); do
     ok "[$tagU] (a) session FELL to the relay route (the one-way trapdoor)"
   else
     bad "[$tagU] (a) never reached relay — nothing to upgrade away from"; GATE_OK=0
+  fi
+  if [ "$A_QUIC_RELAY" = "1" ] && [ "$A_WEBRTC" = "0" ]; then
+    ok "[$tagU] (a2) the relay route is relayed QUIC, no WebRTC link built"
+  else
+    bad "[$tagU] (a2) the relay route was not relayed QUIC (quic_relay=$A_QUIC_RELAY webrtc_build=$A_WEBRTC)"; GATE_OK=0
   fi
   if [ "$A_UPGRADED" = "1" ]; then
     ok "[$tagU] (b) prober DETECTED direct + UPGRADED back ('upgraded back to a direct path')"
