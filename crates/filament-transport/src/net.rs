@@ -1671,15 +1671,31 @@ pub struct Peer {
 /// that names a different one, or none, is refused.
 fn next_remote_fingerprint(recorded: Option<&str>, offered: Option<String>) -> Result<Option<String>> {
     match (recorded, offered.as_deref()) {
-        (Some(old), Some(new)) if old != new => Err(anyhow!(
-            "remote DTLS fingerprint changed on a live connection; description refused"
-        )),
-        (Some(_), None) => Err(anyhow!(
-            "remote description names no DTLS fingerprint on a live connection; description refused"
-        )),
+        (Some(old), Some(new)) if old != new => Err(anyhow::Error::new(DescriptionRefused(
+            "remote DTLS fingerprint changed on a live connection; description refused",
+        ))),
+        (Some(_), None) => Err(anyhow::Error::new(DescriptionRefused(
+            "remote description names no DTLS fingerprint on a live connection; description refused",
+        ))),
         _ => Ok(offered),
     }
 }
+
+/// A remote description this peer connection refused by rule (the guard in
+/// `next_remote_fingerprint`), not because it failed to parse or apply. The
+/// caller can tell it apart (`downcast_ref`) and answer the sender instead of
+/// leaving it waiting: a description from another DTLS endpoint can never be
+/// taken by this connection, only by a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionRefused(pub &'static str);
+
+impl std::fmt::Display for DescriptionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DescriptionRefused {}
 
 /// Extract `a=fingerprint:...` from an SDP (normalized uppercase hex).
 fn sdp_fingerprint(sdp: &str) -> Option<String> {
