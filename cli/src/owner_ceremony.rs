@@ -74,13 +74,6 @@ impl Ceremony {
         Ceremony { mode: Mode::Sign, consent_given: true }
     }
 
-    /// An owner enrolling a device that joined just now: the screen only
-    /// informs, and the owner key's own prompt (or Touch ID, or the phone) is
-    /// the one consent.
-    pub(crate) fn signer_is_the_consent() -> Ceremony {
-        Ceremony { mode: Mode::Sign, consent_given: false }
-    }
-
     /// A person is at the prompt: names may be asked for, the screen is shown.
     pub(crate) fn attended(&self) -> bool {
         self.mode == Mode::Sign

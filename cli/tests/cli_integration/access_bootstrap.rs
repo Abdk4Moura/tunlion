@@ -34,7 +34,7 @@ impl Drop for Store {
 fn add_on_a_fresh_store_refuses_and_mints_nothing() {
     let store = Store::new();
     let invite = store.0.join("first.invite");
-    let result = store.run(&["add", "--for", "device", "--out", invite.to_str().unwrap(), "--json"]);
+    let result = store.run(&["add", "--for", "laptop", "--out", invite.to_str().unwrap(), "--json"]);
     assert_eq!(result.status.code(), Some(9), "the no-identity exit code: {}", String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stderr).contains("tunlion setup"), "it names the way forward");
     assert!(!store.0.join("access").exists(), "add minted an identity");
@@ -47,7 +47,7 @@ fn add_on_a_fresh_store_refuses_and_mints_nothing() {
 fn read_only_and_invalid_add_do_not_mint_identity() {
     let store = Store::new();
     for args in [vec!["id", "--json"], vec!["devices", "--json"],
-        vec!["add", "--for", "device", "--expires", "invalid", "--out", "unused.invite"]] {
+        vec!["add", "--for", "laptop", "--expires", "invalid", "--out", "unused.invite"]] {
         let _ = store.run(&args);
         assert!(!store.0.join("access").exists(), "inspection or invalid input created keys: {args:?}");
     }
@@ -62,7 +62,7 @@ fn joined_identity_is_not_replaced_by_bootstrap() {
     // it cannot turn a failed load into a fresh owner identity.
     std::fs::write(&cert, b"existing joined certificate").unwrap();
     let out = store.0.join("not-created.invite");
-    let result = store.run(&["add", "--for", "device", "--out", out.to_str().unwrap(), "--json"]);
+    let result = store.run(&["add", "--for", "laptop", "--out", out.to_str().unwrap(), "--json"]);
     assert!(!result.status.success());
     assert!(!store.0.join("access").exists());
     assert!(!out.exists());
@@ -75,8 +75,8 @@ fn concurrent_first_adds_mint_nothing() {
     let first = store.0.join("concurrent-first.invite");
     let second = store.0.join("concurrent-second.invite");
     std::thread::scope(|scope| {
-        let a = scope.spawn(|| store.run(&["add", "--for", "device", "--out", first.to_str().unwrap(), "--json"]));
-        let b = scope.spawn(|| store.run(&["add", "--for", "device", "--out", second.to_str().unwrap(), "--json"]));
+        let a = scope.spawn(|| store.run(&["add", "--for", "laptop", "--out", first.to_str().unwrap(), "--json"]));
+        let b = scope.spawn(|| store.run(&["add", "--for", "laptop", "--out", second.to_str().unwrap(), "--json"]));
         for result in [a.join().unwrap(), b.join().unwrap()] {
             assert_eq!(result.status.code(), Some(9), "{}", String::from_utf8_lossy(&result.stderr));
         }

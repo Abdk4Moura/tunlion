@@ -154,10 +154,10 @@ pub(crate) fn external_notice_applies(
     asked_for_own_device: bool,
     same_person: bool,
     joined_mesh: bool,
-    issued_cert: bool,
+    enrolled_here: bool,
     peer_has_identity: bool,
 ) -> bool {
-    asked_for_own_device && !same_person && !joined_mesh && !issued_cert && peer_has_identity
+    asked_for_own_device && !same_person && !joined_mesh && !enrolled_here && peer_has_identity
 }
 
 /// `add --for person --name <who>` where <who> is already one of this
@@ -336,14 +336,6 @@ pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = 24 * 3600;
 /// made under it, for `ttl` seconds (`--expires`) or the default lifetime.
 /// Returns when they end (UTC seconds). Creates the store when
 /// this device has none: an introduction needs one, and holds no mesh.
-/// The peer certificate a pairing records: the one it showed, unless this side
-/// certified the peer during the ceremony and what it showed is only its
-/// self-certificate. Then the record is the issued certificate (the branch
-/// for no shown certificate writes it, with its bound). Pure.
-fn cert_to_record(shown: Option<identity::DeviceCert>, issued_here: bool) -> Option<identity::DeviceCert> {
-    shown.filter(|c| !(issued_here && c.is_self_cert()))
-}
-
 /// The certificate this device shows in a pairing's identity exchange: its
 /// owner's (or joined) certificate, else a self-certificate for its device
 /// key. A device with no owner still names the key a pairing introduces (the
@@ -1458,9 +1450,6 @@ async fn pair_with_purpose(
     // A certless device offers its device key once, so an owner running
     // `add --internal` has something to certify.
     let mut sent_enrol_offer = false;
-    // The certificate this side ISSUED to a certless peer, held until the
-    // ceremony completes so it can be stored together with the pair secret.
-    let mut issued_cert: Option<(identity::DeviceCert, Vec<String>)> = None;
     let mut issued_mesh_enrol: Option<([u8; 32], Vec<String>)> = None;
     let mut mesh_enrol_task: Option<tokio::task::JoinHandle<(String, [u8; 32], Vec<String>, bool, anyhow::Result<Value>)>> = None;
     // The grant that certified THIS device, kept for the line printed once
@@ -1840,11 +1829,9 @@ async fn pair_with_purpose(
                         // ceremony is a member by the signed `Enrol`, which is
                         // all that says so: the record keeps no certificate
                         // for it (the joiner holds the one it was issued).
-                        peer_identity_cert = if issued_mesh_enrol.is_some() {
-                            None
-                        } else {
-                            cert_to_record(peer_identity_cert, issued_cert.is_some())
-                        };
+                        if issued_mesh_enrol.is_some() {
+                            peer_identity_cert = None;
+                        }
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
                             if issued_mesh_enrol.is_none() {
@@ -1893,54 +1880,6 @@ async fn pair_with_purpose(
                                 crate::devices_store::store()
                                     .devices_bind_enrolled_key(&n, &sec, dpub)
                                     .context("record the enrolled device's key")?;
-                                if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
-                                    if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
-                                        ui::debug(&format!("enrol: could not record the device as yours: {e}"));
-                                    }
-                                }
-                            }
-                            if let Some((cert, caps)) = issued_cert.as_ref() {
-                                // allow_reanchor: the local user accepted this
-                                // pairing ceremony, which is the owner decision
-                                // that permits re-anchoring (e.g. reinstall).
-                                // An explicit `--expires` is an END, not a cert
-                                // lifetime to renew forever: record the device
-                                // as a delegated principal with that end, the
-                                // same record `join` produces for an invitation,
-                                // so the gate, renewal and every live session
-                                // enforce it. Without --expires the device is an
-                                // ordinary fleet member and renews indefinitely.
-                                let lifetime = cert.expires.saturating_sub(cert.issued);
-                                let bounded = enrol_ttl
-                                    .is_some()
-                                    .then_some((caps.as_slice(), cert.expires, lifetime, lifetime));
-                                if let Err(e) = devices_upsert_atomic(
-                                    &n,
-                                    Some(&sec),
-                                    Some(cert),
-                                    Some(caps),
-                                    Some(identity::IntroScope::Device.to_byte()),
-                                    None,
-                                    bounded,
-                                    true,
-                                ) {
-                                    ui::debug(&format!(
-                                        "enrol: could not record the certificate: {e}"
-                                    ));
-                                } else if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
-                                    // A positive record that this is the owner's own
-                                    // device: the only thing its owner-proof offer
-                                    // (own_device) trusts.
-                                    if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
-                                        ui::debug(&format!("enrol: could not record the device as yours: {e}"));
-                                    }
-                                }
-                                let ceiling = crate::principal_ceiling_for(&n);
-                                if let Some(hint) =
-                                    shell_not_granted_hint(&n, caps, ceiling.as_deref())
-                                {
-                                    ui::say(&ui::paint(ui::Tone::Dim, &format!("  {hint}")));
-                                }
                             }
                         } else {
                             // #23: atomic (secret,cert) together in ONE write, not separate writes.
@@ -1982,14 +1921,7 @@ async fn pair_with_purpose(
                                     .devices_mark_proves_key(&n)
                                     .context("record the browser's key")?;
                             }
-                            if let Some((_, _)) = issued_mesh_enrol.as_ref() {
-                                if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
-                                    if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
-                                        ui::debug(&format!("enrol: could not record the device as yours: {e}"));
-                                    }
-                                }
-                            }
-                            if issued_cert.is_none() && issued_mesh_enrol.is_none() && !joined_mesh {
+                            if issued_mesh_enrol.is_none() && !joined_mesh {
                                 let allowed = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                                 let until = introduce_paired(&pcert.device_pub, &allowed, peer_is_browser, enrol_ttl)
                                     .context("record the pairing in the access store")?;
@@ -2014,7 +1946,7 @@ async fn pair_with_purpose(
                             internal,
                             same_person,
                             joined_mesh,
-                            issued_cert.is_some() || issued_mesh_enrol.is_some(),
+                            issued_mesh_enrol.is_some(),
                             peer_identity_cert.as_ref().is_some_and(|c| !c.is_self_cert()),
                         ) {
                             let (headline, detail, steps) =
@@ -2032,7 +1964,6 @@ async fn pair_with_purpose(
                             let peer_key = peer_identity_cert
                                 .as_ref()
                                 .map(|c| c.device_pub)
-                                .or_else(|| issued_cert.as_ref().map(|(c, _)| c.device_pub))
                                 .or_else(|| issued_mesh_enrol.as_ref().map(|(d, _)| *d));
                             if let Some(key) = peer_key {
                                 match crate::fleet_support::lift_key_revocation(&key) {
@@ -2090,7 +2021,7 @@ async fn pair_with_purpose(
                         let peer_is_browser = pake_peer
                             .as_deref()
                             .is_some_and(|p| browser_peers.contains(p));
-                        let certified_here = issued_cert.is_some() || issued_mesh_enrol.is_some();
+                        let certified_here = issued_mesh_enrol.is_some();
                         let owner_asked_own = internal && owner_authority_here();
                         let outcome = enrolment_outcome(EnrolOutcomeInputs {
                             owner_asked_own,
@@ -2122,7 +2053,7 @@ async fn pair_with_purpose(
                         }
                         if same_person {
                             ui::say(&fleet_ui::pair_ui::render_same_person_success(&crate::device_names::DeviceAddr::new(n.as_str())));
-                        } else if says_one_of_your_devices(&outcome, issued_cert.is_some() || issued_mesh_enrol.is_some() || joined_mesh) {
+                        } else if says_one_of_your_devices(&outcome, issued_mesh_enrol.is_some() || joined_mesh) {
                             // The one line that says what you got.
                             if let Some(done) = ending_done_line(&crate::device_names::DeviceAddr::new(n.as_str()), joined_mesh, owner_said_done) {
                                 ui::say(&step_line(&done));
@@ -2184,18 +2115,6 @@ async fn pair_with_purpose(
                         }
                         if let Some(mut h) = lan_host.take() {
                             h.shutdown().await;
-                        }
-                        // The owner's own device, certified here: its Enrol
-                        // needs owner proof, one touch now or the pending queue.
-                        if let Some((cert, _)) = issued_cert.as_ref().filter(|_| {
-                            internal
-                                && !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed)
-                                && !for_program
-                                && interactive_allowed()
-                        }) {
-                            if let Err(e) = crate::own_device::enrol_joined(&n, cert.device_pub).await {
-                                ui::say(&format!("  {n} is not enrolled in your mesh: {e:#}"));
-                            }
                         }
                         offer_background_after_pairing();
                         return Ok(());
@@ -2435,7 +2354,8 @@ async fn pair_with_purpose(
                     ui::Tone::Dim,
                     &if let Some(session) = temporary.as_ref().filter(|_| creator) {
                         format!("  {}", session.code_window_line())
-                    } else if quick {
+                    } else if quick && !internal {
+                        // Your own device joins only by code (`add_for::own_device_file_refusal`).
                         "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file".to_string()
                     } else {
                         "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app".to_string()
@@ -2695,7 +2615,7 @@ async fn pair_with_purpose(
                         offer_opened: opened.is_some(),
                         peer_can_hold: data["hold"].as_bool() == Some(true),
                         can_ask: interactive_allowed() && !crate::exit_codes::json_mode(),
-                        already_asked: issued_cert.is_some() || issued_mesh_enrol.is_some(),
+                        already_asked: issued_mesh_enrol.is_some(),
                         key_expected: opened.is_some_and(|d| expect_keys.contains(&d)),
                         already_enrolled: opened.is_some_and(|d| authority_here && device_enrolled_here(&d)),
                     };
@@ -3955,20 +3875,6 @@ mod identity_expose_tests {
 mod browser_key_tests {
     use super::*;
 
-    /// `add` enrolling a device with no owner records the certificate it
-    /// issued (and its `--expires` bound), not the self-certificate the device
-    /// showed; any other pairing records what the peer showed.
-    #[test]
-    fn an_enrolled_device_is_recorded_with_the_issued_certificate() {
-        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
-        let shown = identity::DeviceCert::self_certify(&kp, identity::now_secs(), 3600).unwrap();
-        assert!(super::cert_to_record(Some(shown.clone()), true).is_none(), "the issued certificate is recorded");
-        assert!(super::cert_to_record(Some(shown.clone()), false).is_some(), "an ordinary pairing records it");
-        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[5u8; 32]).unwrap();
-        let owned = identity::DeviceCert::certify_with(&owner, [6u8; 32], identity::now_secs(), 3600).unwrap();
-        assert!(super::cert_to_record(Some(owned), true).is_some(), "an owner's certificate is never dropped");
-        assert!(super::cert_to_record(None, true).is_none());
-    }
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     const VECTOR: &str = include_str!("../../proofs/browser_key_vectors.json");

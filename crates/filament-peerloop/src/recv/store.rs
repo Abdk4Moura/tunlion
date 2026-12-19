@@ -1737,10 +1737,14 @@ impl DeviceStore {
         self.with_devices_mut(|arr| records::bind_enrolled_key(arr, name, secret, key))
     }
 
-    pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
+    /// Record that `name` joined with an invitation for another person. The
+    /// one write of `invitedAs` for a person (a runner is its `ephemeral`
+    /// flag). There is no write for "the owner's own device": whose device it
+    /// is, is the access store's signed `Enrol`, never a field here.
+    pub fn devices_mark_invited_as_person(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
-                rec["invitedAs"] = json!(kind);
+                rec["invitedAs"] = json!("person");
             }
             Ok(())
         })

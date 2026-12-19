@@ -271,6 +271,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     // Codes are signed by the owner identity: only a phone that holds it (a fingerprint) makes one.
     override val canInvite: Boolean get() = cached.fingerprint != null
     @Volatile private var inviteId: String? = null
+    /** One of my devices joins by code (the core's owner_join), never by an invitation. */
+    @Volatile private var ownJoinId: String? = null
+    /** The question already handed to the screen, so a wait returns only on a change. */
+    @Volatile private var askedKey: String? = null
 
     /** The core's make_join_code, after this phone's receiver is on (the app's own start, with its service). */
     override suspend fun invite(kind: CoreInviteKind, lengthSecs: Long): CoreInviteResult {
@@ -281,13 +285,14 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         return withContext(Dispatchers.IO) {
             try {
                 inviteId?.let { old -> try { session.endJoinCode(old) } catch (_: CoreException) { } }
-                // One of my devices takes the CLI's own default (30 days); the others the person's pick.
-                val secs: Long? = if (kind == CoreInviteKind.OWN_DEVICE) null else if (lengthSecs > 0) lengthSecs else untilMidnight()
+                ownJoinId?.let { old -> try { session.endOwnerJoin(old) } catch (_: CoreException) { } }
+                inviteId = null; ownJoinId = null; askedKey = null
+                if (kind == CoreInviteKind.OWN_DEVICE) return@withContext ownDeviceCode()
+                val secs: Long = if (lengthSecs > 0) lengthSecs else untilMidnight()
                 val code = session.makeJoinCode(when (kind) {
-                    CoreInviteKind.OWN_DEVICE -> uniffi.tunlion_core.JoinCodeKind.OWN_DEVICE
                     CoreInviteKind.PERSON -> uniffi.tunlion_core.JoinCodeKind.PERSON
-                    CoreInviteKind.JOIN_KEY -> uniffi.tunlion_core.JoinCodeKind.JOIN_KEY
-                }, uniffi.tunlion_core.JoinCodeRequest(secs?.toULong(), null, emptyList(), false, null))
+                    else -> uniffi.tunlion_core.JoinCodeKind.JOIN_KEY
+                }, uniffi.tunlion_core.JoinCodeRequest(secs.toULong(), null, emptyList(), false, null))
                 inviteId = code.id
                 val text = String(code.token, Charsets.UTF_8)
                 code.token.fill(0)
@@ -297,8 +302,61 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
     }
 
+    /** One of my devices: the core hosts the code ceremony; the code arrives first, then its question. */
+    private fun ownDeviceCode(): CoreInviteResult {
+        val id = session.ownerJoinBegin(uniffi.tunlion_core.OwnerJoinRequest(null))
+        ownJoinId = id
+        while (true) {
+            val status = session.waitOwnerJoin(id, 30uL)
+            val code = status.code
+            val link = status.link
+            if (code != null && link != null) {
+                // A code lasts as long as the server keeps it: 10 minutes.
+                return CoreInviteResult.Made(CoreInvite(code, link, System.currentTimeMillis() / 1000 + 600))
+            }
+            when (status.state) {
+                uniffi.tunlion_core.OwnerJoinState.STARTING -> Unit
+                else -> return CoreInviteResult.Failed(CoreResult.Failure(CoreErrorKind.UNREACHABLE, status.failure ?: "no code came back"))
+            }
+        }
+    }
+
+    /** Follows one of my devices joining: its question once, then how it ended. */
+    private suspend fun waitOwnJoin(id: String): CoreInviteEnd {
+        while (true) {
+            val status = try { session.waitOwnerJoin(id, 60uL) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: CoreException) { return CoreInviteEnd.Ended(coreFailure(error).message) }
+            when (status.state) {
+                uniffi.tunlion_core.OwnerJoinState.ASKING -> {
+                    val q = status.question ?: continue
+                    if (askedKey != q.devicePub) {
+                        askedKey = q.devicePub
+                        return CoreInviteEnd.Asking(q.name, q.lines)
+                    }
+                }
+                uniffi.tunlion_core.OwnerJoinState.ENROLLED -> {
+                    val joined = status.joined ?: return CoreInviteEnd.Expired
+                    val device = try { refresh().devices.firstOrNull { it.id == joined.devicePub || it.name == joined.name } }
+                        catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                    return CoreInviteEnd.Joined(device ?: CoreDevice(joined.devicePub, joined.name, null, null, "", false, false))
+                }
+                uniffi.tunlion_core.OwnerJoinState.DECLINED, uniffi.tunlion_core.OwnerJoinState.FAILED ->
+                    return CoreInviteEnd.Ended(status.failure ?: "Nothing was added.")
+                uniffi.tunlion_core.OwnerJoinState.ENDED -> return CoreInviteEnd.Expired
+                else -> Unit
+            }
+        }
+    }
+
+    override suspend fun answerInvite(yes: Boolean) {
+        val id = ownJoinId ?: return
+        withContext(Dispatchers.IO) { try { session.ownerJoinAnswer(id, yes) } catch (_: CoreException) { } }
+    }
+
     /** Follows the current code until someone joins or it ends (repeated waits, as the core asks). */
     override suspend fun waitInvite(): CoreInviteEnd = withContext(Dispatchers.IO) {
+        ownJoinId?.let { return@withContext waitOwnJoin(it) }
         val id = inviteId ?: return@withContext CoreInviteEnd.Expired
         while (true) {
             val status = try { session.waitJoinCode(id, 60uL) }
@@ -318,9 +376,13 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     override suspend fun endInvite() {
-        val id = inviteId ?: return
-        inviteId = null
-        withContext(Dispatchers.IO) { try { session.endJoinCode(id) } catch (_: CoreException) { } }
+        val own = ownJoinId
+        val id = inviteId
+        ownJoinId = null; inviteId = null; askedKey = null
+        withContext(Dispatchers.IO) {
+            own?.let { try { session.endOwnerJoin(it) } catch (_: CoreException) { } }
+            id?.let { try { session.endJoinCode(it) } catch (_: CoreException) { } }
+        }
     }
 
     private fun untilMidnight(): Long {

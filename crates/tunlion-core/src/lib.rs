@@ -54,7 +54,7 @@ pub use enrollment::{
 pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
     OwnerProofStep, RedeemState, RedeemStatus, CODE_ALREADY_USED, MAX_WAIT_SECS,
-    OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
+    SHORT_DEFAULT_SECS,
 };
 pub use owner_join::{OwnerJoinQuestion, OwnerJoinRequest, OwnerJoinState, OwnerJoinStatus};
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};

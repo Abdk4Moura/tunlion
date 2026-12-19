@@ -86,12 +86,6 @@ pub(crate) fn device_was_introduced(name: &str) -> bool {
     store().device_was_introduced(name)
 }
 
-pub(crate) fn devices_mark_invited_as(name: &str, kind: &str) -> Result<()> {
-    store()
-        .devices_mark_invited_as(name, kind)
-        .map_err(map_error)
-}
-
 pub(crate) fn devices_upsert_atomic(
     name: &str,
     secret: Option<&str>,
