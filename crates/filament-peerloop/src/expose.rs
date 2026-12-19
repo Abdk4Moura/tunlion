@@ -57,6 +57,26 @@ pub enum Verdict {
     Refused(String),
 }
 
+/// What one copy of the peer's frame yielded.
+#[derive(Debug)]
+pub struct Received<T> {
+    /// The peer's certificate, when this copy verified.
+    pub cert: Option<T>,
+    pub accepted: bool,
+    /// The acknowledgement to send back, when one is due.
+    pub reply: Option<Value>,
+}
+
+/// A refusal from `open_identity_expose` as the exchange sees it: the two that
+/// only mean "not yet" are checked again on a later copy; every other one would
+/// refuse every copy, since every copy is the same bytes.
+pub fn verdict_for_refusal(why: &str) -> Verdict {
+    match why {
+        "no key exchange yet" | "this link's fingerprints are not known" => Verdict::NotYet,
+        other => Verdict::Refused(other.to_string()),
+    }
+}
+
 /// What is still missing when the ceremony ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unmet {
@@ -85,6 +105,9 @@ pub struct ExposeExchange {
     /// We acknowledged at least one copy of the peer's frame.
     answered: bool,
     last_copy: Option<Instant>,
+    /// The acknowledgement sealed for the peer's frame: built once, so every
+    /// copy is answered with the same bytes.
+    ack: Option<Value>,
 }
 
 impl ExposeExchange {
@@ -170,6 +193,39 @@ impl ExposeExchange {
                 false
             }
         }
+    }
+
+    /// What one received copy of the peer's frame came to: the checked result
+    /// (`opened`, the certificate or the name of the check that refused it), the
+    /// ceremony key and the frame's nonce (to seal the acknowledgement), whether
+    /// the sender is the ceremony's partner, and whether the peer acknowledges.
+    /// The exchange judges it, records a refusal, and builds the one
+    /// acknowledgement the caller sends. Only the partner is answered.
+    pub fn on_copy<T>(
+        &mut self,
+        now: Instant,
+        opened: Result<T, &'static str>,
+        k: Option<&[u8]>,
+        nonce: Option<&str>,
+        partner: bool,
+        peer_acks: bool,
+    ) -> Received<T> {
+        let (cert, verdict) = match opened {
+            Ok(c) => (Some(c), Verdict::Accepted),
+            Err(why) => (None, verdict_for_refusal(why)),
+        };
+        let accepted = cert.is_some();
+        let answer = self.on_peer_frame(now, verdict, peer_acks) && partner;
+        if answer && self.ack.is_none() {
+            self.ack = k.zip(nonce).and_then(|(k, of)| crate::send::ceremony::seal_expose_ack(k, of));
+        }
+        let reply = if answer { self.ack.clone() } else { None };
+        Received { cert, accepted, reply }
+    }
+
+    /// The acknowledgement already built, for answering later copies.
+    pub fn cached_ack(&self) -> Option<&Value> {
+        self.ack.as_ref()
     }
 
     pub fn peer_cert(&self) -> bool {
@@ -286,6 +342,42 @@ mod tests {
         assert_eq!(b, Some(Unmet::CertMissing));
         // 250 ms, 500 ms, 1 s, then every 2 s: bounded, never a flood.
         assert!((10..=13).contains(&sent), "{sent}");
+    }
+
+    /// One received copy, judged and answered by the exchange alone: the
+    /// caller supplies what it opened (or why it could not) and sends what
+    /// comes back.
+    #[test]
+    fn a_received_copy_is_judged_and_answered_by_the_exchange() {
+        let k = [7u8; 32];
+        let t0 = Instant::now();
+        let cert_ok: Result<(), &'static str> = Ok(());
+
+        // The partner's accepted copy is acknowledged; a later copy gets the same bytes.
+        let mut x = ExposeExchange::new();
+        let first = x.on_copy(t0, cert_ok, Some(&k), Some("aa"), true, true);
+        assert!(first.accepted);
+        let ack = first.reply.clone().expect("an accepted copy is answered");
+        assert_eq!(crate::send::ceremony::open_expose_ack(&k, &ack).as_deref(), Some("aa"));
+        let again = x.on_copy(t0, cert_ok, Some(&k), Some("aa"), true, true);
+        assert_eq!(again.reply, Some(ack));
+
+        // A frame from anyone but the partner is judged but never answered.
+        let mut x = ExposeExchange::new();
+        assert!(x.on_copy(t0, cert_ok, Some(&k), Some("aa"), false, true).reply.is_none());
+
+        // A peer that does not acknowledge is not answered.
+        let mut x = ExposeExchange::new();
+        assert!(x.on_copy(t0, cert_ok, Some(&k), Some("aa"), true, false).reply.is_none());
+
+        // "Not yet" is neither accepted nor refused; a real refusal is recorded.
+        let mut x = ExposeExchange::new();
+        let r = x.on_copy::<()>(t0, Err("no key exchange yet"), None, Some("aa"), true, true);
+        assert!(!r.accepted && r.reply.is_none() && x.refused().is_none());
+        let r = x.on_copy::<()>(t0, Err("certificate does not verify"), Some(&k), Some("aa"), true, true);
+        assert!(!r.accepted && r.reply.is_none());
+        assert_eq!(x.refused(), Some("certificate does not verify"));
+        assert!(x.cached_ack().is_none());
     }
 
     #[test]

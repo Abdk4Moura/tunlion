@@ -1,5 +1,5 @@
 {
- "total": 565,
+ "total": 564,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -79,7 +79,6 @@
   "cli/tests/prompt-tty-gates.sh": 2,
   "cli/tests/pty-revoke-gates.sh": 2,
   "cli/tests/pty_flows.rs": 9,
-  "cli/tests/queue-asks-phone.sh": 1,
   "cli/tests/rc-polish-gates.sh": 1,
   "cli/tests/reach-until-direct-gates.sh": 1,
   "cli/tests/revocation-live-gates.sh": 6,

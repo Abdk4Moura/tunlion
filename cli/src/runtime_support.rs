@@ -237,12 +237,12 @@ pub(crate) fn resolve_for_kind(
                     [
                         "--for needs to know who is joining:",
                         "",
-                        "  a device you own   tunlion add laptop --out laptop.invite",
+                        "  a device you own   `tunlion add --for device`, then `tunlion join <code>` on it",
                         "  someone else       tunlion add --for person --out alice.invite",
                         "  a CI runner        tunlion add --for runner --out ci.key",
                         "",
                         "  A bare name means a device, so `add laptop` is `--for laptop`.",
-                        "  They claim it with:  tunlion join <file>",
+                        "  They claim a file with:  tunlion join <file>",
                     ]
                     .join("\n")
                 )

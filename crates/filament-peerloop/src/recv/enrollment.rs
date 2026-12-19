@@ -439,18 +439,12 @@ impl EnrollmentService {
                 }
                 let invited_kind =
                     crate::recv::store::ArmedStore::open(self.store.root()).invitee_kind(&hex::encode(enroll_pub));
-                // The invited kind, recorded positively. The owner-proof offer
-                // for your own device (`tunlion pending`) trusts only a
-                // "device" record, so a failed write offers nothing.
-                let mut own_recorded = false;
-                if persistent {
-                    if let Some(kind @ ("person" | "device")) = invited_kind.as_deref() {
-                        match self.store.devices_mark_invited_as(&stored_name, kind) {
-                            Ok(()) => own_recorded = kind == "device",
-                            Err(error) => self.log.say(&format!(
-                                "  could not record {stored_name} as invited for a {kind}: {error}"
-                            )),
-                        }
+                // A person's device is recorded as theirs, so no listing
+                // files it with the owner's. Whose device is the owner's is
+                // never recorded here: that is the access store's `Enrol`.
+                if persistent && invited_kind.as_deref() == Some("person") {
+                    if let Err(error) = self.store.devices_mark_invited_as_person(&stored_name) {
+                        self.log.say(&format!("  could not record {stored_name} as invited for a person: {error}"));
                     }
                 }
                 if let Some(link) = conn.link_mut(&pid) {
@@ -499,7 +493,7 @@ impl EnrollmentService {
                 // a member of the mesh. That takes owner proof, which only a
                 // person gives, in the code flow (nothing is queued for it:
                 // `tunlion pending` names the same flow).
-                if own_device_needs_proof(persistent, own_recorded) {
+                if own_device_needs_proof(persistent, invited_kind.as_deref() == Some("device")) {
                     self.log.say(&format!(
                         "  {stored_name} is not in your mesh yet. To enrol it:  tunlion add --for device, then `tunlion join <code>` on {stored_name}"
                     ));
@@ -534,9 +528,9 @@ impl EnrollmentService {
     }
 }
 
-/// Whether a join just accepted was the owner's own device, whose mesh
-/// enrolment still needs owner proof: persistent, and positively recorded as
-/// invited for a device. Pure.
+/// Whether a join just accepted came with an invitation for a device, which
+/// is not in the owner's mesh until a person enrols it with owner proof:
+/// persistent, and invited for a device. Pure.
 pub fn own_device_needs_proof(persistent: bool, recorded_as_device: bool) -> bool {
     persistent && recorded_as_device
 }

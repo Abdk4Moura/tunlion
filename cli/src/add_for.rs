@@ -86,6 +86,9 @@ pub(crate) async fn add_for_cmd(
     // invitation so the owner can name the invitee up front. The literals
     // keep working for scripts.
     let (kind, named) = resolve_for_kind(caps, for_)?;
+    if let Some(why) = own_device_file_refusal(&kind, named.as_deref()) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
+    }
     // `add --for device --name b` named the invitee b, and the device joined
     // as its hostname: --name never reached the invitation path.
     let _invitee_name = invitee_name(named, name)?;
@@ -274,15 +277,6 @@ pub(crate) async fn add_for_cmd(
     };
     let preview = filament_peerloop::invitation::preview_request(&request, identity::now_secs())?;
     crate::enrollment_review::show(preview.relationship, &preview.capabilities);
-    // Your own device is enrolled with owner proof when it joins. Say now,
-    // before the code, when that proof is on another device.
-    if kind == "device" && !caps.json {
-        if let filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(holders) =
-            filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
-        {
-            ui::say(&crate::own_device::needs_owner_device_line(&holders));
-        }
-    }
     let owner_key = crate::identity_flow::ensure_owner_device_signer(caps.json)?;
     let minted = filament_peerloop::invitation::mint_armed(
         &crate::devices_store::store(),
@@ -402,17 +396,7 @@ pub(crate) async fn add_for_cmd(
         // Says nothing rather than something reassuring when no record appears.
         // A claim of success we cannot support is worse than silence, which is
         // the failure this issue is about in the first place.
-        let joined = report_invitation_uptake(ttl_abs);
-        // The owner's own device: its Enrol needs owner proof, one touch now
-        // or the pending queue (own_device).
-        if kind == "device" && caps.interactive && !caps.json {
-            for name in joined {
-                let Some(cert) = crate::device_names::cert_named(&name) else { continue };
-                if let Err(e) = crate::own_device::enrol_joined(&name, cert.device_pub).await {
-                    ui::say(&format!("  {name} is not enrolled in your mesh: {e:#}"));
-                }
-            }
-        }
+        report_invitation_uptake(ttl_abs);
     }
     if caps.json {
         let mut envelope = json!({
@@ -874,6 +858,25 @@ pub(crate) fn reuse_phrase(reuse: &crate::ephemeral::Reuse) -> String {
 /// The invitee's name from `--for <name>` (or `add <name>`) and `--name`.
 /// Either alone names them; both naming the same is fine; two different
 /// names is a contradiction, refused rather than silently resolved. Pure.
+/// Why "a device I own" is never an invitation file: a device becomes one of
+/// yours by the owner-signed `Enrol` a person's yes at the owner device buys,
+/// and only the code ceremony asks that question. `kind` and `named` are
+/// `resolve_for_kind`'s answer: `device` with no name is "another device I
+/// own". A named device (`add laptop --out FILE`) is a file pairing and is
+/// not refused. None when the file is allowed. Pure.
+pub(crate) fn own_device_file_refusal(kind: &str, named: Option<&str>) -> Option<String> {
+    (kind == "device" && named.is_none()).then(|| {
+        [
+            "your own device joins with a code, so it becomes one of your devices with your yes on this screen:",
+            "",
+            "  tunlion add --for device        then on it:  tunlion join <code>",
+            "",
+            "  A file carries a pairing for a named device:  tunlion add laptop --out laptop.invite",
+        ]
+        .join("\n")
+    })
+}
+
 pub(crate) fn invitee_name(named: Option<String>, name: Option<String>) -> Result<Option<String>> {
     let name = name.filter(|n| !n.trim().is_empty());
     match (named, name) {
@@ -901,6 +904,18 @@ mod invitee_name_tests {
         assert_eq!(crate::exit_codes::classify(&e).code(), 2);
     }
 
+    /// "Another device I own" is never a file: only the code ceremony asks
+    /// the owner's yes that signs its `Enrol`. A named device's file stays.
+    #[test]
+    fn your_own_device_is_never_an_invitation_file() {
+        let why = super::own_device_file_refusal("device", None).expect("refused");
+        assert!(why.contains("tunlion add --for device"), "{why}");
+        assert!(!why.contains('\u{2014}'), "{why}");
+        assert_eq!(super::own_device_file_refusal("device", Some("laptop")), None);
+        assert_eq!(super::own_device_file_refusal("person", None), None);
+        assert_eq!(super::own_device_file_refusal("runner", None), None);
+    }
+
     #[test]
     fn own_device_next_step_names_the_code_flow_not_an_empty_queue() {
         // An invitation-file join queues nothing (the one code flow), so the
@@ -922,7 +937,7 @@ mod invitee_name_tests {
 /// the mesh by the code flow, where a person at the owner device says yes.
 /// Pure.
 pub(crate) fn own_device_next_step() -> String {
-    "  Once it has joined, it is your device but not in your mesh. To enrol it:  tunlion add --for device, then `tunlion join <code>` on it".to_string()
+    "  Once it has joined, it is paired with this device, not one of your devices. To make it one:  tunlion add --for device, then `tunlion join <code>` on it".to_string()
 }
 
 pub(crate) fn join_next_step(file_name: &str, invitee: Option<&str>) -> String {

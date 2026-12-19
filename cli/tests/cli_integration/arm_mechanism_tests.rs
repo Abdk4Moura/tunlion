@@ -35,7 +35,7 @@ fn mint_writes_the_armed_store_without_a_daemon() {
     let out = dir.join("invite.txt");
     let mint = Command::new(filament_bin())
         .env("TUNLION_CONFIG_DIR", &dir)
-        .args(["add", "--for", "device", "--out", out.to_str().unwrap()])
+        .args(["add", "--for", "laptop", "--out", out.to_str().unwrap()])
         .output()
         .expect("mint");
     assert!(mint.status.success(), "mint failed: {}", String::from_utf8_lossy(&mint.stderr));

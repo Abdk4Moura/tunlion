@@ -274,7 +274,7 @@ pub(crate) fn reachers() -> Vec<Reacher> {
             let own_cert = crate::device_names::owner_device_here(&key);
             let kind = classify(
                 own_cert,
-                r["invitedAs"].as_str(),
+                r["invitedAs"].as_str().filter(|k| matches!(*k, "person" | "runner")),
                 filament_peerloop::recv::store::record_is_ephemeral(r),
             );
             Some(Reacher { name, key, kind })

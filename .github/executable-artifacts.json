@@ -100,6 +100,17 @@
       ]
     },
     {
+      "path": "cli/tests/core-owner-join-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_OWNER_JOIN_BIN=target/release/owner-join bash cli/tests/core-owner-join-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/enrol-matrix-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/enrol-matrix-gates.sh",
@@ -1554,19 +1565,6 @@
       "invoked_by": []
     },
     {
-      "path": "cli/tests/queue-asks-phone.sh",
-      "disposition": "operational",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/queue-asks-phone.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ],
-      "activation": "manual",
-      "invoked_by": []
-    },
-    {
       "path": "cli/tests/lib/echo_probe.py",
       "disposition": "support",
       "invoked_by": [
@@ -1578,8 +1576,7 @@
       "path": "cli/tests/lib/pty_steps.py",
       "disposition": "support",
       "invoked_by": [
-        "cli/tests/link-latency-gates.sh",
-        "cli/tests/queue-asks-phone.sh"
+        "cli/tests/link-latency-gates.sh"
       ]
     },
     {

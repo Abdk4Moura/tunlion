@@ -2974,7 +2974,9 @@ fn add_for_default_is_transfer_only_and_mount_needs_an_opt_in() {
     let person_file = h.work_dir.join("inv-person.txt");
     let device_mount_file = h.work_dir.join("inv-device-mount.txt");
 
-    for (for_, file) in [("device", &device_file), ("person", &person_file)] {
+    // A device invitation names its device (`add laptop --out`): "your own
+    // device" is never a file, it joins by code.
+    for (for_, file) in [("laptop", &device_file), ("person", &person_file)] {
         let out = Command::new(&bin)
             .env("TUNLION_CONFIG_DIR", &h.a_dir)
             .args(["--server", &server, "add", "--for", for_, "--out"])
@@ -3024,7 +3026,7 @@ fn add_for_default_is_transfer_only_and_mount_needs_an_opt_in() {
             &server,
             "add",
             "--for",
-            "device",
+            "laptop",
             "--allow",
             "transfer,mount",
             "--out",
@@ -3060,7 +3062,7 @@ fn join_by_invitation_proposes_the_configured_name_not_the_host_name() {
     let invite_file = h.work_dir.join("inv-named.txt");
     let mint = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .args(["--server", &server, "add", "--for", "device", "--out"])
+        .args(["--server", &server, "add", "--for", "person", "--out"])
         .arg(&invite_file)
         .arg("--yes")
         .output()
@@ -3095,7 +3097,7 @@ fn expired_invitation_refused_as_expired() {
     let invite_file = h.work_dir.join("inv-expired.txt");
     let mint = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .args(["--server", &server, "add", "--for", "device", "--expires", "2s", "--out"])
+        .args(["--server", &server, "add", "--for", "person", "--expires", "2s", "--out"])
         .arg(&invite_file)
         .arg("--yes")
         .output()
@@ -3462,7 +3464,7 @@ fn join_does_not_change_the_access_store() {
     let invite_file = h.work_dir.join("inv-cap-store.txt");
     let mint = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .args(["--server", &server, "add", "--for", "device", "--out"])
+        .args(["--server", &server, "add", "--for", "joiner", "--out"])
         .arg(&invite_file)
         .arg("--yes")
         .output()
@@ -3520,7 +3522,7 @@ fn join_does_not_change_the_access_store() {
     let issuer_key = overlay_key(&h.a_dir);
     let joiner_key = overlay_key(&joiner);
     // ISSUER: only its own introduction of the joiner, within the invitation
-    // (`add --for device` carries transfer only: files).
+    // (a device invitation, `add --for joiner`, carries transfer only: files).
     let added = added_objects(&h.a_dir, &issuer_hashes_before);
     let all = added_objects(&h.a_dir, &Default::default());
     if let Err(why) = join_objects_ok(&added, &all, issuer_key, joiner_key, &["files"]) {

@@ -76,6 +76,8 @@ internal object ConnectStrings {
     const val COPY_INVITATION = "Copy invitation"
     const val SEND_INVITATION = "Send"
     const val WAITING_OWN = "Waiting for your device…"
+    const val ASK_YES = "Yes, it's mine"
+    const val ASK_NO = "No"
     const val WAITING_PERSON = "Waiting for them to join…"
     const val WAITING_KEY = "Waiting for the first device to use it…"
     fun joined(name: String) = "$name joined"
@@ -240,15 +242,21 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     var failure by remember { mutableStateOf<String?>(null) }
     var joined by remember { mutableStateOf<CoreDevice?>(null) }
     var expired by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf<CoreInviteEnd.Asking?>(null) }
     var length by remember { mutableStateOf(LENGTHS.firstOrNull { it.second == chosenLength } ?: LENGTHS[0]) }
     LaunchedEffect(attempt, length) {
-        invite = null; failure = null; joined = null; expired = false
+        invite = null; failure = null; joined = null; expired = false; asking = null
         when (val r = core.invite(kind, length.second)) {
             is CoreInviteResult.Made -> {
                 invite = r.invite
-                when (val w = core.waitInvite()) {
-                    is CoreInviteEnd.Joined -> { joined = w.device; tick(view, strong = true) }
-                    CoreInviteEnd.Expired -> expired = true
+                // One of my devices asks once (its name and key); the answer is the person's, below.
+                while (joined == null && !expired && failure == null) {
+                    when (val w = core.waitInvite()) {
+                        is CoreInviteEnd.Joined -> { asking = null; joined = w.device; tick(view, strong = true) }
+                        is CoreInviteEnd.Asking -> asking = w
+                        is CoreInviteEnd.Ended -> { asking = null; failure = w.message.trimEnd('.') }
+                        CoreInviteEnd.Expired -> { asking = null; expired = true }
+                    }
                 }
             }
             is CoreInviteResult.Failed -> failure = inviteFailureReason(r.failure)
@@ -277,6 +285,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
             }
         }
     }
+    val scope = rememberCoroutineScope()
     AnimatedContent(Triple(joined != null, expired, failure != null), transitionSpec = {
         (fadeIn(tween(220)) + scaleIn(initialScale = 0.96f)) togetherWith fadeOut(tween(120))
     }, label = "invite") { (isJoined, isExpired, isFailed) ->
@@ -291,6 +300,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
                     Text(ConnectStrings.failed(failure.orEmpty()), style = TlType.body, color = tl.ink)
                     PrimaryButton(ConnectStrings.TRY_AGAIN, onClick = { attempt++ })
                 }
+                asking != null -> asking?.let { q -> AskCard(q) { yes -> asking = null; scope.launch { core.answerInvite(yes) } } }
                 else -> invite?.let { CodeCard(it, kind) } ?: Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatusDot(online = null, pulsing = true, size = 8.dp)
@@ -299,7 +309,6 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
             }
         }
     }
-    val scope = rememberCoroutineScope()
     if (joined == null) QuietLink(ConnectStrings.CANCEL, Modifier.fillMaxWidth()) { scope.launch { core.endInvite(); onDone() } }
 }
 
@@ -361,6 +370,19 @@ private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
                 CoreInviteKind.JOIN_KEY -> ConnectStrings.WAITING_KEY
             }, style = TlType.small, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
+    }
+}
+
+/** The core's question for a device that took the code: compare its name and key, then answer. */
+@Composable
+private fun AskCard(question: CoreInviteEnd.Asking, onAnswer: (Boolean) -> Unit) {
+    val tl = LocalTl.current
+    Column(Modifier.fillMaxWidth().soft().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        question.lines.forEach { line ->
+            Text(line.trim(), style = if (line.startsWith("  ")) TlType.mono else TlType.body, color = tl.ink)
+        }
+        PrimaryButton(ConnectStrings.ASK_YES, onClick = { onAnswer(true) })
+        QuietLink(ConnectStrings.ASK_NO, Modifier.fillMaxWidth()) { onAnswer(false) }
     }
 }
 
