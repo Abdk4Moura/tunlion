@@ -730,12 +730,7 @@ class LocalMesh:
                 obs["creds"] = {v: self._creds(self.run(self.devs[v], ["owner", "list"])[1]) for v in want["creds"] if v in up}
             if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
                 del obs["members"]      # an offline member cannot report: not observable, not compared
-            l3, dns = {}, {}
-            for a in up:
-                for b in up:
-                    if a != b:
-                        l3[f"{a}>{b}"] = self._l3(a, b, names)
-                        dns[f"{a}>{b}"] = self._dns(a, b, names)
+            l3, dns = self._probe_pairs(up, names)
             obs["l3"], obs["dns"] = l3, dns
             # One membership: what each viewer's own listing says, and what its
             # daemon said about each device on the way (the notice that a link
@@ -787,6 +782,16 @@ class LocalMesh:
                 return took
             if took > m.JOIN_SETTLE_BOUND:
                 return took
+
+    def _probe_pairs(self, up, names):
+        """`l3` and `dns` for every ordered pair of `up`, one probe after another."""
+        l3, dns = {}, {}
+        for a in up:
+            for b in up:
+                if a != b:
+                    l3[f"{a}>{b}"] = self._l3(a, b, names)
+                    dns[f"{a}>{b}"] = self._dns(a, b, names)
+        return l3, dns
 
     def _mark_iter(self):
         """A poll of the observation begins: what a daemon logged before the
