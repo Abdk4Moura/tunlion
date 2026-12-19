@@ -2518,6 +2518,12 @@ impl Conn {
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
+    /// The sid `pid` sent us the signal payload `data`.
+    pub fn note_sid_signal(&mut self, pid: &str, data: &Value) {
+        let _ = data;
+        self.note_sid_contact(pid);
+    }
+
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
     pub fn note_sid_contact(&mut self, pid: &str) {
         self.builds.departed.remove(pid);

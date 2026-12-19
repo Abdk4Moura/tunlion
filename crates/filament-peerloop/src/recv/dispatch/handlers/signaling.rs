@@ -890,7 +890,7 @@ impl RecvLoop<'_> {
         let from = v["from"].as_str().unwrap_or_default().to_string();
         // A signal FROM a sid is that sid making contact (the envelope's
         // `from` is server-stamped): a retired sid is adoptable again.
-        conn.note_sid_contact(&from);
+        conn.note_sid_signal(&from, &v["data"]);
         let data = v["data"].clone();
         // A browser's PeerLink sends its transport hint BEFORE any SDP.
         // Apply it here, in the same ordered signal path as the offer,
