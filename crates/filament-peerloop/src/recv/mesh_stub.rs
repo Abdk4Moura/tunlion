@@ -48,6 +48,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    fn datagram_report(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     async fn refresh_access(&self) {}
     async fn peer_overlay_of(&self, _pid: &str) -> Option<IpAddr> {
         None

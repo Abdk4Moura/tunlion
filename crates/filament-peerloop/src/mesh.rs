@@ -307,6 +307,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    fn datagram_report(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     /// Re-read the host's access inputs now (after `expose` changed them).
     async fn refresh_access(&self) {}
     /// Install (or withdraw, with an empty list) the prefixes a peer carries.

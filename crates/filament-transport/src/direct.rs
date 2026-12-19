@@ -527,6 +527,8 @@ pub struct DirectTransport {
     /// The allocation of ours the link rides (`UnreadTransport::ride_allocation`).
     relay_socket: std::sync::OnceLock<Arc<crate::relay::socket::RelaySocket>>,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
+    /// Where this link's datagrams went (`Transport::datagram_report`).
+    dg: Arc<datagrams::DatagramCounters>,
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
@@ -600,7 +602,9 @@ impl DirectTransport {
     fn primary_datagrams(&self) -> Option<&datagrams::PrimaryDatagrams> {
         self.primary.then(|| {
             self.datagrams
-                .get_or_init(|| datagrams::PrimaryDatagrams::spawn(self.conn.clone(), self.progress.clone()))
+                .get_or_init(|| {
+                    datagrams::PrimaryDatagrams::spawn(self.conn.clone(), self.progress.clone(), self.dg.clone())
+                })
         })
     }
 
@@ -975,7 +979,9 @@ impl Transport for DirectTransport {
         if self.is_dead() || self.primary_datagrams().is_none() {
             return Err(anyhow!("no primary heartbeat lane"));
         }
-        datagrams::write_heartbeat(&self.conn, crate::heartbeat::Frame::Probe(nonce))
+        datagrams::write_heartbeat(&self.conn, crate::heartbeat::Frame::Probe(nonce))?;
+        self.dg.tx_heartbeat.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
@@ -1029,15 +1035,26 @@ impl Transport for DirectTransport {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
-        self.conn
-            .send_datagram(bytes::Bytes::copy_from_slice(packet))
-            .map_err(|e| anyhow!("send_datagram: {e}"))
+        let r = self.conn.send_datagram(bytes::Bytes::copy_from_slice(packet));
+        self.dg.note_send(&r);
+        r.map_err(|e| anyhow!("send_datagram: {e}"))
+    }
+
+    fn datagram_report(&self) -> Option<serde_json::Value> {
+        Some(self.dg.report(&self.conn))
     }
 
     async fn recv_datagram(&self) -> Result<bytes::Bytes> {
         self.primary_datagrams()
             .ok_or_else(|| anyhow!("only a primary stream owns the datagram receive lane"))?
             .recv_ip()
+            .await
+    }
+
+    async fn recv_datagrams(&self, out: &mut Vec<bytes::Bytes>, max: usize) -> Result<()> {
+        self.primary_datagrams()
+            .ok_or_else(|| anyhow!("only a primary stream owns the datagram receive lane"))?
+            .recv_ip_batch(out, max)
             .await
     }
 
@@ -1543,6 +1560,7 @@ pub fn make_transport_unread(
         relayed: std::sync::atomic::AtomicBool::new(false),
         relay_socket: std::sync::OnceLock::new(),
         datagrams: std::sync::OnceLock::new(),
+        dg: Arc::default(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
         source,

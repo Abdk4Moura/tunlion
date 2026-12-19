@@ -47,6 +47,11 @@ pub struct TooBigCounts {
     fragmented: std::sync::atomic::AtomicU64,
     dropped: std::sync::atomic::AtomicU64,
 }
+
+/// Packets the datagram-to-TUN pump takes from its link per wake.
+const PUMP_BATCH: usize = 64;
+
+type PumpLinks = Arc<std::sync::Mutex<HashMap<String, (String, Arc<dyn Transport>, Arc<std::sync::atomic::AtomicU64>)>>>;
 pub mod exit_route;
 mod names_svc;
 pub mod resolve1;
@@ -367,6 +372,9 @@ pub struct L3 {
     verdicts: Arc<std::sync::Mutex<HashMap<String, Liveness>>>,
     /// Oversize packets and what was done with each (`access_report`).
     too_big: Arc<TooBigCounts>,
+    /// The link each pump reads, by pid, with the peer's name and the pump's
+    /// failed TUN writes: what `datagram_report` reads.
+    pump_links: PumpLinks,
     /// This node's overlay identity (crypto mode) for signing announces; `None` in
     /// manual/PSK addressing mode (no announce, routes added out of band).
     identity: Option<Identity>,
@@ -609,6 +617,7 @@ impl L3 {
             by_pid: Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
+            pump_links: Default::default(),
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
@@ -685,6 +694,34 @@ impl L3 {
             }
         });
         Ok(l3)
+    }
+
+    /// Where every datagram went, per peer link (`Transport::datagram_report`
+    /// plus the pump's failed TUN writes), and the kernel TUN's own counters:
+    /// `tx_dropped` there is packets the host sent into the overlay that the
+    /// daemon did not read in time.
+    pub fn datagram_report(&self) -> serde_json::Value {
+        let mut links = serde_json::Map::new();
+        if let Ok(m) = self.pump_links.lock() {
+            for (pid, (name, t, tun_err)) in m.iter() {
+                let mut r = t.datagram_report().unwrap_or(serde_json::Value::Null);
+                if let Some(o) = r.as_object_mut() {
+                    o.insert("pid".into(), pid.clone().into());
+                    o.insert("tun_write_err".into(), tun_err.load(Ordering::Relaxed).into());
+                }
+                links.insert(name.clone(), r);
+            }
+        }
+        let mut tun = serde_json::Map::new();
+        if self.netstack.is_none() {
+            for k in ["tx_packets", "tx_dropped", "rx_packets", "rx_dropped"] {
+                let p = format!("/sys/class/net/{}/statistics/{k}", self.tun.name());
+                if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                    tun.insert(k.into(), v.into());
+                }
+            }
+        }
+        serde_json::json!({ "links": links, "tun": tun })
     }
 
     /// Re-read the host's access inputs and interface addresses now.
@@ -1002,21 +1039,38 @@ impl L3 {
         let gate = self.gate.clone();
         let pump_pid = pid.to_string();
         let pump_verdicts = self.verdicts.clone();
+        let tun_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if let Ok(mut m) = self.pump_links.lock() {
+            m.insert(pid.to_string(), (petname.to_string(), t.clone(), tun_err.clone()));
+        }
         let handle = tokio::spawn(async move {
+            // One timer for the pump's life. A `sleep` inside the select was a
+            // new timer registered and cancelled for every packet, on the
+            // runtime's shared timer wheel.
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut batch: Vec<bytes::Bytes> = Vec::with_capacity(PUMP_BATCH);
             loop {
                 tokio::select! {
-                    r = t_reader.recv_datagram() => match r {
-                        Ok(pkt) => {
-                            gate.received(&pump_pid);
-                            if gate.inbound(&pump_pid, &pkt) && tun.send(&pkt).await.is_ok() {
-                                gate.delivered(&pump_pid);
+                    r = t_reader.recv_datagrams(&mut batch, PUMP_BATCH) => match r {
+                        Ok(()) => {
+                            for pkt in batch.drain(..) {
+                                gate.received(&pump_pid);
+                                if gate.inbound(&pump_pid, &pkt) {
+                                    if tun.send(&pkt).await.is_ok() {
+                                        gate.delivered(&pump_pid);
+                                    } else {
+                                        tun_err.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             }
                         }
                         Err(_) => break, // link closed
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
                     // for datagrams) is noticed even if read_datagram never errors.
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    _ = tick.tick() => {
                         if link_lost(&pump_verdicts, &pump_pid) { break; }
                     }
                 }
@@ -1466,6 +1520,9 @@ impl MeshTunnel for L3 {
             );
         }
         r
+    }
+    fn datagram_report(&self) -> serde_json::Value {
+        L3::datagram_report(self)
     }
     async fn refresh_access(&self) {
         L3::refresh_access(self).await
@@ -2425,6 +2482,7 @@ mod tests {
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
+            pump_links: Default::default(),
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
