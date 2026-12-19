@@ -154,7 +154,7 @@ env TUNLION_CONFIG_DIR="$DA" "$BIN" grants 2>&1 | sed 's/^/  posture| /'
 for n in bravo charlie dave echo; do up_node "$n"; done
 # Every grant the owner holds, at each sibling, before anything asks for one.
 for n in bravo charlie echo; do
-  access_store_reached "$DA" "$WORK/$n" 60 "$WORK/up-$n.log" || fixture_die "setup: the owner's grants never reached $n"
+  access_store_reached "$DA" "$WORK/$n" 60 "$WORK/up-$n.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
 done
 
 say "M: siblings meet as the owner's devices, unpaired"

@@ -161,14 +161,25 @@ access_grant() {
 # $1 owner dir, $2 member dir, $3 seconds. Block until every grant the owner's
 # store lists is listed at the member too, in the same state (a revoke counts): the owner's objects reach a member
 # over the links the daemons hold, so a gate that has just signed a grant on a
-# member waits for it here instead of sleeping. Exit 1 at the bound.
+# member waits for it here instead of sleeping. Exit 1 at the bound, 2 when
+# there is nothing to measure (the owner's grants could not be read, or the
+# member's daemon log is not there). ACCESS_REACHED_WHY says which, for the
+# caller's verdict: a missing log is never "the grants never reached".
+ACCESS_REACHED_WHY=""
 access_store_reached() {
   local d=$1 m=$2 secs=$3 log=$4 want from line tailfd tailpid
+  ACCESS_REACHED_WHY=""
   want=$(env TUNLION_CONFIG_DIR="$d" "$BIN" grants --json 2>/dev/null | python3 -c "
 import json,sys
 print(' '.join(sorted(g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[]))))")
-  [ -n "$want" ] || return 1
-  [ -f "$log" ] || { echo "access fixture: no daemon log at $log for $m"; return 1; }
+  if [ -z "$want" ]; then
+    ACCESS_REACHED_WHY="the owner's grants could not be read at $d"
+    echo "access fixture: $ACCESS_REACHED_WHY"; return 2
+  fi
+  if [ ! -f "$log" ]; then
+    ACCESS_REACHED_WHY="no daemon log at $log for $m, so nothing to watch"
+    echo "access fixture: $ACCESS_REACHED_WHY"; return 2
+  fi
   # The member's store changes only when its daemon applies access objects,
   # and the daemon says so ("access store: N object(s) applied from ...").
   # Read the grants once now, then again on each such line written after
@@ -188,7 +199,8 @@ print(' '.join(sorted(g['name'] + '=' + str(g.get('state')) for g in json.load(s
     esac
   done
   exec {tailfd}<&-
-  echo "access fixture: $m never listed the owner's grants: $want"
+  ACCESS_REACHED_WHY="the owner's grants never reached $m within ${secs}s ($want)"
+  echo "access fixture: $ACCESS_REACHED_WHY"
   return 1
 }
 

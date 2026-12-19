@@ -1,5 +1,5 @@
 {
- "total": 565,
+ "total": 564,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -47,7 +47,7 @@
   "cli/tests/hostile-env-gates.sh": 11,
   "cli/tests/identity-expose-gates.sh": 1,
   "cli/tests/identity-relink-gates.sh": 5,
-  "cli/tests/invite-expiry-gates.sh": 7,
+  "cli/tests/invite-expiry-gates.sh": 6,
   "cli/tests/invite-withdraw-gates.sh": 6,
   "cli/tests/known-device-gates.sh": 1,
   "cli/tests/known-device.js": 4,

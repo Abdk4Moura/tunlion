@@ -14,8 +14,9 @@
 #   charlie  joined while both run: its Enrol is the change measured
 #
 # Every daemon's output is stamped with wall-clock milliseconds as it is
-# written, and the owner's access/objects.log is watched for the write, so the
-# numbers are times, not log-second guesses.
+# written, and the owner's access/objects.log is watched through inotify for
+# the write (an event, not a poll), so the numbers are times, not log-second
+# guesses. Every wait follows a log or an event under one bound: no sleep.
 #
 # Gates:
 #   P0  the instruments are present: the write is seen, the owner logs its
@@ -42,13 +43,18 @@ for n in alpha bravo charlie; do mkdir -p "$WORK/home-$n" "$WORK/$n-drop"; done
 mkdir -p "$WORK/Adrop"
 export HOME="$WORK/home-alpha"
 
-stamp() { # stamp FILE: copy stdin to FILE, each line prefixed with epoch seconds.millis
+stamp() { # stamp FILE: append stdin to FILE, each line prefixed with epoch seconds.millis
   python3 -u -c 'import sys, time
-out = open(sys.argv[1], "w")
+out = open(sys.argv[1], "a")
 for line in sys.stdin:
     out.write("%.3f %s" % (time.time(), line)); out.flush()' "$1"
 }
 up_stamped() { # up_stamped NAME CONFIG_DIR DROP_DIR
+  # The log exists before the daemon starts. The stamper opens it only once
+  # its interpreter is up (22 to 152 ms on a loaded box), and
+  # access_store_reached, run right after, refuses a log that is not there
+  # yet: that read as "the owner's grants never reached bravo".
+  : > "$WORK/up-$1.log"
   env HOME="$WORK/home-$1" TUNLION_CONFIG_DIR="$2" TUNLION_L2=1 TUNLION_LOG=debug \
     "$BIN" --server "$SERVER" up --dir "$3" > >(stamp "$WORK/up-$1.log") 2>&1 &
   FIX_PIDS+=($!)
@@ -57,6 +63,18 @@ first_after() { # first_after FILE EPOCH REGEX: the stamp of the first matching 
   awk -v t="$2" -v re="$3" '$1 >= t && $0 ~ re { print $1; exit }' "$1" 2>/dev/null
 }
 ms_between() { python3 -c 'import sys; print(int(round((float(sys.argv[2]) - float(sys.argv[1])) * 1000)))' "$1" "$2"; }
+follow_until() { # follow_until FILE FROM_LINE REGEX SECS: block until a line from FROM_LINE on matches
+  # grep decides; the follower is stopped once it has (a pipeline's status
+  # under pipefail would be the follower's SIGPIPE, not the match).
+  local fd pid rc=1
+  exec {fd}< <(exec timeout "$4" tail -n +"$2" -F "$1" 2>/dev/null)
+  pid=$!
+  grep -qm1 -E "$3" <&"$fd" && rc=0
+  kill "$pid" 2>/dev/null
+  exec {fd}<&-
+  return $rc
+}
+lines_in() { wc -l <"$1"; }
 
 echo "bin=$BIN ($(sha256sum "$BIN" | cut -c1-16))"
 "$BIN" --version
@@ -64,32 +82,56 @@ echo "bin=$BIN ($(sha256sum "$BIN" | cut -c1-16))"
 start_backend
 init_owner "$DA"
 up_stamped alpha "$DA" "$WORK/Adrop"
-sleep 2
+follow_until "$WORK/up-alpha.log" 1 "tunlion up, " 30 || fixture_die "setup: the owner's daemon never said it was up"
 enroll_delegate bravo
 up_stamped bravo "$WORK/bravo" "$WORK/bravo-drop"
-access_store_reached "$DA" "$WORK/bravo" 60 "$WORK/up-bravo.log" || fixture_die "setup: the owner's grants never reached bravo"
-# Let the first exchange settle so the measured window holds only the change.
-sleep 3
+access_store_reached "$DA" "$WORK/bravo" 60 "$WORK/up-bravo.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
+# The measured window starts only once bravo's daemon answers the owner's
+# store as equal: the owner's access-sync reply lists the members that
+# confirmed. A daemon still starting holds its store lane for seconds, and a
+# window opened then measures its start, not the fanout.
+follow_until "$WORK/up-alpha.log" 1 "fleet device 'bravo' joined the mesh" 60 || fixture_die "setup: the owner never admitted bravo's link"
+synced=$(python3 - "$DA/control.sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(60)
+try:
+    s.connect(sys.argv[1]); s.sendall(b'{"op":"access-sync"}\n')
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk: break
+        buf += chunk
+    print(buf.decode().strip())
+except OSError as e:
+    print("error: %s" % e)
+PY
+)
+case "$synced" in *"$(access_key "$WORK/bravo")"*) ;; *) fixture_die "setup: bravo never confirmed the owner's store: ${synced:-no reply}" ;; esac
 
+# The write, as an event: the first change to the owner's object log after
+# the watch is armed, its time taken when the kernel reports it.
 OBJ="$DA/access/objects.log"
 [ -f "$OBJ" ] || fixture_die "setup: no owner store log at $OBJ"
-touch "$WORK/watching"
-( prev=$(stat -c %.Y "$OBJ"); while [ -e "$WORK/watching" ]; do
-    m=$(stat -c %.Y "$OBJ"); [ "$m" != "$prev" ] && { echo "$m" >> "$WORK/writes"; prev=$m; }; sleep 0.005
-  done ) &
-FIX_PIDS+=($!)
+exec {watchfd}< <(exec timeout 120 python3 -u -c 'import ctypes, os, sys, time
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init()
+if fd < 0 or libc.inotify_add_watch(fd, sys.argv[1].encode(), 0x2) < 0:  # IN_MODIFY
+    print("no-inotify", flush=True); sys.exit(0)
+print("armed", flush=True)
+os.read(fd, 4096)
+print("%.6f" % time.time(), flush=True)' "$OBJ")
+read -r -t 30 -u "$watchfd" armed || armed=""
+[ "$armed" = armed ] || fixture_die "setup: the write watch did not arm (${armed:-no answer}): P1 and P2 would measure nothing"
+bravo_from=$(( $(lines_in "$WORK/up-bravo.log") + 1 ))
 enroll_delegate charlie
-# The fanout runs on its own; give the slow path its whole periodic round so
-# a late pickup is measured rather than missed.
-for _ in $(seq 1 60); do
-  [ -s "$WORK/writes" ] && [ -n "$(first_after "$WORK/up-bravo.log" "$(head -1 "$WORK/writes")" 'access store: .* applied from')" ] && break
-  sleep 0.25
-done
-sleep 0.5
-rm -f "$WORK/watching"
+sig=""
+read -r -t 60 -u "$watchfd" sig || sig=""
+exec {watchfd}<&-
+# bravo holds the change when it logs the apply: followed, under the bound a
+# late pickup (the periodic round) still lands in.
+follow_until "$WORK/up-bravo.log" "$bravo_from" 'access store: .* applied from' 30
 
 say "P0: instruments present"
-sig=$(head -1 "$WORK/writes" 2>/dev/null)
 sends=$(grep -c "gossip trace send" "$WORK/up-alpha.log" 2>/dev/null)
 applies=$(grep -c "access store: .* applied from" "$WORK/up-bravo.log" 2>/dev/null)
 if [ -n "$sig" ] && [ "${sends:-0}" -gt 0 ] && [ "${applies:-0}" -gt 0 ]; then
