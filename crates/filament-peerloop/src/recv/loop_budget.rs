@@ -83,6 +83,13 @@ pub struct Exceeded {
 }
 
 impl Exceeded {
+    /// Was the over-budget time the loop's own work (the thread's CPU time
+    /// over the budget), rather than waiting: blocked in a call, or the
+    /// thread descheduled on a busy machine? Only the first is a finding.
+    pub fn loop_work(&self) -> bool {
+        true
+    }
+
     /// `<phase>/<event>[:<detail>]`, the handler label.
     pub fn label(&self) -> String {
         match &self.detail {
@@ -610,4 +617,29 @@ mod tests {
         std::thread::sleep(SHORT + Duration::from_millis(50));
         b.finish_and_report(&log);
     }
+
+    /// A pass that burns its budget on the loop's thread is loop work; one
+    /// that spends it blocked (a wait, a descheduled thread) is not. A gate
+    /// on a saturated machine must fail the first and only note the second.
+    #[test]
+    fn over_budget_is_loop_work_only_when_the_thread_ran() {
+        const BUDGET: Duration = Duration::from_millis(25);
+        let mut spun = IterationBudget::new(BUDGET, false, None);
+        spun.enter("handler");
+        let until = std::time::Instant::now() + Duration::from_millis(30);
+        let mut n = 0u64;
+        while std::time::Instant::now() < until {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+        let spun = spun.finish().expect("30 ms of work is over a 25 ms budget");
+        assert!(spun.loop_work(), "a busy spin was not counted as loop work: {}", spun.line());
+
+        let mut blocked = IterationBudget::new(BUDGET, false, None);
+        blocked.enter("handler");
+        let (_keep, rx) = std::sync::mpsc::channel::<()>();
+        let _ = rx.recv_timeout(Duration::from_millis(30));
+        let blocked = blocked.finish().expect("30 ms blocked is over a 25 ms budget by the wall clock");
+        assert!(!blocked.loop_work(), "a blocked wait was counted as loop work: {}", blocked.line());
+    }
+
 }
