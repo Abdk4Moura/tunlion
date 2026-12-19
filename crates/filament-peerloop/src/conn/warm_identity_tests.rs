@@ -6016,10 +6016,16 @@ async fn a_newer_peer_connection_offer_is_answered_even_when_the_old_link_reads_
     assert_eq!(local.sdp_type.to_string(), "answer");
 }
 
-/// An untagged sender (a browser, an older build) keeps the renegotiation
-/// path: its second offer is applied to the same responder.
+/// Refusal is not silence. An untagged sender (a browser, an older build)
+/// that rebuilt its peer connection sends an offer the old responder must
+/// refuse: a new connection has a new DTLS certificate, and the fingerprint
+/// guard refuses a changed one on a live connection. That refusal used to be
+/// a trace line and nothing else, so the sender waited out its watchdog for
+/// an answer that never came, and retried into the same refusal. Now the
+/// refusal is logged at info and the offer gets a fresh responder that
+/// answers (a link whose peer still answers is kept by `drop_link`'s gate).
 #[tokio::test]
-async fn an_untagged_peer_keeps_the_renegotiation_path() {
+async fn a_refused_offer_is_answered_by_a_fresh_responder() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-untagged";
     let untag = |mut v: Value| {
@@ -6036,7 +6042,9 @@ async fn an_untagged_peer_keeps_the_renegotiation_path() {
     let second = untag(offer_from(&conn, pid, 2).await);
     conn.apply_signal(pid, second["data"].clone()).await;
     let now = conn.links[pid].peer.clone().expect("responder");
-    assert!(Arc::ptr_eq(&old, &now), "an untagged offer rebuilt the responder");
+    assert!(!Arc::ptr_eq(&old, &now), "the refused offer was left on the old responder, unanswered");
+    let local = now.raw_pc().local_description().await.expect("the refused offer was never answered");
+    assert_eq!(local.sdp_type.to_string(), "answer");
 }
 
 /// The driver loops' shared SDP tail (`deliver_sdp_signal`, called by
