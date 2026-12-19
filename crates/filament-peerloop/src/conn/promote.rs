@@ -587,6 +587,10 @@ impl Conn {
                         // (moved on a win, declined at its deadline).
                         st.asked = true;
                     }
+                } else if role.is_none() {
+                    // No promotion on this link: a send moving onto a
+                    // relayed link's upgraded path (`on_upgrade_path_promote`).
+                    self.on_upgrade_path_promote(pid).await;
                 } else if let Some(t) = self.transport_of(pid) {
                     // No direct link is coming at this end.
                     let msg = handoff::message(handoff::PATH_DECLINED);
@@ -596,9 +600,16 @@ impl Conn {
             handoff::PATH_PROMOTED => {
                 if role == Some(PromoteRole::Lead) {
                     self.lead_moves(pid);
+                } else if role.is_none() {
+                    // A send this end moves at a relayed link's upgrade: it
+                    // continues on the link's path now.
+                    crate::l2::warm_send::answer_handoff(pid, self.transport_of(pid));
                 }
             }
             handoff::PATH_DECLINED => {
+                if role.is_none() {
+                    crate::l2::warm_send::answer_handoff(pid, None);
+                }
                 if role == Some(PromoteRole::Lead)
                     && !self.promote.entries.get(pid).is_some_and(|s| s.handed)
                 {

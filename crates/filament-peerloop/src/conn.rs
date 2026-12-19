@@ -1745,6 +1745,7 @@ impl Conn {
                 rescue_hold: SimHashMap::default(),
                 rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
+                draining: SimHashMap::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
                 upgrade_probe: SimHashMap::default(),

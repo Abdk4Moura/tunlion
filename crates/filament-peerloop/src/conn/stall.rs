@@ -40,6 +40,11 @@ pub struct ResilienceState {
     /// over relay-only WebRTC. Survives link drops (keyed by pid, not stored on the
     /// Link), so a re-establish never bounces back to the known-bad direct path.
     pub relay_committed: SimHashSet<String>,
+    /// Held relays an upgraded link is draining, by source, until released
+    /// (`finish_upgrade_switch`): what the peer sent on the relay before it
+    /// moved, its frames and the `path-promote` behind them, is still this
+    /// link's (`source_current`). The flag is set when the relay is released.
+    pub draining: SimHashMap<net::SourceId, (String, Arc<std::sync::atomic::AtomicBool>)>,
     /// P3 (GAP-3): the WARM-REDUNDANCY selectivity gate. TRUE only for long-lived
     /// / interactive sessions (the `up`/`up --shell` daemon acceptor; a transfer
     /// flagged interactive via `TUNLION_WARM_STANDBY=1` standing in for a tunnel),
@@ -213,6 +218,10 @@ pub struct UpgradeProbe {
     /// fleet name and rendezvous secret of the fleet dial this commitment
     /// came from. Never written onto the link (that would read as a pairing).
     pub fleet_dial: Option<(String, String)>,
+    /// The peer asked to move a send onto the new path (`path-promote`)
+    /// before this end adopted it: answered `path-promoted` at the adoption
+    /// (`perform_upgrade`), `path-declined` if the upgrade fails first.
+    pub handoff_asked: bool,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -246,6 +255,7 @@ impl UpgradeProbe {
             joined: false,
             retiring: None,
             fleet_dial: None,
+            handoff_asked: false,
         }
     }
 }
@@ -866,6 +876,67 @@ impl Conn {
     /// direct, make before break, through the same verify window and switch
     /// as a WebRTC relay link (`judge_upgrade_standby`,
     /// `finish_upgrade_switch`). Idempotent.
+    /// `source` is a held relay link `pid` is still draining (see
+    /// `ResilienceState::draining`).
+    pub(super) fn draining_for(&self, pid: &str, source: net::SourceId) -> bool {
+        self.resil
+            .draining
+            .get(&source)
+            .is_some_and(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The peer asked to move a send on link `pid` onto its new path
+    /// (`path-promote`, with no post-PAKE promotion for that link: a relayed
+    /// link upgrading to direct). Answer `path-promoted` once this end reads
+    /// the new path, that is its link is direct and not relayed: every frame
+    /// the old path carried before the ask was processed first, because the
+    /// ask rode that path after them. While this end's own upgrade is still
+    /// verifying, the answer waits for the adoption (or its failure). With no
+    /// upgrade under way, `path-declined`.
+    pub(super) async fn on_upgrade_path_promote(&mut self, pid: &str) {
+        let on_direct = self.links.get(pid).is_some_and(|l| {
+            l.direct && l.transport.as_ref().is_some_and(|t| !t.is_dead() && !t.relayed())
+        });
+        if !on_direct {
+            if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
+                up.handoff_asked = true;
+                return;
+            }
+        }
+        // Answered before the next event is handled, as a promotion's is.
+        if let Some(t) = self.transport_of(pid) {
+            let msg = Self::upgrade_handoff_answer(pid, on_direct, self.log.as_ref());
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
+        }
+    }
+
+    fn upgrade_handoff_answer(pid: &str, moved: bool, log: &dyn crate::host::LogSink) -> serde_json::Value {
+        let kind = if moved { crate::handoff::PATH_PROMOTED } else { crate::handoff::PATH_DECLINED };
+        log.debug(&format!("tunlion: UPGRADE-HANDOFF peer={pid}: answering {kind}"));
+        crate::handoff::message(kind)
+    }
+
+    /// Answer a waiting `path-promote` for link `pid`, if one waits.
+    pub(super) fn answer_upgrade_handoff(&mut self, pid: &str, moved: bool) {
+        let asked = self
+            .resil
+            .upgrade_probe
+            .get_mut(pid)
+            .is_some_and(|up| std::mem::take(&mut up.handoff_asked));
+        if asked {
+            self.answer_upgrade_handoff_now(pid, moved);
+        }
+    }
+
+    /// The deferred answer (`answer_upgrade_handoff`), sent off the loop.
+    fn answer_upgrade_handoff_now(&self, pid: &str, moved: bool) {
+        let Some(t) = self.transport_of(pid) else { return };
+        let msg = Self::upgrade_handoff_answer(pid, moved, self.log.as_ref());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
+        });
+    }
+
     pub(super) fn arm_relayed_upgrade(&mut self, pid: &str) {
         if self.upgrade_eligible() && self.on_relayed_quic(pid) {
             self.resil
@@ -894,6 +965,7 @@ impl Conn {
     /// the steady cadence (exponential, capped at steady_ms). Also clears any
     /// stale standby/verify state so the next probe starts clean.
     pub(super) fn mark_probe_failed(&mut self, pid: &str) {
+        self.answer_upgrade_handoff(pid, false);
         let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
             return;
         };
@@ -1206,6 +1278,29 @@ impl Conn {
     /// link/transport is dropped), and re-offer any unfinished transfers
     /// (resume:true) on the new direct path. Honest + loud, mirroring the relay
     /// banner: the user is told they're back on a direct path.
+/// How much longer than the peer's verify window a send's move may wait for
+/// the peer's answer: its own upgrade may still be verifying when we ask.
+const UPGRADE_HANDOFF_SLACK: Duration = Duration::from_secs(5);
+/// A held relay is released once nothing has crossed it for this long (the
+/// sends on it have moved, frames the peer queued on it have been read)...
+const RELEASE_QUIET: Duration = Duration::from_millis(500);
+/// ...or at this bound, whatever still rides it.
+const RELEASE_BOUND: Duration = Duration::from_secs(30);
+
+/// Release a held relay once it is quiet (`RELEASE_QUIET`) or at
+/// `RELEASE_BOUND`: releasing it while a send still rode it cut that send,
+/// which then resumed on the direct link at the acked offset.
+async fn release_retiring_when_quiet(retiring: RetiringLink) {
+    if let Some(t) = retiring.transport.clone() {
+        let until = Instant::now() + Self::RELEASE_BOUND;
+        while Instant::now() < until && !t.is_dead() && t.idle_ms() < Self::RELEASE_QUIET.as_millis() as u64 {
+            // allowance: time (quiet is time since the last byte crossed the relay)
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    Self::release_retiring(retiring);
+}
+
 /// Release a held relay transport+peer after the switch was acknowledged:
 /// mark the peer closed and close both after the usual drop grace, so
 /// frames already queued on the relay are read, never discarded mid-flight.
@@ -1349,6 +1444,15 @@ fn release_retiring(retiring: RetiringLink) {
                 return;
             }
         };
+        // From here the relay is no longer the link's source, but what the
+        // peer sent on it before it moved is still this link's: it drains
+        // until released (`draining_for`).
+        if let Some(r) = &retiring {
+            self.resil.draining.retain(|_, (_, released)| !released.load(std::sync::atomic::Ordering::Relaxed));
+            self.resil
+                .draining
+                .insert(r.source, (pid.to_string(), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        }
         if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
             up.standby = None;
             up.retiring = retiring;
@@ -1374,6 +1478,8 @@ fn release_retiring(retiring: RetiringLink) {
         self.log.debug(&format!(
             "tunlion: UPGRADE-ADOPTED peer={pid}: direct standby adopted, relay held until proven edge"
         ));
+        // The peer's sends waiting to move here may move now.
+        self.answer_upgrade_handoff(pid, true);
         let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t));
     }
 
@@ -1471,6 +1577,7 @@ fn release_retiring(retiring: RetiringLink) {
             return;
         };
         let Some(link) = self.links.get(pid) else {
+            self.resil.draining.remove(&retiring.source);
             Self::release_retiring(retiring);
             self.resil.upgrade_probe.remove(pid);
             return;
@@ -1484,6 +1591,8 @@ fn release_retiring(retiring: RetiringLink) {
             crate::link_manager::liveness::Liveness::Down
         );
         if direct_dead || verdict_down {
+            // Rolled back: the relay is the link's source again.
+            self.resil.draining.remove(&retiring.source);
             if let Some(l) = self.links.get_mut(pid) {
                 l.transport = retiring.transport.clone();
                 l.peer = retiring.peer.clone();
@@ -1520,12 +1629,30 @@ fn release_retiring(retiring: RetiringLink) {
             return;
         }
         let route = link.direct_route.clone();
-        let _ = direct_t;
         self.resil.relay_committed.remove(pid);
-        Self::release_retiring(retiring);
+        // Make before break for the sends too: every send riding the relay
+        // moves onto the direct link at a frame boundary (the peer answers
+        // once it reads the direct link), and the relay is released only
+        // once nothing crosses it, so neither end cuts a send in flight.
+        let (who, log) = (pid.to_string(), self.log.clone());
+        let released = self
+            .resil
+            .draining
+            .entry(retiring.source)
+            .or_insert_with(|| (pid.to_string(), Arc::new(std::sync::atomic::AtomicBool::new(false))))
+            .1
+            .clone();
+        tokio::spawn(async move {
+            if let Some(next) = direct_t {
+                let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
+                crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
+            }
+            Self::release_retiring_when_quiet(retiring).await;
+            released.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         self.log.critical(&self.log.paint(
             Tone::Ok,
-            &format!("  upgraded back to a direct path (route: {route}), relay released"),
+            &format!("  upgraded back to a direct path (route: {route}), relay released once nothing rides it"),
         ));
         self.resil.upgrade_probe.remove(pid);
     }
