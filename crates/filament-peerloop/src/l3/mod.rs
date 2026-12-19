@@ -51,7 +51,83 @@ pub struct TooBigCounts {
 /// Packets the datagram-to-TUN pump takes from its link per wake.
 const PUMP_BATCH: usize = 64;
 
-type PumpLinks = Arc<std::sync::Mutex<HashMap<String, (String, Arc<dyn Transport>, Arc<std::sync::atomic::AtomicU64>)>>>;
+/// One live link in the pump registry: the peer's name, the transport the
+/// pump reads and the count of its failed TUN writes.
+struct PumpLink {
+    name: String,
+    transport: Arc<dyn Transport>,
+    tun_err: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The pump registry, keyed by pid, with the entry lifetime in one owner: an
+/// entry is inserted when its pump starts and removed when that pump ends or
+/// the link is explicitly forgotten. A pump carries the token its insert
+/// returned and can remove only that entry, so a replacement for the same pid
+/// is never removed by the pump it superseded.
+#[derive(Clone)]
+struct PumpLinks {
+    inner: Arc<std::sync::Mutex<HashMap<String, (u64, PumpLink)>>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for PumpLinks {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+}
+
+impl PumpLinks {
+    fn insert(
+        &self,
+        pid: &str,
+        name: &str,
+        transport: Arc<dyn Transport>,
+        tun_err: Arc<std::sync::atomic::AtomicU64>,
+    ) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            pid.to_string(),
+            (
+                token,
+                PumpLink { name: name.to_string(), transport, tun_err },
+            ),
+        );
+        token
+    }
+
+    fn remove(&self, pid: &str, token: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(pid).is_some_and(|(t, _)| *t == token) {
+            map.remove(pid);
+        }
+    }
+
+    fn forget(&self, pid: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(pid);
+    }
+
+    fn report(&self) -> serde_json::Map<String, serde_json::Value> {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut links = serde_json::Map::new();
+        for (pid, (_, link)) in map.iter() {
+            let mut r = link.transport.datagram_report().unwrap_or(serde_json::Value::Null);
+            if let Some(o) = r.as_object_mut() {
+                o.insert("pid".into(), pid.clone().into());
+                o.insert(
+                    "tun_write_err".into(),
+                    link.tun_err.load(Ordering::Relaxed).into(),
+                );
+            }
+            links.insert(link.name.clone(), r);
+        }
+        links
+    }
+}
 pub mod exit_route;
 mod names_svc;
 pub mod resolve1;
@@ -701,17 +777,7 @@ impl L3 {
     /// `tx_dropped` there is packets the host sent into the overlay that the
     /// daemon did not read in time.
     pub fn datagram_report(&self) -> serde_json::Value {
-        let mut links = serde_json::Map::new();
-        if let Ok(m) = self.pump_links.lock() {
-            for (pid, (name, t, tun_err)) in m.iter() {
-                let mut r = t.datagram_report().unwrap_or(serde_json::Value::Null);
-                if let Some(o) = r.as_object_mut() {
-                    o.insert("pid".into(), pid.clone().into());
-                    o.insert("tun_write_err".into(), tun_err.load(Ordering::Relaxed).into());
-                }
-                links.insert(name.clone(), r);
-            }
-        }
+        let links = self.pump_links.report();
         let mut tun = serde_json::Map::new();
         if self.netstack.is_none() {
             for k in ["tx_packets", "tx_dropped", "rx_packets", "rx_dropped"] {
@@ -1040,9 +1106,8 @@ impl L3 {
         let pump_pid = pid.to_string();
         let pump_verdicts = self.verdicts.clone();
         let tun_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        if let Ok(mut m) = self.pump_links.lock() {
-            m.insert(pid.to_string(), (petname.to_string(), t.clone(), tun_err.clone()));
-        }
+        let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
+        let pumps = self.pump_links.clone();
         let handle = tokio::spawn(async move {
             // One timer for the pump's life. A `sleep` inside the select was a
             // new timer registered and cancelled for every packet, on the
@@ -1075,6 +1140,11 @@ impl L3 {
                     }
                 }
             }
+            // The pump and its link end together: the registry entry goes
+            // with the pump, and only if a replacement did not already take
+            // this pid. The route stays (continuity, below); the map tracks
+            // only the live pump and its transport.
+            pumps.remove(&pump_pid, pump_token);
             // CONTINUITY: on transport death we do NOT retract the routes. The
             // overlay IPs stay in the table pointing at the (now dead) transport,
             // so datagrams merely drop (the inner TCP pauses, like WireGuard) until
@@ -1412,6 +1482,7 @@ impl L3 {
                 map.remove_host_owned_by(&ip, pid);
             }
         }
+        self.pump_links.forget(pid);
         if let Some(r) = self.readers.lock().await.remove(pid) {
             r.abort();
         }
@@ -2468,6 +2539,43 @@ mod tests {
         }
     }
 
+    /// A datagram transport whose read side has closed: the pump sees the
+    /// link end at once.
+    struct ClosedDgramTransport;
+    #[async_trait::async_trait]
+    impl super::Transport for ClosedDgramTransport {
+        async fn send_control(&self, _m: &serde_json::Value) -> super::Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> super::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1200
+        }
+        fn supports_datagrams(&self) -> bool {
+            true
+        }
+        fn is_alive(&self) -> bool {
+            false
+        }
+        fn send_datagram(&self, _p: &[u8]) -> super::Result<()> {
+            Err(anyhow::anyhow!("link closed"))
+        }
+        async fn recv_datagram(&self) -> super::Result<bytes::Bytes> {
+            Err(anyhow::anyhow!("link closed"))
+        }
+        fn is_dead(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     // Build an L3 backed by the userspace netstack (no privilege, and no OS name
     // registration). Routing bookkeeping is the
     // same in kernel and userspace mode - it is a RouteTable: exact host routes
@@ -2567,6 +2675,47 @@ mod tests {
         l3.remove_by_pid("pidA").await;
         assert!(l3.routes.lock().await.is_empty(), "all routes gone");
         assert!(l3.readers.lock().await.is_empty(), "pump aborted");
+    }
+
+    /// A pump's link entry lives exactly as long as the link: when the pump
+    /// ends because its transport closed, the entry must be gone and must not
+    /// keep the transport alive.
+    #[tokio::test]
+    async fn a_pump_links_entry_ends_with_its_link() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::91".parse().unwrap();
+        let t: Arc<dyn Transport> = Arc::new(ClosedDgramTransport);
+        let weak = Arc::downgrade(&t);
+        l3.attach_peer("pid-end", "ended", v6, None, None, t).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the closed link stayed alive in pump_links");
+        assert!(
+            l3.datagram_report()["links"].get("ended").is_none(),
+            "the pump ended but its link entry stayed"
+        );
+    }
+
+    /// Explicit forget drops the pump's link entry with the routes it owned.
+    #[tokio::test]
+    async fn remove_by_pid_drops_the_pump_links_entry() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::92".parse().unwrap();
+        let t: Arc<dyn Transport> = Arc::new(DgramTransport);
+        l3.attach_peer("pid-forget", "forgotten", v6, None, None, t).await;
+        assert!(
+            l3.datagram_report()["links"].get("forgotten").is_some(),
+            "fixture: the pump was never registered"
+        );
+        l3.remove_by_pid("pid-forget").await;
+        assert!(
+            l3.datagram_report()["links"].get("forgotten").is_none(),
+            "remove_by_pid left the pump_links entry behind"
+        );
     }
 
     #[test]
