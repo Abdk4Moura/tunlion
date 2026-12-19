@@ -329,60 +329,39 @@ impl RecvLoop<'_> {
                     return Ok(Step::Proceed);
                 };
                 // A per-link budget, and repeats and floods settled in
-                // memory, before any store work; the store work itself runs
-                // off this loop.
+                // memory, before any store work. The store work (the ask
+                // book's file lock, read and fsynced write) and the answer's
+                // send run in a task (`spawn_owner_ask_frame`): the loop
+                // neither does them nor waits for them.
                 if !link::admit_frame(&peer) {
                     return Ok(Step::Proceed);
                 }
-                let dir = self.host.config_dir();
                 let kind = v["type"].as_str().unwrap_or_default().to_string();
-                let mut ask_id = None;
-                if kind == link::ASK {
+                let work = if kind == link::ASK {
                     match link::admit_ask(&peer, &v) {
-                        link::Admit::Go(id) => ask_id = Some(id),
+                        link::Admit::Go(id) => OwnerAskWork::Frame { kind, frame: v.clone(), ask_id: Some(id) },
                         link::Admit::Drop(_) => return Ok(Step::Proceed),
                         link::Admit::Flood(n) => {
                             let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
                             self.log.say(&format!("owner asks from {who}: past the bound, counted ({n} more)"));
-                            let _ = tokio::task::spawn_blocking(move || link::note_flood(&dir, &peer, n)).await;
-                            return Ok(Step::Proceed);
+                            OwnerAskWork::Flood(n)
                         }
                     }
-                }
-                let host = self.host.clone();
-                let v = v.clone();
-                let work = tokio::task::spawn_blocking(move || -> (Option<Value>, Option<&'static str>) {
-                    match kind.as_str() {
-                        link::ASK => {
-                            let sign = |m: &[u8]| host.device_sign_bytes(m).ok();
-                            let title = |a: &tunlion_objects::Signed| {
-                                crate::owner_ask::phone_card(&dir, &me, a, 0).ok().map(|c| c.title)
-                            };
-                            let (back, outcome) = link::on_ask(&dir, &me, &peer, &v, &sign, &title);
-                            (back, Some(outcome))
-                        }
-                        link::WITHDRAW => {
-                            link::on_withdraw(&dir, &peer, &v);
-                            (None, None)
-                        }
-                        link::REPLY => (link::on_reply(&dir, &me, &peer, &v), None),
-                        _ => {
-                            link::on_ack(&dir, &peer, &v);
-                            (None, None)
-                        }
-                    }
-                });
-                let Ok((back, outcome)) = work.await else { return Ok(Step::Proceed) };
-                if let (Some(id), Some(o)) = (ask_id, outcome) {
-                    link::settle_ask(&peer, &id, o);
-                }
-                if let Some(outcome) = outcome.filter(|o| *o != "duplicate") {
-                    let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
-                    self.log.say(&format!("owner ask from {who}: {outcome}"));
-                }
-                if let (Some(frame), Some(t)) = (back, self.conn.transport_of(&pid)) {
-                    let _ = t.send_control(&frame).await;
-                }
+                } else {
+                    OwnerAskWork::Frame { kind, frame: v.clone(), ask_id: None }
+                };
+                let job = OwnerAskJob {
+                    dir: self.host.config_dir(),
+                    host: self.host.clone(),
+                    me,
+                    peer,
+                    who: self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into()),
+                    transport: self.conn.transport_of(&pid),
+                    log: self.log.clone(),
+                    work,
+                };
+                let prev = self.ticks.owner_ask_frames.take();
+                self.ticks.owner_ask_frames = Some(spawn_owner_ask_frame(prev, job));
                 Step::Proceed
             }
             Some(crate::lockdown_remote::CHALLENGE) => {

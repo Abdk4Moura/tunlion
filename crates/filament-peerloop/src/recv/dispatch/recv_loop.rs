@@ -309,6 +309,11 @@ pub(super) struct Ticks {
     pub(super) digest_alone: bool,
     pub(super) last_state_ping: Instant,
     pub(super) state_pings: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// The owner-ask push in flight (`spawn_owner_ask_push`).
+    pub(super) owner_ask_push: Option<tokio::task::JoinHandle<()>>,
+    /// The last inbound owner-ask frame's job (`spawn_owner_ask_frame`); the
+    /// next one waits for it, so the frames are taken in order.
+    pub(super) owner_ask_frames: Option<tokio::task::JoinHandle<()>>,
     pub(super) stuck_while_connecting: u32,
     pub(super) wedge_hint_shown: bool,
     pub(super) last_devices_scan: Instant,
@@ -514,7 +519,7 @@ impl RecvLoop<'_> {
         self.l3_tick().await;
         self.expose_reload().await;
         self.state_ping();
-        self.owner_ask_push().await;
+        self.owner_ask_push();
         Ok(())
     }
 }
