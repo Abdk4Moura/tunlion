@@ -2205,6 +2205,11 @@ impl Conn {
         true
     }
 
+    pub(super) fn refuse_direct_adoption(&mut self, pid: &str, t: Arc<dyn Transport>) -> DirectAdoption {
+        self.notify_path_refusal(pid, t, super::PathRefusal::DirectAdoption, true, None);
+        DirectAdoption::Rejected
+    }
+
     /// Create the Link for a direct connection that won the race. `peer: None`
     /// (no WebRTC), `direct: true`, `trusted: true` (the pair-secret MAC already
     /// proved identity, at least as strong as the DTLS pair-proof it replaces).
@@ -2213,15 +2218,13 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no source identity"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         };
         let Some(attempt) = t.attempt_id() else {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no attempt identity"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         };
         // Exact already-owned duplicate: same attempt and same transport Arc.
         if let Some(existing) = self.links.get(pid) {
@@ -2233,16 +2236,14 @@ impl Conn {
                 {
                     return DirectAdoption::Duplicate;
                 }
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
         }
         if self.direct.retired_attempts.contains_key(&attempt) {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt retired"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // LAN ownership is carried by the reservation `lan_glue::seed_lan`
         // creates from LanEvent::Linked. It is an ordinary pending here, so
@@ -2260,15 +2261,13 @@ impl Conn {
                 self.log.debug(&format!(
                     "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: ready attempt does not match pending"
                 ));
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
             None => {
                 self.log.debug(&format!(
                     "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no pending for this attempt"
                 ));
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
         }
         // Final side-effect-free authorization gate BEFORE any promotion or link
@@ -2280,8 +2279,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // A live DIRECT primary with a different attempt is not replaceable
         // through this path. Installing only the new epoch while keeping the old
@@ -2306,8 +2304,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: live primary attempt is different"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // A promotion handed over (make-before-break): retire the serving
         // WebRTC link in the same step that installs its successor below, so
@@ -2336,8 +2333,7 @@ impl Conn {
         // Ownership above guarantees the pending: what authenticated this
         // transport is read from it, never inferred.
         let Some(pend) = self.take_pending_for_adoption(pid, attempt) else {
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         };
         // Only a DEVICE binding may key workers, exactly as the upgrade path
         // does. Deriving this from `pending.secret` handed a fleet rendezvous

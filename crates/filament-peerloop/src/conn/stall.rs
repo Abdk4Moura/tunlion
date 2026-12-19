@@ -32,7 +32,7 @@ pub struct ResilienceState {
     /// link is Up (see `RescueHold`, `settle_rescue_holds`).
     pub rescue_hold: SimHashMap<String, RescueHold>,
     /// Relay-rescue candidates kept as standbys (see `settle_rescue_holds`).
-    pub rescue_parked: SimHashMap<String, (super::builds::BuiltPeer, Instant)>,
+    pub rescue_parked: SimHashMap<String, (super::builds::BuiltPeer, Instant, bool)>,
     /// P1 (GAP-4): peers this session has COMMITTED to the relay route after the
     /// direct ladder exhausted (rung d). Once a pid is in here, we stop dialing /
     /// answering direct-QUIC for it (the direct path is what just failed and would
@@ -1634,12 +1634,13 @@ fn release_retiring(retiring: RetiringLink) {
                 .resil
                 .rescue_parked
                 .get(&pid)
-                .is_some_and(|(_, since)| since.elapsed() >= Self::rescue_hold_bound());
+                .is_some_and(|(_, since, _)| since.elapsed() >= Self::rescue_hold_bound());
             let build_gone = !self.builds.builds.contains_key(&pid);
             if still_flowing && !expired && !build_gone {
+                self.notify_parked_rescue(&pid);
                 continue;
             }
-            let Some((built, _)) = self.resil.rescue_parked.remove(&pid) else { continue };
+            let Some((built, _, _)) = self.resil.rescue_parked.remove(&pid) else { continue };
             if build_gone {
                 super::builds::discard_built(built);
             } else if still_flowing {
@@ -1647,7 +1648,7 @@ fn release_retiring(retiring: RetiringLink) {
                     "tunlion: RESCUE-DISCARDED peer={pid}: this end never saw the direct link stall"
                 ));
                 if let Some(state) = self.builds.builds.remove(&pid) {
-                    super::builds::discard_state(state, built.peer);
+                    super::builds::refuse_built_candidate(self.log.clone(), state, built, super::PathRefusal::IncumbentUp);
                 }
             } else {
                 self.apply_built_peer(built);
@@ -1813,8 +1814,7 @@ fn release_retiring(retiring: RetiringLink) {
                 self.log.debug(&format!(
                     "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: upgrade failed validation"
                 ));
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
             DirectReadyCheck::Accept { source, .. } => source,
         };

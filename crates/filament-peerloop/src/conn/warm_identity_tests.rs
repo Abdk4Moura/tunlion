@@ -2870,6 +2870,7 @@ struct Rec {
     name: &'static str,
     log: Arc<std::sync::Mutex<Vec<String>>>,
     alive: AtomicBool,
+    closed: tokio::sync::Notify,
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
@@ -2880,6 +2881,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
             beat_nonce: std::sync::Mutex::new(None),
@@ -2894,6 +2896,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: None,
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -2908,6 +2911,7 @@ impl Rec {
             name,
             log: log.clone(),
             alive: AtomicBool::new(true),
+            closed: tokio::sync::Notify::new(),
             source: Some(net::SourceId::next()),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -2950,6 +2954,7 @@ impl Transport for Rec {
     }
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
+        self.closed.notify_one();
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -3460,7 +3465,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     // While handed, another attempt is not adopted and changes nothing.
     let foreign: Arc<dyn Transport> = Rec::with_attempt("foreign", &log, net::AttemptId::next());
     assert_eq!(conn.adopt_direct(pid, foreign.clone(), "direct-quic"), DirectAdoption::Rejected);
-    assert!(foreign.is_dead());
+    await_path_close(&mut conn, pid, foreign.as_ref()).await;
     assert!(!conn.link(pid).expect("the serving link").direct);
     assert!(conn.promote.entries.get(pid).is_some_and(|p| p.handed));
     assert!(conn.direct_pending.contains_key(pid));
@@ -5432,7 +5437,7 @@ async fn a_revoked_armed_pending_cannot_be_resurrected_by_late_ready() {
         DirectAdoption::Rejected
     ));
     assert!(!conn.links.contains_key(pid), "late ready resurrected a link");
-    assert!(t.is_dead(), "the rejected incoming transport was not closed");
+    await_path_close(&mut conn, pid, t.as_ref()).await;
     assert!(conn.expired_direct().is_empty(), "a revoked pending fell back");
 }
 
@@ -5661,7 +5666,7 @@ async fn revoked_binding_is_rejected_before_adoption_mutation() {
         conn.adopt_direct(pid, incoming.clone(), "direct-quic"),
         DirectAdoption::Rejected
     ));
-    assert!(incoming.is_dead());
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
     let link = &conn.links[pid];
     assert!(Arc::ptr_eq(link.transport.as_ref().unwrap(), &serving));
     assert_eq!(link.generation, 7);
@@ -6743,8 +6748,8 @@ async fn live_different_attempt_primary_is_rejected_without_hybrid() {
     assert!(!old_primary.is_dead());
     assert!(!old_worker.is_dead());
     assert!(link.worker_sources.contains(&old_worker_source));
-    assert!(incoming.is_dead());
     assert!(conn.direct_pending.contains_key(pid));
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
 }
 
 /// A LAN reservation carries the exact checked attempt and authenticated
@@ -6986,7 +6991,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
         conn.adopt_direct(fresh_pid, fresh.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(fresh.is_dead());
+    await_path_close(&mut conn, fresh_pid, fresh.as_ref()).await;
     assert!(!conn.links.contains_key(fresh_pid));
 }
 
@@ -7128,7 +7133,7 @@ async fn lan_mismatch_and_forgotten_secret_reject() {
         conn.adopt_direct(pid, incoming.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(incoming.is_dead());
+    await_path_close(&mut conn, pid, incoming.as_ref()).await;
     assert!(conn.direct_pending.contains_key(pid));
     assert!(!conn.links.contains_key(pid));
 
@@ -7142,7 +7147,7 @@ async fn lan_mismatch_and_forgotten_secret_reject() {
         conn.adopt_direct(forgotten_pid, forgotten.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(forgotten.is_dead());
+    await_path_close(&mut conn, forgotten_pid, forgotten.as_ref()).await;
     assert!(!conn.links.contains_key(forgotten_pid));
 }
 
@@ -7159,7 +7164,7 @@ async fn unknown_no_reservation_ready_still_fails_closed() {
         conn.adopt_direct(non_lan_pid, non_lan.clone(), "direct-quic"),
         DirectAdoption::Rejected
     ));
-    assert!(non_lan.is_dead());
+    await_path_close(&mut conn, non_lan_pid, non_lan.as_ref()).await;
     assert!(!conn.links.contains_key(non_lan_pid));
 
     let lan_pid = "sid-lan-no-reservation";
@@ -7169,7 +7174,7 @@ async fn unknown_no_reservation_ready_still_fails_closed() {
         conn.adopt_direct(lan_pid, lan.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
     ));
-    assert!(lan.is_dead());
+    await_path_close(&mut conn, lan_pid, lan.as_ref()).await;
     assert!(!conn.links.contains_key(lan_pid));
 }
 
@@ -10326,7 +10331,19 @@ async fn a_refused_direct_candidate_is_told_on_its_own_transport() {
     assert_eq!(conn.adopt_direct(pid, candidate.clone(), "direct-quic"), DirectAdoption::Rejected);
     tokio::task::yield_now().await;
     assert_eq!(&*log.lock().unwrap(), &["candidate:link-revoked"]);
+    assert!(!candidate.is_dead(), "the notice must precede the close");
+    await_path_close(&mut conn, pid, candidate.as_ref()).await;
     assert!(incumbent.is_alive(), "the incumbent was not refused");
+}
+
+async fn await_path_close(conn: &mut Conn, pid: &str, candidate: &dyn Transport) {
+    if candidate.is_dead() { return; }
+    let nonce = conn.sources.closing.iter().find(|(_, close)| close.pid == pid).unwrap().0.clone();
+    let source = candidate.source_id().unwrap();
+    conn.stage_event(revoked_ack(pid, source, &nonce));
+    let rec = candidate.as_any().downcast_ref::<Rec>().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), rec.closed.notified()).await.expect("close after ack");
+    assert!(candidate.is_dead());
 }
 
 #[test]
@@ -11912,7 +11929,7 @@ async fn adopt_without_pending(fleet_rv: bool, devices: Vec<(String, String)>, c
     let verdict = conn.adopt_direct(pid, quic.clone(), "direct-quic");
     let case = format!("fleet_rv={fleet_rv} claimed={claimed}");
     assert_eq!(verdict, DirectAdoption::Rejected, "{case}");
-    assert!(quic.is_dead(), "{case}: the refused transport was left open");
+    await_path_close(&mut conn, pid, quic.as_ref()).await;
     let l = conn.link(pid).expect("the serving link");
     assert!(!l.trusted, "{case}: the link was made trusted");
     assert!(!l.direct, "{case}: the serving link was replaced");

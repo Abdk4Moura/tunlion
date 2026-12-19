@@ -76,7 +76,7 @@ pub use self::digest::{DigestSurface, DigestTracker};
 use self::digest::DIGEST_ABSENT_IDLE_GRACE;
 pub use self::promote::{PromoteRole, PromoteState, Promotion, PromotionController};
 pub use self::source_routing::{
-    AckWatch, ClosingLink, LinkEvents, PendingSource, RefusalOutcome, SourceRouting,
+    AckWatch, ClosingLink, LinkEvents, PathRefusal, PendingSource, RefusalOutcome, SourceRouting,
     deliver_refusal,
 };
 use self::source_routing::{QueueDrain, ev_weight};
@@ -189,6 +189,47 @@ pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Kept equal to `DROP_CLOSE_GRACE` so a peer that never answers keeps the
 /// transport no longer than an ordinary drop did.
 const REFUSAL_ACK_BUDGET: Duration = DROP_CLOSE_GRACE;
+
+/// The one notified close: write `frame` (a `link-revoked`) on `t`, wait for
+/// the peer's ack within `budget`, then close `closing` and `peer`. A revoked
+/// link (`drop_link_after_refusal`) and a refused candidate (`PathRefusal`)
+/// both end here, so a path is never closed on a peer that was not told.
+/// Runs off the event loop.
+pub(super) struct NotifiedClose {
+    pub(super) pid: String,
+    pub(super) t: Arc<dyn Transport>,
+    pub(super) frame: Value,
+    pub(super) watch: Option<AckWatch>,
+    pub(super) budget: Duration,
+    pub(super) closing: Vec<Arc<dyn Transport>>,
+    pub(super) peer: Option<Arc<Peer>>,
+}
+
+impl NotifiedClose {
+    pub(super) async fn run(self, log: Arc<dyn LogSink>) {
+        let outcome = deliver_refusal(self.t.as_ref(), &self.frame, self.watch, self.budget).await;
+        let why = self.frame["path_refusal"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
+        log.debug(&format!("link-revoked to {}{why}: {}", self.pid, outcome.describe()));
+        for t in self.closing {
+            t.force_close();
+        }
+        if let Some(p) = self.peer {
+            p.mark_closed();
+            p.close().await;
+        }
+    }
+}
+
+fn refusal_nonce() -> String {
+    let mut random = [0u8; 16];
+    match getrandom::getrandom(&mut random) {
+        Ok(()) => hex::encode(random),
+        Err(_) => {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+}
 
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
@@ -2683,15 +2724,7 @@ impl Conn {
             close_dropped_link(old);
             return false;
         };
-        let mut random = [0u8; 16];
-        let nonce = match getrandom::getrandom(&mut random) {
-            Ok(()) => hex::encode(random),
-            // No randomness: still unique per process and never reused.
-            Err(_) => {
-                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                format!("n{}", SEQ.fetch_add(1, Ordering::Relaxed))
-            }
-        };
+        let nonce = refusal_nonce();
         frame["nonce"] = Value::String(nonce.clone());
         // Bind the ack to this cut's nonce and pid. A
         // link whose source is unassigned emits no source-tagged events, so
@@ -2728,19 +2761,16 @@ impl Conn {
         let closing: Vec<Arc<dyn Transport>> =
             old.transport.take().into_iter().chain(std::mem::take(&mut old.workers)).collect();
         drop(old);
-        let log = self.log.clone();
-        let pid = pid.to_string();
-        tokio::spawn(async move {
-            let outcome = deliver_refusal(t.as_ref(), &frame, watch, REFUSAL_ACK_BUDGET).await;
-            log.debug(&format!("link-revoked to {pid}: {}", outcome.describe()));
-            for t in closing {
-                t.force_close();
-            }
-            if let Some(p) = peer {
-                p.mark_closed();
-                p.close().await;
-            }
-        });
+        let close = NotifiedClose {
+            pid: pid.to_string(),
+            t,
+            frame,
+            watch,
+            budget: REFUSAL_ACK_BUDGET,
+            closing,
+            peer,
+        };
+        tokio::spawn(close.run(self.log.clone()));
         true
     }
 
@@ -2805,7 +2835,7 @@ impl Conn {
             if let Some(held) = self.resil.rescue_hold.remove(pid) {
                 close_dropped_link(held.link);
             }
-            if let Some((parked, _)) = self.resil.rescue_parked.remove(pid) {
+            if let Some((parked, _, _)) = self.resil.rescue_parked.remove(pid) {
                 builds::discard_built(parked);
             }
             let link_gen = self.links.get(pid).map(|l| l.generation);
