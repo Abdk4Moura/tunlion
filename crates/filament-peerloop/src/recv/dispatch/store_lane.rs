@@ -298,6 +298,11 @@ impl StoreDone {
         if let StoreDone::Recorded { kind, .. } = self {
             return crate::access_store::changes_decisions(*kind);
         }
+        // Gossip that brought only audit records changed no decision (the
+        // same one rule): the facts catch up on their periodic rebuild.
+        if let StoreDone::GossipApplied { changed_decisions, .. } = self {
+            return *changed_decisions;
+        }
         !matches!(
             self,
             StoreDone::FactsRefreshed
