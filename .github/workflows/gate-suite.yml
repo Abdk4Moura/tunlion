@@ -212,6 +212,7 @@ on:
       - 'cli/tests/access-lock-hold-gates.sh'
       - 'cli/tests/lockdown-gates.sh'
       - 'cli/tests/lockdown-remote-gates.sh'
+      - 'cli/tests/enrol-pickup-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
       - 'cli/tests/sibling-shell-refusal-gates.sh'
   # One full run every two hours on main that no later push cancels (offset from
@@ -659,6 +660,11 @@ jobs:
             # refused) + R2 (no terminal: refused) + R3 (off from another own
             # device with the owner's phrase).
             [cli/tests/lockdown-remote-gates.sh]=7
+            # 3 = P0 (the instruments: the Enrol write, the owner's gossip
+            # sends, the member's applies) + P1 (the owner starts the fanout
+            # within 200 ms of the ceremony's Enrol write) + P2 (the member
+            # holds it within 1 s).
+            [cli/tests/enrol-pickup-gates.sh]=3
           )
           rc=0
           TIMES=()
@@ -692,6 +698,7 @@ jobs:
                 cli/tests/access-lock-hold-gates.sh
                 cli/tests/lockdown-gates.sh
                 cli/tests/lockdown-remote-gates.sh
+                cli/tests/enrol-pickup-gates.sh
               )
               ;;
             *)
