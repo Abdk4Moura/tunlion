@@ -99,6 +99,94 @@ pub fn check_hello(
 /// greeted again when its enrolment arrives ([`regreet_due`]).
 pub const UNKNOWN_KEY_REFUSAL: &str = "unknown key, waiting for its enrolment";
 
+/// Why a member refused another owner's fleet hello whose certificate chains
+/// to an owner key its access store does not hold: the device is another
+/// owner's and can never be this mesh's by that certificate. It is not
+/// greeted again.
+pub const ANOTHER_OWNER_REFUSAL: &str = "another owner's device";
+
+/// What a fleet hello a member cannot admit proved about its sender, on a
+/// fleet-shaped link, as [`hello_refusal`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloProof {
+    /// A key proved on this link and a certificate that verifies for the
+    /// owner key it names, which is not this device's owner key.
+    /// `owner_known`: the access store holds that owner key
+    /// ([`crate::access_store::SharedAccessStore::owner_key_known_now`]).
+    OtherOwner { owner_known: bool },
+    /// A key proved on this link and no certificate at all.
+    NoCertificate,
+    /// Nothing proved.
+    Unproved,
+}
+
+/// How a member refuses a fleet hello it cannot admit, and what follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloRefusal {
+    /// The key could still become one of this mesh's (its certificate chains
+    /// to an owner key the store holds, or it carries none): said, and the
+    /// device is greeted again when its enrolment arrives.
+    AwaitingEnrolment,
+    /// Its certificate chains to an owner key the store does not hold: said,
+    /// and never greeted again.
+    AnotherOwner,
+    /// Nothing about it verified: a debug line only.
+    Unverified,
+}
+
+impl HelloRefusal {
+    /// The `reason=` of the `dropped` fleet step.
+    pub const fn step_reason(self) -> &'static str {
+        match self {
+            Self::AwaitingEnrolment => "unknown-key",
+            Self::AnotherOwner => "another-owner",
+            Self::Unverified => "verify-failed",
+        }
+    }
+    /// The refusal as said on the daemon log, `None` for a debug line only.
+    pub const fn said(self) -> Option<&'static str> {
+        match self {
+            Self::AwaitingEnrolment => Some(UNKNOWN_KEY_REFUSAL),
+            Self::AnotherOwner => Some(ANOTHER_OWNER_REFUSAL),
+            Self::Unverified => None,
+        }
+    }
+    /// Is the device greeted again when the store vouches for its key?
+    pub const fn regreet(self) -> bool {
+        matches!(self, Self::AwaitingEnrolment)
+    }
+}
+
+/// The one table of fleet hello refusals. Pure.
+pub const fn hello_refusal(proof: HelloProof) -> HelloRefusal {
+    match proof {
+        HelloProof::OtherOwner { owner_known: true } | HelloProof::NoCertificate => HelloRefusal::AwaitingEnrolment,
+        HelloProof::OtherOwner { owner_known: false } => HelloRefusal::AnotherOwner,
+        HelloProof::Unproved => HelloRefusal::Unverified,
+    }
+}
+
+#[cfg(test)]
+mod hello_refusal_tests {
+    use super::*;
+
+    /// A certificate that chains to an owner key this store does not hold is
+    /// another owner's device, never re-greeted; one that chains to an owner
+    /// key it holds, or a key with no certificate, may still be enrolled here.
+    #[test]
+    fn the_refusal_table() {
+        use HelloProof::*;
+        assert_eq!(hello_refusal(OtherOwner { owner_known: false }), HelloRefusal::AnotherOwner);
+        assert!(!hello_refusal(OtherOwner { owner_known: false }).regreet());
+        assert_eq!(hello_refusal(OtherOwner { owner_known: true }), HelloRefusal::AwaitingEnrolment);
+        assert_eq!(hello_refusal(NoCertificate), HelloRefusal::AwaitingEnrolment);
+        assert!(hello_refusal(NoCertificate).regreet());
+        assert_eq!(hello_refusal(Unproved), HelloRefusal::Unverified);
+        assert_eq!(HelloRefusal::AnotherOwner.step_reason(), "another-owner");
+        assert_eq!(HelloRefusal::AnotherOwner.said(), Some(ANOTHER_OWNER_REFUSAL));
+    }
+}
+
 /// How a member greets again a device whose hello it refused for an unknown
 /// key, once its store holds that key's enrolment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

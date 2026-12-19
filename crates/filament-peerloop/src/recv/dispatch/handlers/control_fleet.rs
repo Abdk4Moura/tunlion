@@ -292,17 +292,33 @@ impl RecvLoop<'_> {
             None
         };
         let mesh_vouched = vouched_key.is_some();
-        // Another owner's key this store does not know (yet), proved on this
-        // link: the hello is refused and the link dropped, and the device is
-        // greeted again the moment its enrolment arrives (`regreet_enrolled`).
-        let awaiting_key: Option<[u8; 32]> = if sibling_link && cross_owner && !store_owned && !mesh_vouched {
-            owner.as_ref().and_then(|mine| {
-                let now_s = identity::now_secs();
-                hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok())
-            })
-        } else {
-            None
-        };
+        // A key this store does not know, proved on this fleet-shaped link,
+        // with what its hello proved (recv::fleet::hello_refusal decides the
+        // refusal from it, if the hello is refused): another owner's
+        // certificate, and whether the store holds that owner key, or no
+        // certificate at all.
+        let refused_key: Option<([u8; 32], crate::recv::fleet::HelloProof)> =
+            if sibling_link && !store_owned && !mesh_vouched {
+                let hello_cert = identity::DeviceCert::from_json(&v["cert"]);
+                match (&hello_cert, owner.as_ref()) {
+                    (Some(c), Some(mine)) if cross_owner => {
+                        let now_s = identity::now_secs();
+                        hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok()).map(|k| {
+                            (k, crate::recv::fleet::HelloProof::OtherOwner { owner_known: access_cache.owner_key_known_now(&c.user_pub) })
+                        })
+                    }
+                    (None, _) => hello_cbs
+                        .iter()
+                        .find_map(|cb| fleet::proved_key(&v, cb).ok())
+                        .map(|k| (k, crate::recv::fleet::HelloProof::NoCertificate)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let refusal = crate::recv::fleet::hello_refusal(
+            refused_key.map(|(_, p)| p).unwrap_or(crate::recv::fleet::HelloProof::Unproved),
+        );
         match (cb, owner) {
             (Some(cb), owner) if store_owned || owner.is_some() => {
                 let now_s = identity::now_secs();
@@ -853,18 +869,20 @@ impl RecvLoop<'_> {
                         fleet_standing.forget(&pid);
                     }
                     Err(e) => {
-                        match awaiting_key {
-                            // Not silence: the refusal names its reason, and the
-                            // device is remembered to be greeted again.
-                            Some(k) => {
+                        match (refused_key, refusal.said()) {
+                            // Not silence: the refusal names its reason, and a
+                            // device that may still be enrolled here is
+                            // remembered to be greeted again.
+                            (Some((k, _)), Some(said)) => {
                                 log.say(&format!(
-                                    "fleet-hello from {pid} refused: {} (device {})",
-                                    crate::recv::fleet::UNKNOWN_KEY_REFUSAL,
+                                    "fleet-hello from {pid} refused: {said} (device {})",
                                     &hex::encode(k)[..16]
                                 ));
-                                fleet_awaiting_enrol.insert(pid.clone(), k);
+                                if refusal.regreet() {
+                                    fleet_awaiting_enrol.insert(pid.clone(), k);
+                                }
                             }
-                            None => log.debug(&format!("fleet-hello from {pid} rejected: {e}")),
+                            _ => log.debug(&format!("fleet-hello from {pid} rejected: {e}")),
                         }
                         fleet_hello_note(
                             log.as_ref(),
@@ -915,7 +933,7 @@ impl RecvLoop<'_> {
                             &conn,
                             &pid,
                             "dropped",
-                            if awaiting_key.is_some() { "unknown-key" } else { "verify-failed" },
+                            refusal.step_reason(),
                             hello_cb,
                             &claimed_dev,
                         );

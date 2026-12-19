@@ -1203,6 +1203,34 @@ pub fn owner_enrolled_devices(
     named.into_iter().filter(|d| engine.owner_enrolled(&device_id(d))).collect()
 }
 
+/// The owner keys this store holds: every live owner credential that signs
+/// as an owner key (a device-held owner key, or the recovery phrase), as the
+/// raw key a device certificate names as its user key. A device whose
+/// certificate chains to one of these is this mesh's owner's, enrolled or
+/// not yet; any other certificate is another owner's.
+pub fn owner_user_keys(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeSet<[u8; 32]> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred }
+                if matches!(cred.kind, CredKind::Device | CredKind::Phrase)
+                    && engine.credential(&cred_id(&cred.key)).0 =>
+            {
+                cred.key.device_key()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The name the owner gave each of their devices, from the signed objects
 /// alone: the `Rename` with the newest `at` (ties by hash), else the name in
 /// the device's `Enrol` (several: the greatest hash, so every device picks
@@ -3841,6 +3869,9 @@ pub struct SharedAccessStore {
     /// published with `owner_devices`. A key-joined device holds no overlay
     /// routes whoever it is linked to.
     self_owner: Arc<std::sync::atomic::AtomicBool>,
+    /// [`owner_user_keys`]: the owner keys a device certificate may chain to
+    /// and still be this mesh's. Published and cleared with `owner_devices`.
+    owner_keys: Arc<RwLock<Option<BTreeSet<[u8; 32]>>>>,
     /// The latest decision snapshot, published under the store lock after
     /// a reload or write changed the revision. Readers take this briefly
     /// and never touch disk or lock files.
@@ -3888,6 +3919,21 @@ impl SharedAccessStore {
         self.self_owner
             .store(me.is_some_and(|m| owners.contains(m)), std::sync::atomic::Ordering::Release);
         *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
+        *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(owner_user_keys(store, me, local, now));
+    }
+
+    /// Lock-free read: is `user_pub` an owner key the last published snapshot
+    /// holds ([`owner_user_keys`])? A certificate that chains to one is this
+    /// mesh's owner's device. Never touches the store. Unknown is no.
+    pub fn owner_key_known_now(&self, user_pub: &[u8; 32]) -> bool {
+        matches!(self.cut_snapshot(), CutSnapshot::Active(_))
+            && self
+                .owner_keys
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|k| k.contains(user_pub))
     }
 
     /// Lock-free read: does the last published snapshot count `peer` one of
@@ -3987,6 +4033,7 @@ impl SharedAccessStore {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
             *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let mut pguard = self
                 .privileged
                 .write()
@@ -6387,6 +6434,36 @@ mod tests {
             "the touch-only enrolment is ignored"
         );
         assert!(revoked_here(&ps), "after the upgrade the device's revocation still stands");
+    }
+
+    /// The snapshot holds the owner keys of this mesh (the live owner
+    /// credentials a device certificate may chain to) and no other key.
+    #[test]
+    fn the_snapshot_knows_this_meshs_owner_keys_and_no_other() {
+        let dir = TempDir::new("owner-keys");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+        for o in [
+            Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+            Object::Mesh { window: 3600, until: None },
+            Object::Enrol { device: srv, until: None, name: None },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let owner = phrase_pk.device_key().expect("an ed25519 owner key");
+        let cache = SharedAccessStore::new();
+        assert!(!cache.owner_key_known_now(&owner), "nothing is known before a publication");
+        cache.set_cut_snapshot(CutSnapshot::Active(Default::default()));
+        cache.publish_mesh(ps.store(), Some(&srv), ps.local_state(), 2500);
+        assert!(cache.owner_key_known_now(&owner), "the mesh owner's key");
+        assert!(!cache.owner_key_known_now(&[9u8; 32]), "another owner's key");
+        assert!(!cache.owner_key_known_now(&srv), "a device key is no owner key");
+        cache.set_cut_snapshot(CutSnapshot::FailClosed);
+        assert!(!cache.owner_key_known_now(&owner), "cleared with the snapshot");
     }
 
     /// A device holding a hardware passkey (rank 2) is an owner device, like
