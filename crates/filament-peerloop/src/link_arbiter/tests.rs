@@ -238,3 +238,32 @@ fn an_unacked_keep_is_re_announced_at_most_once_per_interval() {
     }
     assert_eq!(sends as u64, (10_000 - 1) / REANNOUNCE_MS, "re-announced {sends} times in 10 s");
 }
+
+/// A link whose adoption this end refused (its transport closed here, so
+/// its verdict is not Up) is never kept and never replaces the working link,
+/// even with the lower binding and even when it proves its key after the
+/// refusal (the login-accounts log: a refused 3t- retired the working 5KiN).
+#[test]
+fn a_refused_link_is_never_kept_and_never_replaces_the_working_one() {
+    let good = Held { binding: vec![5], rank: 0, up: true };
+    let refused = Held { binding: vec![1], rank: 0, up: false };
+    let mut keeper = Arbiter::new(true);
+    keeper.on_ready(good.clone());
+    let out = keeper.on_ready(refused.clone());
+    assert_eq!(keeper.primary(), Some(&good.binding));
+    assert!(!out.iter().any(|a| matches!(a, Action::Close { binding } if binding == &good.binding)));
+    // Its proof arriving later changes nothing while it is not Up.
+    let out = keeper.on_ready(refused.clone());
+    assert!(out.is_empty(), "{out:?}");
+    // The follower acks the working link; only the refused one is closed.
+    let out = keeper.on_frame(&good.binding, Frame::KeepAck { binding: good.binding.clone(), epoch: 1 });
+    assert_eq!(out, vec![Action::Close { binding: refused.binding.clone() }]);
+    assert_eq!(keeper.primary(), Some(&good.binding));
+    // The follower never closes either way, and uses the working link it was told.
+    let mut follower = Arbiter::new(false);
+    follower.on_ready(good.clone());
+    follower.on_ready(refused);
+    let out = follower.on_frame(&good.binding, Frame::Keep { binding: good.binding.clone(), epoch: 1 });
+    assert!(!out.iter().any(|a| matches!(a, Action::Close { .. })));
+    assert_eq!(follower.primary(), Some(&good.binding));
+}

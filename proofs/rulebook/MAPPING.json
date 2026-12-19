@@ -891,7 +891,8 @@
       "says": "Which of the links to one device stays: ONE choice by ONE end. keep() over the links both ends hold: Up first, then the best path class, then the lowest channel binding (inputs both ends share; the verdict only removes a link). The keeper is the lower device key: it announces the kept link with link-keep on that link and closes the rest only after the follower's ack; the follower switches to it and never closes a link on its own. No rule keeps or drops a link by a pid, by who dialed, or by the order this end proved keys in.",
       "model": [
         "link_keep",
-        "link_keeper"
+        "link_keeper",
+        "link_keep_cases"
       ],
       "code": [
         "crates/filament-peerloop/src/link_arbiter.rs::keep",

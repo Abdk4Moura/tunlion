@@ -626,3 +626,20 @@ def link_keeper(ours, theirs):
     """The end that makes the keep decision: the lower device key
     (link_arbiter.rs::is_keeper)."""
     return ours < theirs
+
+
+def link_keep_cases():
+    """The sequences the link_keep decision is checked against (mirrored in
+    crates/filament-peerloop/src/link_arbiter/tests.rs): (held links as
+    (binding, rank, up), the binding kept)."""
+    return [
+        # Up first: a lower binding that is not Up is not kept.
+        ([(b"\x01", 0, False), (b"\x09", 2, True)], b"\x09"),
+        # Then the better path class.
+        ([(b"\x09", 0, True), (b"\x01", 1, True)], b"\x09"),
+        # Then the lowest binding.
+        ([(b"\x09", 1, True), (b"\x01", 1, True)], b"\x01"),
+        # A link whose adoption this end refused (not Up here) never replaces
+        # the working link, though it proved its key and has the lower binding.
+        ([(b"\x05", 0, True), (b"\x01", 0, False)], b"\x05"),
+    ]
