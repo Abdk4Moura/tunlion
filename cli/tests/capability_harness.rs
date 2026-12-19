@@ -1713,8 +1713,10 @@ fn pair_claimer_never_asserts_a_room_other_than_the_creators() {
     );
 }
 
-/// The case the WebRTC fallback EXISTS for: direct-QUIC enabled, direct-QUIC
-/// FAILS, and the transfer must still complete over WebRTC, promptly.
+/// The case the WebRTC fallback EXISTS for: direct-QUIC enabled, every direct
+/// QUIC path fails (rung 1 blocked and hole-punching off, since the punch is a
+/// leg of that race), and the transfer must still complete over WebRTC,
+/// promptly.
 ///
 /// This gate was written before, in `cli/tests/transport-gates.sh` (GATE 3), and
 /// it is referenced by no workflow. It has never run in CI. A gate that exists
@@ -1755,6 +1757,8 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     // DIRECT IS FORCED ON, deliberately ignoring TUNLION_DIRECT_PER_OS. The
     // whole point is direct-enabled-and-failing; running this with direct off
     // would test the disabled path, which the smoke test already covers.
+    // TUNLION_HOLEPUNCH=0 turns off rung 2, which races beside rung 1 and
+    // would otherwise ride the punched QUIC path past TUNLION_DIRECT_TEST_BLOCK.
     // LOOPBACK_ONLY still honours the per-OS knob, because that one is about
     // WebRTC candidate gathering, which the fallback depends on.
     let loopback = std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
@@ -1763,6 +1767,7 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     send
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_TEST_BLOCK", "1")
+        .env("TUNLION_HOLEPUNCH", "0")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
@@ -1787,6 +1792,7 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     recv
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_TEST_BLOCK", "1")
+        .env("TUNLION_HOLEPUNCH", "0")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_CONFIG_DIR", &h.b_dir)
