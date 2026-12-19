@@ -7068,6 +7068,134 @@ mod tests {
         }
     }
 
+    /// The cross-end invariant behind the grant that never returned (a key
+    /// member's own history shown to an owner device that refuses it, so the
+    /// two fingerprints never agree and `access-sync` waits forever): what one
+    /// device's `visible_set_at` shows a peer, under the scope it gives that
+    /// peer, is what the peer's gossip filter takes, under the scope the peer
+    /// gives it. Five devices, one of each role: two owner devices, a group
+    /// member (auth key), a member by an owned key, and a paired device. Each
+    /// starts from what an owner device shows it plus the objects it signs
+    /// itself (history, a publish, a device-layer grant, a request); seeded
+    /// random pushes between any two of them grow their stores as gossip does,
+    /// and after every push every ordered pair is checked.
+    #[test]
+    fn what_a_device_shows_a_peer_the_peer_accepts_for_every_pair_of_roles() {
+        let verifier = OwnerVerifier::tunlion();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let names = ["owner", "owner2", "group", "owned", "paired"];
+        let kps: Vec<(Ed25519KeyPair, [u8; 32])> = names.iter().map(|_| gen_ed25519()).collect();
+        let dev = |i: usize| kps[i].1;
+        let (grp_kp, grp_pub) = gen_ed25519();
+        let (own_kp, own_pub) = gen_ed25519();
+        let (grp_id, own_id): (KeyId, KeyId) = ([0x41; 8], [0x42; 8]);
+        let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
+            let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
+            sign_ed(&kps[0].0, Object::Redeem { key_id, device, nonce: 1, at: 50, proof })
+        };
+        let core: Vec<Signed> = vec![
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: dev(0), until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: dev(1), until: None, name: None }),
+            sign_phrase(&phrase, Object::AuthKey { key_id: grp_id, public: grp_pub, groups: vec!["g".into()], uses: None, expires: 10_000, ephemeral: false }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id: own_id, public: own_pub, name: "owned".into(), expires: 10_000 }),
+            redeem(&grp_kp, grp_id, dev(2)),
+            redeem(&own_kp, own_id, dev(3)),
+            sign_ed(&kps[0].0, Object::Pair { subject: dev(4), until: None, introduced_by: None }),
+        ];
+        // What each device signs itself.
+        let own = |i: usize| -> Vec<Signed> {
+            let other = dev((i + 1) % names.len());
+            let grant = Grant { accounts: None, intro: None, from: Grantee::Device(other), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(dev(i)), until: None };
+            vec![
+                sign_ed(&kps[i].0, Object::History { seq: 0, at: 100, subject: other, verb: "shell".into(), outcome: "denied".into(), prev: [0; 32] }),
+                sign_ed(&kps[i].0, Object::Publish { service: format!("p{i}"), port: 9000 + i as u16 }),
+                sign_ed(&kps[i].0, Object::Grant(grant.clone())),
+                sign_ed(&kps[i].0, Object::Request { grant, at: 100, note: None }),
+            ]
+        };
+        let now = 500;
+        let scope = |s: &Store, me: usize, peer: usize| classify_peer_scope(s, Some(&dev(me)), &LocalState::default(), &dev(peer), now);
+        let insert_all = |s: &mut Store, objs: &[Signed]| {
+            for o in objs {
+                let _ = s.insert(&o.encode(), &verifier);
+            }
+        };
+        let mut full = Store::new(root);
+        insert_all(&mut full, &core);
+        for (name, i, want) in [("owner2", 1, GossipPeerScope::OwnerEnrolled), ("group", 2, GossipPeerScope::KeyJoined(dev(2))), ("paired", 4, GossipPeerScope::Outsider(dev(4)))] {
+            assert_eq!(scope(&full, 0, i), want, "the {name} device has the role it is named for");
+        }
+        // One push: what `from` shows `to` goes through `to`'s filter (phase 1,
+        // inserted, then the rest, as `apply_gossip` takes an objects message).
+        // Returns what was shown and refused.
+        let push = |stores: &mut Vec<Store>, from: usize, to: usize, keep: bool| -> Vec<String> {
+            let shown_scope = scope(&stores[from], from, to);
+            let taking_scope = scope(&stores[to], to, from);
+            let raws: Vec<Vec<u8>> = visible_set_at(&stores[from], shown_scope, now)
+                .into_iter()
+                .filter(|h| stores[to].get(h).is_none())
+                .map(|h| stores[from].get(&h).unwrap().encode())
+                .collect();
+            let mut taker = stores[to].clone();
+            let mut taken: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for phase1 in [true, false] {
+                let scope_now = if phase1 { taking_scope } else { scope(&taker, to, from) };
+                let ok: Vec<Vec<u8>> = filter_gossip_incoming_objects(&taker, scope_now, &raws, phase1, now, &verifier).into_iter().cloned().collect();
+                for r in ok {
+                    let _ = taker.insert(&r, &verifier);
+                    taken.insert(r);
+                }
+            }
+            if keep {
+                stores[to] = taker;
+            }
+            raws.iter()
+                .filter(|r| !taken.contains(*r))
+                .map(|r| {
+                    let s = Signed::decode(r).unwrap();
+                    let by = s.signer.device_key().and_then(|k| (0..names.len()).find(|&i| dev(i) == k)).map_or("the owner", |i| names[i]);
+                    format!("{} -> {}: {} signed by {by} ({shown_scope:?} / {taking_scope:?})", names[from], names[to], s.object.kind().name())
+                })
+                .collect()
+        };
+        let mut refused: BTreeSet<String> = BTreeSet::new();
+        let mut checks = 0usize;
+        for seed in 0..12u64 {
+            let mut stores: Vec<Store> = (0..names.len())
+                .map(|i| {
+                    let mut s = Store::new(root);
+                    let shown = visible_set_at(&full, scope(&full, 0, i), now);
+                    let start: Vec<Signed> = core.iter().filter(|o| i == 0 || shown.contains(&o.hash())).cloned().collect();
+                    insert_all(&mut s, &start);
+                    insert_all(&mut s, &own(i));
+                    s
+                })
+                .collect();
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for _ in 0..8 {
+                for from in 0..names.len() {
+                    for to in 0..names.len() {
+                        if from != to {
+                            checks += 1;
+                            refused.extend(push(&mut stores, from, to, false));
+                        }
+                    }
+                }
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let from = (x % names.len() as u64) as usize;
+                let to = (from + 1 + ((x >> 8) % (names.len() as u64 - 1)) as usize) % names.len();
+                refused.extend(push(&mut stores, from, to, true));
+            }
+        }
+        assert!(refused.is_empty(), "{checks} pair checks; shown and refused:\n{}", refused.into_iter().collect::<Vec<_>>().join("\n"));
+    }
+
     /// One mesh, its owner device and a member, each holding objects the other
     /// lacks: the owner's grants, and the member's own device-signed grants and
     /// publishes (what `expose` signs on a member). One exchange started by one
