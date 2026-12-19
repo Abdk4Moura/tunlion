@@ -311,6 +311,9 @@ pub(super) struct Ticks {
     pub(super) state_pings: HashMap<String, tokio::task::JoinHandle<()>>,
     /// The owner-ask push in flight (`spawn_owner_ask_push`).
     pub(super) owner_ask_push: Option<tokio::task::JoinHandle<()>>,
+    /// The last inbound owner-ask frame's job (`spawn_owner_ask_frame`); the
+    /// next one waits for it, so the frames are taken in order.
+    pub(super) owner_ask_frames: Option<tokio::task::JoinHandle<()>>,
     pub(super) stuck_while_connecting: u32,
     pub(super) wedge_hint_shown: bool,
     pub(super) last_devices_scan: Instant,
