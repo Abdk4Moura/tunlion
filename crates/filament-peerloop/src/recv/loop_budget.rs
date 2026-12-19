@@ -118,7 +118,10 @@ impl Exceeded {
 
 const NO_EVENT: &str = "none";
 
-/// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`, Linux and macOS).
+/// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID` on Linux and macOS,
+/// `GetThreadTimes` kernel plus user time on Windows). Without it a Windows
+/// report could not say whether an over-budget pass was the loop working or
+/// its thread waiting.
 pub(crate) fn thread_cpu() -> Option<Duration> {
     #[cfg(unix)]
     {
@@ -127,7 +130,20 @@ pub(crate) fn thread_cpu() -> Option<Duration> {
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         (rc == 0).then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the current thread's pseudo-handle and four valid
+        // out-pointers to FILETIMEs on this stack.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+        let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        // FILETIME counts 100 ns intervals.
+        (ok != 0).then(|| Duration::from_nanos((ticks(&kernel) + ticks(&user)) * 100))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }
