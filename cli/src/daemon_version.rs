@@ -194,6 +194,27 @@ pub(crate) fn current() -> Option<(api::DaemonInfo, crate::update_cmd::Superviso
     info(Some(rec), alive, on_disk.as_ref(), deleted, word, installed).map(|i| (i, sup))
 }
 
+/// The sentence `tunlion restart` prints once the replacement is serving: its
+/// new pid and the version it recorded in `up.version`. Missing or mismatched
+/// records are a failure, never a guessed version.
+pub(crate) fn restarted_line(pid: u32) -> anyhow::Result<String> {
+    let Some((info, _)) = current() else {
+        anyhow::bail!(
+            "the daemon (pid {pid}) is running but did not write its version record"
+        );
+    };
+    if info.pid != pid {
+        anyhow::bail!(
+            "the daemon answering is pid {}, not the restarted pid {pid}",
+            info.pid
+        );
+    }
+    Ok(format!(
+        "restarted and serving (pid {pid}, version {})",
+        info.version
+    ))
+}
+
 /// The sentence `status` and `doctor` print for a stale daemon, with the
 /// restart command for how it runs (update_cmd's advice).
 pub(crate) fn stale_advice(i: &api::DaemonInfo, sup: crate::update_cmd::Supervisor) -> String {

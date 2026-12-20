@@ -383,18 +383,30 @@ pub(crate) fn restart_advice(old: Option<&OldDaemon>, answered: bool, new_ver: &
     Some(out)
 }
 
+/// The argv that restarts a daemon its supervisor owns, or None when no
+/// manager owns it (down, then up, is the restart).
+pub(crate) fn manager_restart_args(supervisor: &Supervisor) -> Option<Vec<String>> {
+    let words = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Some(match supervisor {
+        Supervisor::SystemdSystem => words(&["sudo", "systemctl", "restart", crate::platform::SYSTEMD_UNIT]),
+        Supervisor::SystemdUser => words(&["systemctl", "--user", "restart", crate::platform::SYSTEMD_UNIT]),
+        Supervisor::Launchd(target) => {
+            let mut v = Vec::new();
+            if target.starts_with("system/") {
+                v.push("sudo".to_string());
+            }
+            v.extend(words(&["launchctl", "kickstart", "-k"]));
+            v.push(target.clone());
+            v
+        }
+        Supervisor::None => return None,
+    })
+}
+
 /// The command that restarts a daemon its supervisor owns, or None when no
 /// manager owns it (down, then up, is the restart).
 fn manager_command(supervisor: &Supervisor) -> Option<String> {
-    match supervisor {
-        Supervisor::SystemdSystem => Some("sudo systemctl restart tunlion".into()),
-        Supervisor::SystemdUser => Some("systemctl --user restart tunlion".into()),
-        Supervisor::Launchd(target) => {
-            let sudo = if target.starts_with("system/") { "sudo " } else { "" };
-            Some(format!("{sudo}launchctl kickstart -k {target}"))
-        }
-        Supervisor::None => None,
-    }
+    manager_restart_args(supervisor).map(|a| a.join(" "))
 }
 
 /// `tunlion up --detach` with the flags the daemon was started with, quoting a

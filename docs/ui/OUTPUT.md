@@ -463,7 +463,7 @@ Rules that go with them:
 - **A corrupt state file is an error, never an empty store.** When
   `devices.json`, `revoked-keys.json`, `used-invitations.json`, `caps.json`,
   `peerconf` or `config` does not parse, or exists but is empty (tunlion never
-  writes an empty one, so an empty file is a truncation), every command (except `reset`, `down`, `logs`,
+  writes an empty one, so an empty file is a truncation), every command (except `reset`, `down`, `restart`, `logs`,
   `config`, `completions`, `man`, `update`) exits 2 naming the file and the
   parse error, and no write replaces it. Every write first keeps the previous
   good file as `<name>.bak`, and the error names that copy when it exists. A
@@ -472,6 +472,14 @@ Rules that go with them:
 - **`devices --json` rows carry `status`**, the human row's word for the same
   value: `"online"` (`online: true`), `"idle"` (`online: false`: no answering
   link right now), or null.
+- **`restart` keeps the daemon's mode.** An installed service is restarted by
+  its service manager, a `--detach` daemon by `down`'s stop and `up --detach`'s
+  start with the flags it was running with, and an attached `tunlion up` is
+  left running with a message that `restart` cannot start an attached daemon
+  from here. It asks with `down`'s confirmation (`--yes`; without a terminal it
+  is a usage error, exit 2). It waits on the new daemon's ready edge, not a
+  timer, then prints `restarted and serving (pid N, version V)`, or exits
+  nonzero with the reason. It does not support `--json`.
 - **`up --detach` waits up to 10 s** for the daemon to report it is serving
   (the ready marker it writes beside systemd's READY=1, or its control
   socket). A daemon that exits during startup is reported with its last lines

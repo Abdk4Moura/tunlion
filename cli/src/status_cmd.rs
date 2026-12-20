@@ -1388,6 +1388,24 @@ pub(crate) fn may_claim_detached(child_running: bool, pidfile_names_child: bool,
 /// `--server` and `--dir` only, and silently lost `--shell`, `--relay`,
 /// `--userspace` and the rest).
 pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
+    start_detached(daemon_argv, DetachStart::Up).await
+}
+
+/// `tunlion restart` on a `--detach` daemon: the same spawn, election and
+/// ready-pipe wait as `up --detach`, ending in the new pid and version instead
+/// of the detached line. A daemon that did not reach the ready edge is an
+/// error here, not "still starting".
+pub(crate) async fn restart_detached(daemon_argv: &[String]) -> Result<()> {
+    start_detached(daemon_argv, DetachStart::Restart).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachStart {
+    Up,
+    Restart,
+}
+
+async fn start_detached(daemon_argv: &[String], start: DetachStart) -> Result<()> {
     let exe = std::env::current_exe()?;
     let log_path = crate::platform::Paths::config_path("daemon.log");
     let args: Vec<&str> = daemon_argv.iter().map(String::as_str).collect();
@@ -1431,7 +1449,7 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
         }
         crate::platform::ReadyEdge::Timeout => match child.try_wait() {
             Ok(Some(status)) => DetachOutcome::Exited(status.code()),
-            _ => DetachOutcome::NotReadyYet,
+            _ => DetachOutcome::Timeout,
         },
     };
     // Re-check via daemon_health before claiming "serving": a `down` racing
@@ -1462,7 +1480,7 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
                 .signaling
                 .is_some_and(|s| s["state"].as_str() == Some("reconnecting")) =>
         {
-            DetachOutcome::NotReadyYet
+            DetachOutcome::Reconnecting
         }
         other => other,
     };
@@ -1477,6 +1495,29 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
                 crate::daemon_stop::lock_holder(&lock_path),
                 &lock_path,
             )
+        }
+        DetachOutcome::Ready if start == DetachStart::Restart => {
+            if !may_claim_detached(
+                child.try_wait().ok().flatten().is_none(),
+                daemon_alive() == Some(pid),
+                crate::daemon_stop::stopped_by_down_since(spawned_at),
+            ) {
+                return Err(anyhow!(
+                    "the daemon (pid {pid}) stopped right after starting{}, so it is NOT running; see {}",
+                    if crate::daemon_stop::stopped_by_down_since(spawned_at) {
+                        ". A `tunlion down` ran while it was starting and stopped it"
+                    } else {
+                        ""
+                    },
+                    log_path.display()
+                ));
+            }
+            ui::say(&format!(
+                "  {} {}",
+                ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+                crate::daemon_version::restarted_line(pid)?
+            ));
+            Ok(())
         }
         DetachOutcome::Ready => {
             ui::say(&format!(
@@ -1509,7 +1550,33 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        DetachOutcome::NotReadyYet => {
+        // The ready edge told us the loop is serving, but it has not reached
+        // the signaling server: still a live daemon, not yet connected.
+        DetachOutcome::Reconnecting if start == DetachStart::Restart => {
+            if !may_claim_detached(
+                child.try_wait().ok().flatten().is_none(),
+                daemon_alive() == Some(pid),
+                crate::daemon_stop::stopped_by_down_since(spawned_at),
+            ) {
+                return Err(anyhow!(
+                    "the daemon (pid {pid}) stopped right after starting; see {}",
+                    log_path.display()
+                ));
+            }
+            ui::say(&format!(
+                "  {} {} (not connected to the server yet; `tunlion status` says when it is)",
+                ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+                crate::daemon_version::restarted_line(pid)?
+            ));
+            Ok(())
+        }
+        DetachOutcome::Timeout if start == DetachStart::Restart => Err(anyhow!(
+            "the daemon (pid {pid}) started but did not report serving within {}s{}; see {}",
+            DETACH_READY_WAIT.as_secs(),
+            tail.last().map(|l| format!(" (last: {l})")).unwrap_or_default(),
+            log_path.display()
+        )),
+        DetachOutcome::Reconnecting | DetachOutcome::Timeout => {
             // Alive, not serving yet: it is still waiting for the network (the
             // daemon retries by design rather than exit), so this is not a
             // failure, but it must not read as "serving" either.
@@ -1565,7 +1632,10 @@ const DETACH_LOG_LINES: usize = 12;
 /// What became of a detached daemon within `DETACH_READY_WAIT`.
 enum DetachOutcome {
     Ready,
-    NotReadyYet,
+    /// The ready edge fired but the daemon is still reconnecting to the server.
+    Reconnecting,
+    /// The daemon is alive but the ready edge did not fire in time.
+    Timeout,
     Exited(Option<i32>),
 }
 

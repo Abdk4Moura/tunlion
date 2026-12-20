@@ -1234,6 +1234,10 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             down_cmd()
         }
+        Cmd::Restart => {
+            ui_caps.confirm("restart the daemon")?;
+            crate::restart_cmd().await
+        }
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
             crate::platform::network_helper_remove(&ui_caps)?;

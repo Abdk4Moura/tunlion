@@ -464,6 +464,7 @@ const DOCTOR_CODES: &[i32] = &[0, 1, 2, 3, 6, 7, 9, 13, 130, 143];
 const UP_CODES: &[i32] = &[0, 1, 2, 4, 7, 9, 10, 12, 13, 14, 15, 16, 130, 143];
 const LOGS_CODES: &[i32] = &[0, 1, 2, 130, 143];
 const DOWN_CODES: &[i32] = &[0, 1, 2, 6];
+const RESTART_CODES: &[i32] = &[0, 1, 2, 7, 13, 130, 143];
 const PAIRING_CODES: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 130, 143];
 const ACCESS_CODES: &[i32] = &[0, 1, 2, 3, 4, 9, 12, 130, 143];
 /// The access commands that need owner proof for another device: they queue
@@ -491,6 +492,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "up" => UP_CODES,
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
+        "restart" => RESTART_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" => PAIRING_CODES,
         "setup" | "owner" | "pending" | "join-key" | "join-keys" | "grants" | "history" => ACCESS_CODES,
         "grant" | "revoke" | "never" | "enrol" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
@@ -1066,6 +1068,7 @@ mod tests {
         for c in [
             "refusing to include deliberate remote authority in this invitation ceiling without --yes (non-interactive)",
             "refusing to shut down the daemon without --yes (non-interactive)",
+            "refusing to restart the daemon without --yes (non-interactive)",
         ] {
             assert_eq!(classify_text(c), ExitKind::Usage, "{c}");
             assert_eq!(classify_text(c).code(), 2, "{c}");

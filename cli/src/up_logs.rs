@@ -88,6 +88,25 @@ impl DaemonOpts {
         })
     }
 
+    /// Rebuild the daemon's effective launch options from the running daemon's
+    /// `cap-status` `launch` report, for platforms where its argv cannot be
+    /// read. Every value is what that daemon is serving with now.
+    pub(crate) fn from_launch_report(reply: &serde_json::Value) -> Option<Self> {
+        let l = reply.get("launch")?;
+        let s = |k: &str| l.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(DaemonOpts {
+            server: s("server"),
+            relay: l["relay"].as_bool().unwrap_or(false),
+            no_relay: l["no_relay"].as_bool().unwrap_or(false),
+            name_as: s("name"),
+            dir: s("dir").map(PathBuf::from),
+            userspace: l["userspace"].as_bool().unwrap_or(false),
+            shell_program: s("shell_program"),
+            shell_user: s("shell_user"),
+            no_proxy_fallback: l["no_proxy_fallback"].as_bool().unwrap_or(false),
+        })
+    }
+
     /// The argv (without the program) that starts a daemon with these
     /// options: `["up", "--flag", "--key=value", ...]`. Values use the
     /// `--key=value` form so one that starts with `-` cannot be read as a flag.

@@ -38,6 +38,7 @@ COMMANDS
     up --install           the same, always-on (autostart at logon)
     up --detach            the same, detached in the background (no service manager)
     down                   stop the daemon
+    restart                stop and start the daemon in the mode it runs
     uninstall              remove the autostart (and the macOS network helper)
     logs                   follow the daemon's log (-f follows, ctrl-c detaches)
     reset                  wipe this machine's state (destructive)
@@ -198,7 +199,7 @@ pub(crate) struct Cli {
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
     pub(crate) json: bool,
-    /// Auto-confirm prompts: down, reset, devices
+    /// Auto-confirm prompts: down, restart, reset, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
     /// authority, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead. On join it means no questions at all: join now and
@@ -630,6 +631,17 @@ pub(crate) enum Cmd {
     /// TUNLION_NONINTERACTIVE=1) there is nobody to ask, so pass `--yes`:
     ///   tunlion down --yes
     Down,
+    /// Restart the daemon, keeping how it runs
+    ///
+    /// Stops the running daemon and starts it again: an installed service
+    /// through its service manager, a `--detach` daemon with its flags, or
+    /// an attached `tunlion up`, which it leaves running and explains why
+    /// it cannot start that terminal's process for you. Waits for the new
+    /// daemon to be serving and prints its pid and version. It asks first,
+    /// like `down`: without a terminal (a script, CI, or
+    /// TUNLION_NONINTERACTIVE=1) pass `--yes`:
+    ///   tunlion restart --yes
+    Restart,
     /// Remove what `up --install` set up: the autostart service and, on
     /// macOS, the network helper (one sudo prompt; without a terminal, pass
     /// --yes and it uses `sudo -n`).
@@ -1591,6 +1603,9 @@ mod tests {
         let down = parse(&["down"]).unwrap().cmd.unwrap();
         assert!(!crate::dispatch::json_supported(&down));
         assert!(!names.iter().any(|n| n == "down"));
+        let restart = parse(&["restart"]).unwrap().cmd.unwrap();
+        assert!(!crate::dispatch::json_supported(&restart));
+        assert!(!names.iter().any(|n| n == "restart"));
     }
 
     /// `grant <from> <verb>` takes its target with --on (default: this
@@ -1621,7 +1636,7 @@ mod tests {
             .and_then(|a| a.get_long_help().or(a.get_help()))
             .expect("--yes has help")
             .to_string();
-        for verb in ["down", "reset", "unmount", "unexpose", "set --reset"] {
+        for verb in ["down", "restart", "reset", "unmount", "unexpose", "set --reset"] {
             assert!(help.contains(verb), "-y help does not mention {verb}: {help}");
         }
     }

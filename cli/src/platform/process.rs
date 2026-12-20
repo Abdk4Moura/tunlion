@@ -466,6 +466,33 @@ pub fn process_start_token(pid: u32) -> Option<String> {
 
 // --------------------------------------------------------- process control --
 
+/// Is `pid` a detached `up` child rather than one attached to a terminal?
+/// `up --detach` starts the child in its own session (`setsid`), so the child
+/// leads a session and an attached `up` started by a shell does not. A service
+/// manager's own session is decided first by `supervisor_of`.
+pub fn process_is_detached(pid: u32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return false;
+        };
+        // After the command name: state, ppid, pgrp, session.
+        rest.split_whitespace().nth(3).is_some_and(|s| s.parse::<u32>().ok() == Some(pid))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { libc::getsid(pid as libc::pid_t) == pid as libc::pid_t }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// What asking a Windows daemon to stop achieved. Windows has no SIGTERM and
 /// no `kill` program, so a `down` there used to fail with "program not found"
 /// and leave the daemon running (incident: a Windows device). The daemon instead waits on
