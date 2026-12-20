@@ -905,14 +905,14 @@ async fn recv_run(
                 if cidr.is_empty() {
                     None
                 } else {
-                    // Endpoint selection: `l3-mode` setting (kernel|userspace|auto),
-                    // default Auto; TUNLION_L3_USERSPACE / `up --userspace` force
-                    // userspace (handled inside L3::start via the env).
-                    let mode = match host.settings_get_str("l3-mode").as_deref() {
-                        Some("kernel") => L3Mode::Kernel,
-                        Some("userspace") => L3Mode::Userspace,
-                        _ => L3Mode::Auto,
-                    };
+                    // Endpoint selection goes through the one overlay-mode
+                    // decision: the persisted preference, then this platform's
+                    // kernel right as the process has it now.
+                    let preference = crate::l3::tun::OverlayPreference::from_setting(
+                        host.settings_get_str("l3-mode").as_deref(),
+                        std::env::var("TUNLION_L3_USERSPACE").as_deref() == Ok("1"),
+                    );
+                    let mode = crate::l3::tun::host_overlay_mode(preference);
                     // Publish `starting` BEFORE the endpoint is created. A slow
                     // TUN/Wintun/netstack start otherwise leaves siblings reading
                     // the old `down` (or a stale record) and calling an address

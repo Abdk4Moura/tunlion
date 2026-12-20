@@ -565,8 +565,9 @@ pub(crate) enum Cmd {
         /// Force the ZERO-PRIVILEGE userspace overlay (an in-process smoltcp netstack
         /// instead of a kernel TUN): no CAP_NET_ADMIN, no /dev/net/tun, works in a
         /// container. Note: host firewall rules do not apply and native tools reach
-        /// a device by name only via `tunlion forward <device>:<port> --socks`. Default is auto (kernel TUN
-        /// when available, userspace otherwise).
+        /// a device by name only via `tunlion forward <device>:<port> --socks`. Default is auto:
+        /// kernel TUN when the platform and rights allow it (up installs the one-time right), and
+        /// userspace only when declined or unavailable.
         #[arg(long)]
         userspace: bool,
         /// Drop directory (default: `tunlion config dir`, else ~/Tunlion)

@@ -100,6 +100,19 @@ pub fn l3_blocker() -> Option<String> {
     )
 }
 
+/// The kernel-TUN right this process has now: the mount blocks it, or the
+/// capability is present, or one setcap grant is missing.
+pub fn kernel_rights() -> super::KernelRights {
+    use super::KernelRights::{Missing, Present, Unavailable};
+    if l3_blocker().is_some() {
+        Unavailable
+    } else if have_net_admin() {
+        Present
+    } else {
+        Missing
+    }
+}
+
 /// Make L3 work for a non-root daemon with as few steps as possible: if we lack
 /// CAP_NET_ADMIN and we're at a terminal, run the one-time `setcap` now (a single
 /// sudo prompt) so a later `tunlion up` just works; otherwise print the exact

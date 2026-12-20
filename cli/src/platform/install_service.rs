@@ -42,6 +42,51 @@ fn write_root_file(am_root: bool, path: &str, content: &str) -> bool {
     }
 }
 
+/// The systemd-resolved polkit rule for `user`, written through the same
+/// root-file path as the system installer. Returns true when the rule is in
+/// place; non-root without a terminal does not prompt.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
+    use std::io::IsTerminal as _;
+    let path = crate::platform::POLKIT_RESOLVED_RULE_PATH;
+    let want = crate::platform::polkit_resolved_rule(user);
+    if std::fs::read_to_string(path).ok().as_deref() == Some(want.as_str()) {
+        return true;
+    }
+    if !std::path::Path::new(path).parent().is_some_and(std::path::Path::is_dir) {
+        return false;
+    }
+    let am_root = unsafe { libc::geteuid() } == 0;
+    if !am_root && !std::io::stdin().is_terminal() {
+        return false;
+    }
+    if !write_root_file(am_root, path, &want) {
+        return false;
+    }
+    let mut cmd = if am_root {
+        crate::platform::command("chmod")
+    } else {
+        let mut c = crate::platform::command("sudo");
+        c.arg("chmod");
+        c
+    };
+    let _ = cmd
+        .args(["644", path])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    true
+}
+
+/// The polkit rule for the current user, or true when root needs none.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_resolved_polkit_rule() -> bool {
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    crate::platform::current_username().is_some_and(|u| ensure_resolved_polkit_rule_for(&u))
+}
+
 /// The steps that put an installed unit into effect, in order. The last is a
 /// `restart`, not `enable --now`: `enable --now` leaves a unit that is already
 /// running on the config it started with, so an upgrade would keep the old
@@ -137,12 +182,10 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         crate::platform::Posture::Root => None,
     };
     let wrote_polkit = match &runs_as {
-        Some(a) => write_root_file(am_root, crate::platform::POLKIT_RESOLVED_RULE_PATH, &crate::platform::polkit_resolved_rule(a)),
+        Some(a) => ensure_resolved_polkit_rule_for(a),
         None => true,
     };
-    if wrote_polkit && runs_as.is_some() {
-        let _ = run_priv(&["chmod", "644", crate::platform::POLKIT_RESOLVED_RULE_PATH]);
-    } else {
+    if !wrote_polkit {
         ui::say(&format!("  (could not write {}: device names will not resolve system-wide)", crate::platform::POLKIT_RESOLVED_RULE_PATH));
     }
     let enabled = SYSTEM_ACTIVATE.iter().all(|step| run_priv(step));

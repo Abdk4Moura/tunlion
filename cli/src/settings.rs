@@ -262,10 +262,11 @@ pub fn registry() -> &'static [Setting] {
             kind: Kind::Str,
             // DEFAULT-ON (2026-08-25). "auto" derives the address from the
             // overlay key, so a fresh install has an IP plane to its paired
-            // devices without a second command. `tunlion init` asks for the
-            // one-time CAP_NET_ADMIN grant so the common case is a real kernel
-            // route; an unprivileged box still falls back to the userspace
-            // netstack. Set to "" to turn L3 off.
+            // devices without a second command. `tunlion up` installs the
+            // one-time kernel-overlay right (macOS helper, Linux setcap + the
+            // resolved polkit rule) when it is missing, so the common case is a
+            // real kernel route; declining or no terminal still falls back to
+            // the userspace netstack. Set to "" to turn L3 off.
             default: "auto",
             scope: ScopeKind::GlobalOnly,
             env: None,
@@ -281,7 +282,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "L3 backend: auto (kernel TUN when privileged, else userspace netstack), kernel (require the TUN), userspace (zero-privilege netstack; host firewall NOT enforced, expose honored)",
+            help: "L3 backend: auto (kernel TUN when the platform and rights allow it, else userspace; up acquires the one-time right), kernel (require the TUN), userspace (zero-privilege netstack; host firewall NOT enforced, expose honored)",
         },
         Setting {
             key: "explicit-only",
@@ -1297,16 +1298,21 @@ pub async fn run_set(
             if !dry_run {
                 lockdown_outside_note(s.key, &last, color);
             }
-            // Enabling the L3 overlay needs CAP_NET_ADMIN for a non-root daemon;
-            // grant it now (one sudo prompt) so `up` just works, no separate step.
-            // BUT the userspace backend needs no privilege, so don't prompt for a
-            // setcap the user explicitly opted out of (l3-mode=userspace or the env).
+            // Enabling the L3 overlay needs the kernel-TUN right for a
+            // non-root daemon; grant it now (one sudo prompt) and the resolved
+            // polkit rule for names, so `up` just works, no separate step.
+            // BUT the userspace backend needs no privilege, so don't prompt for
+            // a grant the user explicitly opted out of (l3-mode=userspace or
+            // the env).
             #[cfg(l3)]
             if !dry_run && s.key == "tun-addr" && !new.is_empty() {
                 let userspace = std::env::var("TUNLION_L3_USERSPACE").as_deref() == Ok("1")
                     || get_str("l3-mode", None).as_deref() == Some("userspace");
-                if !userspace {
-                    crate::tun::ensure_net_admin_for_l3();
+                if !userspace && crate::tun::ensure_net_admin_for_l3() {
+                    #[cfg(target_os = "linux")]
+                    if std::io::stdin().is_terminal() || unsafe { libc::geteuid() } == 0 {
+                        crate::platform::ensure_resolved_polkit_rule();
+                    }
                 }
             }
             Ok(())

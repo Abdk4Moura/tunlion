@@ -259,9 +259,11 @@ pub(crate) async fn up_cmd(
             ));
         }
         let exe = std::env::current_exe()?;
-        // macOS: the user service runs unprivileged, so its kernel overlay
-        // needs the network helper. Offered first, so the service's first
-        // start already finds it.
+        // Install the platform's kernel-overlay right first, so the service's
+        // first start already finds it (macOS helper, Linux cap + polkit).
+        #[cfg(l3)]
+        let _ = crate::tun::prepare_overlay(caps, true);
+        #[cfg(not(l3))]
         platform::network_helper_offer(caps);
         // An Err here names the step that failed and the command to finish by
         // hand; nothing below claims success unless this returned Ok.
@@ -410,11 +412,24 @@ pub(crate) async fn up_cmd(
         // what runs, how to look at it, and exits with its own code.
         return Err(already_running_exit(pid));
     }
+    // The daemon is not running yet: acquire the kernel-overlay right now,
+    // before a detached child or this attached daemon starts.
+    #[cfg(l3)]
+    let prep = crate::tun::prepare_overlay(caps, false);
+    #[cfg(all(l3, not(target_os = "linux")))]
+    let _ = prep;
     if detach {
         // --detach: spawn the daemon in the background, redirect its console to
         // {config}/daemon.log, return to the shell. The child writes the pidfile
-        // and serves detached (survives closing this terminal).
+        // and serves detached (survives closing this terminal). It runs the
+        // freshly granted Linux capability on exec, so no re-exec is needed here.
         return detach_up(&daemon_argv).await;
+    }
+    // A Linux file capability applies on the next exec of the binary. Replace
+    // this process once so the attached daemon has the kernel TUN right.
+    #[cfg(all(l3, target_os = "linux"))]
+    if prep == crate::tun::OverlayPrep::Reexec {
+        reexec_for_grant()?;
     }
     // SINGLE-INSTANCE ELECTION, atomic, before anything is written. The pidfile
     // check above is read-then-write: N concurrent starts all read "nobody" and
@@ -580,6 +595,33 @@ pub(crate) async fn up_cmd(
 /// because this branch predates exit_codes.rs; once both have merged, switch
 /// it to `exit_codes::DAEMON_CONFLICT`.
 pub(crate) const ALREADY_UP_DIFFERENT_EXIT: i32 = 10;
+
+/// Replace this process with a fresh exec of the same `up` command after
+/// granting the Linux TUN capability. The join-key flags were already consumed,
+/// so they are dropped to avoid repeating the join. Returns only on error.
+#[cfg(all(l3, target_os = "linux"))]
+fn reexec_for_grant() -> Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    let mut args = Vec::new();
+    let mut skip_value = false;
+    for arg in std::env::args_os().skip(1) {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        let text = arg.to_string_lossy();
+        if text == "--join-key" || text == "--join-key-file" {
+            skip_value = true;
+        } else if !text.starts_with("--join-key=") && !text.starts_with("--join-key-file=") {
+            args.push(arg);
+        }
+    }
+    unsafe { std::env::set_var(crate::tun::GRANT_ATTEMPTED_ENV, "1") };
+    let err = std::process::Command::new(&exe).args(&args).exec();
+    Err(err).with_context(|| format!("re-exec {} after granting the overlay capability", exe.display()))
+}
 
 /// One log line on STDOUT. The log is the data `logs` was asked for, so it
 /// goes where a pipe reads it (`logs | grep`; `logs 2>/dev/null | wc -l` was

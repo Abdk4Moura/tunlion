@@ -743,11 +743,24 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
             }
         ),
     ));
-    // Kernel or userspace overlay: userspace means no other app reaches a device.
+    // Kernel or userspace overlay: the one mode decision says which the host
+    // gets; userspace means no other app reaches a device.
     if crate::daemon_alive().is_some() {
         let l3 = crate::l3_state::current().await;
-        for note in crate::l3_state::native_notes(&l3) {
-            ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(Tone::Warn, "USERSPACE"), ui::paint(Tone::Dim, &note)));
+        if crate::l3_state::is_ready(&l3) {
+            let (tone, word, notes) = crate::l3_state::doctor_overlay_row(
+                crate::tun::host_platform(),
+                crate::tun::kernel_rights(),
+                crate::tun::overlay_preference(),
+                &l3,
+            );
+            if notes.is_empty() {
+                ui::say(&format!("  {:<13} {}", "overlay", ui::paint(tone, word)));
+            } else {
+                for note in notes {
+                    ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(tone, word), ui::paint(Tone::Dim, &note)));
+                }
+            }
         }
     }
     // A daemon left running a binary that was replaced since it started.

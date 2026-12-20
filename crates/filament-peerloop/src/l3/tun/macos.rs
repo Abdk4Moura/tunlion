@@ -403,6 +403,16 @@ pub fn l3_blocker() -> Option<String> {
     None
 }
 
+/// A root daemon creates its own utun; otherwise the installed network helper
+/// is the kernel-TUN right, and its absence can be fixed by installing it.
+pub fn kernel_rights() -> super::KernelRights {
+    if is_root() || utun_helper::installed() {
+        super::KernelRights::Present
+    } else {
+        super::KernelRights::Missing
+    }
+}
+
 
 fn ifconfig(args: &[&str]) -> Result<()> {
     let out = crate::l3::command("/sbin/ifconfig")

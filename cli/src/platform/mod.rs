@@ -15,6 +15,8 @@ pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
 mod service;
 mod install_service;
+#[cfg(target_os = "linux")]
+pub(crate) use install_service::{ensure_resolved_polkit_rule, ensure_resolved_polkit_rule_for};
 pub(crate) use install_service::install_system_service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
