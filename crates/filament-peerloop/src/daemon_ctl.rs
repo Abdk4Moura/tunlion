@@ -896,6 +896,7 @@ pub async fn handle_warm_pty(
     let tx = tx.clone();
     let log = conn.log.clone();
     let verify = crate::l2::warm_verify_window();
+    let rehold = conn.rehold_handle();
     // SELF-HEALING warm pty, same shape as handle_warm_open: VERIFY the held link
     // delivers (the acceptor's pty-open-ack, or output if it comes first)
     // BEFORE recording the session and accepting the terminal. On a zombie
@@ -1051,11 +1052,26 @@ pub async fn handle_warm_pty(
                 req.reject(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmPtyVerdict::LinkDead => {
-                log.debug(&format!(
-                    "tunlion: warm pty link to '{peer}' died; dropping + establishing fresh"
-                ));
-                req.reject("warm link unresponsive; establishing fresh")
-                    .await;
+                // The link died under the open (or never answered). A
+                // replacement may be connecting: put the request back in the
+                // held queue instead of bouncing the client to a cold path
+                // that a member cannot take. It is served on the replacement's
+                // up event or rejected when the hold runs out.
+                let now = filament_transport::clock::Instant::now();
+                let held_out = hold_until.is_some_and(|u| now >= u);
+                if !held_out {
+                    log.debug(&format!(
+                        "tunlion: warm pty link to '{peer}' died; holding for its replacement"
+                    ));
+                    rehold(req);
+                    let _ = tx.send(filament_transport::net::Ev::BuildWake);
+                } else {
+                    log.debug(&format!(
+                        "tunlion: warm pty link to '{peer}' died; hold ran out, establishing fresh"
+                    ));
+                    req.reject("warm link unresponsive; establishing fresh")
+                        .await;
+                }
             }
             crate::l2::WarmPtyVerdict::Silent => {
                 // Clean end, no output: accept and drop at once so the

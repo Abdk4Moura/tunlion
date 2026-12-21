@@ -1139,7 +1139,9 @@ pub struct Conn {
     /// overlay route ([`Conn::l3_route_link`]) is derived again on.
     link_epoch: u64,
     /// Warm exec requests held for a link still in flight (`hold_request`).
-    held_execs: std::sync::Mutex<HeldExecs>,
+    /// Shared so a spawned warm-open task can re-hold a request whose link died
+    /// under verification.
+    held_execs: std::sync::Arc<std::sync::Mutex<HeldExecs>>,
     /// Links that just left, with the names/key they were known by, so a warm
     /// request arriving while their replacement is still connecting can wait
     /// for that replacement instead of failing with "no link".
@@ -1458,6 +1460,9 @@ struct RecentDrop {
 struct HeldExecs {
     held: Vec<crate::control::Req>,
     checked_at: u64,
+    /// A request was pushed from outside the loop: re-evaluate on the next
+    /// pass even if no link epoch moved yet.
+    dirty: bool,
 }
 
 impl Conn {
@@ -1479,6 +1484,21 @@ impl Conn {
         self.held_execs.lock().unwrap_or_else(|e| e.into_inner()).held.len()
     }
 
+    /// A handle a spawned warm-open task can use to put a request back into
+    /// the held queue when the link it verified died under it. The next loop
+    /// pass re-evaluates it against the replacement link's up event.
+    pub(crate) fn rehold_handle(&self) -> impl Fn(crate::control::Req) + Send + 'static {
+        let held = self.held_execs.clone();
+        move |mut req: crate::control::Req| {
+            if let Some((_, hold_until)) = req.kind.holdable() {
+                hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
+            }
+            let mut guard = held.lock().unwrap_or_else(|e| e.into_inner());
+            guard.held.push(req);
+            guard.dirty = true;
+        }
+    }
+
     /// The held requests that can be served again now: a warm path to their
     /// peer exists, nothing is in flight any more, or the hold ran out.
     pub fn take_ready_held(&self, now: Instant) -> Vec<crate::control::Req> {
@@ -1490,9 +1510,10 @@ impl Conn {
         // a link left, its key or caps arrived: the link epoch) or a hold's
         // deadline came, and not otherwise.
         let deadline = guard.held.iter_mut().any(|req| req.kind.holdable().is_some_and(|(_, u)| u.is_some_and(|u| now >= u)));
-        if guard.checked_at == self.link_epoch && !deadline {
+        if !guard.dirty && guard.checked_at == self.link_epoch && !deadline {
             return Vec::new();
         }
+        guard.dirty = false;
         guard.checked_at = self.link_epoch;
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
@@ -1928,7 +1949,7 @@ impl Conn {
             pass_gap: heartbeat::PassGap::default(),
             verdict_board: VerdictBoard::default(),
             link_epoch: 0,
-            held_execs: std::sync::Mutex::new(HeldExecs::default()),
+            held_execs: std::sync::Arc::new(std::sync::Mutex::new(HeldExecs::default())),
             recently_dropped: std::sync::Mutex::new(Vec::new()),
             roster: SimHashMap::default(),
             active: None,

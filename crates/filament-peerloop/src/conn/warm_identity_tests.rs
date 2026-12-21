@@ -908,6 +908,73 @@ async fn exec_and_shell_wait_for_a_connecting_replacement_link() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A warm open whose link died under verification re-holds through the shared
+/// queue handle (dirty), waits for the replacement, and is served on its up.
+#[tokio::test]
+async fn a_reheld_warm_request_waits_for_the_replacement_up_event() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let now = Instant::now();
+    let old_t = FakeQuic::flowing();
+    let mut old = direct_link("old", "studio", "someone@studio", old_t.clone());
+    old.peer_daemon = true;
+    conn.links.insert("old".into(), old);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(warm_link_for(&conn, "studio").is_some(), "premise: old link warm");
+    old_t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    conn.drop_link("old", DropReason::VerdictDown);
+
+    let pid = "replacement";
+    let mut link = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+
+    let dir = std::env::temp_dir().join(format!("hr-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let _client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Pty {
+            peer: "studio".into(),
+            session: "s1".into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            cmd: String::new(),
+            ask: None,
+            keep: false,
+            account: None,
+            resume_from: None,
+            hold_until: None,
+        },
+        sock,
+    };
+    let rehold = conn.rehold_handle();
+    rehold(req);
+    assert_eq!(conn.held_count(), 1);
+    assert!(conn.take_ready_held(now).is_empty(), "reheld request waits for the replacement");
+
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    conn.links.get_mut(pid).unwrap().verified_name = Some("studio".into());
+    conn.links.get_mut(pid).unwrap().trusted = true;
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(warm_link_for(&conn, "studio").is_some());
+    assert_eq!(conn.take_ready_held(now).len(), 1, "served on the replacement up event");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A dropped link keeps its peer name/key as "replacement expected" only for
 /// the proof-in-flight bound; after that a request fails as before.
 #[tokio::test]
