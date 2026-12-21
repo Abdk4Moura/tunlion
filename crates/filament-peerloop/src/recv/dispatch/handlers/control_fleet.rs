@@ -443,6 +443,7 @@ impl RecvLoop<'_> {
                             hello_cb,
                         );
                         if cut_in_store {
+                            conn.remember_peer_key(&pid, ok.device_pub);
                             let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
                             conn.drop_link_after_refusal(&pid, f);
                             fleet_verified.remove(&pid);

@@ -10697,6 +10697,38 @@ async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
 }
 
 #[tokio::test]
+async fn a_frozen_peer_is_not_redialled_after_its_link_ends() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.direct_ok = true;
+    let key = [0x42u8; 32];
+    let cache = crate::access_store::SharedAccessStore::new();
+    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+        std::iter::once(key).collect(),
+    ));
+    conn.set_access_cache(cache);
+    conn.roster.insert(
+        "sid-old".into(),
+        json!({ "id": "sid-old", "name": "frozen", "uid": "uid-frozen" }),
+    );
+    let mut old = linked_direct("sid-old", "frozen", "uid-frozen", FakeQuic::idle(120_000));
+    old.identity_device_pub = Some(key);
+    conn.links.insert("sid-old".into(), old);
+    conn.drop_link("sid-old", DropReason::Refused);
+    let presence = json!({ "id": "sid-new", "name": "frozen", "uid": "uid-frozen", "channel": "fleet" });
+    conn.roster.insert("sid-new".into(), presence.clone());
+    assert!(conn.peer_is_cut("sid-new"), "the same device's new sid is not known cut");
+    conn.start_direct_fleet("sid-new", "fleet-rv").await;
+    assert!(
+        !conn.direct_pending.contains_key("sid-new"),
+        "a frozen device was fleet-dialled again"
+    );
+    let adopted = conn.maybe_adopt(&presence, true).await.unwrap();
+    assert!(!adopted, "a frozen device was adopted again");
+    assert!(!conn.links.contains_key("sid-new"));
+    assert!(!conn.builds.builds.contains_key("sid-new"));
+}
+
+#[tokio::test]
 async fn adopt_direct_rejects_and_drops_cut_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));

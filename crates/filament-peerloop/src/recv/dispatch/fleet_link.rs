@@ -4,10 +4,11 @@
 
 use super::*;
 
-/// The fleet presence branch exists only when a verifier is compiled in.
-/// Without it, an unsolicited presence must never start a direct dial/adopt.
-pub fn fleet_presence_allowed(is_fleet_channel: bool) -> bool {
-    cfg!(feature = "fleet") && is_fleet_channel
+/// May an unsolicited presence on the fleet channel start a dial or adopt?
+/// Only when a verifier is compiled in, the channel is this fleet's, and the
+/// peer is not a device the access store froze or removed.
+pub fn fleet_presence_allowed(is_fleet_channel: bool, peer_is_cut: bool) -> bool {
+    cfg!(feature = "fleet") && is_fleet_channel && !peer_is_cut
 }
 
 /// The pair binding a re-dial transport-offer is answered on, when this end
@@ -85,6 +86,9 @@ pub enum LinkedFleetOffer {
 /// tore the link down. The fleet relationship is the certificate-proven one,
 /// so it wins here.
 ///
+/// A peer the access store knows is frozen or removed never arms or feeds
+/// an offer: the owner cut it, so this device does not redial it.
+///
 /// Arming grants NO authority: the link stays fleet-pending until the fleet
 /// hello verifies, and that verification is where a revoked or forgotten
 /// device is refused. A peer that was never seen on the fleet channel is not
@@ -98,9 +102,13 @@ pub fn linked_fleet_offer_action(
     link_is_fleet_shaped: bool,
     peer_is_fleet_pending: bool,
     same_device_fleet_link: bool,
+    peer_is_cut: bool,
     my_id: &str,
     pid: &str,
 ) -> LinkedFleetOffer {
+    if peer_is_cut {
+        return LinkedFleetOffer::Buffer;
+    }
     if has_pending {
         return LinkedFleetOffer::Feed;
     }
@@ -341,7 +349,8 @@ pub enum OwedStep {
 
 /// The owed arm's rule (R3). The cooldown still bounds attempts; it only
 /// never strands an offer: once it ends, a buffered offer with no attempt and
-/// no live link gets its arm, even if the sibling stopped re-offering. Pure.
+/// no live link gets its arm, even if the sibling stopped re-offering. A
+/// peer the access store froze or removed is dropped, never fired. Pure.
 pub fn owed_arm_step(
     last_armed_at: Option<Instant>,
     now: Instant,
@@ -349,8 +358,9 @@ pub fn owed_arm_step(
     pending: bool,
     offer_buffered: bool,
     link_live: bool,
+    peer_is_cut: bool,
 ) -> OwedStep {
-    if pending || !offer_buffered || link_live {
+    if peer_is_cut || pending || !offer_buffered || link_live {
         OwedStep::Drop
     } else if fleet_arm_allowed(last_armed_at, now, cooldown) {
         OwedStep::Fire

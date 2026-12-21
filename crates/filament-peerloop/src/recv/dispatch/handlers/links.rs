@@ -225,6 +225,13 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
+        if conn.peer_is_cut(&pid) {
+            log.debug(&format!(
+                "direct link from {pid} refused: frozen or removed in access store"
+            ));
+            t.force_close();
+            return Ok(Step::NextPass);
+        }
         let named_before = conn.link(&pid).and_then(|l| l.verified_name.clone());
         let verdict = conn.adopt_direct(&pid, t.clone(), route);
         let tkey = match verdict {

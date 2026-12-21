@@ -5,7 +5,7 @@
 
 use super::{
     fleet_arm_allowed, fleet_arm_skips_pair_link, fleet_standing_after_rotation,
-    linked_fleet_offer_action as decide, owed_arm_step, refuse_forgotten_dial, LinkedFleetOffer, OwedStep,
+    linked_fleet_offer_action, owed_arm_step, refuse_forgotten_dial, LinkedFleetOffer, OwedStep,
 };
 use filament_transport::clock::Instant;
 use std::time::Duration;
@@ -13,6 +13,32 @@ use std::time::Duration;
 const FLEET: &str = "chan-fleet";
 const LOW: &str = "sid-aaa";
 const HIGH: &str = "sid-zzz";
+
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    has_link: bool,
+    has_pending: bool,
+    offer_ch: Option<&str>,
+    fleet_ch: Option<&str>,
+    link_is_fleet_shaped: bool,
+    peer_is_fleet_pending: bool,
+    same_device_fleet_link: bool,
+    my_id: &str,
+    pid: &str,
+) -> LinkedFleetOffer {
+    linked_fleet_offer_action(
+        has_link,
+        has_pending,
+        offer_ch,
+        fleet_ch,
+        link_is_fleet_shaped,
+        peer_is_fleet_pending,
+        same_device_fleet_link,
+        false,
+        my_id,
+        pid,
+    )
+}
 
 /// A fleet-channel offer from a linked, fleet-shaped sibling with no
 /// pending arms exactly one pending, and which role it takes follows the
@@ -158,11 +184,45 @@ fn the_fleet_pending_escape_respects_the_other_rules() {
     );
 }
 
+/// A frozen or removed peer never arms or feeds an offer, whatever else is
+/// true of the link and the channels.
+#[test]
+fn a_cut_peer_never_arms_or_feeds_an_offer() {
+    for (me, peer) in [(HIGH, LOW), (LOW, HIGH)] {
+        for has_link in [false, true] {
+            for has_pending in [false, true] {
+                for shaped in [false, true] {
+                    for pending_fleet in [false, true] {
+                        for same_device in [false, true] {
+                            assert_eq!(
+                                linked_fleet_offer_action(
+                                    has_link,
+                                    has_pending,
+                                    Some(FLEET),
+                                    Some(FLEET),
+                                    shaped,
+                                    pending_fleet,
+                                    same_device,
+                                    true,
+                                    me,
+                                    peer,
+                                ),
+                                LinkedFleetOffer::Buffer,
+                                "a cut peer armed or fed an offer (me={me})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The whole input space, so no combination slips between the rules:
-/// arm iff !pending && ch == fleet channel (non-empty) && (the peer is
-/// fleet-pending || the same device has another fleet-shaped link ||
-/// (has a link && shaped)), feed iff pending, buffer otherwise; the arm's
-/// role is the sid order.
+/// arm iff !cut && !pending && ch == fleet channel (non-empty) && (the peer
+/// is fleet-pending || the same device has another fleet-shaped link ||
+/// (has a link && shaped)), feed iff !cut && pending, buffer otherwise; the
+/// arm's role is the sid order.
 #[test]
 fn the_decision_is_exhaustive() {
     let chans = [None, Some(""), Some(FLEET), Some("chan-pair")];
@@ -173,40 +233,45 @@ fn the_decision_is_exhaustive() {
                 for shaped in [false, true] {
                     for pending_fleet in [false, true] {
                         for same_device in [false, true] {
-                            for ch in chans {
-                                for fleet in fleets {
-                                    let got = decide(
-                                        has_link,
-                                        has_pending,
-                                        ch,
-                                        fleet,
-                                        shaped,
-                                        pending_fleet,
-                                        same_device,
-                                        me,
-                                        peer,
-                                    );
-                                    let on_fleet =
-                                        ch.is_some_and(|c| !c.is_empty()) && ch == fleet;
-                                    let want = if has_pending {
-                                        LinkedFleetOffer::Feed
-                                    } else if (pending_fleet
-                                        || same_device
-                                        || (has_link && shaped))
-                                        && on_fleet
-                                    {
-                                        if me < peer {
-                                            LinkedFleetOffer::ArmDial
+                            for cut in [false, true] {
+                                for ch in chans {
+                                    for fleet in fleets {
+                                        let got = linked_fleet_offer_action(
+                                            has_link,
+                                            has_pending,
+                                            ch,
+                                            fleet,
+                                            shaped,
+                                            pending_fleet,
+                                            same_device,
+                                            cut,
+                                            me,
+                                            peer,
+                                        );
+                                        let on_fleet =
+                                            ch.is_some_and(|c| !c.is_empty()) && ch == fleet;
+                                        let want = if cut {
+                                            LinkedFleetOffer::Buffer
+                                        } else if has_pending {
+                                            LinkedFleetOffer::Feed
+                                        } else if (pending_fleet
+                                            || same_device
+                                            || (has_link && shaped))
+                                            && on_fleet
+                                        {
+                                            if me < peer {
+                                                LinkedFleetOffer::ArmDial
+                                            } else {
+                                                LinkedFleetOffer::ArmAnswer
+                                            }
                                         } else {
-                                            LinkedFleetOffer::ArmAnswer
-                                        }
-                                    } else {
-                                        LinkedFleetOffer::Buffer
-                                    };
-                                    assert_eq!(
-                                        got, want,
-                                        "link={has_link} pending={has_pending} shaped={shaped} fleet_pending={pending_fleet} same_device={same_device} ch={ch:?} fleet={fleet:?} me={me}"
-                                    );
+                                            LinkedFleetOffer::Buffer
+                                        };
+                                        assert_eq!(
+                                            got, want,
+                                            "link={has_link} pending={has_pending} shaped={shaped} fleet_pending={pending_fleet} same_device={same_device} cut={cut} ch={ch:?} fleet={fleet:?} me={me}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -422,15 +487,17 @@ fn an_arm_the_cooldown_refused_is_owed_and_fires_when_it_ends() {
     let inside = armed + Duration::from_secs(2);
     let after = armed + Duration::from_secs(6);
     // Inside the cooldown: kept, not fired, not dropped.
-    assert_eq!(owed_arm_step(Some(armed), inside, cd, false, true, false), OwedStep::Wait);
+    assert_eq!(owed_arm_step(Some(armed), inside, cd, false, true, false, false), OwedStep::Wait);
     // After it, with the offer still buffered and nothing pending: fired,
     // whether or not the sibling is still re-offering.
-    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, false), OwedStep::Fire);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, false, false), OwedStep::Fire);
     // Nothing owed any more: an attempt is pending, no offer waits, or a live
     // link carries the device.
-    assert_eq!(owed_arm_step(Some(armed), after, cd, true, true, false), OwedStep::Drop);
-    assert_eq!(owed_arm_step(Some(armed), after, cd, false, false, false), OwedStep::Drop);
-    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, true), OwedStep::Drop);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, true, true, false, false), OwedStep::Drop);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, false, false, false), OwedStep::Drop);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, true, false), OwedStep::Drop);
+    // A cut device is never fired, even when the cooldown is over.
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, false, true), OwedStep::Drop);
 }
 
 /// Both cooldown refusals in the offer handler record the arm as owed, and

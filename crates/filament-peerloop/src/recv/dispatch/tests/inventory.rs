@@ -80,10 +80,11 @@ fn unserved_mount_open_is_a_named_close_without_l2() {
 #[test]
 fn fleet_presence_is_disabled_without_a_verifier() {
     #[cfg(not(feature = "fleet"))]
-    assert!(!super::fleet_presence_allowed(true));
+    assert!(!super::fleet_presence_allowed(true, false));
     #[cfg(feature = "fleet")]
-    assert!(super::fleet_presence_allowed(true));
-    assert!(!super::fleet_presence_allowed(false));
+    assert!(super::fleet_presence_allowed(true, false));
+    assert!(!super::fleet_presence_allowed(false, false));
+    assert!(!super::fleet_presence_allowed(true, true), "a cut peer is not dialled on presence");
 }
 
 #[test]
