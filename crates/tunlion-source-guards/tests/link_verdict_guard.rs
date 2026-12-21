@@ -265,7 +265,7 @@ fn cli_link_verdict_guard() {
 fn no_caller_reads_a_stored_liveness_verdict() {
     let mut scanned = 0;
     let mut hits = Vec::new();
-    for (rel, source) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+    for (rel, source) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "pake/src"]) {
         let rel = rel.as_str();
         if rel.ends_with("link_verdict_guard.rs") {
             continue;
@@ -278,10 +278,23 @@ fn no_caller_reads_a_stored_liveness_verdict() {
             }
         }
     }
+    for (rel, source) in tunlion_source_scan::workspace_sources(&["frontend/src"]) {
+        let rel = rel.as_str();
+        if rel.ends_with("pake/filament_pake.js") {
+            continue;
+        }
+        scanned += 1;
+        for (i, line) in source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains(".verdict()") || code.contains(".rttMs()") {
+                hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
     assert!(scanned > 50, "guard scanned only {scanned} files");
     assert!(
         hits.is_empty(),
-        "read the liveness verdict at query time with verdict_at(now):\n{}",
+        "read the liveness verdict at query time with verdictAt(now)/rttMs(now):\n{}",
         hits.join("\n")
     );
 }
