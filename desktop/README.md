@@ -399,6 +399,11 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 | Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
 | macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |
 
+**First launch on the unsigned builds:** on macOS, open the app, then go to
+System Settings > Privacy & Security and click **Open Anyway**. On Windows,
+SmartScreen shows "Windows protected your PC": click **More info**, then
+**Run anyway**.
+
 - **One tunlion on PATH:** if a `tunlion` from install.sh (or anything else)
   is already on PATH, the menu names it, and the app never writes over it.
   Every desktop install writes an install receipt, `install.json` with
