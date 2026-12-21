@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 use filament_peerloop::sim::{
     Fault, NodeSpec, Proto, ScheduledFault, SimConfig, SimMutant, SimSend, SimWorld,
 };
@@ -1234,4 +1236,183 @@ fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
     assert!(!refused.is_empty(), "alpha never refused the removed bravo after it returned");
     let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
     assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
+}
+
+/// R4: a relayed QUIC link changes its channel binding under the same pid
+/// through a real `perform_upgrade` while a warm send is running. The upgrade
+/// is a make-before-break path replacement: the running send moves at a frame
+/// boundary with no cut and no resume, and finishes byte-exact.
+#[test]
+fn test_relayed_quic_binding_rotation_mid_send_is_uninterrupted() {
+    let secret = "s-ab".to_string();
+    let node = |n: &str, u: &str, p: &str| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), secret.clone())],
+    };
+    let bytes = 64 << 20;
+    let cfg = SimConfig {
+        seed: 1,
+        duration_ms: 30_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo"), node("bravo", "uid-bravo", "alpha")],
+        reach: true,
+        fleet: true,
+        relayed_quic: true,
+        inbox_tag: "relay-rot".to_string(),
+        sends: vec![SimSend {
+            at_ms: 4_000,
+            from: "alpha".to_string(),
+            to: "bravo".to_string(),
+            bytes,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let out = run_replayed(cfg);
+    assert!(
+        out.budget_violations.is_empty(),
+        "budget violations: {:?}",
+        out.budget_violations
+    );
+    let joined = out
+        .events
+        .iter()
+        .filter(|e| {
+            [
+                "UPGRADE",
+                "upgraded",
+                "WARM-HANDOFF",
+                "link arbiter",
+                "link opened",
+                "link closed",
+                "verified (whole-file",
+                "warm-send",
+                "no warm",
+            ]
+            .iter()
+            .any(|k| e.message.contains(k))
+        })
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    // The same pid's transport changes to a fresh connection with a different
+    // channel binding, through the real upgrade path.
+    let bindings: Vec<(u64, String)> = out
+        .net_events
+        .iter()
+        .filter(|e| e.event.starts_with("direct:pair:") && e.event.contains("alpha") && e.event.contains("bravo"))
+        .filter_map(|e| Some((e.at_ms, e.event.split("cb=").nth(1)?.to_string())))
+        .collect();
+    assert!(
+        bindings.len() >= 2 && bindings[0].1 != bindings[1].1,
+        "no relayed QUIC binding change on the alpha-bravo link: {bindings:?}; events: {joined}"
+    );
+    let adopted = out
+        .events
+        .iter()
+        .find(|e| e.node == "alpha" && e.message.contains("UPGRADE-ADOPTED peer="))
+        .unwrap_or_else(|| panic!("alpha never adopted the rotated transport: {joined}"));
+    let adopted_pid = adopted
+        .message
+        .split_once("UPGRADE-ADOPTED peer=")
+        .and_then(|(_, rest)| rest.split(':').next())
+        .expect("UPGRADE-ADOPTED names a pid");
+    let initial_pid = out
+        .events
+        .iter()
+        .filter(|e| e.node == "alpha" && e.message.contains("link opened") && e.message.contains("name=\"bravo\""))
+        .find_map(|e| e.message.split_once("pid=").and_then(|(_, rest)| rest.split(' ').next()))
+        .expect("alpha opened a link to bravo");
+    assert_eq!(
+        adopted_pid, initial_pid,
+        "the upgrade moved the link to a different pid; events: {joined}"
+    );
+
+    // The running transfer was accepted before the rotation and never cut or
+    // resumed: one accept at offset 0, no give-up, an ack after the adoption.
+    let accepts: Vec<u64> = out
+        .net_events
+        .iter()
+        .filter(|e| e.event.starts_with("send:accepted:alpha:bravo:"))
+        .filter_map(|e| e.event.rsplit(':').next().and_then(|o| o.parse().ok()))
+        .collect();
+    assert_eq!(
+        accepts,
+        vec![0],
+        "the send was cut or resumed across the rotation (accepts at offsets {accepts:?}): {joined}"
+    );
+    let accepted_at = out
+        .net_events
+        .iter()
+        .find(|e| e.event.starts_with("send:accepted:alpha:bravo:"))
+        .map(|e| e.at_ms)
+        .expect("the send was never accepted");
+    assert!(
+        accepted_at < adopted.at_ms,
+        "the send was not already running when the binding rotated: accepted {accepted_at}, adopted {}; events: {joined}",
+        adopted.at_ms
+    );
+    assert!(
+        !out.net_events.iter().any(|e| e.event.starts_with("send:gaveup:alpha:bravo") || e.event.starts_with("send:abandoned:alpha:bravo")),
+        "the send gave up or was abandoned across the rotation: {joined}"
+    );
+    let acked_at = out
+        .net_events
+        .iter()
+        .find(|e| e.event.starts_with("send:acked:alpha:bravo"))
+        .map(|e| e.at_ms)
+        .unwrap_or_else(|| panic!("the running send never completed across the rotation: {joined}"));
+    assert!(
+        acked_at > adopted.at_ms,
+        "the send finished before the rotation was adopted: acked {acked_at}, adopted {}; events: {joined}",
+        adopted.at_ms
+    );
+
+    // The receiver verified the whole-file hash and stored the exact bytes.
+    assert!(
+        out.events
+            .iter()
+            .any(|e| e.node == "bravo" && e.message.contains("verified (whole-file sha256 matched), acked")),
+        "bravo did not verify the whole-file hash: {joined}"
+    );
+    let stored = format!("/tmp/sim-send-inbox-relay-rot-bravo/sim-send-1.bin");
+    let got = file_sha256(&stored).unwrap_or_else(|| panic!("the received file {stored} is missing: {joined}"));
+    assert_eq!(got, send_payload_sha256(bytes as usize), "the received file hash differs from what was sent");
+}
+
+/// SHA-256 of the sim sender's fixed `bytes` payload (`sim::sender`).
+fn send_payload_sha256(bytes: usize) -> String {
+    const PERIOD: usize = 251;
+    let period: Vec<u8> = (0..PERIOD).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    let mut block = Vec::with_capacity(PERIOD * 4096);
+    while block.len() < PERIOD * 4096 {
+        let take = (PERIOD * 4096 - block.len()).min(period.len());
+        block.extend_from_slice(&period[..take]);
+    }
+    let mut h = Sha256::new();
+    let mut left = bytes;
+    while left >= block.len() {
+        h.update(&block);
+        left -= block.len();
+    }
+    if left > 0 {
+        h.update(&block[..left]);
+    }
+    hex::encode(h.finalize())
+}
+
+fn file_sha256(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex::encode(h.finalize()))
 }

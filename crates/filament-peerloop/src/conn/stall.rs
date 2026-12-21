@@ -1,5 +1,5 @@
 use super::direct::DirectReadyCheck;
-use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
+use super::{Conn, DirectAdoption, DirectAuth, DropOutcome, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
 use crate::limits::{STALL_MAX_REPAIRS, VERIFY_PROBE_SID};
 use crate::resilience;
@@ -134,6 +134,7 @@ pub fn direct_flap_params() -> crate::link_manager::FlapParams {
 /// See the release-build twin above.
 #[cfg(feature = "test-hooks")]
 pub fn direct_flap_params() -> crate::link_manager::FlapParams {
+    #[cfg(feature = "sim")]
     if let Some(p) = crate::sim_rt::sim_flap_params() {
         return p;
     }
@@ -765,7 +766,10 @@ impl Conn {
             let known = l.expected_secret.clone();
             let info = l.info.clone();
             let was_active = self.is_active(pid);
-            self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
+            if let DropOutcome::Kept(why) = self.retire_link(pid, DropReason::StallTeardown) {
+                // The re-dial below then builds alongside as a candidate.
+                self.log.debug(&format!("tunlion: STALL-REDIAL peer={pid}: the incumbent stays ({why}); the new path builds beside it"));
+            }
             if let Some(binding) = known {
                 self.redial_direct(pid, &binding).await;
                 if was_active {
@@ -831,7 +835,9 @@ impl Conn {
         // here even if a secret is known: direct is what just failed, and
         // relay is a WebRTC path, so we go straight to `establish`
         // (relay-only ICE).
-        self.retire_link(pid, DropReason::StallTeardown);
+        if let DropOutcome::Kept(why) = self.retire_link(pid, DropReason::StallTeardown) {
+            self.log.debug(&format!("tunlion: STALL-RELAY peer={pid}: the incumbent stays ({why}); the relay builds beside it"));
+        }
         if let Some((name, secret)) = &known {
             self.note_binding(pid, (name.clone(), secret.clone()));
         }
@@ -1593,6 +1599,10 @@ pub(super) fn retire_replaced_path(
         // every gate keyed on `peer_device_key` refuses this peer until
         // identity re-resolves on the new transport.
         let carried_identity = self.links.get(pid).map(CarriedIdentity::from_link);
+        // The arbiter names links by their transport's channel binding:
+        // capture the old binding before the swap so the adopted transport
+        // replaces it atomically, never as a second link.
+        let old_binding = self.arbiter_binding(pid);
         let retiring = self.links.get_mut(pid).map(|l| RetiringLink {
             transport: l.transport.take(),
             peer: l.peer.take(),
@@ -1633,6 +1643,10 @@ pub(super) fn retire_replaced_path(
                 return;
             }
         };
+        if let Some(old) = old_binding {
+            let closes = self.arbiter_link_rebound(pid, &old);
+            self.arbiter_closes.extend(closes);
+        }
         // From here the relay is no longer the link's source, but what the
         // peer sent on it before it moved is still this link's: it drains
         // until released (`draining_for`).
@@ -1791,6 +1805,7 @@ pub(super) fn retire_replaced_path(
         if direct_dead || verdict_down {
             // Rolled back: the relay is the link's source again.
             self.resil.draining.remove(&retiring.source);
+            let adopted_binding = self.arbiter_binding(pid);
             if let Some(l) = self.links.get_mut(pid) {
                 l.transport = retiring.transport.clone();
                 l.peer = retiring.peer.clone();
@@ -1802,6 +1817,13 @@ pub(super) fn retire_replaced_path(
                 l.attempt = retiring.attempt;
                 l.identity_binding = retiring.identity_binding;
                 l.identity_state = retiring.identity_state;
+            }
+            if let Some(old) = adopted_binding {
+                let closes = self.arbiter_link_rebound(pid, &old);
+                self.arbiter_closes.extend(closes);
+            } else {
+                let closes = self.arbiter_refresh(pid);
+                self.arbiter_closes.extend(closes);
             }
             if let Some(t) = &retiring.transport {
                 let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t.clone()));

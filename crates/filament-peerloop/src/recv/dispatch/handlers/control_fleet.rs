@@ -165,6 +165,18 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// `link-keep` / `link-keep-ack`: the two ends of a device's links agree
+    /// which one stays (`link_arbiter`). A link the arbiter closes leaves the
+    /// way a duplicate does: its fleet state and any sync task go with it.
+    #[cfg(feature = "fleet")]
+    pub(in crate::recv::dispatch) async fn on_link_keep(&mut self, pid: String, v: Value) {
+        let Some(mine) = self.ports.identity.local_device_cert() else { return };
+        for dup in self.conn.arbiter_frame(&pid, &v, &mine.device_pub) {
+            self.log.debug(&format!("link arbiter: closing {dup}, the device keeps another link"));
+            self.drop_duplicate_link(&dup).await;
+        }
+    }
+
     /// `Some(fleet::HELLO)`.
     #[cfg(feature = "fleet")]
     pub(in crate::recv::dispatch) async fn on_fleet_hello(
@@ -172,6 +184,23 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
         event_source: Option<net::SourceId>,
+    ) {
+        let mut duplicates = Vec::new();
+        self.fleet_hello(pid, v, event_source, &mut duplicates).await;
+        for dup in duplicates {
+            self.drop_duplicate_link(&dup).await;
+        }
+    }
+
+    /// Read and answer one fleet hello; duplicate links the arbiter closes
+    /// are returned to `on_fleet_hello` to drop at its borrow boundary.
+    #[cfg(feature = "fleet")]
+    async fn fleet_hello(
+        &mut self,
+        pid: String,
+        v: Value,
+        event_source: Option<net::SourceId>,
+        duplicates: &mut Vec<String>,
     ) {
         let RecvLoop {
             ref log,
@@ -208,10 +237,6 @@ impl RecvLoop<'_> {
             },
             mesh: MeshState {
                 ref l3,
-                #[cfg(feature = "mesh")]
-                ref mut l3_seen,
-                #[cfg(feature = "mesh")]
-                ref mut l3_verified,
                 ..
             },
             ..
@@ -372,7 +397,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     Ok(ok)
@@ -420,6 +445,12 @@ impl RecvLoop<'_> {
                     // the signed objects that cut it and learns its standing.
                     Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        // A cut device that also claims another record's name
+                        // is a squat too: the transplant refusal applies
+                        // before the cut refusal closes it.
+                        if let Some(shown) = claimed_name_taken(ports.store.as_ref(), &ok.claimed_name) {
+                            log.critical(&name_taken_line(&shown));
+                        }
                         let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
                         conn.drop_link_after_refusal(&pid, f);
                         fleet_pending.remove(&pid);
@@ -430,6 +461,25 @@ impl RecvLoop<'_> {
                         log.say(&format!(
                             "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
                         ));
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!(
+                                "fhello-verdict {fhello_ctx} outcome=refused why=device-revoked dev={}",
+                                hex::encode(ok.device_pub)
+                            ),
+                        );
+                        fleet_step(
+                            log.as_ref(),
+                            daemon,
+                            fleet_trace.as_deref(),
+                            &conn,
+                            &pid,
+                            "refused",
+                            "device-revoked",
+                            hello_cb,
+                            &hex::encode(ok.device_pub)[..16],
+                        );
                     }
                     Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
@@ -465,7 +515,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     Ok(ok) => {
@@ -505,38 +555,22 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
-                        // Two siblings that dialed each other over local
-                        // discovery hold two links: keep the one the lower
-                        // device key dialed, on both ends (#932).
-                        // A dropped link leaves the way the revoked arm above
-                        // makes one leave: its fleet state and any sync task
-                        // go with it. If the link this hello came over is the
-                        // one dropped, nothing below applies to it.
+                        // The link joins its sibling's arbiter: which of the
+                        // links to it stays is one choice by one end
+                        // (`link_arbiter`), and only that end closes, after
+                        // the other acked. A closed link leaves the way the
+                        // revoked arm above makes one leave: its fleet state
+                        // and any sync task go with it. If the link this hello
+                        // came over is the one closed, nothing below applies.
                         let dups = ports
                             .identity
                             .local_device_cert()
-                            .map(|mine| crate::lan_glue::lan_duplicates_for(conn, &mine.device_pub, &ok.device_pub))
+                            .map(|mine| conn.arbiter_link_ready(&pid, &mine.device_pub))
                             .unwrap_or_default();
                         let dropped_self = dups.contains(&pid);
                         for dup in dups {
                             log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
-                            #[cfg(feature = "mesh")]
-                            let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
-                            #[cfg(not(feature = "mesh"))]
-                            let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
-                            forget_dropped_fleet_link(
-                                &dup,
-                                fleet_pending,
-                                fleet_verified,
-                                fleet_standing,
-                                fleet_deferred_offers,
-                                fleet_unlisted_hellos,
-                                l3s,
-                                l3v,
-                            );
-                            // Drop first: its close releases a sync task parked in a write.
-                            conn.retire_link(&dup, crate::conn::DropReason::Refused);
-                            sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
+                            duplicates.push(dup);
                         }
                         if dropped_self {
                             // Every arm writes its verdict exactly once.
@@ -950,7 +984,7 @@ impl RecvLoop<'_> {
                             super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
-                            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                            let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         }
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }

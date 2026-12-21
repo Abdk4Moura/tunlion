@@ -264,7 +264,7 @@ pub fn admit_verified_fleet_hello(
             )
         })
         .collect();
-    for old in crate::recv::identity::superseded_daemon_links_lan(&held, pid, &device_pub) {
+    for old in crate::link_arbiter::superseded_daemon_links_lan(&held, pid, &device_pub) {
         conn.log.debug(&format!(
             "  {pid} proved the device {old} was: retiring the earlier daemon link"
         ));
@@ -299,6 +299,52 @@ pub fn forget_dropped_fleet_link<D, U, A, B>(
     }
     if let Some(m) = l3_verified {
         m.remove(pid);
+    }
+}
+
+impl RecvLoop<'_> {
+    /// Drop a link the arbiter does not keep: forget its fleet and L3 state,
+    /// close its transport (releasing any sync task parked in a write), then
+    /// cancel and join the sync tasks it carried.
+    pub(in crate::recv::dispatch) async fn drop_duplicate_link(&mut self, pid: &str) {
+        let RecvLoop {
+            ref log,
+            ref mut conn,
+            ref sync_tasks,
+            fleet: FleetLinks {
+                ref mut fleet_pending,
+                ref mut fleet_verified,
+                ref mut fleet_standing,
+                ref mut fleet_deferred_offers,
+                ref mut fleet_unlisted_hellos,
+                ..
+            },
+            mesh: MeshState {
+                #[cfg(feature = "mesh")]
+                ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        #[cfg(feature = "mesh")]
+        let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
+        #[cfg(not(feature = "mesh"))]
+        let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
+        forget_dropped_fleet_link(
+            pid,
+            fleet_pending,
+            fleet_verified,
+            fleet_standing,
+            fleet_deferred_offers,
+            fleet_unlisted_hellos,
+            l3s,
+            l3v,
+        );
+        conn.close_duplicate(pid);
+        sync_tasks.cancel_sync_for_pid(pid, log.as_ref()).await;
     }
 }
 

@@ -1755,7 +1755,7 @@ async fn a_same_uid_new_sid_cannot_take_the_code_receive_slot() {
     assert!(active, "the confirmed sid could not take its own slot");
 
     // The S1 link dies and releases the slot; the same install returns on S2.
-    conn.drop_link("sid-s1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-s1", DropReason::VerdictDown);
     assert!(conn.active.is_none());
     let active = conn
         .maybe_adopt(&json!({ "id": "sid-s2", "name": "user@s", "uid": "uid-u" }), true)
@@ -1826,7 +1826,7 @@ async fn drop_link_closes_the_direct_connection() {
     let mut l = direct_link("sid-1", "x", "user@x", t.clone());
     l.workers = vec![w.clone()];
     conn.links.insert("sid-1".into(), l);
-    conn.drop_link("sid-1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-1", DropReason::VerdictDown);
     assert!(!conn.links.contains_key("sid-1"));
     // Not at once: a last frame written before the drop must get out first.
     assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
@@ -2445,7 +2445,7 @@ async fn drop_link_clears_digest_deferral_and_counters() {
     assert!(conn.digest.digest_deferred.contains_key("sid-idle"));
     assert_eq!(conn.digest.room_digest_absent.get("sid-idle"), Some(&2));
 
-    conn.drop_link("sid-idle", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-idle", DropReason::VerdictDown);
     assert!(!conn.digest.digest_deferred.contains_key("sid-idle"));
     assert!(!conn.digest.room_digest_absent.contains_key("sid-idle"));
     assert!(!conn.digest.channel_digest_absent.contains_key("sid-idle"));
@@ -2813,7 +2813,7 @@ async fn a_transport_hint_is_cleared_with_its_link_or_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-scoped";
     conn.direct.webrtc_only.insert(pid.to_string());
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.direct.webrtc_only.contains(pid), "drop_link kept the hint");
     conn.direct.webrtc_only.insert(pid.to_string());
     conn.on_known_peer_left(&json!({ "id": pid, "channel": "chan" }));
@@ -4494,7 +4494,7 @@ async fn ladder_marks_end_with_their_link() {
     answering_link(&mut conn, pid).await;
     conn.builds.no_offer_once.insert(pid.to_string());
     conn.builds.detour_attempts.insert(pid.to_string(), 3);
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.no_offer_once.contains(pid), "the no-offer count outlived its link");
     assert!(!conn.builds.detour_attempts.contains_key(pid), "the start rung outlived its link");
     answering_link(&mut conn, pid).await;
@@ -4504,7 +4504,7 @@ async fn ladder_marks_end_with_their_link() {
     conn.builds.detour_attempts.insert(pid.to_string(), 2);
     conn.direct_pending
         .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2), "a pending detour lost its rung");
 }
 
@@ -4828,7 +4828,7 @@ async fn dropping_a_link_cancels_a_pending_candidate() {
     let pid = "sid-drop";
     conn.builds.builds.insert(pid.to_string(), build_state(11));
     conn.note_binding(pid, ("peer".into(), "secret".into()));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.builds.contains_key(pid), "a dropped peer kept its build");
     assert!(!conn.builds.pending_bindings.contains_key(pid));
 }
@@ -5470,7 +5470,7 @@ async fn a_replaced_link_cannot_forward_queued_events() {
     tx.send(Ev::Control(pid.to_string(), json!({ "type": "stale" })))
         .unwrap();
     let retired_attempt = conn.links[pid].attempt;
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.pump_builds();
     let forwarded: Vec<Ev> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(
@@ -6726,7 +6726,7 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
             bytes: 0,
         },
     );
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(conn.resil.upgrade_probe.contains_key(pid));
@@ -7101,7 +7101,7 @@ async fn lan_binding_dedups_and_drives_revocation_only_for_its_device() {
     t.force_close();
     conn.observe_heartbeats();
     assert!(!conn.has_link_to("dev"), "a dead LAN link still deduped");
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(conn.links.contains_key("sid-other-device"));
     assert!(conn.links.contains_key("sid-fleet"));
@@ -7124,7 +7124,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
     ));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&attempt));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
@@ -7634,7 +7634,7 @@ async fn replay_precedes_real_departure_paths_and_fences_replacement() {
     assert!(!conn.on_peer_left(&json!({"id": pid})));
     assert!(matches!(conn.stage_event(rx.try_recv().unwrap()), Some((Ev::Chunk(..), _))));
     let (Ev::PeerLeft(deferred), _) = conn.stage_event(rx.try_recv().unwrap()).unwrap() else { panic!("expected staged departure") };
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     let newer = Rec::new("newer", &log);
     conn.links.insert(pid.into(), delegated_link(pid, newer));
     assert!(!conn.on_peer_left(&deferred));
@@ -7809,7 +7809,7 @@ async fn ready_after_drop_does_not_resurrect() {
         conn.adopt_direct(pid, t.clone(), "direct-quic"),
         DirectAdoption::Adopted { .. }
     ));
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(matches!(
         conn.adopt_direct(pid, t, "direct-quic"),
@@ -9684,7 +9684,7 @@ fn two_early_deaths(conn: &mut Conn) {
     for (pid, lived) in [("sid-d1", 23_000), ("sid-d2", 26_000)] {
         conn.roster.insert(pid.into(), mac_entry(pid));
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(lived)));
-        conn.drop_link(pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(pid, DropReason::VerdictDown);
     }
 }
 
@@ -9741,7 +9741,7 @@ async fn an_unknown_name_is_not_cooled() {
 async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.links.insert("sid-d1".into(), mac_direct("sid-d1", FlapQuic::lost_after(23_000)));
-    conn.drop_link("sid-d1", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-d1", DropReason::VerdictDown);
     conn.roster.insert("sid-d2".into(), mac_entry("sid-d2"));
     conn.start_direct("sid-d2", "s-mac").await;
     assert!(
@@ -9752,7 +9752,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let _ = conn.take_direct_pending("sid-d2");
 
     conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
-    conn.drop_link("sid-d2", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-d2", DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(&mac_key()).copied().expect("no flap record");
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
@@ -9796,10 +9796,10 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
         let mut cli = mac_direct(&pid, FlapQuic::lost_after(20_000));
         cli.peer_daemon = false;
         conn.links.insert(pid.clone(), cli);
-        conn.drop_link(&pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(&pid, DropReason::VerdictDown);
         let pid = format!("sid-q{i}");
         conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
-        conn.drop_link(&pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(&pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
@@ -9883,7 +9883,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
 
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(&mac_key()).copied().unwrap();
     assert_eq!(st.level, 2, "probation did not re-cool on one early death");
     let now = filament_transport::clock::now_ms();
@@ -10190,7 +10190,7 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     assert!(conn.resil.upgrade_probe.contains_key(pid));
     // The WebRTC link dies; the tick finds no link and no build and drops
     // the prober.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
@@ -10230,7 +10230,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     conn.start_direct(pid, "s-mac").await;
     assert!(conn.resil.flap_committed.contains(pid));
     // The link dies; the tick drops the prober with it.
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the prober was dropped");
@@ -10371,7 +10371,7 @@ async fn a_departed_peer_is_not_a_strike() {
     for pid in ["sid-a1", "sid-a2", "sid-a3"] {
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(20_000)));
         conn.on_known_peer_left(&json!({ "id": pid, "channel": "channel-of-s-mac" }));
-        conn.drop_link(pid, DropReason::VerdictDown);
+        let _ = conn.drop_link(pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.is_empty(), "a departure counted as a strike");
     assert!(conn.resil.departed.is_empty(), "departure marks leaked");
@@ -10428,12 +10428,31 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
 /// A live link whose far end is at `remote`.
 struct AtAddr {
     addr: std::net::SocketAddr,
-    alive: bool,
+    alive: Arc<AtomicBool>,
+    binding: Vec<u8>,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    source: Option<net::SourceId>,
+    attempt: Option<net::AttemptId>,
 }
 impl AtAddr {
     fn new(addr: std::net::SocketAddr, alive: bool) -> Self {
-        Self { addr, alive, beat_nonce: std::sync::Mutex::new(None) }
+        Self {
+            addr,
+            alive: Arc::new(AtomicBool::new(alive)),
+            binding: vec![0xaa; 32],
+            beat_nonce: std::sync::Mutex::new(None),
+            source: None,
+            attempt: None,
+        }
+    }
+    fn adopting(mut self, binding: u8, attempt: net::AttemptId) -> Self {
+        self.binding = vec![binding; 32];
+        self.source = Some(net::SourceId::next());
+        self.attempt = Some(attempt);
+        self
+    }
+    fn kill(&self) {
+        self.alive.store(false, Ordering::Relaxed);
     }
 }
 #[async_trait::async_trait]
@@ -10451,19 +10470,19 @@ impl Transport for AtAddr {
         1024
     }
     fn is_alive(&self) -> bool {
-        self.alive
+        self.alive.load(Ordering::Relaxed)
     }
     fn is_dead(&self) -> bool {
-        !self.alive
+        !self.alive.load(Ordering::Relaxed)
     }
     fn idle_ms(&self) -> u64 {
         0
     }
     fn heard_ms(&self) -> Option<u64> {
-        self.alive.then_some(0)
+        self.alive.load(Ordering::Relaxed).then_some(0)
     }
     fn heartbeat_ready(&self) -> bool {
-        self.alive
+        self.alive.load(Ordering::Relaxed)
     }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
         *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
@@ -10477,8 +10496,14 @@ impl Transport for AtAddr {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         Some(self.addr)
     }
+    fn source_id(&self) -> Option<net::SourceId> {
+        self.source
+    }
+    fn attempt_id(&self) -> Option<net::AttemptId> {
+        self.attempt
+    }
     fn channel_binding(&self) -> Option<Vec<u8>> {
-        Some(vec![0xaa; 32])
+        Some(self.binding.clone())
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -10703,6 +10728,21 @@ fn lan_proof_only(pid: &str, ip: &str, key: [u8; 32], principal: PrincipalKind) 
     l
 }
 
+/// An admitted fleet sibling's daemon LAN link on channel binding `binding`.
+fn sibling_lan(pid: &str, ip: &str, binding: u8, sib: [u8; 32]) -> Link {
+    let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
+    l.identity_proven_fps = None;
+    l.identity_binding = BindingStrength::None;
+    l.transport = Some(Arc::new(AtAddr {
+        binding: vec![binding; 32],
+        ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true)
+    }));
+    l.admit_fleet([1; 32], sib, u64::MAX);
+    l.verified_name = Some("sib".into());
+    l.peer_daemon = true;
+    l
+}
+
 /// A fleet LAN link that proved a key by possession alone (its own, a
 /// self-certificate or any certificate it holds) is still unverified: it is
 /// closed at the deadline and counts toward the per-address and total caps.
@@ -10740,81 +10780,435 @@ async fn a_lan_fleet_link_proven_only_by_possession_stays_unverified() {
     assert!(unverified_lan_fleet_held(&conn).is_empty());
 }
 
-/// A link that proved a sibling's key by possession alone never takes part in
-/// the duplicate-link tie-break: whichever side dialed it and however the
-/// links sort, the admitted sibling link is never dropped for it. Two
-/// admitted links still reduce to one.
+/// Which of a sibling's admitted links stays is one choice by one end, and
+/// nothing is closed before the other end holds the kept link: the follower
+/// (the higher key) never closes one, and the keeper (the lower key) closes
+/// the rest only on the follower's ack. (Replaces the per-end duplicate
+/// rule, which closed by local facts and could keep a different link on each
+/// end.)
 #[tokio::test]
-async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
+async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
     let sib = [9u8; 32];
-    for (proof_pid, real_pid) in [("lan-a", "lan-z"), ("lan-z", "lan-a")] {
-        for ours_lower in [true, false] {
-            let our_pub = if ours_lower { [0u8; 32] } else { [0xffu8; 32] };
-            let (mut conn, _far, _rx) = test_conn().await;
-            let proof = lan_proof_only(proof_pid, "192.168.1.9", sib, PrincipalKind::OwnerDevice);
-            let mut real = lan_proof_only(real_pid, "192.168.1.7", sib, PrincipalKind::OwnerDevice);
-            real.identity_proven_fps = None;
-            real.admit_fleet([1; 32], sib, u64::MAX);
-            conn.links.insert(proof_pid.into(), proof);
-            conn.links.insert(real_pid.into(), real);
-            conn.observe_heartbeats();
-            conn.observe_heartbeats();
-            // The tie-break keeps a link we dialed when our key is lower,
-            // else one the sibling dialed: make the proof-only link that one.
-            if ours_lower {
-                conn.lan_dialed.insert(proof_pid.into());
-            } else {
-                conn.lan_dialed.insert(real_pid.into());
-            }
-            assert!(
-                crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib).is_empty(),
-                "proof-only {proof_pid}, admitted {real_pid}, ours lower: {ours_lower}"
-            );
-            // Allowed arm: once a fleet-hello admits it too, one is dropped
-            // (which one is the lowest channel binding's call, the same on
-            // both ends: `lan_duplicates`).
-            conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
-            conn.observe_heartbeats();
-            conn.observe_heartbeats();
-            let dropped = crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib);
-            assert_eq!(dropped.len(), 1, "two admitted links reduce to one: {dropped:?}");
-            assert!(dropped[0] == real_pid || dropped[0] == proof_pid, "{dropped:?}");
+    for keeper in [true, false] {
+        let ours = if keeper { [0u8; 32] } else { [0xffu8; 32] };
+        let (mut conn, _far, _rx) = test_conn().await;
+        conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 1, sib));
+        conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 2, sib));
+        conn.observe_heartbeats();
+        conn.observe_heartbeats();
+        assert!(conn.arbiter_link_ready("lan-z", &ours).is_empty(), "keeper {keeper}: closed on a ready");
+        assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty(), "keeper {keeper}: closed on a ready");
+        let ack = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 1 });
+        let keep = serde_json::json!({ "type": crate::conn::LINK_KEEP, "binding": hex::encode([1u8; 32]), "epoch": 1 });
+        if keeper {
+            // The lowest binding stays (lan-a, announced second: epoch 2); the
+            // other closes once the follower acks holding it. An ack for the
+            // earlier announce closes nothing.
+            assert!(conn.arbiter_frame("lan-a", &ack, &ours).is_empty(), "closed on a stale ack");
+            let ack2 = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 2 });
+            let closes = conn.arbiter_frame("lan-a", &ack2, &ours);
+            assert!(closes == vec!["lan-z".to_string()], "keeper: {closes:?}");
+        } else {
+            assert!(conn.arbiter_frame("lan-a", &keep, &ours).is_empty(), "the follower closed a link");
+            assert!(conn.arbiter_frame("lan-a", &ack, &ours).is_empty(), "the follower closed a link");
+            assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-a"), "the follower uses the kept link");
         }
     }
 }
 
-/// #965 review: the duplicate-link tie-break counts only LAN links on which
-/// the sibling's key is PROVEN. A second link that merely carries the key,
-/// unproven, is neither kept nor dropped by it.
+/// Work for a sibling goes on the link its arbiter keeps, also when the link
+/// was admitted by a fleet hello (no identity proof, so placement's own view
+/// names no key for it): exec gate R placed an exec on a duplicate the
+/// keeper closed a moment later.
 #[tokio::test]
-async fn lan_duplicates_count_only_proven_links() {
+async fn work_for_a_fleet_sibling_rides_the_kept_link() {
+    let sib = [9u8; 32];
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 2, sib));
+    conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 1, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let higher = [0xffu8; 32];
+    conn.arbiter_link_ready("lan-a", &higher);
+    conn.arbiter_link_ready("lan-z", &higher);
+    let keep = serde_json::json!({ "type": crate::conn::LINK_KEEP, "binding": hex::encode([2u8; 32]), "epoch": 1 });
+    conn.arbiter_frame("lan-a", &keep, &higher);
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-a"));
+    let placed = warm_link_for(&conn, "sib").map(|(p, _)| p);
+    assert_eq!(placed.as_deref(), Some("lan-a"), "work went on a link the keeper does not keep");
+}
+
+/// Two duplicate bound LAN links to one sibling: the old placement tie-break
+/// (age then pid) picks lan-a (higher binding), the arbiter keeps lan-z
+/// (lower binding). Placement rides the kept link, including after the
+/// keeper's ack names lan-a to close and before that close removes it; when
+/// the kept link cannot serve, nothing falls back to the closing duplicate.
+#[tokio::test]
+async fn placement_rides_the_kept_duplicate_lan_link() {
+    let sib = [9u8; 32];
+    let ours = [0u8; 32];
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 2, sib));
+    conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 1, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-z"] {
+        assert!(
+            matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
+            "premise: {pid} is Up, the verdict access_link_up observes"
+        );
+    }
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-z", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-z"));
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-z"),
+        "placement rode the old pick lan-a, not the kept link"
+    );
+    let ack = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 2 });
+    assert_eq!(conn.arbiter_frame("lan-z", &ack, &ours), vec!["lan-a".to_string()]);
+    assert!(conn.links.contains_key("lan-a"), "premise: the ack names the loser before the caller closes it");
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-z"),
+        "placement rode the closing duplicate"
+    );
+    // The kept link no longer serves this peer: old placement picks lan-a
+    // (the closing duplicate); placement must return no work instead.
+    conn.links.get_mut("lan-z").unwrap().verified_name = Some("elsewhere".into());
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the closing duplicate"
+    );
+    // With the kept link gone from the arbiter, there is no kept decision:
+    // still never the duplicate waiting to close.
+    conn.arbiter_link_gone("lan-z");
+    assert_eq!(conn.arbiter_primary(&sib), None);
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the closing duplicate with no kept link"
+    );
+    // The closing duplicate cannot rejoin through ready or a heartbeat refresh.
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_refresh("lan-a").is_empty());
+    assert_eq!(conn.arbiters[&sib].held().count(), 0, "the closing duplicate was re-admitted");
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the re-admitted closing duplicate"
+    );
+    assert_eq!(conn.drop_link("lan-a", DropReason::OwnerCut), DropOutcome::Closing);
+    assert!(!conn.arbiters.contains_key(&sib), "the empty arbiter outlived its closing duplicate");
+    assert_eq!(warm_link_for(&conn, "sib").map(|(pid, _)| pid), None);
+}
+
+/// The last registered link leaving retires the device's arbiter, so a
+/// verified relay replacement with no channel binding is placed by ordinary
+/// placement instead of being blocked by an empty historical arbiter.
+#[tokio::test]
+async fn last_registered_link_leaving_retires_the_arbiter_for_an_unbound_replacement() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    conn.links.insert("lan-old".into(), sibling_lan("lan-old", "192.168.1.7", 1, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready("lan-old", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-old"));
+    assert_eq!(conn.drop_link("lan-old", DropReason::OwnerCut), DropOutcome::Closing);
+    assert_eq!(conn.arbiter_primary(&sib), None);
+    assert!(!conn.arbiters.contains_key(&sib), "the empty arbiter outlived its last held link");
+
+    let mut relay = sibling_lan("relay-new", "198.51.100.9", 0, sib);
+    relay.transport = Some(FakeQuic::live());
+    relay.direct = false;
+    relay.direct_route = "relay".into();
+    conn.links.insert("relay-new".into(), relay);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("relay-new"),
+        "an empty historical arbiter blocked the verified unbound replacement"
+    );
+}
+
+/// #965 review: a device's arbiter counts only links on which the sibling's
+/// key is PROVEN. A second link that merely carries the key, unproven, is
+/// neither kept nor closed by it.
+#[tokio::test]
+async fn a_devices_arbiter_counts_only_proven_links() {
     let (mut conn, _far, _rx) = test_conn().await;
     let sib = [9u8; 32];
-    let lan = |pid: &str| {
-        let mut l = direct_link(pid, "sib", "sib", FakeQuic::flowing());
-        l.trusted = false;
-        l.direct_route = filament_transport::lan::ROUTE_LAN.into();
-        l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
-        l
+    let at = |ip: &str, b: u8| -> Arc<dyn Transport> {
+        Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) })
     };
-    let mut proven = lan("lan-p");
-    proven.admit_fleet([1; 32], sib, u64::MAX);
-    let mut unproven = lan("lan-u");
+    let proven = sibling_lan("lan-p", "192.168.1.7", 2, sib);
+    let mut unproven = direct_link("lan-u", "sib", "sib", at("192.168.1.8", 1));
+    unproven.trusted = false;
+    unproven.direct_route = filament_transport::lan::ROUTE_LAN.into();
     unproven.identity_device_pub = Some(sib);
+    unproven.peer_daemon = true;
+    // Proven by possession alone, but a command process rather than the
+    // daemon: never weighed by the arbiter and never placed on for a name.
+    let mut proof_only = lan_proof_only("lan-q", "192.168.1.9", sib, PrincipalKind::OwnerDevice);
+    proof_only.transport = Some(at("192.168.1.9", 0));
+    proof_only.verified_name = Some("sib".into());
     conn.links.insert("lan-p".into(), proven);
     conn.links.insert("lan-u".into(), unproven);
+    conn.links.insert("lan-q".into(), proof_only);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.lan_dialed.insert("lan-u".into());
-    // Our key is lower, so the tie-break would keep a link WE dialed: only
-    // the unproven one is ours. It must not be kept, and the proven one must
-    // not be dropped in its favour.
-    assert!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib).is_empty());
-    // Once both are proven, the rule applies.
-    conn.links.get_mut("lan-u").unwrap().admit_fleet([1; 32], sib, u64::MAX);
+    assert!(conn.arbiter_link_ready("lan-p", &[0u8; 32]).is_empty());
+    assert!(conn.arbiter_link_ready("lan-u", &[0u8; 32]).is_empty());
+    assert!(conn.arbiter_link_ready("lan-q", &[0u8; 32]).is_empty());
+    // Only the proven daemon link joined the arbiter; the unproven and the
+    // proof-only non-daemon links (with lower bindings) are not weighed.
+    assert_eq!(conn.arbiters.get(&sib).map(|a| a.held().count()), Some(1));
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-p"));
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-p"),
+        "placement rode a proof-only non-daemon link"
+    );
+}
+
+/// Registered links stay unkept while Proving; the Up verdict edge refreshes
+/// them so the arbiter then keeps the lower binding.
+#[tokio::test]
+async fn verdict_up_edge_refreshes_the_registered_arbiter() {
+    use crate::link_manager::liveness::Liveness;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 1, sib));
+    conn.links.insert("lan-b".into(), sibling_lan("lan-b", "192.168.1.9", 2, sib));
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-b"] {
+        assert_eq!(conn.link_liveness(pid), Liveness::Proving, "premise: {pid} is Proving");
+    }
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-b", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib), None, "a Proving link was kept");
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-b"] {
+        assert!(
+            matches!(conn.link_liveness(pid), Liveness::Up { .. }),
+            "premise: {pid} reached Up"
+        );
+    }
+    assert_eq!(
+        conn.arbiter_primary(&sib).as_deref(),
+        Some("lan-a"),
+        "the Up edge did not refresh the registered arbiter"
+    );
+}
+
+/// The arbiter ranks paths as placement does: direct QUIC outranks relayed
+/// QUIC even when the relayed link has the lower channel binding.
+#[tokio::test]
+async fn direct_path_outranks_relay_in_the_arbiter() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    let mut relay = sibling_lan("lan-relay", "192.168.1.7", 1, sib);
+    relay.direct_route = "relay via tunlion".into();
+    conn.links.insert("lan-relay".into(), relay);
+    conn.links.insert("lan-direct".into(), sibling_lan("lan-direct", "192.168.1.9", 2, sib));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib), vec!["lan-p".to_string()]);
+    assert!(conn.arbiter_link_ready("lan-relay", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-direct", &ours).is_empty());
+    assert_eq!(
+        conn.arbiter_primary(&sib).as_deref(),
+        Some("lan-direct"),
+        "the arbiter kept the relayed link over the direct path"
+    );
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-direct")
+    );
+}
+
+/// A real direct adoption replaces the transport under a link registered
+/// with its old binding: the stale binding leaves the arbiter at adoption,
+/// and the new binding joins only after the adopted link re-proves identity.
+#[tokio::test]
+async fn real_direct_adoption_removes_the_stale_arbiter_binding() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    let pid = "sid-cold-binding";
+    let mut old_link = sibling_lan(pid, "192.168.1.7", 1, sib);
+    old_link.direct = false;
+    old_link.direct_route = "relay".into();
+    conn.links.insert(pid.into(), old_link);
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready(pid, &ours).is_empty());
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![1u8; 32]]
+    );
+    let attempt = net::AttemptId::next();
+    let new: Arc<dyn Transport> = Arc::new(
+        AtAddr::new("192.168.1.7:4000".parse().unwrap(), true).adopting(2, attempt),
+    );
+    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(matches!(
+        conn.adopt_direct(pid, new, "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    assert!(
+        !conn.arbiters.contains_key(&sib),
+        "the old binding kept an empty arbiter after the adoption"
+    );
+    let link = conn.links.get_mut(pid).unwrap();
+    link.identity_device_pub = Some(sib);
+    link.identity_user_pub = Some(sib);
+    link.identity_binding = BindingStrength::Proven;
+    link.identity_state = IdentityState::Resolved;
+    link.identity_proven_fps = None;
+    assert!(conn.arbiter_link_ready(pid, &ours).is_empty());
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![2u8; 32]],
+        "the adopted link registered its new binding"
+    );
+}
+
+/// A registered, Up, acknowledged relay link on `pid` with binding 1,
+/// ready for an in-place transport swap to a transport with binding 2.
+async fn arbiter_relay_upgrade_setup(
+    pid: &str,
+    sib: [u8; 32],
+) -> (Conn, Arc<AtAddr>, Arc<dyn Transport>, [u8; 32]) {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let mut old = sibling_lan(pid, "192.168.1.7", 1, sib);
+    old.transport = Some(Arc::new(
+        AtAddr::new("192.168.1.7:4000".parse().unwrap(), true).adopting(1, net::AttemptId::next()),
+    ));
+    old.direct_route = "relay via tunlion".into();
+    old.expected_secret = Some(("sib".into(), "secret".into()));
+    conn.links.insert(pid.into(), old);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let ours = [0u8; 32];
+    assert!(conn.arbiter_link_ready(pid, &ours).is_empty());
+    let ack = json!({
+        "type": crate::conn::LINK_KEEP_ACK,
+        "binding": hex::encode([1u8; 32]),
+        "epoch": 1,
+    });
+    assert!(conn.arbiter_frame(pid, &ack, &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some(pid), "premise: the relay link is kept");
+    let attempt = net::AttemptId::next();
+    let incoming_at = Arc::new(
+        AtAddr::new("192.168.1.7:4000".parse().unwrap(), true).adopting(2, attempt),
+    );
+    let incoming: Arc<dyn Transport> = incoming_at.clone();
+    conn.direct_pending.insert(pid.into(), direct_pending_with(attempt, ("sib", "secret")));
+    let mut probe = UpgradeProbe::armed();
+    probe.token = Some(attempt);
+    probe.auth = Some(DirectAuth::device(1, "sib", "secret"));
+    conn.resil.upgrade_probe.insert(pid.into(), probe);
+    (conn, incoming_at, incoming, ours)
+}
+
+/// A relay link whose transport is replaced under the same pid (allocation
+/// rotation or relay->direct upgrade) keeps its place in the arbiter under
+/// the new binding: the verdict edge never closes the active pid as a
+/// duplicate and the old binding and its acknowledgement leave at once.
+#[tokio::test]
+async fn same_pid_binding_change_rebinds_the_arbiter_atomically() {
+    let pid = "sid-rebind-upgrade";
+    let sib = [9u8; 32];
+    let (mut conn, _incoming_at, incoming, ours) = arbiter_relay_upgrade_setup(pid, sib).await;
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &incoming));
+    // The first verdict edge after the swap (new -> Proving) must not weigh
+    // the old binding as another link and close the active pid.
+    conn.observe_heartbeats();
+    assert!(
+        conn.arbiter_closes.is_empty(),
+        "the arbiter closed the upgraded link: {:?}",
+        conn.arbiter_closes
+    );
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![2u8; 32]],
+        "the stale binding stayed held after the swap"
+    );
+    assert_eq!(conn.arbiter_primary(&sib), None, "a Proving upgraded link was kept");
+    // Once Up, the keeper announces the new binding under a new epoch; the
+    // old binding's acknowledgement is gone and closes nothing.
+    conn.observe_heartbeats();
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some(pid));
+    let stale_ack = json!({
+        "type": crate::conn::LINK_KEEP_ACK,
+        "binding": hex::encode([1u8; 32]),
+        "epoch": 1,
+    });
+    assert!(
+        conn.arbiter_frame(pid, &stale_ack, &ours).is_empty(),
+        "a stale acknowledgement closed the kept link"
+    );
+    let ack = json!({
+        "type": crate::conn::LINK_KEEP_ACK,
+        "binding": hex::encode([2u8; 32]),
+        "epoch": 2,
+    });
+    assert!(conn.arbiter_frame(pid, &ack, &ours).is_empty());
+    assert!(conn.arbiter_closes.is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some(pid));
+}
+
+/// A direct upgrade that dies before the proven edge rolls back to the
+/// relay transport: the arbiter rebinds back to the relay binding in one
+/// settle, leaving no stale direct binding or acknowledgement behind.
+#[tokio::test]
+async fn upgrade_rollback_rebinds_the_arbiter_back_to_the_relay() {
+    let pid = "sid-rebind-rollback";
+    let sib = [9u8; 32];
+    let (mut conn, incoming_at, incoming, ours) = arbiter_relay_upgrade_setup(pid, sib).await;
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    incoming_at.kill();
+    conn.finish_upgrade_switch(pid).await;
+    assert_eq!(conn.links[pid].direct_route, "relay via tunlion");
+    assert_eq!(
+        conn.links[pid].transport.as_ref().unwrap().channel_binding(),
+        Some(vec![1u8; 32])
+    );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        conn.arbiter_closes.is_empty(),
+        "the arbiter closed the rolled-back link: {:?}",
+        conn.arbiter_closes
+    );
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![1u8; 32]],
+        "the stale direct binding stayed held after the rollback"
+    );
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some(pid));
+    let stale_ack = json!({
+        "type": crate::conn::LINK_KEEP_ACK,
+        "binding": hex::encode([2u8; 32]),
+        "epoch": 2,
+    });
+    assert!(
+        conn.arbiter_frame(pid, &stale_ack, &ours).is_empty(),
+        "a stale acknowledgement closed the rolled-back link"
+    );
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some(pid));
 }
 
 /// The CLI end that offered first answers the peer's later renegotiation (a
@@ -11166,7 +11560,7 @@ async fn drop_of_older_link_keeps_newer_in_flight_build() {
             beside_incumbent: false,
         },
     );
-    conn.drop_link(pid, DropReason::VerdictDown);
+    let _ = conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid), "the old link was not dropped");
     assert!(
         conn.builds.builds.contains_key(pid),
@@ -11237,7 +11631,7 @@ async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() 
         ),
         "premise: the impostor link stands at verdict Up"
     );
-    conn.retire_link(pid, DropReason::Refused);
+    let _ = conn.retire_link(pid, DropReason::Refused);
     assert!(
         !conn.links.contains_key(pid),
         "an Up impostor link was not dropped at once"
@@ -11583,7 +11977,7 @@ async fn a_teardown_releases_the_rescue_hold() {
     conn.links.insert(pid.into(), incumbent);
     assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
     assert!(conn.resil.rescue_hold.contains_key(pid), "premise: displaced link held");
-    conn.drop_link(pid, DropReason::Refused);
+    let _ = conn.drop_link(pid, DropReason::Refused);
     assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived the teardown");
 }
 
@@ -11707,7 +12101,7 @@ async fn a_relay_rescue_hold_ends_at_its_bound() {
     assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived its bound");
 }
 
-/// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)
+/// Red-first: LAN discovery dedup (`has_lan_link_to`, the link arbiter)
 /// and `direct_paths` must read ONLY the link verdict (`Up` only), never raw
 /// transport `is_alive()` / `!is_dead()`. A half-open LAN link whose transport
 /// is still `is_alive()` after peer restart must not block LAN redial once
@@ -11746,10 +12140,9 @@ async fn lan_dedup_and_paths_require_verdict_up() {
     dup.identity_state = filament_cap::capability::IdentityState::Resolved;
     dup.identity_binding = BindingStrength::Proven;
     conn.links.insert("lan-bravo-2".into(), dup);
-    conn.lan_dialed.insert(pid.into());
     assert!(
-        crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &[1u8; 32]).is_empty(),
-        "Dialing LAN links must not be treated as live duplicates"
+        conn.arbiter_link_ready("lan-bravo-2", &[0u8; 32]).is_empty() && conn.arbiter_link_ready(pid, &[0u8; 32]).is_empty(),
+        "Dialing LAN links must not be closed as duplicates"
     );
     conn.links.remove("lan-bravo-2");
 
@@ -11971,7 +12364,7 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
         "the fall to Down names its cause: {down:?}"
     );
 
-    conn.drop_link("sid-mac", DropReason::VerdictDown);
+    let _ = conn.drop_link("sid-mac", DropReason::VerdictDown);
     let closed = info_lines(&log);
     assert_eq!(closed.len(), 1, "a close is said once: {closed:?}");
     assert!(closed[0].contains("link closed") && closed[0].contains("VerdictDown") && closed[0].contains(&key_name), "{closed:?}");
@@ -12144,9 +12537,77 @@ async fn the_overlay_route_rides_route_links_answer_and_follows_it_down() {
     assert_eq!(st.routed(&key), Some("lan-1"), "the route followed to the live link");
 
     // The link leaves altogether: still on the live one, nothing to move.
-    conn.drop_link("q-1", DropReason::VerdictDown);
+    let _ = conn.drop_link("q-1", DropReason::VerdictDown);
     assert!(installed(&mut st, &conn).is_empty());
     assert_eq!(st.routed(&key), Some("lan-1"));
+}
+
+/// The overlay route follows the arbiter's kept link when a device has an
+/// arbiter, not the older link that route_link's age order would prefer.
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn the_overlay_route_follows_the_arbiter_kept_link_over_the_older_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (key, ours) = ([9u8; 32], [0u8; 32]);
+    let mut old = sibling_lan("old-1", "192.168.1.7", 1, key);
+    old.established_at = Some(Instant::now() - Duration::from_secs(60));
+    let mut fresh = sibling_lan("new-1", "192.168.1.9", 2, key);
+    fresh.established_at = Some(Instant::now() - Duration::from_secs(5));
+    conn.links.insert("old-1".into(), old);
+    conn.links.insert("new-1".into(), fresh);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready("new-1", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&key).as_deref(), Some("new-1"));
+    let bound = |p: &str| match p {
+        "old-1" | "new-1" => Some(key),
+        _ => None,
+    };
+    assert_eq!(
+        l3_route_link(&conn, &key, &bound).as_deref(),
+        Some("new-1"),
+        "the overlay route stayed on the older link instead of the arbiter kept link"
+    );
+}
+
+/// A fresh daemon link joining its arbiter retires the earlier non-LAN daemon
+/// link of the same device before weighing the two, so the stale link cannot
+/// keep the primary or close the fresh one as a duplicate.
+#[tokio::test]
+async fn a_fresh_arbiter_link_retires_the_earlier_non_lan_daemon_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (key, ours) = ([9u8; 32], [0u8; 32]);
+    let mut old = sibling_lan("old-1", "192.168.1.7", 1, key);
+    old.direct_route = "direct-quic".into();
+    conn.links.insert("old-1".into(), old);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready("old-1", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&key).as_deref(), Some("old-1"));
+    let ack = json!({
+        "type": crate::conn::LINK_KEEP_ACK,
+        "binding": hex::encode([1u8; 32]),
+        "epoch": 1,
+    });
+    assert!(conn.arbiter_frame("old-1", &ack, &ours).is_empty());
+    let mut fresh = sibling_lan("new-1", "192.168.1.9", 2, key);
+    fresh.direct_route = "direct-quic".into();
+    conn.links.insert("new-1".into(), fresh);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        conn.arbiter_closes.is_empty(),
+        "the Up edge closed the fresh link against the stale one: {:?}",
+        conn.arbiter_closes
+    );
+    assert!(!conn.links.contains_key("old-1"), "the earlier daemon link stayed");
+    assert!(conn.arbiter_link_ready("new-1", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&key).as_deref(), Some("new-1"));
+    assert_eq!(
+        conn.arbiters[&key].held().cloned().collect::<Vec<_>>(),
+        vec![vec![2u8; 32]],
+        "the retired binding stayed held"
+    );
 }
 
 /// A promotion whose attempt has lost its pending (nothing retired it) is
@@ -12359,4 +12820,61 @@ async fn a_path_promote_before_cold_direct_adoption_is_answered_when_it_lands() 
         "the waiting send was not told the move landed: {:?}",
         rec_log(&log)
     );
+}
+
+/// A drop is never silent about its outcome (audit H3): a gated reason
+/// against a link that answers is refused and says so, the link stays; an
+/// immediate reason closes it; a pid with no link is Absent.
+#[tokio::test]
+async fn a_drop_says_whether_the_link_stays() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("p".into(), direct_link("p", "bravo", "bravo", FakeQuic::flowing()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_liveness("p").answering(), "premise: the link answers");
+    assert_eq!(conn.drop_link("p", DropReason::StallTeardown), crate::conn::DropOutcome::Kept("the link answers"));
+    assert!(conn.links.contains_key("p"), "a refused drop keeps the link");
+    assert_eq!(conn.drop_link("p", DropReason::Refused), crate::conn::DropOutcome::Closing);
+    assert!(!conn.links.contains_key("p"));
+    assert_eq!(conn.drop_link("p", DropReason::Refused), crate::conn::DropOutcome::Absent);
+}
+
+/// A link the peer closed on purpose and said so (`link-close`: a path
+/// refusal, or a duplicate its keeper closed) is never placed on again, from
+/// the moment the frame arrives: work went on such a link until a heartbeat
+/// or a re-dial replaced it. A close that arrives on another path for the
+/// same pid (a refused candidate beside a live incumbent) leaves the
+/// incumbent alone.
+#[tokio::test]
+async fn a_link_the_peer_closed_is_never_placed_on() {
+    let sib = [9u8; 32];
+    let mut l = lan_proof_only("p", "192.168.1.7", sib, PrincipalKind::OwnerDevice);
+    l.identity_proven_fps = None;
+    l.identity_binding = BindingStrength::None;
+    l.transport = Some(Arc::new(AtAddr { binding: vec![2; 32], ..AtAddr::new("192.168.1.7:4000".parse().unwrap(), true) }));
+    l.admit_fleet([1; 32], sib, u64::MAX);
+    l.verified_name = Some("bravo".into());
+    l.peer_daemon = true;
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("p".into(), l);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(warm_link_for(&conn, "bravo").map(|(p, _)| p).as_deref(), Some("p"), "premise: placed on p");
+    let src = conn.links["p"].source;
+    // A close carried by another path of the same pid: the incumbent stays.
+    conn.on_link_close("p", Some(filament_transport::net::SourceId::next()));
+    assert_eq!(warm_link_for(&conn, "bravo").map(|(p, _)| p).as_deref(), Some("p"), "a candidate's close took the incumbent");
+    conn.on_link_close("p", Some(src));
+    assert!(warm_link_for(&conn, "bravo").is_none(), "work can still go on a link the peer closed");
+}
+
+/// Every path refusal reads back as itself, and only a parked rescue leaves
+/// its link open on the receiver (its sender may still adopt it).
+#[test]
+fn each_path_refusal_reads_back_and_says_whether_it_closes() {
+    use crate::conn::PathRefusal::*;
+    for r in [DirectAdoption, IncumbentUp, RescueParked, HalfOpen, Duplicate] {
+        assert_eq!(crate::conn::PathRefusal::from_frame(&r.frame("n")), Some(r));
+        assert_eq!(r.closes(), r != RescueParked, "{r:?}");
+    }
 }

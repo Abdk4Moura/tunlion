@@ -229,16 +229,22 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
     }
 }
 
-/// THE rank of a link's path, higher is preferred: a QUIC link over a direct
-/// or local path (2), a QUIC link over a TURN relay (1), a WebRTC link (0).
-/// The one place paths are ranked (docs/design/quic-over-turn.md 4.4). Pure.
-pub fn path_rank(l: &LinkObs<'_>) -> u8 {
+/// THE rank of a path from its direct flag and route kind, higher is
+/// preferred: a QUIC link over a direct or local path (2), a QUIC link over a
+/// TURN relay (1), a WebRTC link (0). The one place paths are ranked
+/// (docs/design/quic-over-turn.md 4.4). Pure.
+pub fn path_rank_of(direct: bool, route: Option<crate::route_kind::RouteKind>) -> u8 {
     use crate::route_kind::RouteKind;
-    match (l.direct, l.route) {
+    match (direct, route) {
         (false, _) => 0,
         (true, Some(RouteKind::Relay)) => 1,
         (true, _) => 2,
     }
+}
+
+/// THE rank of a link's path ([`path_rank_of`] over the link's own facts).
+pub fn path_rank(l: &LinkObs<'_>) -> u8 {
+    path_rank_of(l.direct, l.route)
 }
 
 /// THE order between two links to one device, for everything that picks one
@@ -267,10 +273,22 @@ pub fn link_order(a: &LinkObs<'_>, b: &LinkObs<'_>) -> std::cmp::Ordering {
 /// acceptance only records a link's binding now; the route is this function's
 /// answer, derived again whenever a link's verdict or a binding changes. Pure.
 pub fn route_link(key: &[u8; 32], links: &[LinkObs<'_>], bound: impl Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
+    route_link_kept(key, links, bound, None)
+}
+
+/// [`route_link`] restricted to `kept`, when the device's link arbiter has
+/// one. A link the arbiter does not keep never carries the route.
+pub fn route_link_kept(
+    key: &[u8; 32],
+    links: &[LinkObs<'_>],
+    bound: impl Fn(&str) -> Option<[u8; 32]>,
+    kept: Option<&str>,
+) -> Option<String> {
     links
         .iter()
         .filter(|l| {
-            bound(l.pid) == Some(*key)
+            kept.is_none_or(|pid| l.pid == pid)
+                && bound(l.pid) == Some(*key)
                 && l.device_key.is_none_or(|k| k == *key)
                 && l.has_transport
                 && l.alive

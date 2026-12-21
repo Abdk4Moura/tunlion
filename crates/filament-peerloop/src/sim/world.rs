@@ -133,6 +133,9 @@ pub struct SimConfig {
     /// The wider world model: random server session ids, HTTP round trips and
     /// a channel binding on direct links (see `SimNetwork::with_options`).
     pub reach: bool,
+    /// Direct races produce relayed QUIC links (`Transport::relayed`), as a
+    /// link whose socket is a TURN allocation does.
+    pub relayed_quic: bool,
     /// Every daemon is a member of one sim fleet (owner key, rendezvous secret,
     /// certified device key), so the fleet paths run as in production.
     pub fleet: bool,
@@ -1336,7 +1339,7 @@ async fn send_ctl_req(
     kind: ReqKind,
 ) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (client, server) = ControlStream::pair().await.ok()?;
+    let (client, server) = ControlStream::sim_pair();
     let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {
@@ -1636,6 +1639,7 @@ impl SimWorld {
             sim_rt::set_sim_inline_stall_ms(0);
 
             let net = SimNetwork::with_options(config.seed, config.mutant.clone(), config.reach);
+            net.set_relayed_quic(config.relayed_quic);
             if config.half_open_on_restart {
                 net.set_half_open_on_restart(true);
             }

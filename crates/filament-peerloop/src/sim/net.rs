@@ -199,6 +199,7 @@ enum RaceWaiterOutcome {
         rx: Arc<Mutex<Option<mpsc::Receiver<SimWireMsg>>>>,
         peer_sid: String,
         cb: Option<Vec<u8>>,
+        relay_port: Option<u16>,
     },
 }
 
@@ -254,6 +255,11 @@ struct NetInner {
     /// session ids, HTTP requests that take a round trip, and a TLS-exporter
     /// channel binding on direct links, as production has.
     reach: bool,
+    /// Direct races produce relayed QUIC links (`Transport::relayed`), as a
+    /// link whose socket is a TURN allocation does.
+    relayed_quic: bool,
+    /// Next port for a simulated relay allocation (one per paired link).
+    next_relay_port: u16,
     half_open_on_restart: bool,
     disks: BTreeMap<String, Arc<crate::sim::store::SimDisk>>,
 }
@@ -480,10 +486,19 @@ impl SimNetwork {
                 event_tx: None,
                 trace: Vec::new(),
                 reach,
+                relayed_quic: false,
+                next_relay_port: 20_000,
                 half_open_on_restart: false,
                 disks: BTreeMap::new(),
             }),
         })
+    }
+
+    /// Make direct races produce relayed QUIC links, as a link over a TURN
+    /// allocation is (`Transport::relayed`).
+    pub fn set_relayed_quic(&self, enabled: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.relayed_quic = enabled;
     }
 
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart
@@ -1227,10 +1242,24 @@ impl DirectBackend for SimDirectBackend {
                 let cb: Option<Vec<u8>> = g.reach.then(|| {
                     (0..4).flat_map(|_| g.rng.next_u64().to_le_bytes()).collect()
                 });
-                g.record(format!(
-                    "direct:pair:{}:{}<->{}",
-                    req.route, self.node, peer_waiter.node
-                ));
+                let relay_port = g.relayed_quic.then(|| {
+                    let port = g.next_relay_port;
+                    g.next_relay_port = g.next_relay_port.saturating_add(1);
+                    port
+                });
+                g.record(match &cb {
+                    Some(cb) => format!(
+                        "direct:pair:{}:{}<->{}:cb={}",
+                        req.route,
+                        self.node,
+                        peer_waiter.node,
+                        hex::encode(cb)
+                    ),
+                    None => format!(
+                        "direct:pair:{}:{}<->{}",
+                        req.route, self.node, peer_waiter.node
+                    ),
+                });
                 let peer_node_ev = peer_waiter.node.clone();
                 let glare_corrupt = matches!(g.mutant, SimMutant::ReorderGlareViolation)
                     && g.sig_msg_chaos_triggered;
@@ -1266,6 +1295,7 @@ impl DirectBackend for SimDirectBackend {
                     rx: Arc::new(Mutex::new(Some(a_rx))),
                     peer_sid: req.my_id.clone(),
                     cb: cb.clone(),
+                    relay_port,
                 });
                 peer_waiter.notify.notify_waiters();
                 *matched.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1274,6 +1304,7 @@ impl DirectBackend for SimDirectBackend {
                         rx: Arc::new(Mutex::new(Some(b_rx))),
                         peer_sid: peer_waiter.my_sid,
                         cb,
+                        relay_port,
                     });
             } else {
                 g.direct_waiters.push(DirectWaiter {
@@ -1290,7 +1321,7 @@ impl DirectBackend for SimDirectBackend {
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1_800);
         loop {
-            if let Some(RaceWaiterOutcome::Connected { tx, rx, peer_sid, cb }) =
+            if let Some(RaceWaiterOutcome::Connected { tx, rx, peer_sid, cb, relay_port }) =
                 matched.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 let rx_chan = rx.lock().unwrap_or_else(|e| e.into_inner()).take()?;
@@ -1306,13 +1337,17 @@ impl DirectBackend for SimDirectBackend {
                 let dead = Arc::new(AtomicBool::new(false));
                 let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
                 let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
-                {
+                let relay_allocation = {
                     let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
                     g.active_closers
                         .entry(self.node.to_string())
                         .or_default()
                         .push(dead.clone());
-                }
+                    relay_port.and_then(|port| {
+                        let ip = g.node_ip(&self.node);
+                        format!("{ip}:{port}").parse().ok()
+                    })
+                };
                 let ack_tx = tx.clone();
                 let progress = filament_transport::heartbeat::LoopProgress::default();
                 let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
@@ -1330,6 +1365,8 @@ impl DirectBackend for SimDirectBackend {
                     beat_acks: beat_acks.clone(),
                     progress: progress.clone(),
                     cb,
+                    relayed: relay_allocation.is_some(),
+                    relay_allocation,
                     dtls: None,
                 });
                 let ev_tx = req.tx.clone();
@@ -1577,6 +1614,10 @@ struct SimTransport {
     beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
     progress: filament_transport::heartbeat::LoopProgress,
     cb: Option<Vec<u8>>,
+    /// The link rides a relay allocation (`Transport::relayed`).
+    relayed: bool,
+    /// This end's relayed address when the link rides an allocation of ours.
+    relay_allocation: Option<std::net::SocketAddr>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
 }
@@ -1585,6 +1626,14 @@ struct SimTransport {
 impl Transport for SimTransport {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         self.cb.clone()
+    }
+
+    fn relayed(&self) -> bool {
+        self.relayed
+    }
+
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        self.relay_allocation
     }
 
     fn proof_exporter(&self) -> Option<Vec<u8>> {
@@ -1758,6 +1807,8 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             // arbiter; the DataChannel still exposes no RFC 5705 exporter and
             // binds its fleet proof to the link nonce instead.
             cb: Some(binding.clone()),
+            relayed: false,
+            relay_allocation: None,
             dtls: Some(dtls),
         });
         *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());

@@ -13,6 +13,10 @@ license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"
 description = "tunlion client for the local daemon's control socket"
 
+[features]
+# Bounded in-memory control pairs for the peer-loop simulation.
+sim = []
+
 [dependencies]
 serde_json = "1.0.150"
 
