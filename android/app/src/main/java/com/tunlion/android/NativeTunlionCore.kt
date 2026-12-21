@@ -310,9 +310,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             val status = session.waitOwnerJoin(id, 30uL)
             val code = status.code
             val link = status.link
-            if (code != null && link != null) {
-                // A code lasts as long as the server keeps it: 10 minutes.
-                return CoreInviteResult.Made(CoreInvite(code, link, System.currentTimeMillis() / 1000 + 600))
+            val expiresAt = status.expiresAt
+            if (code != null && link != null && expiresAt != null) {
+                return CoreInviteResult.Made(CoreInvite(code, link, expiresAt.toLong()))
             }
             when (status.state) {
                 uniffi.tunlion_core.OwnerJoinState.STARTING -> Unit

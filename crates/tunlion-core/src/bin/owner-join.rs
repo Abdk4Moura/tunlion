@@ -66,7 +66,7 @@ fn run() -> Result<bool, String> {
         let status = core.wait_owner_join(&id, 5).map_err(|e| e.to_string())?;
         if let (false, Some(code)) = (shown_code, status.code.as_deref()) {
             shown_code = true;
-            println!("{}", json!({ "code": code, "link": status.link }));
+            println!("{}", json!({ "code": code, "link": status.link, "expires_at": status.expires_at }));
         }
         if status.state == OwnerJoinState::Asking && !answered {
             if let Some(q) = &status.question {

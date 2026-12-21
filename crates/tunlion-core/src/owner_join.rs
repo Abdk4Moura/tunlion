@@ -99,6 +99,8 @@ pub struct OwnerJoinStatus {
     pub question: Option<OwnerJoinQuestion>,
     pub joined: Option<JoinedDevice>,
     pub failure: Option<String>,
+    /// Unix seconds when the code stops working, from the server's lifetime.
+    pub expires_at: Option<u64>,
 }
 
 fn is_final(state: OwnerJoinState) -> bool {
@@ -127,6 +129,7 @@ impl OwnerJoinRecord {
                 question: None,
                 joined: None,
                 failure: None,
+                expires_at: None,
             }),
             notify: Condvar::new(),
             cancelled: AtomicBool::new(false),
@@ -419,6 +422,12 @@ fn code_link(code: &str) -> String {
     format!("https://tunlion.net/j#{code}")
 }
 
+/// The code's lifetime and its end in Unix seconds, from the server's `ttl`.
+fn code_expiry(pair_ok: &Value, now_secs: u64) -> (Duration, u64) {
+    let ttl = pair_ok["ttl"].as_u64().unwrap_or(filament_peerloop::recv::store::PAIR_CEREMONY_SECS);
+    (Duration::from_secs(ttl), now_secs.saturating_add(ttl))
+}
+
 /// The owner side of the code ceremony, as the CLI's `pair_with_purpose`
 /// runs it for `add --for device`, kept to what an own-device join needs:
 /// create the code, prove it (PAKE), take the device's key offer, ask the
@@ -486,7 +495,7 @@ async fn run_owner_join(
         host,
     );
 
-    let overall = Instant::now() + Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS);
+    let mut overall = Instant::now() + Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS);
     let mut ceremony_deadline: Option<Instant> = None;
     let mut pake_peer: Option<String> = None;
     let mut petname: Option<String> = request.name.clone().filter(|n| !n.trim().is_empty());
@@ -633,12 +642,15 @@ async fn run_owner_join(
                 Ev::PeerJoined(v) => {
                     conn.maybe_adopt(&v, true).await.map_err(|e| CoreError::Io(e.to_string()))?;
                 }
-                Ev::PairOk(_) => {
+                Ev::PairOk(v) => {
+                    let (lifetime, expires_at) = code_expiry(&v, filament_id::now_secs());
+                    overall = Instant::now() + lifetime;
                     let code = format!("{my_words}-{my_nameplate}");
                     record.update(|s| {
                         s.state = OwnerJoinState::Waiting;
                         s.link = Some(code_link(&code));
                         s.code = Some(code);
+                        s.expires_at = Some(expires_at);
                     });
                 }
                 Ev::PairUsed(_) => {
@@ -951,6 +963,16 @@ mod tests {
         assert_eq!(a, "laptop");
         assert_ne!(b, "laptop");
         assert!(b.starts_with("laptop-"), "{b}");
+    }
+
+    #[test]
+    fn the_code_ends_at_the_server_lifetime() {
+        let (lifetime, expires_at) = code_expiry(&json!({ "ttl": 120 }), 1_000);
+        assert_eq!(lifetime, Duration::from_secs(120));
+        assert_eq!(expires_at, 1_120);
+        let (lifetime, expires_at) = code_expiry(&json!({}), 1_000);
+        assert_eq!(lifetime, Duration::from_secs(600));
+        assert_eq!(expires_at, 1_600);
     }
 
     /// Without the owner key here nothing is started.
