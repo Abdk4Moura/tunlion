@@ -59,9 +59,11 @@ use crate::present::{human, Progress as ProgressBar};
 /// A control write the daemon loop owns: one ordered writer per link, never
 /// awaited on the loop, so a dead or half-open peer's flow control cannot park
 /// the daemon and frames on one link keep the order the loop queued them in.
-/// A write that fails because the transport is actually closed marks the link
-/// dead as an event (`Ev::DropLink`); a slow or contended write on a live
-/// transport keeps the link and retries the frame in order.
+/// The writer awaits one transport write, which is where the transport's own
+/// backpressure lives; it never re-sends a frame after an error. A write that
+/// fails because the transport is actually closed marks the link dead as an
+/// event (`Ev::DropLink`), or closes the transport when there is no link
+/// identity to name.
 #[derive(Clone)]
 struct QueuedControl {
     msg: serde_json::Value,
@@ -107,31 +109,21 @@ pub(crate) fn spawn_control_send(
     drop(writers);
     tokio::spawn(async move {
         'writer: while let Some(q) = rx.recv().await {
-            loop {
-                let Some(t) = weak.upgrade() else { break 'writer };
-                match t.send_control(&q.msg).await {
-                    Ok(()) => break,
-                    Err(_) => {
-                        if t.is_dead() || !t.is_alive() {
-                            // The transport is actually closed: mark the link
-                            // dead as an event, or close the transport when
-                            // there is no link identity to name.
-                            if let Some((event_tx, pid)) = q.fail.clone() {
-                                let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
-                            } else {
-                                t.force_close();
-                            }
-                            break 'writer;
-                        }
-                        // A slow or contended write on a live transport is
-                        // never a reason to drop the link. Keep this frame at
-                        // the head of the queue and try it again, preserving
-                        // per-link order for everything behind it.
-                        drop(t);
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
+            let Some(t) = weak.upgrade() else { break };
+            if t.send_control(&q.msg).await.is_err() && (t.is_dead() || !t.is_alive()) {
+                // The transport is actually closed: mark the link dead as an
+                // event, or close the transport when there is no link identity
+                // to name.
+                if let Some((event_tx, pid)) = q.fail {
+                    let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
+                } else {
+                    t.force_close();
                 }
+                break 'writer;
             }
+            // A transport that is still alive after an error (a contended send
+            // lock, link kept) keeps its link: the frame is not re-sent and the
+            // writer moves on to the frames behind it.
         }
         let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
         if writers.get(&key).is_some_and(|w| w.tx.is_closed()) {
@@ -1968,12 +1960,14 @@ mod control_writer_tests {
     struct BusyOnce {
         done: tokio::sync::mpsc::UnboundedSender<u64>,
         first: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
         closed: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl Transport for BusyOnce {
         async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("send lock still busy: link kept");
             }
@@ -1989,24 +1983,23 @@ mod control_writer_tests {
     }
 
     #[tokio::test]
-    async fn a_slow_write_on_a_live_link_keeps_the_link_and_the_frame() {
+    async fn an_error_on_a_live_link_keeps_the_link_and_does_not_resend() {
         let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
         let link = Arc::new(BusyOnce {
             done,
             first: std::sync::atomic::AtomicBool::new(true),
+            calls: std::sync::atomic::AtomicUsize::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
         });
         let t: Arc<dyn Transport> = link.clone();
         spawn_control_send(t.clone(), json!({"n": 1}), None);
         spawn_control_send(t.clone(), json!({"n": 2}), None);
-        let mut got = Vec::new();
-        for _ in 0..2 {
-            got.push(tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
-                .await
-                .expect("writer dropped or stalled")
-                .expect("writer ended"));
-        }
-        assert_eq!(got, vec![1, 2], "a contended frame was lost or reordered");
-        assert!(!link.closed.load(std::sync::atomic::Ordering::SeqCst), "a live link was closed on a slow write");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
+            .await
+            .expect("writer dropped or stalled")
+            .expect("writer ended");
+        assert_eq!(got, 2, "the failed frame was re-sent or reordered");
+        assert_eq!(link.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "an error must not be retried");
+        assert!(!link.closed.load(std::sync::atomic::Ordering::SeqCst), "a live link was closed on a write error");
     }
 }
