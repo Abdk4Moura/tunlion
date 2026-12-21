@@ -290,6 +290,12 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
         fleet.contains("Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub)"),
         "the hello refusal must ask check_peer_cut"
     );
+    let cut_arm = fleet.find("Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub)");
+    let revoked_arm = fleet.find("Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub)");
+    assert!(
+        matches!((cut_arm, revoked_arm), (Some(c), Some(r)) if c < r),
+        "the access-store cut refusal must come before the broader revoked check so the cut device receives the signed notice"
+    );
     let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
     assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
     let bind = tunlion_source_scan::body_of(&links, "fn drop_cut_link_on_bind(", "}");

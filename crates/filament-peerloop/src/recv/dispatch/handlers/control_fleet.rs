@@ -439,6 +439,23 @@ impl RecvLoop<'_> {
                             },
                         );
                     }
+                    // Frozen or removed in the access store: refused BEFORE any
+                    // admission, so nothing records or announces the device.
+                    // Before the broader revoked check, so a cut device gets
+                    // the signed objects that cut it and learns its standing.
+                    Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
+                        fleet_unlisted_hellos.remove(&pid);
+                        let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
+                        conn.drop_link_after_refusal(&pid, f);
+                        fleet_pending.remove(&pid);
+                        fleet_verified.remove(&pid);
+                        fleet_standing.forget(&pid);
+                        fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
+                        sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
+                        log.say(&format!(
+                            "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
+                        ));
+                    }
                     Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
                         // A removed key that also claims another record's name
@@ -475,21 +492,6 @@ impl RecvLoop<'_> {
                         // Drop first: its close releases a sync task parked in a write.
                         let _ = conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
-                    }
-                    // Frozen or removed in the access store: refused BEFORE any
-                    // admission, so nothing records or announces the device.
-                    Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
-                        fleet_unlisted_hellos.remove(&pid);
-                        let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
-                        conn.drop_link_after_refusal(&pid, f);
-                        fleet_pending.remove(&pid);
-                        fleet_verified.remove(&pid);
-                        fleet_standing.forget(&pid);
-                        fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                        sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
-                        log.say(&format!(
-                            "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
-                        ));
                     }
                     Ok(ok) => {
                         fleet_unlisted_hellos.remove(&pid);
