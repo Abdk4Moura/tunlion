@@ -64,17 +64,31 @@ H set route-snat true >/dev/null
 H setup --posture files --primary-device --name desktop-vpn \
     --phrase-out "$WORK/recovery.txt" --yes >/dev/null
 H up --detach >/dev/null
+host_l3_ready() {
+    python3 - "$RESULTS/vpn-host-status.json" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        status = json.load(f)
+except Exception:
+    raise SystemExit(1)
+l3 = status.get("l3") if isinstance(status, dict) else None
+if not isinstance(l3, dict) or l3.get("state") != "ready" or l3.get("mode") != "kernel":
+    raise SystemExit(1)
+PY
+}
 for _ in $(seq 1 60); do
-    H status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d.get("data",{}).get("l3",{}).get("state") == "ready"' 2>/dev/null && break
+    H status --json > "$RESULTS/vpn-host-status.json" 2> "$WORK/host-status.err" || true
+    host_l3_ready && break
     sleep 1
 done
-H status --json > "$RESULTS/vpn-host-status.json" 2>/dev/null || true
-python3 - "$RESULTS/vpn-host-status.json" <<'PY' || { echo "host kernel L3 did not become ready"; cat "$RESULTS/vpn-host-status.json"; exit 1; }
-import json, sys
-d = json.load(open(sys.argv[1]))
-l3 = d["data"]["l3"]
-assert l3["state"] == "ready" and l3["mode"] == "kernel", l3
-PY
+if ! host_l3_ready; then
+    echo "host kernel L3 did not become ready: status needs l3.state=ready and l3.mode=kernel"
+    cat "$WORK/host-status.err" 2>/dev/null || true
+    cat "$RESULTS/vpn-host-status.json" 2>/dev/null || true
+    echo
+    exit 1
+fi
 
 PHONE_NAME="phone-vpn"
 # Pair by spoken code. A code for the owner's own device enrols the phone in
@@ -126,6 +140,9 @@ adb install -r "$APP_APK" >/dev/null
 adb install -r "$TEST_APK" >/dev/null
 adb install -r "$PROBE_APK" >/dev/null
 adb install -r "$PROBE_TEST_APK" >/dev/null
+# The VPN consent dialog is the person's one-time grant; this automation
+# grants that consent for the app before the test turns the VPN on.
+adb shell appops set com.tunlion.android ACTIVATE_VPN allow
 
 coproc CTRL { exec python3 -u "$ROOT/android/acceptance/vpn_control.py" 19090; }
 CTRL_PID=$!
