@@ -95,6 +95,25 @@ where
     }
 }
 
+/// Execute a blocking operation that returns a `std::io::Result`. Under the
+/// simulation's inline-blocking mode it runs on the current thread, so the
+/// paused clock and task order do not depend on OS blocking-pool latency; in
+/// production (and outside inline mode) it uses `tokio::task::spawn_blocking`.
+pub async fn run_io<F, R>(f: F) -> std::io::Result<R>
+where
+    F: FnOnce() -> std::io::Result<R> + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(feature = "sim")]
+    if is_sim_blocking_inline() {
+        return f();
+    }
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
 #[cfg(feature = "sim")]
 thread_local! {
     static SIM_PRNG_STATE: std::cell::Cell<u64> =
