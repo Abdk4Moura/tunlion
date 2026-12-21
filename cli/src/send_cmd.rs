@@ -289,9 +289,11 @@ pub(crate) async fn send_cmd(
         // (This verb used to answer it with its own expression, which missed
         // the owner's enrolled devices.)
         crate::require_known_device(target)?;
-        if fleet_indexed_name(target)
-            && !(ctl::daemon_present().await || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1"))
-        {
+        if cold_fleet_refusal(
+            fleet_indexed_name(target),
+            daemon_link_only_target(target),
+            ctl::daemon_present().await || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1"),
+        ) {
             bail!(
                 "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
                  Use its overlay name ({target}) for now, or pair with it directly.",
@@ -529,14 +531,7 @@ pub(crate) async fn send_cmd(
     let key_target: Option<DeviceAddr> = to
         .as_ref()
         .filter(|_| !use_code)
-        .filter(|t| {
-            let name = t.address_form();
-            daemon_link_only(
-                crate::device_names::is_key_member_only(name),
-                crate::device_names::is_unpaired_owner_device(name),
-                fleet_indexed_name(name) && fleet::rv().is_some(),
-            )
-        })
+        .filter(|t| daemon_link_only_target(t.address_form()))
         .cloned();
     if relay {
         if let Some(n) = key_target.as_ref() {
@@ -719,7 +714,7 @@ pub(crate) async fn send_cmd(
     // Falls through silently when there is no daemon or no verified link: then
     // the existing paths apply and nothing is lost.
     let brokered_target: Option<(DeviceAddr, String)> = match (to.as_ref().map(DeviceAddr::address_form), fleet::rv()) {
-        (Some(t), Some(_)) if fleet_indexed_name(t) => match ctl::try_fleet_rendezvous(t).await {
+        (Some(t), Some(_)) if brokers_rendezvous(fleet_indexed_name(t), key_target.is_some()) => match ctl::try_fleet_rendezvous(t).await {
             Some(sec) => {
                 ui::debug(&format!(
                     "fleet: daemon brokered a private rendezvous with '{t}'"
@@ -4518,6 +4513,30 @@ fn daemon_link_only(key_member_only: bool, unpaired_owner_device: bool, fleet_di
     key_member_only || (unpaired_owner_device && !fleet_dialable)
 }
 
+/// [`daemon_link_only`] over the local stores for a target address. Pure over
+/// what the stores answer now.
+fn daemon_link_only_target(name: &str) -> bool {
+    daemon_link_only(
+        crate::device_names::is_key_member_only(name),
+        crate::device_names::is_unpaired_owner_device(name),
+        fleet_indexed_name(name) && fleet::rv().is_some(),
+    )
+}
+
+/// Does a fleet-indexed target get refused here for want of a daemon? Only a
+/// fleet device with a cold fleet path needs one; a member reached over the
+/// daemon's link has its own member refusal below. Pure.
+fn cold_fleet_refusal(fleet_indexed: bool, daemon_link_only: bool, fleet_path_available: bool) -> bool {
+    fleet_indexed && !daemon_link_only && !fleet_path_available
+}
+
+/// May this send broker a private rendezvous for the target? Only a fleet
+/// target with a cold path; a daemon-link-only member rides the daemon's held
+/// link and has no cold dial to broker. Pure.
+fn brokers_rendezvous(fleet_indexed: bool, daemon_link_only: bool) -> bool {
+    fleet_indexed && !daemon_link_only
+}
+
 #[cfg(test)]
 mod answer_owed_tests {
     use super::{answer_owed, Outgoing};
@@ -4733,7 +4752,7 @@ mod exit_drain_tests {
 
 #[cfg(test)]
 mod daemon_link_name_tests {
-    use super::{daemon_link_name, daemon_link_only};
+    use super::{brokers_rendezvous, cold_fleet_refusal, daemon_link_name, daemon_link_only};
 
     /// A fleet sibling, which holds no pair secret, is a device the daemon
     /// may hold a link to, exactly like a paired one (#930). Before, a fleet
@@ -4757,6 +4776,20 @@ mod daemon_link_name_tests {
         assert!(daemon_link_only(false, true, false), "an owner device with no fleet secret");
         assert!(!daemon_link_only(false, true, true), "a fleet-dialable owner device");
         assert!(!daemon_link_only(false, false, false));
+    }
+
+    /// A member that rides the daemon's held link is never refused as a fleet
+    /// device without a daemon, and never brokers a cold rendezvous; a fleet
+    /// device with a cold path is refused without one and brokers with one.
+    #[test]
+    fn a_member_that_rides_the_daemon_link_is_not_a_cold_fleet_target() {
+        assert!(!cold_fleet_refusal(true, true, false), "a daemon-link-only member has its own refusal");
+        assert!(cold_fleet_refusal(true, false, false), "a cold fleet target needs the daemon");
+        assert!(!cold_fleet_refusal(true, false, true), "a cold fleet target with a daemon works");
+        assert!(!cold_fleet_refusal(false, false, false), "not fleet-indexed");
+        assert!(!brokers_rendezvous(true, true), "a daemon-link-only member never brokers");
+        assert!(brokers_rendezvous(true, false), "a cold fleet target brokers");
+        assert!(!brokers_rendezvous(false, false), "a paired target does not broker");
     }
 }
 
