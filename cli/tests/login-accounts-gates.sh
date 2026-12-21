@@ -102,7 +102,7 @@ else
   # 0750) is not reachable: the gate runs its own copy from $WORK (0755)
   # rather than skipping the arm, so all of R runs.
   if ! sudo -n -u nobody test -x "$BIN" 2>/dev/null; then
-    mkdir -p "$WORK/bin" && chmod 755 "$WORK/bin" && cp "$BIN" "$WORK/bin/tunlion" && chmod 755 "$WORK/bin/tunlion" \
+    mkdir -p "$WORK/bin" && chmod 755 "$WORK/bin" && cp "$BIN" "$WORK/bin/tunlion.new.$$" && chmod 755 "$WORK/bin/tunlion.new.$$" && mv -f "$WORK/bin/tunlion.new.$$" "$WORK/bin/tunlion" \
       || { echo "setup: could not copy $BIN where nobody can run it"; exit 2; }
     BIN="$WORK/bin/tunlion"
     sudo -n -u nobody test -x "$BIN" || { echo "setup: nobody cannot run $BIN even from $WORK"; exit 2; }

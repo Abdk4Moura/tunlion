@@ -79,9 +79,7 @@ fn restart_replaces_a_detached_daemon_with_the_new_binary_and_reports_it() {
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let installed = bin_dir.join("tunlion");
-    std::fs::copy(bin(), &installed).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::install_binary::install_binary(&bin(), &installed);
     setup(&dir, &installed);
     let server = "http://127.0.0.1:9";
     let (code, out, err) = text(&run(
@@ -98,10 +96,7 @@ fn restart_replaces_a_detached_daemon_with_the_new_binary_and_reports_it() {
 
     // Atomic replacement, as `tunlion update` does: the running process keeps
     // the unlinked old inode; the path now names a new binary.
-    let staging = bin_dir.join("tunlion.new");
-    std::fs::copy(bin(), &staging).unwrap();
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&staging, &installed).unwrap();
+    crate::install_binary::install_binary(&bin(), &installed);
 
     let (code, out, err) = text(&run(&dir, &installed, &["restart", "--yes"]));
     assert_eq!(code, Some(0), "restart failed: {out}\n{err}");

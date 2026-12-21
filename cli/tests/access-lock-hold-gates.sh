@@ -44,11 +44,12 @@ command -v flock >/dev/null || { echo "flock(1) is required"; exit 2; }
 # Two CPUs, as on the box it happened on: two runtime workers.
 BIN="$WORK/tunlion"
 if command -v taskset >/dev/null && taskset -c 0,1 true 2>/dev/null; then
-  printf '#!/bin/sh\nexec taskset -c 0,1 %s "$@"\n' "$REAL_BIN" >"$BIN"
+  printf '#!/bin/sh\nexec taskset -c 0,1 %s "$@"\n' "$REAL_BIN" >"$BIN.new.$$"
 else
-  printf '#!/bin/sh\nexec %s "$@"\n' "$REAL_BIN" >"$BIN"
+  printf '#!/bin/sh\nexec %s "$@"\n' "$REAL_BIN" >"$BIN.new.$$"
 fi
-chmod +x "$BIN"
+chmod +x "$BIN.new.$$"
+mv -f "$BIN.new.$$" "$BIN"
 
 O_ENV=(env TUNLION_CONFIG_DIR="$DA")
 

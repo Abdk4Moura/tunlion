@@ -20,9 +20,9 @@ impl FakeIp {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let ip = bin.join("ip");
+        let script = dir.path().join("ip.sh");
         fs::write(
-            &ip,
+            &script,
             r#"#!/bin/sh
 D=$(dirname "$0")/..
 printf '%s\n' "$*" >> "$D/log"
@@ -35,7 +35,13 @@ case "$*" in
 "#,
         )
         .unwrap();
-        fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)).unwrap();
+        // cp copies in its own process, so the script's executable inode is
+        // never open for writing in this test process when it forks to run ip.
+        let staged = bin.join("ip.new");
+        let copied = std::process::Command::new("cp").arg(&script).arg(&staged).status().unwrap();
+        assert!(copied.success(), "copy fake ip: {copied}");
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&staged, bin.join("ip")).unwrap();
         let old_path = std::env::var_os("PATH").unwrap();
         let paths = std::iter::once(bin).chain(std::env::split_paths(&old_path));
         std::env::set_var("PATH", std::env::join_paths(paths).unwrap());

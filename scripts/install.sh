@@ -16,6 +16,17 @@ INSTALL_DIR="${TUNLION_INSTALL_DIR:-$HOME/.local/bin}"
 say() { printf '\033[1mtunlion:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31mtunlion:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Install one executable atomically: stage it beside the destination, then
+# rename over it. A running copy keeps its old inode and the path never names
+# a file that is still open for writing.
+install_file() {
+  if install -m 755 "$1" "$2.new.$$" && mv -f "$2.new.$$" "$2"; then
+    return 0
+  fi
+  rm -f "$2.new.$$"
+  die "could not install $2"
+}
+
 # `tl` is a convenience alias, not a globally reserved command. Preserve any
 # existing command found on PATH and only replace our own symlink on upgrades.
 install_tl_alias() {
@@ -105,16 +116,16 @@ say "checksum verified"
 mkdir -p "$INSTALL_DIR"
 tar -xzf "$TMP/$ASSET" -C "$TMP"
 [ -f "$TMP/tunlion" ] || die "archive $ASSET did not contain tunlion"
-install -m 755 "$TMP/tunlion" "$INSTALL_DIR/tunlion"
+install_file "$TMP/tunlion" "$INSTALL_DIR/tunlion"
 say "installed $INSTALL_DIR/tunlion ($("$INSTALL_DIR/tunlion" --version 2>/dev/null || echo "$TAG"))"
 # The macOS Touch ID owner key's helper runs from beside the CLI. Absent on
 # other platforms, so nothing is installed there.
 if [ -f "$TMP/tunlion-touchid" ]; then
-  install -m 755 "$TMP/tunlion-touchid" "$INSTALL_DIR/tunlion-touchid"
+  install_file "$TMP/tunlion-touchid" "$INSTALL_DIR/tunlion-touchid"
   say "installed $INSTALL_DIR/tunlion-touchid (Touch ID owner key)"
 fi
 if [ -f "$TMP/tunlion-fido" ]; then
-  install -m 755 "$TMP/tunlion-fido" "$INSTALL_DIR/tunlion-fido"
+  install_file "$TMP/tunlion-fido" "$INSTALL_DIR/tunlion-fido"
   say "installed $INSTALL_DIR/tunlion-fido (security key owner keys)"
 fi
 install_tl_alias

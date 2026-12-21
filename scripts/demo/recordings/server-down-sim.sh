@@ -88,7 +88,7 @@ sim_setup() {
   local bin=${1:?BIN} py=${2:?PYTHON} backend=${3:?BACKEND_DIR}
   sim_teardown >/dev/null 2>&1
   mkdir -p "$SIM/bin" "$SIM/hA" "$SIM/hB" "$SIM/A" "$SIM/B"
-  cp "$bin" "$SIM/bin/tunlion"
+  cp "$bin" "$SIM/bin/tunlion.new.$$" && mv -f "$SIM/bin/tunlion.new.$$" "$SIM/bin/tunlion"
   sim_net || return 3
   ( cd "$backend" && exec env PORT="$SIM_PORT" FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
       FIL_CLAIM_LIMIT=1000000 "$py" app.py ) >"$SIM/backend.log" 2>&1 3>&- 9>&- &

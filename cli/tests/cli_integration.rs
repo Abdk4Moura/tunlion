@@ -21,6 +21,8 @@ mod devices_status_tests;
 mod home_env_guard;
 #[path = "cli_integration/id_json_tests.rs"]
 mod id_json_tests;
+#[path = "cli_integration/install_binary.rs"]
+mod install_binary;
 #[path = "cli_integration/l3_state_cli.rs"]
 mod l3_state_cli;
 #[path = "cli_integration/man_install_tests.rs"]
@@ -79,3 +81,5 @@ mod one_refusal_code;
 mod one_refusal_heads;
 #[path = "cli_integration/one_standing_words.rs"]
 mod one_standing_words;
+#[path = "cli_integration/one_binary_install.rs"]
+mod one_binary_install;

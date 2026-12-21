@@ -1,5 +1,5 @@
 {
- "total": 563,
+ "total": 562,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -19,7 +19,7 @@
   "cli/tests/ask-phone-daemons.sh": 2,
   "cli/tests/ask-tty-gates.sh": 1,
   "cli/tests/capability_harness.rs": 7,
-  "cli/tests/cli_integration/daemon_identity_tests.rs": 3,
+  "cli/tests/cli_integration/daemon_identity_tests.rs": 2,
   "cli/tests/cli_integration/proxy_http_pac_tests.rs": 3,
   "cli/tests/cli_integration/up_already_running_tests.rs": 2,
   "cli/tests/concurrent-code-gates.sh": 3,
