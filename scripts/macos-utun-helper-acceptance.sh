@@ -256,6 +256,16 @@ chaos_ready() { # from-line
     && wait_log "$CFG/daemon.log" "$1" 'L3 route to' 60 \
     && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60
 }
+chaos_route_live() { # [max seconds]: one HTTP GET by overlay IP, same validated token
+  local secs="${1:-20}" got
+  got=$(env -u http_proxy -u https_proxy -u all_proxy curl -fsS --max-time "$secs" -g "http://[$PEER_V6]:8766/token.txt" | shasum -a 256 | cut -d' ' -f1)
+  [ -n "$got" ] && [ "$got" = "$(cat "$INV/token.sha256")" ]
+}
+chaos_bound_left() { # T0 milliseconds: whole seconds left inside the 30s bound
+  local left=$(( 30000 - ($(monotonic_ms) - "$1") ))
+  [ "$left" -gt 1000 ] || return 1
+  printf '%s\n' $(( (left + 999) / 1000 ))
+}
 chaos_ping() { # seconds
   local out rc
   out=$(bounded "$1" ping6 -c1 -i1 "$PEER_NAME" 2>&1); rc=$?
@@ -290,7 +300,7 @@ fi
 
 T down --yes >>"$EV/mac.log" 2>&1 || true
 chaos_start
-if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+if chaos_ready "$CHAOS_FROM" && chaos_route_live 20 && chaos_ping 20; then
   rec chaos-baseline-ping PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 before SIGKILL"
 else
   rec chaos-baseline-ping FAIL "before SIGKILL: $(tail -5 "$EV/chaos-ping.txt" 2>/dev/null)"
@@ -340,7 +350,7 @@ if [ -n "$CHILD_PID" ]; then
     rec chaos-leftover-sweep FAIL "the restarted daemon never logged the leftover sweep: $(tail -10 "$CFG/daemon.log")"
   fi
   kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-sweep PASS "setsid child $CHILD_PID survived the restart sweep" || rec chaos-child-survived-sweep FAIL "the sweep killed the escaped child"
-  if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+  if chaos_ready "$CHAOS_FROM" && left=$(chaos_bound_left "$T0") && chaos_route_live "$left" && chaos_ping 20; then
     T1=$(monotonic_ms); elapsed=$((T1 - T0))
     if [ "$elapsed" -le 30000 ]; then
       rec chaos-ping-by-name PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 ${elapsed}ms after SIGKILL (bound 30000ms)"
@@ -411,7 +421,7 @@ esac
 if [ -n "${HOLDER_PID:-}" ]; then
   T0=$(monotonic_ms)
   chaos_start
-  if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+  if chaos_ready "$CHAOS_FROM" && left=$(chaos_bound_left "$T0") && chaos_route_live "$left" && chaos_ping 20; then
     T1=$(monotonic_ms); elapsed=$((T1 - T0))
     if [ "$elapsed" -le 30000 ]; then
       rec chaos-second-owner PASS "ping6 $PEER_NAME by name answered ${elapsed}ms after the second owner existed (bound 30000ms)"
