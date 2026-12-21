@@ -1,6 +1,7 @@
 //! Fleet control messages: hellos, nonces, announces, grants and the roster.
 
 use super::*;
+use crate::recv::fleet::VerifiedHello;
 
 /// A link nonce as peers send it: standard base64, padding optional (what
 /// `filament_overlay::unb64` reads), decoded here so fleet admission does not
@@ -340,34 +341,35 @@ impl RecvLoop<'_> {
                 let own_overlay: Option<[u8; 32]> = None;
                 // Known in every build, the fleet-only Android core included.
                 let own_cert_key: Option<[u8; 32]> = ports.identity.local_device_cert().map(|c| c.device_pub);
+                let decision = match &verdict {
+                    Ok(ok) => Some(crate::recv::fleet::verified_hello(
+                        fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key),
+                        sibling_link,
+                        || super::control_links::check_peer_cut(access_cache, &ok.device_pub),
+                        || ports.identity.device_cert_revoked(&ok.device_pub),
+                        || ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()),
+                    )),
+                    Err(_) => None,
+                };
                 match verdict {
                     // A verified hello carrying this device's own key
                     // is never admitted as a peer.
-                    Ok(ok) if fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key) => {
+                    Ok(ok) if decision == Some(VerifiedHello::OwnDeviceKey) => {
                         fleet_unlisted_hellos.remove(&pid);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: {}",
                             fleet_bind::OWN_DEVICE_KEY
                         ));
-                        fleet_hello_note(
-                            log.as_ref(),
-                            fleet_trace.as_deref(),
-                            &format!(
-                                "fhello-verdict {fhello_ctx} outcome=refused why={} dev={}",
-                                fleet_bind::OWN_DEVICE_KEY,
-                                hex::encode(ok.device_pub)
-                            ),
-                        );
-                        fleet_step(
+                        refuse_hello(
                             log.as_ref(),
                             daemon,
                             fleet_trace.as_deref(),
                             &conn,
                             &pid,
-                            "refused",
+                            &fhello_ctx,
                             fleet_bind::OWN_DEVICE_KEY,
+                            &ok.device_pub,
                             hello_cb,
-                            &hex::encode(ok.device_pub)[..16],
                         );
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
@@ -375,11 +377,7 @@ impl RecvLoop<'_> {
                         conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
-                    Ok(ok)
-                        if sibling_link
-                            && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
-                    {
+                    Ok(ok) if decision == Some(VerifiedHello::NotMember) => {
                         // Certificate fine, the access store does not
                         // hold the key as a member yet: not admitted.
                         // Re-tried when membership arrives over gossip
@@ -416,22 +414,11 @@ impl RecvLoop<'_> {
                     }
                     // Frozen or removed in the access store: refused BEFORE any
                     // admission, so nothing records or announces the device.
-                    // Before the broader revoked check, so a cut device gets
-                    // the signed objects that cut it and learns its standing.
-                    Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
-                        fleet_unlisted_hellos.remove(&pid);
-                        let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
-                        conn.drop_link_after_refusal(&pid, f);
-                        fleet_pending.remove(&pid);
-                        fleet_verified.remove(&pid);
-                        fleet_standing.forget(&pid);
-                        fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                        sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
-                        log.say(&format!(
-                            "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
-                        ));
-                    }
-                    Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {
+                    // The same verdict also answers a revoked key: the cut
+                    // outcome is told with the signed objects that cut it,
+                    // and every refusal emits the verdict line and the
+                    // transplant line when the key claims an existing name.
+                    Ok(ok) if matches!(decision, Some(VerifiedHello::CutInStore | VerifiedHello::Revoked)) => {
                         fleet_unlisted_hellos.remove(&pid);
                         // A removed key that also claims another record's name
                         // is a squat too, and is named one: the transplant
@@ -439,33 +426,35 @@ impl RecvLoop<'_> {
                         if let Some(shown) = claimed_name_taken(ports.store.as_ref(), &ok.claimed_name) {
                             log.critical(&name_taken_line(&shown));
                         }
+                        let cut_in_store = decision == Some(VerifiedHello::CutInStore);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
                             hex::encode(ok.device_pub)
                         ));
-                        fleet_hello_note(
-                            log.as_ref(),
-                            fleet_trace.as_deref(),
-                            &format!(
-                                "fhello-verdict {fhello_ctx} outcome=refused why=device-revoked dev={}",
-                                hex::encode(ok.device_pub)
-                            ),
-                        );
-                        fleet_step(
+                        refuse_hello(
                             log.as_ref(),
                             daemon,
                             fleet_trace.as_deref(),
                             &conn,
                             &pid,
-                            "refused",
+                            &fhello_ctx,
                             "device-revoked",
+                            &ok.device_pub,
                             hello_cb,
-                            &hex::encode(ok.device_pub)[..16],
                         );
+                        if cut_in_store {
+                            let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
+                            conn.drop_link_after_refusal(&pid, f);
+                            fleet_verified.remove(&pid);
+                            fleet_standing.forget(&pid);
+                            log.say(&format!(
+                                "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
+                            ));
+                        } else {
+                            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        }
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                        // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     Ok(ok) => {
@@ -1651,6 +1640,40 @@ mod sibling_name_tests {
 /// peer-controlled, and an unbounded one would be a log/record flood).
 fn bounded_claim(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> String {
     store.sanitize_device_name(claimed).chars().take(64).collect()
+}
+
+/// The one refusal verdict for a verified fleet hello: the trace verdict and
+/// the fleet step carry the same reason, so every refusal reaches a gate's
+/// evidence and an operator's log alike.
+#[allow(clippy::too_many_arguments)]
+fn refuse_hello(
+    log: &dyn LogSink,
+    daemon: bool,
+    fleet_trace: Option<&std::path::Path>,
+    conn: &Conn,
+    pid: &str,
+    fhello_ctx: &str,
+    why: &str,
+    device_pub: &[u8; 32],
+    hello_cb: &str,
+) {
+    let dev = hex::encode(device_pub);
+    fleet_hello_note(
+        log,
+        fleet_trace,
+        &format!("fhello-verdict {fhello_ctx} outcome=refused why={why} dev={dev}"),
+    );
+    fleet_step(
+        log,
+        daemon,
+        fleet_trace,
+        conn,
+        pid,
+        "refused",
+        why,
+        hello_cb,
+        &dev[..16],
+    );
 }
 
 /// The claimed name, as the store keys it, when an EXISTING record holds it:

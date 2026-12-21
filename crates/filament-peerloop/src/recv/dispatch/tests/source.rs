@@ -286,16 +286,37 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
     let links = PRODUCTION.iter().find(|(p, _)| *p == "dispatch/handlers/control_links.rs").expect("control_links.rs is listed");
     let fleet = tunlion_source_scan::production(fleet.1);
     let links = tunlion_source_scan::production(links.1);
+    let decision = fleet.matches("crate::recv::fleet::verified_hello(").count();
+    assert_eq!(decision, 1, "the verified hello has one decision");
+    for (needle, why) in [
+        ("super::control_links::check_peer_cut(access_cache, &ok.device_pub)", "the decision asks the access store's cut verdict"),
+        ("ports.identity.device_cert_revoked(&ok.device_pub)", "the decision asks the broader revoked verdict"),
+        ("ports.identity.sibling_admissible(&ok.device_pub, host.now_secs())", "the decision asks the store membership"),
+    ] {
+        assert!(fleet.contains(needle), "{why}: missing {needle}");
+    }
+    // One refusal emitter writes the verdict for every refusal reason, so a
+    // cut device is seen as evaluated (fhello-verdict + fleet step) just like
+    // a revoked one.
+    let refusal = tunlion_source_scan::body_of(&fleet, "fn refuse_hello(", "}");
     assert!(
-        fleet.contains("Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub)"),
-        "the hello refusal must ask check_peer_cut"
+        refusal.contains("fhello-verdict") && refusal.contains("outcome=refused") && refusal.contains("fleet_step("),
+        "refuse_hello emits the one refusal verdict:\n{refusal}"
     );
-    let cut_arm = fleet.find("Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub)");
-    let revoked_arm = fleet.find("Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub)");
-    assert!(
-        matches!((cut_arm, revoked_arm), (Some(c), Some(r)) if c < r),
-        "the access-store cut refusal must come before the broader revoked check so the cut device receives the signed notice"
+    assert_eq!(
+        fleet.matches("outcome=refused").count(),
+        1,
+        "only refuse_hello emits a refused verdict"
     );
+    assert!(fleet.matches("refuse_hello(").count() >= 3, "own-key and cut/revoked refusals go through refuse_hello");
+    // A cut device is told with the signed cut objects; it also gets the
+    // transplant line when it claims an existing record's name.
+    let cut_arm = fleet.find("VerifiedHello::CutInStore | VerifiedHello::Revoked").expect("the one refusal arm");
+    let after = &fleet[cut_arm..];
+    let arm = &after[..after.find("Ok(ok) => {").expect("the admit arm follows")];
+    for needle in ["name_taken_line(&shown)", "cert_revoked_frame(", "drop_link_after_refusal(", "refuse_hello("] {
+        assert!(arm.contains(needle), "the refusal arm must keep {needle}:\n{arm}");
+    }
     let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
     assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
     let bind = tunlion_source_scan::body_of(&links, "fn drop_cut_link_on_bind(", "}");
