@@ -45,6 +45,9 @@ pub struct ResilienceState {
     /// moved, its frames and the `path-promote` behind them, is still this
     /// link's (`source_current`). The flag is set when the relay is released.
     pub draining: SimHashMap<net::SourceId, (String, Arc<std::sync::atomic::AtomicBool>)>,
+    /// Peers whose warm-send session asked to move onto a direct path this end
+    /// was still adopting; answered once the adoption lands or the attempt ends.
+    pub deferred_handoff: SimHashSet<String>,
     /// P3 (GAP-3): the WARM-REDUNDANCY selectivity gate. TRUE only for long-lived
     /// / interactive sessions (the `up`/`up --shell` daemon acceptor; a transfer
     /// flagged interactive via `TUNLION_WARM_STANDBY=1` standing in for a tunnel),
@@ -899,6 +902,14 @@ impl Conn {
             .is_some_and(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Whether link `pid` is still draining any replaced path.
+    pub(super) fn draining_path(&self, pid: &str) -> bool {
+        self.resil
+            .draining
+            .values()
+            .any(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Rung (d) for a CLI-to-CLI link (design step 3): move the wedged direct
     /// link onto the same QUIC link relayed through TURN, and build no WebRTC
     /// link. Taken when the link is a direct (QUIC) one to a peer that is not
@@ -996,17 +1007,17 @@ impl Conn {
     /// this end's own switch is still verifying, the answer waits for the
     /// adoption (or its failure). With no switch under way, `path-declined`.
     pub(super) async fn on_upgrade_path_promote(&mut self, pid: &str) {
-        let moved = self
-            .resil
-            .draining
-            .values()
-            .any(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed));
+        let moved = self.draining_path(pid);
         self.log.debug(&format!(
             "tunlion: UPGRADE-HANDOFF peer={pid}: asked to move a send (this end moved: {moved})"
         ));
         if !moved {
             if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
                 up.handoff_asked = true;
+                return;
+            }
+            if self.direct_pending.contains_key(pid) {
+                self.resil.deferred_handoff.insert(pid.to_string());
                 return;
             }
         }
@@ -1025,12 +1036,13 @@ impl Conn {
 
     /// Answer a waiting `path-promote` for link `pid`, if one waits.
     pub(super) fn answer_upgrade_handoff(&mut self, pid: &str, moved: bool) {
-        let asked = self
+        let probe_asked = self
             .resil
             .upgrade_probe
             .get_mut(pid)
             .is_some_and(|up| std::mem::take(&mut up.handoff_asked));
-        if asked {
+        let cold_asked = self.resil.deferred_handoff.remove(pid);
+        if probe_asked || cold_asked {
             self.answer_upgrade_handoff_now(pid, moved);
         }
     }
@@ -1445,6 +1457,31 @@ fn release_retiring(retiring: RetiringLink) {
             t.force_close();
         });
     }
+}
+
+/// Retire the live path a cold direct adoption just replaced: keep reading it
+/// while it drains (`source_current`), move every gated warm send onto `next`
+/// at a frame boundary, then close the old path once it is quiet.
+pub(super) fn retire_replaced_path(
+    &mut self,
+    pid: &str,
+    retiring: RetiringLink,
+    next: Arc<dyn Transport>,
+) {
+    self.resil
+        .draining
+        .retain(|_, (_, released)| !released.load(std::sync::atomic::Ordering::Relaxed));
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    self.resil
+        .draining
+        .insert(retiring.source, (pid.to_string(), released.clone()));
+    let (who, log) = (pid.to_string(), self.log.clone());
+    tokio::spawn(async move {
+        let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
+        crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
+        Self::release_retiring_when_quiet(retiring).await;
+        released.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
     pub(super) async fn perform_upgrade(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) {

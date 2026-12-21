@@ -12135,3 +12135,102 @@ async fn a_link_built_on_a_secret_no_pairing_holds_is_born_a_stranger() {
         assert_eq!(conn.links[pid].principal_kind, want, "{pid}: the principal a built link is born with");
     }
 }
+
+/// A warm send already riding a live WebRTC link is moved onto the direct
+/// path at a frame boundary when cold adoption replaces that link; the old
+/// path stays readable until the handoff completes.
+#[tokio::test]
+async fn adopting_direct_over_a_serving_webrtc_link_hands_off_a_warm_send() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-cold-handoff";
+    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    conn.links
+        .insert(pid.into(), relay_link(pid, "peer", "peer", old.clone()));
+    let gate = crate::l2::warm_send::gate_for(pid, old.clone());
+    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
+    let attempt = quic.attempt_id().unwrap();
+    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(matches!(
+        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    let old_source = old.source_id().unwrap();
+    assert!(
+        conn.draining_for(pid, old_source),
+        "the replaced path stopped draining before the handoff"
+    );
+    let mut promoted = false;
+    for _ in 0..1000 {
+        if rec_log(&log).iter().any(|l| l == "webrtc:path-promote") {
+            promoted = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        promoted,
+        "adoption did not ask the send to move: {:?}",
+        rec_log(&log)
+    );
+    assert!(
+        crate::l2::warm_send::answer_handoff(pid, Some(quic.clone())),
+        "no warm send was waiting for the move to land"
+    );
+    let mut moved = false;
+    for _ in 0..1000 {
+        if gate.serves_on(&quic) {
+            moved = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(moved, "the warm send stayed on the replaced path");
+}
+
+/// A peer's path-promote that arrives while this end is still adopting the
+/// direct path is answered when the adoption lands, not declined early.
+#[tokio::test]
+async fn a_path_promote_before_cold_direct_adoption_is_answered_when_it_lands() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-cold-handoff-early";
+    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    conn.links
+        .insert(pid.into(), relay_link(pid, "peer", "peer", old.clone()));
+    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
+    let attempt = quic.attempt_id().unwrap();
+    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(
+        conn.on_promote_control(pid, &handoff::message(handoff::PATH_PROMOTE))
+            .await
+    );
+    assert!(
+        rec_log(&log).is_empty(),
+        "answered before the direct path was adopted: {:?}",
+        rec_log(&log)
+    );
+    assert!(matches!(
+        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    let mut answered = false;
+    for _ in 0..1000 {
+        if rec_log(&log).iter().any(|l| l == "quic:path-promoted") {
+            answered = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        answered,
+        "the waiting send was not told the move landed: {:?}",
+        rec_log(&log)
+    );
+}

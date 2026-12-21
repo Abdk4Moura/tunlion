@@ -1060,7 +1060,8 @@ impl Conn {
             .map(|(pid, events)| (pid.clone(), events.generation))
             .collect();
         for (pid, generation) in linked {
-            let current = self.links.get(&pid).map(|l| l.generation) == Some(generation);
+            let current = self.links.get(&pid).map(|l| l.generation) == Some(generation)
+                || self.draining_path(&pid);
             if !current {
                 self.sources.link_events.remove(&pid);
                 continue;
