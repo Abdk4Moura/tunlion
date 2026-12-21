@@ -1,5 +1,5 @@
 use super::direct::DirectReadyCheck;
-use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
+use super::{Conn, DirectAdoption, DirectAuth, DropOutcome, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
 use crate::limits::{STALL_MAX_REPAIRS, VERIFY_PROBE_SID};
 use crate::resilience;
@@ -758,7 +758,10 @@ impl Conn {
             let known = l.expected_secret.clone();
             let info = l.info.clone();
             let was_active = self.is_active(pid);
-            self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
+            if let DropOutcome::Kept(why) = self.retire_link(pid, DropReason::StallTeardown) {
+                // The re-dial below then builds alongside as a candidate.
+                self.log.debug(&format!("tunlion: STALL-REDIAL peer={pid}: the incumbent stays ({why}); the new path builds beside it"));
+            }
             if let Some(binding) = known {
                 self.redial_direct(pid, &binding).await;
                 if was_active {
@@ -824,7 +827,9 @@ impl Conn {
         // here even if a secret is known: direct is what just failed, and
         // relay is a WebRTC path, so we go straight to `establish`
         // (relay-only ICE).
-        self.retire_link(pid, DropReason::StallTeardown);
+        if let DropOutcome::Kept(why) = self.retire_link(pid, DropReason::StallTeardown) {
+            self.log.debug(&format!("tunlion: STALL-RELAY peer={pid}: the incumbent stays ({why}); the relay builds beside it"));
+        }
         if let Some((name, secret)) = &known {
             self.note_binding(pid, (name.clone(), secret.clone()));
         }

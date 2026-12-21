@@ -402,7 +402,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                     }
                     for pid in gone {
                         channel_digest_absent.remove(&pid);
-                        conn.retire_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
+                        let _ = conn.retire_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
                         who.remove(&pid);
                     }
                 }

@@ -6,6 +6,12 @@ use super::*;
 impl RecvLoop<'_> {
     /// Links whose transport died (budget phase `link-health`).
     pub(in crate::recv::dispatch) async fn link_health(&mut self) {
+        // A close an arbiter decided where no caller could close (an unlink)
+        // is carried out.
+        for pid in std::mem::take(&mut self.conn.arbiter_closes) {
+            self.log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
+            self.drop_duplicate_link(&pid).await;
+        }
         let RecvLoop {
             ref log,
             #[cfg(feature = "pty-server")]
@@ -68,7 +74,7 @@ impl RecvLoop<'_> {
                 let held = fleet_unlisted_hellos.remove(&pid).is_some();
                 let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
                 // Drop first: its close releases a sync task parked in a write.
-                conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
+                let _ = conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
                 if unadmitted {
                     conn.retire_sid_unadmitted(&pid);
                 }
