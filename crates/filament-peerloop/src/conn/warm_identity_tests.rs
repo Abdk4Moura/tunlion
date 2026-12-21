@@ -3443,6 +3443,48 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     assert!(verified.contains(pid), "a verdict on the installed binding was dropped");
 }
 
+/// A restarted peer's new daemon link proves the same device key: its
+/// verified hello retires the earlier daemon link at once, even while the
+/// old transport still reads alive and Up. Otherwise the old half-open link
+/// squats until the heartbeat timeout.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_device() {
+    use crate::recv::dispatch::admit_verified_fleet_hello;
+    use crate::recv::fleet_bind::Standing;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [2u8; 32];
+    let pid = "sid-new";
+    let mut old = linked_direct("sid-old", "mac", "uid-mac", FakeQuic::idle(120_000));
+    old.peer_daemon = true;
+    old.identity_device_pub = Some(key);
+    old.trusted = false;
+    old.expected_secret = None;
+    conn.links.insert("sid-old".into(), old);
+    let mut new = linked_direct(pid, "mac", "uid-mac", FakeQuic::idle(120_000));
+    new.peer_daemon = true;
+    new.trusted = false;
+    new.expected_secret = None;
+    conn.links.insert(pid.into(), new);
+    let mut standing = Standing::default();
+    let mut verified = std::collections::HashSet::new();
+    admit_verified_fleet_hello(
+        &mut conn,
+        &mut standing,
+        &mut verified,
+        pid,
+        Some("mac".into()),
+        [1u8; 32],
+        key,
+        u64::MAX,
+    );
+    assert!(conn.links.contains_key(pid), "the verified replacement link was dropped");
+    assert!(
+        !conn.links.contains_key("sid-old"),
+        "the earlier daemon link of the same device survived the verified hello"
+    );
+}
+
 /// Code authority follows the old-peer promotion: the direct link the
 /// ceremony's armed attempt publishes holds; another attempt is refused.
 #[tokio::test]

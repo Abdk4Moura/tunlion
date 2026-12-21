@@ -65,6 +65,27 @@ pub fn link_is_shaped(trusted: bool, bound_secret: Option<&str>, pairings: &[cra
     !trusted && !secret_is_pairing(pairings, bound_secret)
 }
 
+/// Does the peer on `pid` already have a fleet-shaped link under another
+/// session id for the same device (`uid`)? One device runs one daemon, so a
+/// restarted sibling's new sid carries the same uid as the half-open link on
+/// its old sid. The old link is still the fleet relationship's evidence for
+/// the new sid's offer, which can then arm a new attempt and let its verified
+/// fleet-hello supersede the old link. `links` holds `(sid, uid, trusted,
+/// bound secret)`. Pure.
+pub fn fleet_link_on_same_device(
+    links: &[(String, Option<String>, bool, Option<String>)],
+    pid: &str,
+    uid: Option<&str>,
+    pairings: &[crate::recv::store::Pairing],
+) -> bool {
+    let Some(uid) = uid else { return false };
+    links.iter().any(|(sid, link_uid, trusted, bound)| {
+        sid != pid
+            && link_uid.as_deref() == Some(uid)
+            && link_is_shaped(*trusted, bound.as_deref(), pairings)
+    })
+}
+
 /// What a ready link does with the fleet hello/nonce exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FleetExchange {
@@ -581,5 +602,48 @@ mod standing_expiry_tests {
             after.contains("end_standing_on_adoption(fleet_verified, fleet_standing, &pid)"),
             "links.rs: an adopted link keeps the fleet standing its old transport earned"
         );
+    }
+}
+
+#[cfg(test)]
+mod fleet_link_on_same_device_tests {
+    use super::fleet_link_on_same_device;
+    use crate::recv::store::Pairing;
+
+    #[test]
+    fn a_fleet_shaped_link_on_another_sid_of_the_same_device_is_evidence() {
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        let link = |sid: &str, uid: Option<&str>, trusted: bool, secret: Option<&str>| {
+            (
+                sid.to_string(),
+                uid.map(str::to_string),
+                trusted,
+                secret.map(str::to_string),
+            )
+        };
+        // Restarted sibling: the old sid holds the fleet-shaped link, the
+        // new sid has none yet, both carry the same device uid.
+        let links = vec![
+            link("sid-old", Some("uid-b"), false, Some("fleet-rv")),
+            link("sid-other", Some("uid-c"), false, Some("fleet-rv")),
+        ];
+        assert!(fleet_link_on_same_device(&links, "sid-new", Some("uid-b"), &pairings));
+        // A link on the same sid is the linked case, not this one.
+        assert!(!fleet_link_on_same_device(&links, "sid-old", Some("uid-b"), &pairings));
+        // Different device, no uid, or a paired/trusted link is no evidence.
+        assert!(!fleet_link_on_same_device(&links, "sid-new", Some("uid-z"), &pairings));
+        assert!(!fleet_link_on_same_device(&links, "sid-new", None, &pairings));
+        assert!(!fleet_link_on_same_device(
+            &[link("sid-old", Some("uid-b"), false, Some("pair-secret"))],
+            "sid-new",
+            Some("uid-b"),
+            &pairings,
+        ));
+        assert!(!fleet_link_on_same_device(
+            &[link("sid-old", Some("uid-b"), true, None)],
+            "sid-new",
+            Some("uid-b"),
+            &pairings,
+        ));
     }
 }

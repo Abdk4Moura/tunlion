@@ -1104,13 +1104,33 @@ impl RecvLoop<'_> {
                         // fleet-pending until the certificate hello
                         // verifies, and that is where a revoked peer is
                         // refused.
+                        let pairings = host.pairings();
+                        let links: Vec<(String, Option<String>, bool, Option<String>)> = conn
+                            .links
+                            .iter()
+                            .map(|(sid, l)| {
+                                (
+                                    sid.clone(),
+                                    l.uid.clone(),
+                                    l.trusted,
+                                    l.expected_secret.as_ref().map(|(_, s)| s.clone()),
+                                )
+                            })
+                            .collect();
+                        let same_device_fleet_link = crate::recv::fleet::fleet_link_on_same_device(
+                            &links,
+                            &from,
+                            conn.roster.get(&from).and_then(|v| v["uid"].as_str()),
+                            &pairings,
+                        );
                         let action = linked_fleet_offer_action(
                             conn.links.contains_key(&from),
                             conn.direct_pending.contains_key(&from),
                             data["ch"].as_str(),
                             Some(fleet_ch.as_str()),
-                            crate::recv::fleet::shaped_link(&conn, &from, &host.pairings()),
+                            crate::recv::fleet::shaped_link(&conn, &from, &pairings),
                             fleet_pending.contains(&from),
+                            same_device_fleet_link,
                             conn.my_id.as_str(),
                             from.as_str(),
                         );

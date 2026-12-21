@@ -65,10 +65,16 @@ pub enum LinkedFleetOffer {
 /// direct path, which alone carries the fleet-hello channel binding, never
 /// formed.
 ///
-/// Arm only when every fact holds: a link exists, no pending exists, the
-/// offer names a meeting place (`ch`) that is exactly this fleet's channel,
-/// and the link is fleet-shaped (`recv::fleet::shaped_link`). A `ch`-less
-/// unicast offer and an offer for any other channel keep the old behavior.
+/// Arm only when every fact holds: no pending exists, the offer names a
+/// meeting place (`ch`) that is exactly this fleet's channel, and either
+/// the peer was seen on the fleet channel (`peer_is_fleet_pending`), a
+/// fleet-shaped link exists, or the same device already has a fleet-shaped
+/// link under another sid (`same_device_fleet_link`). A restarted sibling
+/// arrives on a new sid with its old link still half-open on the previous
+/// sid, so there is no link for the new sid yet: its presence or its new
+/// sid's offer is the event that arms the new attempt, whose verified hello
+/// supersedes the old link. A `ch`-less unicast offer and an offer for any
+/// other channel keep the old behavior.
 ///
 /// A peer we saw ON THE FLEET CHANNEL counts as fleet-shaped here even when
 /// its link still carries a pair expectation. The two ends can file the same
@@ -91,13 +97,17 @@ pub fn linked_fleet_offer_action(
     fleet_ch: Option<&str>,
     link_is_fleet_shaped: bool,
     peer_is_fleet_pending: bool,
+    same_device_fleet_link: bool,
     my_id: &str,
     pid: &str,
 ) -> LinkedFleetOffer {
     if has_pending {
         return LinkedFleetOffer::Feed;
     }
-    if !has_link || !(link_is_fleet_shaped || peer_is_fleet_pending) {
+    if !(peer_is_fleet_pending
+        || same_device_fleet_link
+        || (has_link && link_is_fleet_shaped))
+    {
         return LinkedFleetOffer::Buffer;
     }
     let on_fleet_channel = match (offer_ch, fleet_ch) {
@@ -241,6 +251,24 @@ pub fn admit_verified_fleet_hello(
     if let Some(l) = conn.link_mut(pid) {
         l.verified_name = verified_name;
         l.admit_fleet(owner_pub, device_pub, cert_expires);
+    }
+    let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
+        .links
+        .iter()
+        .map(|(sid, l)| {
+            (
+                sid.clone(),
+                l.swept_key(),
+                l.peer_daemon,
+                l.direct_route == filament_transport::lan::ROUTE_LAN,
+            )
+        })
+        .collect();
+    for old in crate::recv::identity::superseded_daemon_links_lan(&held, pid, &device_pub) {
+        conn.log.debug(&format!(
+            "  {pid} proved the device {old} was: retiring the earlier daemon link"
+        ));
+        conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
     }
     fresh
 }
