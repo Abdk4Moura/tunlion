@@ -4478,7 +4478,7 @@ async fn only_contact_that_lifts_a_retirement_resets_the_ladder_marks() {
     conn.note_sid_contact(pid);
     assert!(conn.builds.no_offer_once.contains(pid), "mid-ladder contact reset the count");
     assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2));
-    conn.retire_sid(pid);
+    conn.retire_sid(pid, false);
     conn.note_sid_contact(pid);
     assert!(!conn.builds.no_offer_once.contains(pid), "a lifted retirement kept the count");
     assert!(!conn.builds.detour_attempts.contains_key(pid));
@@ -6111,7 +6111,7 @@ async fn a_serving_link_never_gets_a_fresh_responder() {
 async fn only_a_signal_that_starts_an_attempt_lifts_a_retirement() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-answers-late";
-    conn.retire_sid(pid);
+    conn.retire_sid(pid, false);
     let answer = json!({ "type": "description", "pc": 3, "description": { "type": "answer", "sdp": "v=0" } });
     let cand = json!({ "type": "candidate", "pc": 3, "candidate": { "candidate": "candidate:1 1 udp 1 10.0.0.9 9 typ host" } });
     conn.note_sid_signal(pid, &answer);
@@ -6120,7 +6120,7 @@ async fn only_a_signal_that_starts_an_attempt_lifts_a_retirement() {
     let offer = json!({ "type": "description", "pc": 4, "description": { "type": "offer", "sdp": "v=0" } });
     conn.note_sid_signal(pid, &offer);
     assert!(!conn.sid_retired(pid), "an offer from the sid is contact");
-    conn.retire_sid(pid);
+    conn.retire_sid(pid, false);
     conn.note_sid_signal(pid, &json!({ "type": "transport-offer", "v": 1, "addrs": [] }));
     assert!(!conn.sid_retired(pid), "a transport-offer from the sid is contact");
 }
@@ -9977,7 +9977,7 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
 #[tokio::test]
 async fn an_exhausted_sid_stays_retired_until_it_signals() {
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.retire_sid("sid-g");
+    conn.retire_sid("sid-g", false);
     assert!(conn.sid_retired("sid-g"));
     assert!(!conn.warm_dialable("sid-g"), "warm-hold may dial a retired sid");
     conn.note_sid_contact("sid-g");
@@ -9992,10 +9992,10 @@ async fn an_exhausted_sid_stays_retired_until_it_signals() {
     assert_eq!(retired_sid_ttl(3), Duration::from_secs(960));
     assert_eq!(retired_sid_ttl(4), RETIRED_SID_TTL_CAP);
     assert_eq!(retired_sid_ttl(u32::MAX), RETIRED_SID_TTL_CAP);
-    conn.retire_sid("sid-g");
+    conn.retire_sid("sid-g", false);
     assert_eq!(conn.digest.retired_at["sid-g"].1, 0);
     assert!(conn.maybe_adopt(&json!({ "id": "sid-g", "name": "g" }), false).await.is_ok());
-    conn.retire_sid("sid-g");
+    conn.retire_sid("sid-g", false);
     assert_eq!(conn.digest.retired_at["sid-g"].1, 1, "re-retirement did not back off");
     match Instant::now().checked_sub(retired_sid_ttl(1) + Duration::from_secs(1)) {
         Some(long_ago) => {

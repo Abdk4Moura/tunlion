@@ -1417,7 +1417,8 @@ impl Conn {
         // episode at attempt 0) until the sid itself makes contact. Without
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
-        self.retire_sid(&victim);
+        let from_live = self.retiring_link_was_live(&victim);
+        self.retire_sid(&victim, from_live);
         self.retire_link(&victim, DropReason::Replaced);
         true
     }
@@ -2310,10 +2311,11 @@ impl Conn {
             ));
             return;
         }
+        let from_live = self.retiring_link_was_live(pid);
         if escalate {
-            self.retire_sid(pid);
+            self.retire_sid(pid, from_live);
         } else {
-            self.retire_sid_holding_level(pid);
+            self.retire_sid_holding_level(pid, from_live);
         }
         self.retire_link(pid, DropReason::StuckLadder);
         self.builds.departed.remove(pid);
