@@ -746,6 +746,8 @@ class LocalMesh:
             self._expose_to_peers(up)
             names, members, listed = {}, set(), {}
             for v in up:
+                if not m.believes_member(st, v):
+                    continue
                 rows = self._rows(self.devs[v])
                 seen = {}
                 # Listed as one of the owner's devices or a key member: the tiers
@@ -774,7 +776,8 @@ class LocalMesh:
             # One membership: what each viewer's own listing says, and what its
             # daemon said about each device on the way (the notice that a link
             # is "another owner's device", the l3-announce it ignored).
-            obs["listing"] = {f"{v}>{x}": x in listed[v] for v in up for x in up if x != v}
+            obs["listing"] = {f"{v}>{x}": x in listed[v] for v in listed for x in up if x != v}
+            obs["empty_listing"] = {v: not self._rows(self.devs[v]) for v in up if m.knows_own_removal(st, v)}
             obs["notice"], obs["ignored"] = self._daemon_verdicts(up)
             # Settled means every claim agrees, names included: a signed name
             # reaching a device is part of what the bound is about.

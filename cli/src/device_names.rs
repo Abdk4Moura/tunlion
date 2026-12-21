@@ -194,12 +194,16 @@ pub(crate) fn own_standing_sentence(standing: filament_peerloop::access_store::S
     standing_refusal("this device", standing)
 }
 
+/// This device's own standing, read from its access store. None when it has
+/// no device key yet.
+pub(crate) fn own_standing_state_here() -> Option<filament_peerloop::access_store::Standing> {
+    crate::overlay::existing_pubkey_bytes().map(|me| standing_here(&me))
+}
+
 /// [`own_standing_sentence`] for this device now, from its own store.
 pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
     use filament_peerloop::access_store::Standing;
-    // A read never makes a key: a directory with no key has no standing.
-    let me = crate::overlay::existing_pubkey_bytes()?;
-    let standing = standing_here(&me);
+    let standing = own_standing_state_here()?;
     let state = standing.word()?;
     own_standing_sentence(standing).map(|text| (state, text))
 }

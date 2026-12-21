@@ -378,11 +378,15 @@ def knows_of(s: State, v, fact) -> bool:
     return (v, fact) in s.knows
 
 
+def knows_own_removal(s: State, v) -> bool:
+    """v was removed and has heard of it: no longer a viewer, lists nothing."""
+    return s.d(v).hist == REVOKED and knows_of(s, v, ("out", v))
+
+
 def believes_member(s: State, v) -> bool:
     """v counts itself a member: it is one, or it was removed and has not
     heard of it yet (its store has no removal of it). Pure."""
-    h = s.d(v).hist
-    return h in MEMBER or (h == REVOKED and not knows_of(s, v, ("out", v)))
+    return s.d(v).hist in MEMBER or (s.d(v).hist == REVOKED and not knows_own_removal(s, v))
 
 
 def counts(s: State, v, x) -> bool:
@@ -580,6 +584,9 @@ def expect(s: State) -> dict:
             if a in on and b in on:
                 notice[f"{a}>{b}"] = False
                 ignored[f"{a}>{b}"] = False
+    # A device that knows the owner removed it is not a viewer: its own
+    # devices listing must be empty.
+    empty_listing = {l: True for l in ls if s.d(l).online and knows_own_removal(s, l)}
     # What the owner is offered for a device the mesh does not count: only what
     # the core's one rule offers for a legacy record (remove; unfreeze when frozen).
     owner_actions = {b: ["remove"] for b in ls if s.d(b).hist == DELEGATED}
@@ -597,7 +604,7 @@ def expect(s: State) -> dict:
         "creds": creds,
         "members": counted,
         "owner_actions": owner_actions,
-        "listing": listing, "notice": notice, "ignored": ignored,
+        "listing": listing, "empty_listing": empty_listing, "notice": notice, "ignored": ignored,
         "l3": l3, "dns": dns, "links": links,
         "names": names,
         "exec": execs, "send": sends,

@@ -359,6 +359,9 @@ fn key_member_rows(
     warm: Option<&Value>,
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
+    if crate::device_view::own_listing_empty() {
+        return Vec::new();
+    }
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {

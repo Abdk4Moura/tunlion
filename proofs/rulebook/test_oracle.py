@@ -551,6 +551,30 @@ class RemoveUnderPartition(unittest.TestCase):
         self.assertEqual(want["exec"]["a>b"], "revoked", "a was told: it is linked to b")
 
 
+class RemovedViewerListing(unittest.TestCase):
+    def test_every_removed_device_that_knows_it_reports_an_empty_listing(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("group_join", {"d": "a"}), ("group_join", {"d": "b"}),
+                           ("remove", {"d": "b"}), ("remove", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        want = m.expect(s)
+        self.assertEqual(want["empty_listing"], {"a": True, "b": True})
+        self.assertEqual(want["members"], ["c"])
+        self.assertNotIn("a", want["listing"])
+        self.assertNotIn("b", want["listing"])
+        bad = oracle.compare(s, {"empty_listing": {"a": True, "b": False}})
+        self.assertEqual([b["what"] for b in bad], ["empty_listing b"])
+
+    def test_a_removed_device_that_has_not_heard_is_still_a_viewer_not_empty(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+                           ("partition", {"d": "b"}), ("remove", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        want = m.expect(s)
+        self.assertNotIn("a", want["empty_listing"], "cut off from the signer: it has not heard")
+        self.assertTrue(want["listing"]["a>c"], "still answers as a viewer until it hears")
+
+
 class RemovedGroupMemberUnderPartition(unittest.TestCase):
     def test_a_group_member_removed_unheard_still_has_no_l3(self):
         # sim fuzz (dst_rulebook): setup a, group_join b, code_join c, partition a,

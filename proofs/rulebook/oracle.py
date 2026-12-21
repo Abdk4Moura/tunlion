@@ -60,7 +60,7 @@ def compare(state: m.State, observed: dict) -> list:
     bad = []
     if "members" in observed and sorted(observed["members"]) != sorted(want["members"]):
         bad.append({"what": "members", "model": want["members"], "real": observed["members"]})
-    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty", "listing", "notice", "ignored", "creds", "reset_says"):
+    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty", "listing", "empty_listing", "notice", "ignored", "creds", "reset_says"):
         for k, real in (observed.get(key) or {}).items():
             if k in want[key] and want[key][k] != real:
                 bad.append({"what": f"{key} {k}", "model": want[key][k], "real": real})
