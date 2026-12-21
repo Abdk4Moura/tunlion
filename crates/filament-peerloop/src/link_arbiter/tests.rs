@@ -106,13 +106,14 @@ impl Run {
             while let Some(ev) = self.queue.pop_front() {
                 self.step(ev);
             }
-            // The keeper re-announces an unacked keep, as on each heartbeat.
-            let out = self.ends[0].reannounce();
-            if out.is_empty() || rounds > 50 {
+            // Edge-triggered: nothing more is sent once the queue is empty.
+            if rounds > 50 {
                 break;
             }
             rounds += 1;
-            self.apply(0, out);
+            if self.queue.is_empty() {
+                break;
+            }
         }
     }
 }
@@ -155,7 +156,9 @@ fn scenario(seed: u64, loss: u64) -> Run {
 #[test]
 fn two_arbiters_converge_on_one_link() {
     for seed in 1..4000u64 {
-        for loss in [0, 30] {
+        // The control stream is reliable: a frame is lost only with its link
+        // (a Down), never on a live one.
+        for loss in [0] {
             let mut run = scenario(seed, loss);
             run.drain();
             let (a, b) = (run.ends[0].primary().cloned(), run.ends[1].primary().cloned());
@@ -213,4 +216,84 @@ fn the_kept_link_is_up_then_best_path_then_lowest_binding() {
     assert_eq!(keep(&[h(9, 1, true), h(1, 1, true)]).unwrap().binding, vec![1]);
     assert!(keep(&[]).is_none());
     assert!(is_keeper(&[0; 32], &[1; 32]) && !is_keeper(&[1; 32], &[0; 32]));
+}
+
+
+/// A link whose adoption this end refused (its transport closed here, so
+/// its verdict is not Up) is never kept and never replaces the working link,
+/// even with the lower binding and even when it proves its key after the
+/// refusal (the login-accounts log: a refused 3t- retired the working 5KiN).
+#[test]
+fn a_refused_link_is_never_kept_and_never_replaces_the_working_one() {
+    let good = Held { binding: vec![5], rank: 0, up: true };
+    let refused = Held { binding: vec![1], rank: 0, up: false };
+    let mut keeper = Arbiter::new(true);
+    keeper.on_ready(good.clone());
+    let out = keeper.on_ready(refused.clone());
+    assert_eq!(keeper.primary(), Some(&good.binding));
+    assert!(!out.iter().any(|a| matches!(a, Action::Close { binding } if binding == &good.binding)));
+    // Its proof arriving later changes nothing while it is not Up.
+    let out = keeper.on_ready(refused.clone());
+    assert!(out.is_empty(), "{out:?}");
+    // The follower acks the working link; only the refused one is closed.
+    let out = keeper.on_frame(&good.binding, Frame::KeepAck { binding: good.binding.clone(), epoch: 1 });
+    assert_eq!(out, vec![Action::Close { binding: refused.binding.clone() }]);
+    assert_eq!(keeper.primary(), Some(&good.binding));
+    // The follower never closes either way, and uses the working link it was told.
+    let mut follower = Arbiter::new(false);
+    follower.on_ready(good.clone());
+    follower.on_ready(refused);
+    let out = follower.on_frame(&good.binding, Frame::Keep { binding: good.binding.clone(), epoch: 1 });
+    assert!(!out.iter().any(|a| matches!(a, Action::Close { .. })));
+    assert_eq!(follower.primary(), Some(&good.binding));
+}
+
+/// Edge-triggered: over an unchanged set the keeper sends ONE keep and the
+/// follower ONE ack, however many loop passes run (each pass asks the
+/// arbiter), including passes while the ack is still on its way. A keep is
+/// sent again only when the decision changes (a link joins or leaves, the
+/// kept binding changes); the control stream is reliable, so a keep is lost
+/// only with its link, which is a change.
+#[test]
+fn an_unchanged_set_sends_one_keep_and_one_ack_over_many_passes() {
+    let (a, b) = (Held { binding: vec![1], rank: 0, up: true }, Held { binding: vec![2], rank: 0, up: true });
+    let mut keeper = Arbiter::new(true);
+    let mut follower = Arbiter::new(false);
+    let mut keeps = 0;
+    let mut acks = 0;
+    let mut to_follower = Vec::new();
+    let mut to_keeper = Vec::new();
+    let count = |out: Vec<Action>, keeps: &mut i32, acks: &mut i32, q: &mut Vec<Frame>| {
+        for x in out {
+            if let Action::Send { frame, .. } = x {
+                match &frame {
+                    Frame::Keep { .. } => *keeps += 1,
+                    Frame::KeepAck { .. } => *acks += 1,
+                }
+                q.push(frame);
+            }
+        }
+    };
+    for h in [&a, &b] {
+        count(keeper.on_ready(h.clone()), &mut keeps, &mut acks, &mut to_follower);
+        count(follower.on_ready(h.clone()), &mut keeps, &mut acks, &mut to_keeper);
+    }
+    // Many passes while the keep is still in flight.
+    for t in 0..100u64 {
+        let _ = t;
+        count(keeper.on_ready(a.clone()), &mut keeps, &mut acks, &mut to_follower);
+    }
+    for f in std::mem::take(&mut to_follower) {
+        count(follower.on_frame(&a.binding, f), &mut keeps, &mut acks, &mut to_keeper);
+    }
+    for f in std::mem::take(&mut to_keeper) {
+        let _ = keeper.on_frame(&a.binding, f);
+    }
+    for t in 100..200u64 {
+        let _ = t;
+        count(keeper.on_ready(a.clone()), &mut keeps, &mut acks, &mut to_follower);
+        count(keeper.on_ready(a.clone()), &mut keeps, &mut acks, &mut to_follower);
+        count(follower.on_ready(a.clone()), &mut keeps, &mut acks, &mut to_keeper);
+    }
+    assert_eq!((keeps, acks), (1, 1), "keeps and acks over an unchanged set");
 }

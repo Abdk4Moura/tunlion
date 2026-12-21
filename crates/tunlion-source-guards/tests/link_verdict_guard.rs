@@ -40,8 +40,8 @@ const CONSUMERS: &[Consumer<'_>] = &[
         forbid_established_at: true,
     },
     Consumer {
-        file: "crates/filament-peerloop/src/lan_glue.rs",
-        fn_name: "lan_duplicates_for",
+        file: "crates/filament-peerloop/src/conn/arbiter_glue.rs",
+        fn_name: "arbiter_held",
         forbid_established_at: true,
     },
     Consumer {

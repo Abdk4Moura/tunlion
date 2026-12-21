@@ -229,7 +229,7 @@ impl Conn {
                 self.log.debug(&format!(
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
-                self.drop_link(pid, DropReason::VerdictDown);
+                let _ = self.drop_link(pid, DropReason::VerdictDown);
                 // The Suspect verdict's probe for direct was built alongside
                 // this link and has nothing left to upgrade. Kept, it held
                 // the peer's pending: the redial below started nothing, the

@@ -42,6 +42,8 @@
 //!     frozen `recv_cmd`; the abstraction waits on the `Link` move.
 //!   - `crate::test_hooks` and the FLEET/REJOIN constants: process/test facts, not
 //!     host services.
+mod arbiter_glue;
+pub use arbiter_glue::{LINK_KEEP, LINK_KEEP_ACK};
 mod builds;
 mod digest;
 mod direct;
@@ -1115,6 +1117,20 @@ impl DropReason {
     }
 }
 
+/// What a request to drop a link did. A gated reason against a link that
+/// answers is refused, and the caller is told so instead of going on as if
+/// the link were gone (audit H3).
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// The link left and is being closed.
+    Closing,
+    /// The link stays: why.
+    Kept(&'static str),
+    /// There was no such link.
+    Absent,
+}
+
 pub struct Conn {
     pub transport_context: filament_transport::TransportContext,
     pub server: String,
@@ -1144,11 +1160,11 @@ pub struct Conn {
     /// and is dropped there; the answer to the other side's later hello
     /// carries it again. Cleared with the link.
     pub lan_hello_answered: SimHashSet<String>,
-    /// LAN links this end dialed (the rest it accepted). Two siblings that
-    /// dial each other at once get two links; the tie-break keeps the one the
-    /// lower device key dialed (`lan_glue::lan_duplicates`). Cleared with the
-    /// link.
-    pub lan_dialed: SimHashSet<String>,
+    /// Per device key, which of its links stays (`link_arbiter`).
+    pub arbiters: SimHashMap<[u8; 32], crate::link_arbiter::Arbiter>,
+    /// Links an arbiter closed from a context that cannot close (an unlink,
+    /// a tick); the next arbiter call hands them to a caller that does.
+    pub(crate) arbiter_closes: Vec<String>,
     pub active: Option<String>, // the transfer-target sid (send side)
     /// A code-claimed receive is bound to the peer that completed PAKE. The sid
     /// may change on signaling reconnect, so retain its install uid as well.
@@ -1666,6 +1682,20 @@ pub fn warm_link_for_in(
     with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
+                // Work for a device goes on the link both ends keep of its
+                // links (`link_arbiter`), when that one serves the request.
+                // The device is the one the arbiter holds the link under (a
+                // fleet admission is not an identity proof, so the placement
+                // view's proven key can be absent for a sibling link).
+                let kept = conn
+                    .links
+                    .get(&pid)
+                    .and_then(Conn::arbiter_key)
+                    .and_then(|k| conn.arbiter_primary(&k));
+                let pid = match kept {
+                    Some(k) if k != pid && links.iter().any(|l| l.pid == k && crate::link_manager::serves_requests(l, peer)) => k,
+                    _ => pid,
+                };
                 let t = conn.links.get(&pid)?.transport.clone()?;
                 Some((pid, t))
             }
@@ -1825,7 +1855,8 @@ impl Conn {
             direct: DirectRaceState::default(),
             lan: None,
             lan_hello_answered: SimHashSet::default(),
-            lan_dialed: SimHashSet::default(),
+            arbiters: SimHashMap::default(),
+            arbiter_closes: Vec::new(),
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
@@ -2373,7 +2404,7 @@ impl Conn {
                 .links
                 .get(&old_sid)
                 .and_then(|l| l.expected_secret.clone());
-            self.drop_link(&old_sid, DropReason::Replaced);
+            let _ = self.drop_link(&old_sid, DropReason::Replaced);
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
@@ -2463,7 +2494,7 @@ impl Conn {
             if active_deferred {
                 if let Some(old) = self.active.clone() {
                     if old != peer_id {
-                        self.drop_link(&old, DropReason::PeerGone);
+                        let _ = self.drop_link(&old, DropReason::PeerGone);
                     }
                 }
             }
@@ -2781,7 +2812,13 @@ impl Conn {
     /// missing. This is that instrument: no runtime cost, and it cannot drift
     /// from the call sites the way a manual audit does.
     #[track_caller]
-    pub fn drop_link(&mut self, pid: &str, reason: DropReason) {
+    pub fn drop_link(&mut self, pid: &str, reason: DropReason) -> DropOutcome {
+        if !self.links.contains_key(pid) {
+            // Nothing to drop, but what goes with a link (its builds and
+            // intents) still goes.
+            let _ = self.unlink(pid, &format!("{reason:?}"));
+            return DropOutcome::Absent;
+        }
         // The one teardown rule: a link the manager holds Up is never
         // dropped for silence, replacement or ladder reasons. The immediate
         // set (see `DropReason::immediate`) is exactly Refused (security
@@ -2796,13 +2833,14 @@ impl Conn {
             self.log.debug(&format!(
                 "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
             ));
-            return;
+            return DropOutcome::Kept("the link answers");
         }
         // The link's queued events are discarded with its stream.
         let (old, _events) = self.unlink(pid, &format!("{reason:?}"));
         if let Some(old) = old {
             close_dropped_link(old);
         }
+        DropOutcome::Closing
     }
 
     /// Manager entry for callers outside the link state machine: applies the
@@ -2810,8 +2848,8 @@ impl Conn {
     /// (`drop_link_stays_inside_the_link_manager`) keeps direct `drop_link`
     /// calls inside the state machine's own modules.
     #[track_caller]
-    pub fn retire_link(&mut self, pid: &str, reason: DropReason) {
-        self.drop_link(pid, reason);
+    pub fn retire_link(&mut self, pid: &str, reason: DropReason) -> DropOutcome {
+        self.drop_link(pid, reason)
     }
 
     /// Drop a link cut by a revocation, delivering `frame` (the
@@ -2950,8 +2988,8 @@ impl Conn {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
+        self.arbiter_link_gone(pid);
         self.lan_hello_answered.remove(pid);
-        self.lan_dialed.remove(pid);
         // A drop invalidates the build that produced the dying link, never a
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
@@ -3752,7 +3790,7 @@ impl Conn {
             Some(PrincipalKind::Delegated { .. })
         ) {
             let name = self.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
-            self.drop_link(&pid, DropReason::OwnerCut);
+            let _ = self.drop_link(&pid, DropReason::OwnerCut);
             if let Some(peer) = grace_peer {
                 tokio::spawn(async move {
                     tokio::time::sleep(DROP_CLOSE_GRACE).await;
@@ -3766,7 +3804,7 @@ impl Conn {
             return false;
         }
         let was_active = self.is_active(&pid);
-        self.drop_link(&pid, DropReason::OwnerCut);
+        let _ = self.drop_link(&pid, DropReason::OwnerCut);
         if was_active {
             // C21: informed waits, a peer that declared `brb` gets its
             // promised window (plus slack); an unannounced vanish gets the
@@ -3991,7 +4029,11 @@ impl Conn {
     /// itself.
     async fn replace_responder(&mut self, from: &str, offer: &Value) -> Result<()> {
         let bound = self.links.get(from).and_then(|l| l.expected_secret.clone());
-        self.drop_link(from, DropReason::Replaced);
+        if let DropOutcome::Kept(why) = self.drop_link(from, DropReason::Replaced) {
+            self.log.debug(&format!(
+                "tunlion: REPLACE-RESPONDER peer={from}: the incumbent stays ({why}); the responder for the newer offer builds beside it"
+            ));
+        }
         self.ensure_responder(from, offer).await?;
         if let (Some(bound), Some(link)) = (bound, self.links.get_mut(from)) {
             if link.expected_secret.is_none() {

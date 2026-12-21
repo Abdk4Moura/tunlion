@@ -16,6 +16,11 @@
 //! set each end holds at a given moment does not matter: there is one choice,
 //! and nothing is closed before both ends hold it.
 //!
+//! Edge-triggered: a keep goes out when the decision changes (a link joins or
+//! leaves, or the kept link changes) and at no other time; it rides the kept
+//! link's reliable control stream, so it is lost only with that link, which
+//! is itself a change. Nothing here reads a clock.
+//!
 //! Sans-io: the glue feeds links, verdicts and frames in and carries the
 //! actions out. Links are named by their channel binding, never a pid.
 
@@ -121,12 +126,12 @@ impl Arbiter {
                 if &binding != on || self.announced.as_ref().is_some_and(|(_, e)| *e > epoch) {
                     return Vec::new();
                 }
+                let again = self.announced.as_ref() == Some(&(binding.clone(), epoch));
                 self.announced = Some((binding.clone(), epoch));
                 let mut out = self.settle();
-                // Every keep held here is acked (a re-announce means the last
-                // ack was lost), once.
+                // A keep held here is acked once (the decision it names).
                 let ack = Action::Send { on: binding.clone(), frame: Frame::KeepAck { binding: binding.clone(), epoch } };
-                if self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
+                if !again && self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
                     out.push(ack);
                 }
                 out
@@ -136,16 +141,6 @@ impl Arbiter {
                     self.acked = Some((binding, epoch));
                 }
                 self.settle()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// The keeper's periodic re-announce of an unacked keep (a lost frame).
-    pub fn reannounce(&mut self) -> Vec<Action> {
-        match (&self.announced, &self.acked) {
-            (Some(a), acked) if self.keeper && acked.as_ref() != Some(a) => {
-                vec![Action::Send { on: a.0.clone(), frame: Frame::Keep { binding: a.0.clone(), epoch: a.1 } }]
             }
             _ => Vec::new(),
         }

@@ -457,18 +457,14 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
-                            .links
-                            .iter()
-                            .map(|(sid, l)| {
-                                (sid.clone(), l.swept_key(), l.peer_daemon, l.direct_route == filament_transport::lan::ROUTE_LAN)
-                            })
-                            .collect();
-                        for old in crate::recv::identity::superseded_daemon_links_lan(&held, &pid, &cert.device_pub) {
-                            log.debug(&format!(
-                                "  {pid} proved the device {old} was: retiring the earlier daemon link"
-                            ));
-                            conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+                        // The proven link joins its device's arbiter: which
+                        // of the links to it stays is one choice by one end,
+                        // never this end's proof order (`link_arbiter`).
+                        if let Some(mine) = ports.identity.local_device_cert() {
+                            for old in conn.arbiter_link_ready(&pid, &mine.device_pub) {
+                                log.debug(&format!("  link arbiter: closing {old}, the device keeps another link"));
+                                conn.close_duplicate(&old);
+                            }
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
@@ -625,9 +621,9 @@ impl RecvLoop<'_> {
                                 ));
                                 // Drop first: its close releases a sync task parked in a write.
                                                                 #[cfg(any(test, feature = "test-hooks"))]
-                                conn.retire_link(&pid, crate::conn::DropReason::TestRepro);
+                                let _ = conn.retire_link(&pid, crate::conn::DropReason::TestRepro);
                                 #[cfg(not(any(test, feature = "test-hooks")))]
-                                conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
+                                let _ = conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
                                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                             } else if test_hooks::suppress_delivery_ack() {
                                 log.say(&log.paint(
