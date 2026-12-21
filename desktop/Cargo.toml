@@ -10,7 +10,7 @@ resolver = "3"
 members = ["common", "tray", "popover", "src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.6"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"
