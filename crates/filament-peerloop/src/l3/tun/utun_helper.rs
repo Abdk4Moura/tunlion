@@ -1246,7 +1246,11 @@ mod shell {
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = space as _;
-        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, flags) };
         if n <= 0 {
             bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
         }
