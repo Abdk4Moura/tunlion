@@ -106,6 +106,17 @@
         }
       ]
     },
+    "removed_listing": {
+      "says": "A device that knows the owner removed it lists no devices at all: its devices listing is empty.",
+      "model": [
+        "knows_own_removal"
+      ],
+      "code": [
+        "cli/src/device_view.rs::listing_empty"
+      ],
+      "guard": "cli/src/device_view.rs::a_removed_device_lists_no_devices",
+      "second_sources": []
+    },
     "link_online": {
       "says": "The link verdict for a device: ONE answer. Up means the peer's daemon answered a heartbeat within the window (a transport acks only while its own receive loop makes passes), Suspect/Down from silence. devices (text and JSON), reach, exec/send placement, the summary line and status all read it and nothing else; no consumer probes a peer on its own. lastSeen is display history.",
       "model": [
@@ -908,6 +919,7 @@
   "observations": {
     "members": "membership",
     "listing": "membership",
+    "empty_listing": "removed_listing",
     "settle": "link_sync",
     "owner_actions": "membership",
     "notice": "membership",
