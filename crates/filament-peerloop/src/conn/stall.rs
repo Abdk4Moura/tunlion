@@ -2228,16 +2228,22 @@ impl Conn {
     /// pid to WebRTC as a ladder escalation does (`relay_committed`; the
     /// session's ICE policy is NOT forced to TURN, `relay_only` is left
     /// alone), mark it as a COOLDOWN commitment (`flap_committed`, lifted by
-    /// `lift_expired_flap_commitments`), and arm the upgrade prober to first
-    /// look for direct when the cooldown ends. The caller then takes the
-    /// relay-committed branch.
+    /// `lift_expired_flap_commitments`), arm the upgrade prober to first
+    /// look for direct when the cooldown ends, and tell the peer now
+    /// (`send_cooldown_hint`). The hint is part of the commitment, not of
+    /// the dial that follows it: the peer's re-dial may already have built
+    /// the WebRTC link for this sid, and a fresh peer that never hears the
+    /// hint keeps a normal direct pending alive, answers our later upgrade
+    /// probe with that pending instead of a probe standby, and adopts
+    /// direct over the serving link, so the upgrade never happens (#892
+    /// gate F6). The caller then takes the relay-committed branch.
     ///
     /// Returns false, committing nothing, when this session cannot run the
     /// prober (`upgrade_eligible`: `relay never`, `TUNLION_UPGRADE_PROBE=0`,
     /// a one-shot command): with no way back to direct, a commitment would
     /// pin the sid to WebRTC for its life, so the dial stays direct-first as
     /// before the flap memory.
-    pub(super) fn commit_flap_cooldown(&mut self, pid: &str, until: Instant) -> bool {
+    pub(super) async fn commit_flap_cooldown(&mut self, pid: &str, until: Instant) -> bool {
         if !self.upgrade_eligible() {
             self.log.debug(&format!(
                 "tunlion: direct-flap peer={pid}: cooling, but this session has no upgrade prober; staying direct-first"
@@ -2252,6 +2258,9 @@ impl Conn {
             ));
         }
         self.rearm_committed_prober(pid, Some(until));
+        if newly {
+            self.send_cooldown_hint(pid).await;
+        }
         newly
     }
 

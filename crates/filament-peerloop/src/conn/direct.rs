@@ -1503,9 +1503,10 @@ impl Conn {
             if let Some(until) = self.direct_cooldown_for(pid, Some(secret)) {
                 // Returns false (no commitment, direct stays first) when this
                 // session cannot run the prober that is the only way back.
-                // The hint to the peer goes out from the relay-committed
-                // branch below, which every dial of a committed sid takes.
-                self.commit_flap_cooldown(pid, until);
+                // The commitment itself tells the peer (`send_cooldown_hint`
+                // inside `commit_flap_cooldown`), however its link to this
+                // sid was built.
+                self.commit_flap_cooldown(pid, until).await;
                 if intent == DirectIntent::Fleet {
                     if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
                         up.fleet_dial = Some((name.to_string(), secret.to_string()));
@@ -1546,15 +1547,6 @@ impl Conn {
                     .unwrap_or_else(|| json!({ "id": pid, "name": name }));
                 if let Err(e) = self.establish_as(info, None).await {
                     self.log.debug(&format!("  re-establish for {pid} failed: {e}"));
-                }
-                // A re-dial of a sid already committed by a running cooldown:
-                // tell the peer again, so a peer that is not cooling (a fresh
-                // daemon) goes straight to WebRTC instead of paying its direct
-                // budget on every re-dial.
-                if self.resil.flap_committed.contains(pid)
-                    && self.direct_cooldown_for(pid, Some(secret)).is_some()
-                {
-                    self.send_cooldown_hint(pid).await;
                 }
                 // The link is rebuilt for a committed pid: give it its
                 // prober back (the tick dropped the entry with the old link),

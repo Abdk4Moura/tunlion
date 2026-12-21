@@ -9784,7 +9784,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     l.peer_daemon = true;
     conn.links.insert(pid.into(), l);
     let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
-    conn.commit_flap_cooldown(pid, until);
+    conn.commit_flap_cooldown(pid, until).await;
 
     // Inside the cooldown: a network-change re-probe does not dial direct.
     conn.reprobe_on_network_event();
@@ -9877,7 +9877,7 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     l.trusted = false;
     conn.links.insert(pid.into(), l);
     let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
-    conn.commit_flap_cooldown(pid, until);
+    conn.commit_flap_cooldown(pid, until).await;
     for st in conn.resil.direct_flap.values_mut() {
         st.cooled_until_ms = Some(filament_transport::clock::now_ms());
     }
@@ -10251,6 +10251,74 @@ async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
             "cooldown-tagged hint = {cooldown}"
         );
     }
+}
+
+/// #892 gate F6 shape: the peer's re-dial built our WebRTC link before our
+/// dial path committed this sid, so committing it must still tell the peer
+/// now (`cooldown: true` hint): without it a fresh peer daemon keeps a
+/// normal direct pending alive, answers our later upgrade probe with that
+/// pending instead of a probe standby, and adopts direct over the serving
+/// link, so the upgrade never happens.
+#[tokio::test]
+async fn committing_a_cooling_sid_tells_the_peer_even_when_its_link_is_already_up() {
+    use tokio::io::AsyncReadExt as _;
+    let (mut conn, mut far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    let pid = "sid-hint";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.links.insert(pid.into(), l);
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
+    conn.commit_flap_cooldown(pid, until).await;
+    // The loopback signaling client speaks masked websocket frames; unmask
+    // what arrived and look for the hint's payload.
+    fn unmasked(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 2 <= bytes.len() {
+            let masked = bytes[i + 1] & 0x80 != 0;
+            let (len, mut hdr) = match bytes[i + 1] & 0x7f {
+                126 if i + 4 <= bytes.len() => (u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize, 4),
+                127 if i + 10 <= bytes.len() => {
+                    (u64::from_be_bytes(bytes[i + 2..i + 10].try_into().unwrap()) as usize, 10)
+                }
+                n => (n as usize, 2),
+            };
+            if masked {
+                hdr += 4;
+            }
+            if i + hdr + len > bytes.len() {
+                break;
+            }
+            if masked {
+                let key = &bytes[i + hdr - 4..i + hdr];
+                out.extend(bytes[i + hdr..i + hdr + len].iter().enumerate().map(|(j, b)| b ^ key[j % 4]));
+            } else {
+                out.extend_from_slice(&bytes[i + hdr..i + hdr + len]);
+            }
+            i += hdr + len;
+        }
+        out
+    }
+    let mut seen: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if unmasked(&seen).windows(b"transport-hint".len()).any(|w| w == b"transport-hint") {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(200), far.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => seen.extend_from_slice(&buf[..n]),
+            _ => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&unmasked(&seen)).into_owned();
+    assert!(
+        text.contains("transport-hint") && text.contains("\"cooldown\":true"),
+        "committing the cooling sid sent no cooldown hint: {text:?}"
+    );
 }
 
 /// Review 5: a direct link whose sid left signaling first (a restart, a
