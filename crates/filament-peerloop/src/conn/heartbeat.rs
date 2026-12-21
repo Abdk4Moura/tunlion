@@ -135,6 +135,7 @@ impl Conn {
     /// nothing in the journal.
     fn say_verdict_changes(&mut self) {
         let mut lines = Vec::new();
+        let mut changed = Vec::new();
         let pids: Vec<String> = self.links.keys().cloned().collect();
         for pid in pids {
             let Some(link) = self.links.get(&pid) else { continue };
@@ -154,6 +155,7 @@ impl Conn {
             let facts = self.link_facts(&pid, link);
             if let Some(prev) = self.heartbeat.tell(&pid, generation, kind) {
                 lines.push(format!("link verdict {prev} -> {kind} ({cause}): {facts}"));
+                changed.push(pid.clone());
                 // A relay server never says it dropped an allocation: a link
                 // going quiet asks it (design 4.7), so a lost allocation is a
                 // dead link now, not at Down.
@@ -161,6 +163,10 @@ impl Conn {
                     t.check_path();
                 }
             }
+        }
+        for pid in changed {
+            let closes = self.arbiter_refresh(&pid);
+            self.arbiter_closes.extend(closes);
         }
         if !lines.is_empty() {
             self.bump_link_epoch();

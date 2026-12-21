@@ -27,14 +27,17 @@ impl Conn {
         l.peer_daemon.then(|| crate::access_gate::peer_device_key(l)).flatten()
     }
 
-    /// The link as the arbiter weighs it: its channel binding, its path class
-    /// (direct before relayed), and whether the link verdict is Up (the one
-    /// liveness source; never the transport's own alive bit).
+    /// The link as the arbiter weighs it: its channel binding, the path rank
+    /// placement uses, and whether the link verdict is Up (the one liveness
+    /// source; never the transport's own alive bit).
     fn arbiter_held(&self, pid: &str) -> Option<Held> {
         let l = self.links.get(pid)?;
         let binding = l.transport.as_ref()?.channel_binding()?;
         let up = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
-        Some(Held { binding, rank: if l.direct { 0 } else { 1 }, up })
+        let route = l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten();
+        // path_rank prefers the higher rank; the arbiter orders lower first.
+        let rank = u8::MAX - crate::link_manager::path_rank_of(l.direct, route);
+        Some(Held { binding, rank, up })
     }
 
     fn arbiter_entry(&self, pid: &str) -> Option<([u8; 32], Held)> {
@@ -90,6 +93,19 @@ impl Conn {
         };
         let keeper = crate::link_arbiter::is_keeper(ours, &key);
         let actions = self.arbiters.entry(key).or_insert_with(|| Arbiter::new(keeper)).on_ready(held);
+        self.arbiter_act(key, actions)
+    }
+
+    /// A link's verdict changed: refresh its registered device using the
+    /// link's current binding and verdict. Returns links to close.
+    pub fn arbiter_refresh(&mut self, pid: &str) -> Vec<String> {
+        let Some((key, held)) = self.arbiter_entry(pid) else {
+            return Vec::new();
+        };
+        let Some(arb) = self.arbiters.get_mut(&key) else {
+            return Vec::new();
+        };
+        let actions = arb.on_ready(held);
         self.arbiter_act(key, actions)
     }
 

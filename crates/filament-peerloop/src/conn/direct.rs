@@ -2413,6 +2413,13 @@ impl Conn {
         // Workers belong to the old primary attempt and are revoked on this
         // ownership change; fresh workers arrive through the normal Adopted
         // follow-up.
+        let replaces_transport = self
+            .links
+            .get(pid)
+            .is_some_and(|existing| existing.transport.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &t)));
+        if replaces_transport {
+            self.arbiter_link_gone(pid);
+        }
         let _existing_generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
         let mut retiring = None;
         if let Some(existing) = self.links.get_mut(pid) {
@@ -2641,6 +2648,8 @@ impl Conn {
         // A relayed QUIC link is a way-station: it moves to direct when a
         // direct path appears (step 3b).
         self.arm_relayed_upgrade(pid);
+        let closes = self.arbiter_refresh(pid);
+        self.arbiter_closes.extend(closes);
         DirectAdoption::Adopted { attempt, tkey }
     }
 
