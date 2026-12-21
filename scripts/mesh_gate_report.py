@@ -7,6 +7,7 @@ DIR holds the artifacts of the mesh-matrix workflow:
   journeys-<lane>.json      proofs.rulebook.run --lane --out
   fuzz-<lane>-<n>.json      proofs.rulebook.fuzz --lane --out
   sim-fuzz.log              the dst_rulebook test's output
+  dst-link-fuzz.log         the dst_link_fuzz test's output
 Prints counts and "N of M transitions" per consumer; exits 1 if a journey or a
 sequence failed, a lane has no results, or a budget is not met.
 """
@@ -94,6 +95,21 @@ def main():
                 bad.append(f"the simulator ran {n} sequences, the budget is {a.min_sim_seqs}")
             if fail:
                 bad.append(f"the simulator found {fail} failing sequences")
+
+    print("== link fuzz (deterministic, in-process, tests/dst_link_fuzz.rs)")
+    logs = glob.glob(os.path.join(a.dir, "**", "dst-link-fuzz.log"), recursive=True)
+    if not logs:
+        bad.append("no link fuzz log")
+    else:
+        text = open(logs[0]).read()
+        m = re.search(r"^link fuzz: (\d+) seeds checked$", text, re.MULTILINE)
+        if not m:
+            bad.append("the link fuzz log has no complete 'link fuzz: N seeds checked' summary (missing, truncated or empty)")
+        else:
+            n = int(m.group(1))
+            print(f"  {n} seeds checked")
+            if n <= 0:
+                bad.append("the link fuzz checked 0 seeds")
     print()
     if bad:
         print("GATE: RED")

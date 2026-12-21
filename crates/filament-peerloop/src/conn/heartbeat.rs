@@ -255,7 +255,17 @@ impl Conn {
         let Some(t) = link.transport.as_deref() else {
             return Liveness::Dialing;
         };
-        self.heartbeat.verdict(pid, link.transport_id, t)
+        let verdict = self.heartbeat.verdict(pid, link.transport_id, t);
+        #[cfg(feature = "sim")]
+        if verdict.answering() && t.is_dead() {
+            crate::sim::link_trace::record(crate::sim::LinkEvent::UpAfterClosed {
+                at_ms: filament_transport::clock::now_ms(),
+                uid: self.my_uid.clone(),
+                pid: pid.to_string(),
+                transport_id: link.transport_id,
+            });
+        }
+        verdict
     }
 
     /// Is the peer at the other end of `pid`'s link answering? The registry's

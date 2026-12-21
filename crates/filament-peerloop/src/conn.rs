@@ -209,6 +209,12 @@ pub(super) struct NotifiedClose {
 impl NotifiedClose {
     pub(super) async fn run(self, log: Arc<dyn LogSink>) {
         let outcome = deliver_refusal(self.t.as_ref(), &self.frame, self.watch, self.budget).await;
+        #[cfg(feature = "sim")]
+        crate::sim::link_trace::record(crate::sim::LinkEvent::CloseDone {
+            at_ms: filament_transport::clock::now_ms(),
+            nonce: self.frame["nonce"].as_str().unwrap_or("none").to_string(),
+            outcome: outcome.describe().to_string(),
+        });
         let why = self.frame["path_refusal"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
         log.debug(&format!("link-revoked to {}{why}: {}", self.pid, outcome.describe()));
         for t in self.closing {
@@ -1667,6 +1673,20 @@ pub fn warm_link_for_in(
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
                 let t = conn.links.get(&pid)?.transport.clone()?;
+                #[cfg(feature = "sim")]
+                {
+                    let link = conn.links.get(&pid);
+                    let live = links.iter().find(|l| l.pid == pid).is_some_and(|l| l.alive);
+                    let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| t.is_dead());
+                    crate::sim::link_trace::record(crate::sim::LinkEvent::Placement {
+                        at_ms: filament_transport::clock::now_ms(),
+                        uid: conn.my_uid.clone(),
+                        peer: peer.to_string(),
+                        pid: pid.clone(),
+                        live,
+                        transport_dead,
+                    });
+                }
                 Some((pid, t))
             }
             Placement::Establish => None,
@@ -1694,7 +1714,23 @@ pub fn link_reaches_in(
 /// ([`crate::link_manager::route_link`] over every link as placement observes
 /// it); `bound` is each link's verified announce binding.
 pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
-    with_link_observations(conn, &[], &|_| false, |links| crate::link_manager::route_link(key, links, bound))
+    with_link_observations(conn, &[], &|_| false, |links| {
+        let pid = crate::link_manager::route_link(key, links, bound);
+        #[cfg(feature = "sim")]
+        if let Some(chosen) = &pid {
+            let link = conn.links.get(chosen);
+            let live = links.iter().find(|l| l.pid == chosen).is_some_and(|l| l.alive);
+            let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| t.is_dead());
+            crate::sim::link_trace::record(crate::sim::LinkEvent::Route {
+                at_ms: filament_transport::clock::now_ms(),
+                uid: conn.my_uid.clone(),
+                pid: chosen.clone(),
+                live,
+                transport_dead,
+            });
+        }
+        pid
+    })
 }
 
 /// Observe every link once, as placement sees it, and hand the observations
@@ -2890,6 +2926,25 @@ impl Conn {
         let peer = old.peer.take();
         let closing: Vec<Arc<dyn Transport>> =
             old.transport.take().into_iter().chain(std::mem::take(&mut old.workers)).collect();
+        #[cfg(feature = "sim")]
+        {
+            let reason = frame["path_refusal"]
+                .as_str()
+                .or_else(|| frame["reason"].as_str())
+                .unwrap_or("revoked")
+                .to_string();
+            let age_ms = old.established_at.map_or(0, |t| t.elapsed().as_millis() as u64);
+            crate::sim::link_trace::record(crate::sim::LinkEvent::CloseSent {
+                at_ms: filament_transport::clock::now_ms(),
+                uid: self.my_uid.clone(),
+                pid: pid.to_string(),
+                nonce: frame["nonce"].as_str().unwrap_or("none").to_string(),
+                reason,
+                candidate: false,
+                transport_dead: t.is_dead(),
+                age_ms,
+            });
+        }
         drop(old);
         let close = NotifiedClose {
             pid: pid.to_string(),

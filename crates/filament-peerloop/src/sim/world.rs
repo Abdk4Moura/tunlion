@@ -100,6 +100,7 @@ pub struct SimOutcome {
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
     pub state_transitions: Vec<StateTransition>,
+    pub link_events: Vec<crate::sim::link_trace::LinkEvent>,
 }
 
 /// The overlay routes one node holds at one moment: the names of the peers the
@@ -203,6 +204,9 @@ pub struct SimConfig {
     pub l3_queries: Vec<(String, u64)>,
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
     pub half_open_on_restart: bool,
+    /// Direct flap timings for this world. `None` uses the production rule;
+    /// the fuzzer shortens the clock so a cooldown completes in one world.
+    pub flap_params: Option<crate::link_manager::FlapParams>,
 }
 
 /// A one-shot dial of `target` starting at `at_ms` (see `sim::oneshot`).
@@ -1625,6 +1629,8 @@ impl SimWorld {
             sim_rt::reset_sim_rng(config.seed);
             sim_rt::reset_sim_telemetry();
             reset_assertions();
+            crate::sim::link_trace::reset();
+            sim_rt::set_sim_flap_params(config.flap_params);
             sim_rt::set_sim_blocking_inline(true);
             sim_rt::set_sim_watchdog_disabled(true);
             sim_rt::set_sim_inline_stall_ms(0);
@@ -2087,6 +2093,7 @@ impl SimWorld {
             sim_rt::set_sim_inline_stall_ms(0);
             sim_rt::set_sim_watchdog_disabled(false);
             sim_rt::set_sim_blocking_inline(false);
+            sim_rt::set_sim_flap_params(None);
             filament_transport::net::sim_ids::end();
             let events = logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let net_events = net.trace_events();
@@ -2144,6 +2151,7 @@ impl SimWorld {
                 assertions,
                 state_edges,
                 state_transitions,
+                link_events: crate::sim::link_trace::take(),
             }
         })
     }

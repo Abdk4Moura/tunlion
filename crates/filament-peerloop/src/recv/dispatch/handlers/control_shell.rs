@@ -460,6 +460,18 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        #[cfg(feature = "sim")]
+        crate::sim::link_trace::record(crate::sim::LinkEvent::CloseReceived {
+            at_ms: filament_transport::clock::now_ms(),
+            uid: self.conn.my_uid.clone(),
+            pid: pid.clone(),
+            nonce: v["nonce"].as_str().map(str::to_string),
+            reason: crate::conn::PathRefusal::from_frame(&v)
+                .map(|r| r.wire().to_string())
+                .or_else(|| v["reason"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "link-revoked".to_string()),
+            source: event_source.map(|s| format!("{s:?}")),
+        });
         if let Some(reason) = crate::conn::PathRefusal::from_frame(&v) {
             let answer = l2::mux::answer_link_revoked(
                 self.l2_muxes.get(&pid),

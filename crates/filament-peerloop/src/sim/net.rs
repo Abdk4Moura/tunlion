@@ -138,6 +138,11 @@ pub enum Fault {
         node: String,
         active: bool,
     },
+    /// The local interface address set on `node` changes, the signal the
+    /// upgrade prober and member redial receive from an OS network handoff.
+    NetworkChange {
+        node: String,
+    },
     /// While active, data frames on the direct (UDP) transports between `a`
     /// and `b` are dropped on the wire, while heartbeats and control frames
     /// are delivered: the "open channel, zero data bytes" black hole (a NAT
@@ -222,6 +227,7 @@ struct NetInner {
     next_port_offset: u16,
     next_sid: u64,
     node_idx: BTreeMap<String, u16>,
+    node_network: BTreeMap<String, u8>,
     node_uid_map: BTreeMap<String, String>,
     uid_node_map: BTreeMap<String, String>,
     sig_clients: BTreeMap<u64, SigClientState>,
@@ -373,7 +379,8 @@ impl NetInner {
 
     fn node_ip(&mut self, node: &str) -> String {
         let idx = self.ensure_node(node);
-        format!("10.100.0.{idx}")
+        let network = self.node_network.get(node).copied().unwrap_or(0);
+        format!("10.100.{network}.{idx}")
     }
 
     fn record(&mut self, event: impl Into<String>) {
@@ -453,6 +460,7 @@ impl SimNetwork {
                 next_port_offset: 10_000,
                 next_sid: 0,
                 node_idx: BTreeMap::new(),
+                node_network: BTreeMap::new(),
                 node_uid_map: BTreeMap::new(),
                 uid_node_map: BTreeMap::new(),
                 sig_clients: BTreeMap::new(),
@@ -642,6 +650,12 @@ impl SimNetwork {
                 } else {
                     g.peer_left_lost.remove(&node);
                 }
+            }
+            Fault::NetworkChange { node } => {
+                let epoch = g.node_network.entry(node.clone()).or_insert(0);
+                *epoch = epoch.wrapping_add(1);
+                let ip = g.node_ip(&node);
+                g.record(format!("fault:network_change:{node}:{ip}"));
             }
         }
     }
@@ -1307,6 +1321,8 @@ impl DirectBackend for SimDirectBackend {
                     source,
                     attempt: Some(req.attempt),
                     answerer,
+                    born_ms: clock::now_ms(),
+                    lost: Arc::new(AtomicBool::new(false)),
                     dead: dead.clone(),
                     last_heard_ms: last_heard_ms.clone(),
                     last_idle_ms: last_idle_ms.clone(),
@@ -1523,6 +1539,10 @@ async fn sim_transport_reader(
         }
     }
     dead.store(true, Ordering::Release);
+    net.inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(format!("transport:closed:{my_node}:{pid}"));
     let _ = ev_tx.send(Ev::Sourced {
         pid: pid.clone(),
         source,
@@ -1530,10 +1550,23 @@ async fn sim_transport_reader(
     });
 }
 
+/// Stamp a simulated direct transport as lost to the network when the
+/// manager drops its link on the verdict-Down edge.
+#[cfg(feature = "sim")]
+pub(crate) fn mark_path_lost(t: &Arc<dyn Transport>) {
+    if let Some(st) = t.as_any().downcast_ref::<SimTransport>() {
+        st.lost.store(true, Ordering::Release);
+    }
+}
+
 struct SimTransport {
     source: SourceId,
     attempt: Option<AttemptId>,
     answerer: bool,
+    born_ms: u64,
+    /// The path was lost to the network (a verdict-Down drop), not closed by
+    /// either end's choice; read by `path_life`.
+    lost: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
@@ -1552,6 +1585,24 @@ struct SimTransport {
 impl Transport for SimTransport {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         self.cb.clone()
+    }
+
+    fn proof_exporter(&self) -> Option<Vec<u8>> {
+        if self.dtls.is_some() {
+            None
+        } else {
+            self.cb.clone()
+        }
+    }
+
+    fn path_life(&self) -> Option<filament_transport::net::PathLife> {
+        if self.dtls.is_some() {
+            return None;
+        }
+        Some(filament_transport::net::PathLife {
+            lived_ms: clock::now_ms().saturating_sub(self.born_ms),
+            lost: self.lost.load(Ordering::Acquire),
+        })
     }
 
     async fn send_control(&self, msg: &Value) -> Result<()> {
@@ -1681,6 +1732,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         format!("SHA-256 {}", hex::encode_upper(bytes))
     };
     let (fa, fb) = (fp(), fp());
+    let binding = format!("sim-webrtc-connection:{fa}|{fb}").into_bytes();
     for (me, far_node, out_tx, rx, dtls) in [(a, b_node, b_tx, a_rx, (fa.clone(), fb.clone())), (b, a_node, a_tx, b_rx, (fb, fa))] {
         let dead = Arc::new(AtomicBool::new(false));
         let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
@@ -1694,15 +1746,18 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             source: me.source,
             attempt: None,
             answerer: me.polite,
+            born_ms: clock::now_ms(),
+            lost: Arc::new(AtomicBool::new(false)),
             dead: dead.clone(),
             last_heard_ms: last_heard_ms.clone(),
             last_idle_ms: last_idle_ms.clone(),
             out_tx,
             beat_acks: beat_acks.clone(),
             progress: progress.clone(),
-            // A DataChannel exposes no RFC 5705 exporter; the fleet hello
-            // binds to the link nonce instead (CONTRACT.md "Link channel binding").
-            cb: None,
+            // One connection token shared by both ends names the link in the
+            // arbiter; the DataChannel still exposes no RFC 5705 exporter and
+            // binds its fleet proof to the link nonce instead.
+            cb: Some(binding.clone()),
             dtls: Some(dtls),
         });
         *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());

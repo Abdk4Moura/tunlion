@@ -57,6 +57,17 @@ impl Conn {
     ) {
         let nonce = super::refusal_nonce();
         let frame = reason.frame(&nonce);
+        #[cfg(feature = "sim")]
+        crate::sim::link_trace::record(crate::sim::LinkEvent::CloseSent {
+            at_ms: filament_transport::clock::now_ms(),
+            uid: self.my_uid.clone(),
+            pid: pid.to_owned(),
+            nonce: nonce.clone(),
+            reason: reason.wire().to_string(),
+            candidate: true,
+            transport_dead: t.is_dead(),
+            age_ms: 0,
+        });
         let (ack, signal) = oneshot::channel();
         self.sources.closing.insert(nonce.clone(), ClosingLink { pid: pid.to_owned(), ack: Some(ack) });
         let watch = AckWatch { pid: pid.to_owned(), nonce, signal: Some(signal), stream };
@@ -79,6 +90,17 @@ impl Conn {
     pub async fn sever_after_notice(&self, pid: &str) {
         let Some(t) = self.transport_of(pid) else { return };
         let nonce = super::refusal_nonce();
+        #[cfg(feature = "sim")]
+        crate::sim::link_trace::record(crate::sim::LinkEvent::CloseSent {
+            at_ms: filament_transport::clock::now_ms(),
+            uid: self.my_uid.clone(),
+            pid: pid.to_owned(),
+            nonce: nonce.clone(),
+            reason: PathRefusal::HalfOpen.wire().to_string(),
+            candidate: false,
+            transport_dead: t.is_dead(),
+            age_ms: self.links.get(pid).and_then(|l| l.established_at).map_or(0, |t| t.elapsed().as_millis() as u64),
+        });
         let notified = super::NotifiedClose {
             pid: pid.to_owned(),
             t: t.clone(),
