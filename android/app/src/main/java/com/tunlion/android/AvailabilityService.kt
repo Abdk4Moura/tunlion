@@ -3,6 +3,7 @@ package com.tunlion.android
 import android.app.*
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -53,6 +54,9 @@ class AvailabilityService : VpnService() {
                 scope.launch {
                     try {
                         shutdownEngine()
+                        receiver?.cancelAndJoin()
+                        EngineState.error = null
+                        EngineState.phase.value = EnginePhase.OFF
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     } catch (_: Exception) {
@@ -157,8 +161,21 @@ class AvailabilityService : VpnService() {
     /** The phone's current underlying DNS resolvers (platform fact, not policy). */
     private fun upstreamDns(): List<String> {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
-        val network = cm.activeNetwork ?: return emptyList()
-        return cm.getLinkProperties(network)?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList()
+        // Pick a network that is not our VPN: after Builder.establish() the
+        // active network is the VPN itself, whose DNS server is our responder.
+        val candidates = buildList {
+            cm.activeNetwork?.let(::add)
+            addAll(cm.allNetworks.toList())
+        }
+        val network = candidates.firstOrNull { net ->
+            cm.getNetworkCapabilities(net)?.let { cap ->
+                cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } == true
+        } ?: return emptyList()
+        return (cm.getLinkProperties(network)?.dnsServers ?: emptyList())
+            .mapNotNull { it.hostAddress }
+            .distinct()
     }
 
     private fun shutdownEngine() {
@@ -175,6 +192,7 @@ class AvailabilityService : VpnService() {
         AvailabilityChoice.set(this, false)
         scope.launch {
             try { shutdownEngine() } catch (_: Exception) { EngineState.error = "The native receiver has not confirmed stopping." }
+            EngineState.error = null
             EngineState.phase.value = EnginePhase.OFF
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()

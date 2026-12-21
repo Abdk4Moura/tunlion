@@ -1141,12 +1141,46 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
 /// systemd-resolved answers every single-label lookup with a temporary
 /// failure, which would never settle. The hosts file is checked separately.
 fn check_elsewhere(label: &str, servers: &[IpAddr], search: &[String], mesh: Option<&str>) -> Upstream {
-    let mut forms = dns::shadow_queries(label, search, mesh).into_iter();
-    let root = forms.next().unwrap_or_default();
-    let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &port53(servers))).collect();
-    let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
-    verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
-    dns::fold_verdicts(&verdicts)
+    let forms = dns::shadow_queries(label, search, mesh);
+    // Android's system resolver sends every lookup to the VPN's resolver,
+    // including the app's own lookups. Asking the phone's upstream servers
+    // directly avoids reading our own served answer back as "elsewhere". A
+    // phone resolver that cannot answer a single label (SERVFAIL or timeout:
+    // an emulator's stub resolver, or a link whose resolver does not recurse
+    // bare names) offers no name to preserve, so the mesh name is served and
+    // the check runs again on the settled recheck interval.
+    #[cfg(target_os = "android")]
+    {
+        let servers = port53(servers);
+        let mut verdicts = Vec::new();
+        for form in forms {
+            for t in [dns::TYPE_A, dns::TYPE_AAAA] {
+                verdicts.push(dns::upstream_verdict(&[ask_upstream(&form, t, &servers)]));
+            }
+        }
+        return android_shadow_verdict(dns::fold_verdicts(&verdicts));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut forms = forms.into_iter();
+        let root = forms.next().unwrap_or_default();
+        let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &port53(servers))).collect();
+        let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
+        verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
+        dns::fold_verdicts(&verdicts)
+    }
+}
+
+/// The shadow verdict on Android, where the VPN resolver receives every
+/// lookup: a phone resolver that cannot answer a single label (SERVFAIL or
+/// timeout) has no name to preserve, so the mesh name is served and the check
+/// reruns on the settled interval. A name that resolves stays shadowed. Pure.
+#[cfg(any(target_os = "android", test))]
+fn android_shadow_verdict(verdict: Upstream) -> Upstream {
+    match verdict {
+        Upstream::Unknown => Upstream::Absent,
+        v => v,
+    }
 }
 
 /// One absolute name through the system resolver. Pure apart from the call.
@@ -1469,6 +1503,13 @@ mod signed_label_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_android_upstream_that_cannot_answer_a_single_label_serves_the_mesh_name() {
+        assert_eq!(android_shadow_verdict(Upstream::Unknown), Upstream::Absent);
+        assert_eq!(android_shadow_verdict(Upstream::Absent), Upstream::Absent);
+        assert_eq!(android_shadow_verdict(Upstream::Resolves), Upstream::Resolves);
+    }
 
     /// A rebuild that panics still releases the single-flight latch, so the
     /// next refresh rebuilds. Left set, names never re-registered for the

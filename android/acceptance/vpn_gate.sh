@@ -14,6 +14,9 @@ RESULTS="$ROOT/android/acceptance/results"
 mkdir -p "$RESULTS" "$WORK/host" "$WORK/www_mesh" "$WORK/www_exit"
 PIDS=()
 FAIL=0
+EXIT_NS="tunlion-vpn-exit"
+EXIT_VETH="vpnx0"
+EXIT_TARGET="198.51.100.99"
 pass() { echo "PASS: $*"; }
 bad() { echo "FAIL: $*"; FAIL=1; }
 
@@ -29,8 +32,13 @@ cleanup() {
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     kill "${CTRL_PID:-}" 2>/dev/null || true
     $SUDO env TUNLION_CONFIG_DIR="$WORK/host" TUNLION_NONINTERACTIVE=1 TUNLION_SERVER=http://127.0.0.1:8188 "$BIN" down >/dev/null 2>&1 || true
-    $SUDO iptables -D INPUT -p tcp --dport 18082 ! -i tunlion0 -j DROP 2>/dev/null || true
-    $SUDO ip addr del 198.51.100.99/32 dev lo 2>/dev/null || true
+    $SUDO iptables -D FORWARD -p tcp -d "$EXIT_TARGET" --dport 18082 -i tunlion0 -o "$EXIT_VETH" -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -D FORWARD -p tcp -s "$EXIT_TARGET" --sport 18082 -i "$EXIT_VETH" -o tunlion0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -D FORWARD -p tcp -d "$EXIT_TARGET" --dport 18082 ! -i tunlion0 -j REJECT --reject-with tcp-reset 2>/dev/null || true
+    $SUDO iptables -D OUTPUT -p tcp -d "$EXIT_TARGET" --dport 18082 -j REJECT --reject-with tcp-reset 2>/dev/null || true
+    for pid in $($SUDO ip netns pids "$EXIT_NS" 2>/dev/null); do $SUDO kill "$pid" 2>/dev/null || true; done
+    $SUDO ip netns del "$EXIT_NS" 2>/dev/null || true
+    $SUDO ip link del "$EXIT_VETH" 2>/dev/null || true
     exit "$rc"
 }
 trap cleanup EXIT
@@ -48,34 +56,67 @@ done
 curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8188/api/health >/dev/null || { echo "signaling fixture did not become healthy"; exit 1; }
 
 # Host peer: owner identity, default-route advertisement, persistent receiver.
-H setup --posture files --primary-device --name desktop-vpn \
-    --phrase-out "$WORK/recovery.txt" --yes >/dev/null
+# The advertised prefixes are set before setup so the migration writes their
+# route grants into the owner's verified access store with the mesh.
+[ -e /dev/net/tun ] || { $SUDO mkdir -p /dev/net; $SUDO mknod /dev/net/tun c 10 200 2>/dev/null || $SUDO modprobe tun; }
 H set advertise-routes '0.0.0.0/0,::/0' >/dev/null
 H set route-snat true >/dev/null
+H setup --posture files --primary-device --name desktop-vpn \
+    --phrase-out "$WORK/recovery.txt" --yes >/dev/null
 H up --detach >/dev/null
 for _ in $(seq 1 60); do
-    H status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d.get("data",{}).get("l3",{}).get("state") in ("ready", None)' 2>/dev/null && break
+    H status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d.get("data",{}).get("l3",{}).get("state") == "ready"' 2>/dev/null && break
     sleep 1
 done
 H status --json > "$RESULTS/vpn-host-status.json" 2>/dev/null || true
+python3 - "$RESULTS/vpn-host-status.json" <<'PY' || { echo "host kernel L3 did not become ready"; cat "$RESULTS/vpn-host-status.json"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+l3 = d["data"]["l3"]
+assert l3["state"] == "ready" and l3["mode"] == "kernel", l3
+PY
 
 PHONE_NAME="phone-vpn"
-rm -f "$WORK/inv.txt"
-H add --for "$PHONE_NAME" --allow transfer --allow 'route:0.0.0.0/0' --allow 'route:::/0' \
-    --expires 1h --out "$WORK/inv.txt" --yes >/dev/null
-[ -s "$WORK/inv.txt" ] || { echo "host made no invitation"; exit 1; }
-INVITE_B64="$($SUDO cat "$WORK/inv.txt" | base64 -w0)"
+# Pair by spoken code. A code for the owner's own device enrols the phone in
+# the mesh: the host answers the owner's "Add it?" question in its PTY.
+WORD="amber otter $RANDOM"
+code_file="$WORK/pair.code"
+$SUDO env TUNLION_CONFIG_DIR="$WORK/host" TUNLION_SERVER=http://127.0.0.1:8188 \
+    python3 "$ROOT/android/acceptance/vpn_pair.py" --bin "$BIN" --config-dir "$WORK/host" \
+    --word "$WORD" --code-file "$code_file" --log "$WORK/pair.log" >/dev/null 2>"$WORK/pair.err" &
+PIDS+=("$!")
+PAIR_CODE=""
+for _ in $(seq 1 100); do
+    if [ -s "$code_file" ]; then PAIR_CODE="$($SUDO cat "$code_file" | tr -d '\r\n')"; break; fi
+    sleep 0.1
+done
+[ -n "$PAIR_CODE" ] || { echo "host made no pairing code"; cat "$WORK/pair.err" 2>/dev/null; exit 1; }
+echo "::add-mask::$PAIR_CODE"
 
 # Two local HTTP services: one on the mesh overlay only (host exposes it),
-# one on an address the gate firewall only admits when it arrives on tunlion0.
+# and one on a separate LAN behind the host, reachable only when the phone
+# routes traffic through the chosen exit node. A network namespace and veth
+# make the exit target a real forwarding destination, not one of the host's
+# own interface addresses (which the overlay gate refuses as unroutable).
 echo "TUNLION_MESH_OK" > "$WORK/www_mesh/index.html"
 echo "TUNLION_EXIT_OK" > "$WORK/www_exit/index.html"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$WORK/www_mesh" >"$WORK/mesh-http.log" 2>&1 &
 PIDS+=("$!")
-$SUDO ip addr add 198.51.100.99/32 dev lo 2>/dev/null || true
-$SUDO iptables -I INPUT 1 -p tcp --dport 18082 ! -i tunlion0 -j DROP
-python3 -m http.server 18082 --bind 198.51.100.99 --directory "$WORK/www_exit" >"$WORK/exit-http.log" 2>&1 &
-PIDS+=("$!")
+$SUDO sysctl -qw net.ipv4.ip_forward=1
+$SUDO ip netns add "$EXIT_NS"
+$SUDO ip link add "$EXIT_VETH" type veth peer name vpnx1
+$SUDO ip link set vpnx1 netns "$EXIT_NS"
+$SUDO ip addr add 198.51.100.1/24 dev "$EXIT_VETH"
+$SUDO ip link set "$EXIT_VETH" up
+$SUDO ip netns exec "$EXIT_NS" ip link set lo up
+$SUDO ip netns exec "$EXIT_NS" ip addr add "$EXIT_TARGET/24" dev vpnx1
+$SUDO ip netns exec "$EXIT_NS" ip link set vpnx1 up
+$SUDO ip netns exec "$EXIT_NS" ip route add default via 198.51.100.1
+$SUDO iptables -I FORWARD 1 -p tcp -d "$EXIT_TARGET" --dport 18082 -i tunlion0 -o "$EXIT_VETH" -j ACCEPT
+$SUDO iptables -I FORWARD 2 -p tcp -s "$EXIT_TARGET" --sport 18082 -i "$EXIT_VETH" -o tunlion0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+$SUDO iptables -I FORWARD 3 -p tcp -d "$EXIT_TARGET" --dport 18082 ! -i tunlion0 -j REJECT --reject-with tcp-reset
+$SUDO iptables -I OUTPUT 1 -p tcp -d "$EXIT_TARGET" --dport 18082 -j REJECT --reject-with tcp-reset
+$SUDO ip netns exec "$EXIT_NS" python3 -m http.server 18082 --bind "$EXIT_TARGET" --directory "$WORK/www_exit" >"$WORK/exit-http.log" 2>&1 &
 sleep 1
 
 # Fresh installs: an existing identity/config would poison the join.
@@ -92,7 +133,7 @@ read -r -t 30 -u "${CTRL[0]}" _listen || { echo "control server failed to listen
 
 adb shell am instrument -w \
     -e class com.tunlion.android.VpnAcceptanceTest \
-    -e inviteBase64 "$INVITE_B64" \
+    -e code "$PAIR_CODE" \
     -e server http://10.0.2.2:8188 \
     -e controlPort 19090 \
     -e phoneName "$PHONE_NAME" \
@@ -106,9 +147,12 @@ pass "app joined the CLI host by code, obtained VPN consent and started its VPN"
 HOST_NAME="$(python3 - "$READY_LINE" <<'PY'
 import re, sys
 line = sys.argv[1]
-m = re.search(r'devices=([^ ]*)', line)
-names = [n for n in m.group(1).split(',') if n] if m else []
-print(names[0] if names else "desktop-vpn")
+for field in ("devices", "exitNodes"):
+    m = re.search(field + r"=([^ ]*)", line)
+    names = [n for n in m.group(1).split(",") if n] if m else []
+    if names:
+        print(names[0])
+        break
 PY
 )"
 [ -n "$HOST_NAME" ] || HOST_NAME="desktop-vpn"
@@ -138,7 +182,7 @@ grep -F "OK (1 test)" "$RESULTS/vpn-probe-mesh.txt" >/dev/null \
 run_exit_probe() {
     adb shell am instrument -w \
         -e class com.tunlion.probe.OverlayProbeTest#exitTrafficReachesTheExitNodeOnlyAddress \
-        -e address 198.51.100.99 -e port 18082 -e expect TUNLION_EXIT_OK \
+        -e address "$EXIT_TARGET" -e port 18082 -e expect TUNLION_EXIT_OK \
         com.tunlion.probe.test/androidx.test.runner.AndroidJUnitRunner
 }
 # Negative control: without an exit node the default route is absent, so the

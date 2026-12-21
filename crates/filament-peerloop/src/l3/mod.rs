@@ -813,6 +813,7 @@ impl L3 {
         let endpoint_alive = self.endpoint_alive.clone();
         let health = self.health.clone();
         let upstream_dns = self.upstream_dns.clone();
+        let log = self.log.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
@@ -836,20 +837,25 @@ impl L3 {
                 if dst == IpAddr::V6(dns::RESPONDER_V6) {
                     match dns::vpn_query(&buf[..n], &names_svc.zone()) {
                         Some(dns::VpnQuery::Reply(reply)) => {
+                            log.debug(&format!("  dns: local reply {} bytes to the VPN resolver client", reply.len()));
                             let _ = endpoint.send_tun(&reply, &health).await;
                         }
                         Some(dns::VpnQuery::Forward { client, sport, query }) => {
+                            log.debug(&format!("  dns: forward {} byte query from {client}#{sport} to {} upstream(s)", query.len(), upstream_dns.len()));
                             let endpoint = endpoint.clone();
                             let health = health.clone();
                             let upstreams = upstream_dns.clone();
                             tokio::spawn(async move {
-                                if let Some(response) = forward_dns(&query, &upstreams).await {
-                                    let pkt = dns::wrap_udp6_response(client, sport, &response);
-                                    let _ = endpoint.send_tun(&pkt, &health).await;
+                                match forward_dns(&query, &upstreams).await {
+                                    Some(response) => {
+                                        let pkt = dns::wrap_udp6_response(client, sport, &response);
+                                        let _ = endpoint.send_tun(&pkt, &health).await;
+                                    }
+                                    None => {}
                                 }
                             });
                         }
-                        None => {}
+                        None => log.debug("  dns: ignored a packet to the responder that was not a query"),
                     }
                     continue;
                 }

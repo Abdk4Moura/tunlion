@@ -206,17 +206,17 @@ impl Core {
     /// the phone's current upstream DNS servers. Returns the interface plan.
     pub fn vpn_install_tun(&self, fd: i32, upstream_dns: Vec<String>) -> Result<VpnPlan, CoreError> {
         let servers = parse_upstream(upstream_dns)?;
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "vpn"))]
         {
             filament_peerloop::l3::tun::install_vpn_fd(fd);
             self.vpn.set_active(true);
             self.vpn.set_upstream_dns(servers);
             self.vpn_plan()
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(all(target_os = "android", feature = "vpn")))]
         {
             let _ = (fd, servers);
-            Err(CoreError::Usage("a VpnService descriptor is only valid on Android".into()))
+            Err(CoreError::Usage("a VpnService descriptor is only valid on Android in the VPN profile".into()))
         }
     }
 
@@ -224,7 +224,7 @@ impl Core {
     /// re-establishes the interface with an updated route set (exit node on
     /// or off). Peers, routes and pumps stay up.
     pub fn vpn_replace_tun(&self, fd: i32) -> Result<VpnPlan, CoreError> {
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "vpn"))]
         {
             filament_peerloop::l3::tun::install_vpn_fd(fd);
             if let Some(l3) = self.vpn.l3() {
@@ -241,17 +241,17 @@ impl Core {
             }
             self.vpn_plan()
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(all(target_os = "android", feature = "vpn")))]
         {
             let _ = fd;
-            Err(CoreError::Usage("a VpnService descriptor is only valid on Android".into()))
+            Err(CoreError::Usage("a VpnService descriptor is only valid on Android in the VPN profile".into()))
         }
     }
 
     /// Release the VPN descriptor and clear the live overlay reference. The
     /// VpnService calls this when the person turns availability off.
     pub fn vpn_clear_tun(&self) {
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "vpn"))]
         {
             filament_peerloop::l3::tun::clear_vpn_fd();
             self.vpn.clear_l3();

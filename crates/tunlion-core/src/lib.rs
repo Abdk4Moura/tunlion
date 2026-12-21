@@ -2064,10 +2064,16 @@ impl Core {
                 let _ = claim.take();
                 *slot = EngineSlot::Ended(Ok(()));
                 self.release_lease();
+                #[cfg(feature = "vpn")]
+                self.vpn.clear_l3();
+                self.vpn.set_active(false);
                 Ok(())
             }
             Ok(Err(message)) => {
                 let _ = claim.take();
+                #[cfg(feature = "vpn")]
+                self.vpn.clear_l3();
+                self.vpn.set_active(false);
                 *slot = EngineSlot::Ended(Err(message.clone()));
                 self.release_lease();
                 Err(CoreError::Engine(message))
