@@ -262,7 +262,8 @@ chaos_route_live() { # [max seconds]: one HTTP GET by overlay IP, same validated
   [ -n "$got" ] && [ "$got" = "$(cat "$INV/token.sha256")" ]
 }
 chaos_bound_left() { # T0 milliseconds: whole seconds left inside the 30s bound
-  local left=$(( 30000 - ($(monotonic_ms) - "$1") ))
+  local start="$1"
+  local left=$(( 30000 - ($(monotonic_ms) - start) ))
   [ "$left" -gt 1000 ] || return 1
   printf '%s\n' $(( (left + 999) / 1000 ))
 }
