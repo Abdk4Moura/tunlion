@@ -1055,7 +1055,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         ]))
         .unwrap())
     .unwrap();
-    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, request: false, for_: None, args: vec![] }) {
+    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), request: false, for_: None, args: vec![] }) {
         Ok(Cmd::Shell { peer, .. }) => Ok(peer.unwrap()),
         Ok(_) => unreachable!(),
         Err(e) => Err(e),
@@ -1071,10 +1071,18 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     assert!(raw.contains("\"old box\""), "{raw}");
     // A forward target keeps its port.
     match canonicalize_cmd(Cmd::Forward {
-        target: "HomeBox:5432".into(), lport: None, stdio: false, socks: false,
+        target: "HomeBox:5432".into(), lport: None, socks: false,
         port: 1080, bind: "127.0.0.1".into(), http_port: None, allow_remote: false,
     }).unwrap() {
         Cmd::Forward { target, .. } => assert_eq!(target, "home-box:5432"),
+        _ => unreachable!(),
+    }
+    // nc accepts the <device>.tl name ssh hands it through %n.
+    match canonicalize_cmd(Cmd::Nc { peer: "HomeBox.tl".into(), port: 22 }).unwrap() {
+        Cmd::Nc { peer, port } => {
+            assert_eq!(peer, "home-box");
+            assert_eq!(port, 22);
+        }
         _ => unreachable!(),
     }
     // Two devices sharing the key: refused with both names, exit 3.
@@ -3373,7 +3381,7 @@ fn internal_subcommand_invocations_name_real_verbs() {
     let crate_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/filament-peerloop/src");
     let mut sources = product_sources();
-    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs"] {
+    for rel in ["daemon_ctl.rs", "l2/mod.rs", "l2/warm.rs", "mount/daemon.rs"] {
         let path = crate_src.join(rel);
         if let Ok(text) = tunlion_source_scan::read_to_string(&path) {
             sources.push((format!("peerloop/{rel}"), text));
@@ -3410,8 +3418,8 @@ fn internal_subcommand_invocations_name_real_verbs() {
         }
     }
     assert!(
-        checked >= 6,
-        "expected the internal subcommand invocations to be found, got {checked}"
+        checked >= 1,
+        "expected the internal subcommand invocation (the one nc ProxyCommand builder) to be found, got {checked}"
     );
 }
 

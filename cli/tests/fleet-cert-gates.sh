@@ -34,12 +34,12 @@
 #   enrolment x3  the owner's store enrols the spoke, read at both ends (lib/fixture.sh)
 #   A   POSITIVE exec    -- the certified spoke runs a remote command, rc=0
 #   A2  POSITIVE shell   -- and opens a remote shell (the pty path)
-#   A3  POSITIVE ssh     -- and the owner answers its `shell --ssh` bootstrap
+#   A3  POSITIVE ssh     -- and the owner answers its `tunlion ssh` bootstrap
 #       (host keys sent; nothing is written on the owner)
 #   (the owner freezes the spoke)
 #   C   NEGATIVE exec    -- refused, nonzero, "revoked" on both ends
 #   D   NEGATIVE shell   -- refused, nonzero, for the freeze (locally or by the owner)
-#   E   NEGATIVE ssh     -- `shell --ssh` refused with the revoked reason and
+#   E   NEGATIVE ssh     -- `tunlion ssh` refused with the revoked reason and
 #       NO further host keys are sent
 #   F   no ssh key was installed anywhere by A3/E (authorized_keys byte-equal)
 #   G   A/B CONTROL: unfreeze and exec works again -- so C/D/E were the
@@ -60,7 +60,7 @@
 # "everything is refused after the revoke" is equally satisfied by a harness
 # that simply broke its own link.
 #
-# THE SSH ARM, STATED HONESTLY. `shell --ssh` asks the capability engine at
+# THE SSH ARM, STATED HONESTLY. `tunlion ssh` asks the capability engine at
 # the shell-BOOTSTRAP gate, which hands back host keys and writes nothing.
 # When gate A3's bootstrap answer is still cached the client skips straight to
 # ssh, fails at the tunnel, and re-runs the bootstrap once, so a revoked device
@@ -92,7 +92,7 @@ DS="$WORK/$SPOKE"
 source "$HERE/lib/fixture.sh"
 trap fixture_cleanup EXIT
 
-# `shell --ssh` must never reach a real sshd. The dial port is a throwaway
+# `tunlion ssh` must never reach a real sshd. The dial port is a throwaway
 # listener that accepts and closes at once: the peer's "is sshd up" probe
 # passes (so the bootstrap completes, which is what these gates are about) and
 # ssh itself fails immediately, touching nothing on the host.
@@ -239,13 +239,13 @@ else
 fi
 
 # ==================================================================== GATE A3 ==
-# The bootstrap half of `shell --ssh`. The login half cannot succeed (the dial
+# The bootstrap half of `tunlion ssh`. The login half cannot succeed (the dial
 # port is the discard port) and its exit code is deliberately not asserted:
 # what is asserted is that the owner's daemon passed the shell-bootstrap gate
 # and answered with its host keys.
 say "A3: the owner answers the certified spoke's ssh bootstrap"
 timeout 60 "${SSH_ENV[@]}" TUNLION_CONFIG_DIR="$DS" "$BIN" --server "$SERVER" \
-  shell --ssh alpha -- 'echo NO-SSHD-HERE' >"$WORK/A3.out" 2>"$WORK/A3.err" </dev/null
+  ssh alpha -- 'echo NO-SSHD-HERE' >"$WORK/A3.out" 2>"$WORK/A3.err" </dev/null
 echo "## (ssh bootstrap) rc=$?"
 SENT_BEFORE=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 if [ "$SENT_BEFORE" -ge 1 ]; then
@@ -316,10 +316,10 @@ fi
 # checks the revocation reason for shell, and gate F checks that nothing was
 # installed in authorized_keys. An identity-not-proven refusal alone does not
 # prove why identity was absent.
-say "E: the revoked spoke's shell --ssh is refused, and no host keys are sent"
+say "E: the revoked spoke's ssh is refused, and no host keys are sent"
 E_OWNER_START=$(( $(wc -l < "$WORK/up.log") + 1 ))
 timeout 60 "${SSH_ENV[@]}" TUNLION_CONFIG_DIR="$DS" "$BIN" --server "$SERVER" \
-  shell --ssh alpha -- 'echo SHOULD-NOT-RUN' >"$WORK/E.out" 2>"$WORK/E.err" </dev/null
+  ssh alpha -- 'echo SHOULD-NOT-RUN' >"$WORK/E.out" 2>"$WORK/E.err" </dev/null
 rcE=$?
 SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
@@ -327,11 +327,11 @@ if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
    && { frozen_here "$WORK/E.err" || tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))"; } \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
-  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys ($(refused_where "$WORK/E.err"))"
+  ok "gateE: revoked certificate REFUSED ssh and sent no host keys ($(refused_where "$WORK/E.err"))"
 else
   echo "-- E.err --"; tail -5 "$WORK/E.err"
   echo "-- owner log (ssh) --"; grep -i "bootstrap\|host keys" "$WORK/up.log" | tail -5
-  bad "gateE: revoked shell --ssh NOT refused (rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER)"
+  bad "gateE: revoked ssh NOT refused (rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER)"
 fi
 
 # ===================================================================== GATE F ==

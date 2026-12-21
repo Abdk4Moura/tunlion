@@ -44,7 +44,7 @@ pub const WARM_RELAY_STALE_MS: u64 = 8_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Work {
-    /// Interactive: shell, pty, exec, forward, netcat, control requests.
+    /// Interactive: shell, pty, exec, forward, nc, control requests.
     Interactive,
     /// Bulk: a file transfer or sync of about `bytes`.
     Bulk { bytes: u64 },

@@ -17,7 +17,7 @@ replacement in one stderr line.
 
 - **Move bytes:** `send`, `recv`, `backup`
 - **Fleet / trust:** `pair`, `devices` (`forget`/`rename`), `introduce`, `grant`, `revoke`
-- **Reach a service (8):** `forward`, `dial`, `netcat`, `proxy`, `expose`, `unexpose`, `ssh`, `pty`, `mount`, `unmount`, `serve-tun`
+- **Reach a service (8):** `forward`, `dial`, `nc`, `proxy`, `expose`, `unexpose`, `ssh`, `pty`, `mount`, `unmount`, `serve-tun`
 - **Daemon:** `up`, `down`, `status`
 - **Diagnose:** `ping`, `doctor`
 - **Config (5):** `set`, `get`, `unset`, `addr`, `config`
@@ -37,7 +37,7 @@ Legend: **keep** · **positional** (`tunlion <thing>`) · **merge→X** · **fla
 | `recv CODE` | positional + keep | `tunlion <code>`; `recv` stays explicit |
 | `ssh DEV` | merge→shell | `tunlion shell <dev>` / bare `tunlion <dev>`; `ssh`=alias (arg passthrough preserved) |
 | `pty DEV` (hidden) | merge→shell | folded into `shell`; `pty`=alias |
-| `netcat DEV RPORT` | merge→reach | `tunlion reach <dev>:<rport>`; `netcat`=alias |
+| `nc DEV RPORT` | `tunlion nc <dev> <rport>` (ssh ProxyCommand) |
 | `dial DEV PORT` | merge→reach | `tunlion reach <dev>:<port>`; `dial`=alias |
 | `forward LP DEV RP` | keep + positional | `tunlion <dev>:<rport>` (persistent listener); verb stays |
 | `proxy` | flag→reach | `tunlion reach --socks [--port]`; `proxy`=alias |
@@ -132,7 +132,7 @@ still runs, prints one dim stderr line teaching the new form (reusing the `↳` 
 and exits with the same status it always did:
 
 ```
-note: `tunlion netcat` is now `tunlion reach`. Same behavior.
+note: `tunlion nc` is the stdio ProxyCommand shape; `tunlion reach` probes only.
 ↳ tunlion reach laptop:5432
 ```
 
@@ -141,7 +141,7 @@ suppressible with `TUNLION_NO_DEPRECATION=1`, **never changes exit code or outpu
 `--json` consumers never see it. Aliases live the whole 0.x line; earliest removal is a
 1.0 major with a migration note.
 
-Alias map: `ssh→shell`, `pty→shell`, `netcat→reach`, `dial→reach`, `proxy→reach --socks`,
+Alias map: `pty→shell`, `dial→reach`, `proxy→reach --socks`,
 `unexpose→expose --off`, `unmount→mount --off`, `get→set`, `unset→set --unset`,
 `ping→status`, `introduce→devices vouch`, `serve-tun→net serve-tun`.
 

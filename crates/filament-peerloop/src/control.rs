@@ -27,7 +27,7 @@ pub use tunlion_client::ControlStream;
 /// What a warm-reuse client is asking the daemon to do over its warm link.
 #[derive(Clone)]
 pub enum ReqKind {
-    /// Open one raw L2 stream to `peer`'s localhost:`rport` (netcat/ssh/forward).
+    /// Open one raw L2 stream to `peer`'s localhost:`rport` (nc/ssh/forward).
     Open { peer: String, rport: u16 },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The

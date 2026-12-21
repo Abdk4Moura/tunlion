@@ -1,7 +1,7 @@
 # Cross-platform capabilities: one mesh, one adapter layer
 
 **Status:** design. This is the framing document for making every tunlion
-capability (send/recv, pty/shell, forward, expose, netcat, ssh, mount) work the
+capability (send/recv, pty/shell, forward, expose, nc, ssh, mount) work the
 same on Linux, macOS, and Windows. The phased task list lives in
 [design-windows-first-class.md](design-windows-first-class.md); this document is
 the architecture those tasks build toward.
@@ -41,7 +41,7 @@ config path. So the rule is:
 ### Three layers
 
 ```
-  Capabilities   send · recv · pty · forward · expose · netcat · ssh · mount
+  Capabilities   send · recv · pty · forward · expose · nc · ssh · mount
         │                     (platform-independent logic)
         ▼
   Mesh services  authenticated byte stream · request/response · file protocol
@@ -97,7 +97,7 @@ That is correct and stays. But running a *command* in a shell is not uniform, so
 The data path for forward/expose is already portable TCP. Only the warm-reuse
 IPC (sibling process to the daemon) is a unix-domain socket. `ControlChannel`
 abstracts it: unix socket on Unix, named pipe (`\\.\pipe\tunlion-<user>`) on
-Windows. Until then, Windows forward/ssh/pty/netcat still work, just always
+Windows. Until then, Windows forward/ssh/pty/nc still work, just always
 cold-establish (no warm speedup).
 
 ## Mount: go mesh-native, not sshfs-per-platform
@@ -297,7 +297,7 @@ Two mechanisms, so we stop finding gaps by accident:
 | Capability | Windows | Path to uniform |
 |---|---|---|
 | send / recv | works | already uniform |
-| netcat | works | already uniform |
+| nc | works | already uniform |
 | expose | works (TCP + overlay) | already uniform |
 | forward | works, always cold | `ControlChannel` named pipe |
 | pty / shell | fixing (`/bin/sh` bug) | `ShellHost` (interactive + exec) |

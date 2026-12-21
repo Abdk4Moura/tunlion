@@ -34,7 +34,7 @@ is a citation. What I could not settle from the source is marked **unverified**.
 3. **`shell` throws away the remote exit status, and `exec`'s collides with tunlion's
    own.** `PtyOutcome::Exited` is a unit variant carrying no code (`l2.rs:2582-2585`,
    produced at `:2894`), so `dispatch.rs:1253` → `l2.rs:3086` returns `Ok(())` and a
-   remote `exit 3` reads as local success; `shell --ssh` is correct (`l2.rs:4769,4772`).
+   remote `exit 3` reads as local success; `tunlion ssh` is correct (`l2.rs:4769,4772`).
    `exec` does propagate (`dispatch.rs:1315-1318`; `exec_send.rs:264,339-342`), but
    `fn main() -> Result<()>` (`main.rs:1671-1682`) leans on Rust's default `Termination`,
    so *every* `bail!` is also exit 1: unknown device, ceiling denial, connect timeout and
@@ -60,12 +60,12 @@ suppressed by `-q` (`:294-298`), so "ready via `ui::say`" means "invisible under
 | `receive` | refused | 0 / 1 / 130 | stdout only for `-o -` payload | auto-declines, **exit 0** | `ui::say` "listening," | `recv_cmd.rs:400-407,5545-5557,5854-5865,6504-6512` | **high** |
 | `exec` | refused | 0 / **1 for every local failure** / remote status | correct: remote out→out, err→err | fails fast, clear | n/a (one-shot) | `exec_send.rs:99-110,171-194,264,339-342`; `dispatch.rs:1284-1318` | **high** |
 | `shell` | refused | 0 / 1; **remote status dropped** | PTY payload on stdout | fails fast, clear | none (implicit first bytes) | `l2.rs:2582-2585,2894,3086,3122,3132,3190,3219` | **high** |
-| `shell --ssh` | refused | ssh's own code | PTY | ok | none | `l2.rs:4769,4772,4825` | low |
+| `tunlion ssh` | refused | ssh's own code | PTY | ok | none | `l2.rs:4769,4772,4825` | low |
 | `reach` | yes | **0 always** | **human prose on stdout** | ok | n/a | `ping.rs:26-30,188-204`; `dispatch.rs:1326` | **high** |
 | `doctor` | yes; **not on the error path** | **0 always** | JSON on stdout | ok | n/a | `doctor.rs:38-96,293-310` | **high** |
 | `forward` | refused | 0 / 1 for all four failure classes | clean stdout; counters via `ui::status` vanish on a pipe | ok | **four** different `ui::say` strings | `l2.rs:3444,3452-3489,3491-3546,3552-3608`; `ui.rs:373-375` | **high** |
 | `forward --socks` | refused | 0 / 1 | clean stdout | ok | `ui::say` "SOCKS5 proxy on …" | `l2.rs:3617,3626-3678`; `dispatch.rs:1389` | med |
-| `forward --stdio` | refused | 0 / 1 (`exit(1)` at `l2.rs:2489`) | **clean; payload only** | ok | none, by design | `l2.rs:2440-2545` | low |
+| `tunlion nc` | refused | 0 / 1 (`exit(1)` at `l2.rs:2489`) | **clean; payload only** | ok | none, by design | `l2.rs:2440-2545` | low |
 | `expose` | refused | **0 whether serving or not** | **nothing on stdout, incl. `--list`** | `--off` needs `-y` | n/a (not long-running) | `expose.rs:82-138,141-164,231-234` | **high** |
 | `mount` | refused | 0 / 1; `--check` exits 1 when unhealthy | **help, `--list`, `--check` prose on stdout** | `--off` needs `-y` | two `ui::say` lines, before the FUSE session | `mount_cmd.rs:307-349,371-375`; `mount.rs:291,376,485-499,545-558,562,785-808` | **high** |
 | `up` | refused | 0 / 1 / 130 | clean stdout | ok | `ui::say` only; `sd_notify` READY=1 | `up_logs.rs:25-320`; `recv_cmd.rs:371-378,400-407,939-953`; `sdnotify.rs:46` | **high** |
@@ -118,7 +118,7 @@ What the table alone hides:
 | `up` | `ui::say` banner (`recv_cmd.rs:371-378` or `:400-407`) fires *before* serving; the real edge is `sdnotify::ready()` at `:939`, systemd-only | Ctrl-C/SIGTERM → 130 (`recv_cmd.rs:477-496`, `shutdown.rs:54-61`); `tunlion down` | a non-systemd agent must poll `{config}/up.pid` (`file_io.rs:17-30`) and `control.sock` (`ctl.rs:32-34,100`) |
 | `forward` | four distinct strings: `"forwarding"` (`l2.rs:3491`), `"ready - "` (`:3517`), `"listening on"` (`:3522`), `"ready, listening on"` (`:3543`) | **no SIGINT handler** (`:3552-3608`); default signal disposition | only `:3491` is guaranteed, and it precedes any link |
 | `forward --socks` | `l2.rs:3635-3637`, plus `:3670-3672` for HTTP CONNECT | no handler | per-connection errors are `ui::debug`, so a failing proxy is silent |
-| `forward --stdio` | none, deliberately | stdin EOF / peer FIN (`l2.rs:2518-2545`) | the one verb with provably clean stdout |
+| `tunlion nc` | none, deliberately | stdin EOF / peer FIN (`l2.rs:2518-2545`) | the one verb with provably clean stdout |
 | `expose` | not long-running: it writes a file and returns (`expose.rs:32-54`) | `expose --off <port>` (`dispatch.rs:1408-1415`); off-when-not-exposed also exits 0 (`expose.rs:118`) | readiness belongs to `up`; see finding 2 |
 | `mount` | `mount_cmd.rs:337-349`, emitted before the FUSE session is spawned at `:353-359` | Ctrl-C handled → **exit 0** (`:371-375`); `mount --off <path>` | small race between the ready line and serving |
 | `logs -f` | n/a | Ctrl-C → "detached", **exit 0** (`up_logs.rs:438-443`) | source is `daemon.log` when present, else `diag.jsonl` (`:374-378`), so the format is unknowable to the caller |
@@ -147,7 +147,7 @@ kind; each gains one `.kind(...)` and nothing else.
 `exec` keeps passing the remote status through (the ssh precedent; `CONTRACT.md:320-327`
 already fixes the wire semantics at 128+signal). The collision is resolved by `--json`:
 under it `exec` exits 0 whenever the command was *delivered* and reports the remote
-status in `data.status`. `shell` should adopt the same propagation `shell --ssh`
+status in `data.status`. `shell` should adopt the same propagation `tunlion ssh`
 already has.
 
 ## 4. Proposed JSON envelope
@@ -222,7 +222,7 @@ substrate, which land first. *Accept* is the gate; `jq -e` means the run must al
    *Accept:* `tunlion exec nosuchdev -- true; echo $?` prints 3;
    `tunlion exec laptop --json -- sh -c 'exit 7' | jq .data.status` prints 7 with `$?` 0.
 5. **`shell`.** Carry the remote status on `PtyOutcome::Exited` (`l2.rs:2582-2585,2894`) and
-   propagate at `:3086` as `shell --ssh` already does (`:4769`); `:3122,3132` → 4,
+   propagate at `:3086` as `tunlion ssh` already does (`:4769`); `:3122,3132` → 4,
    `:3190,3219` → 5; restore the terminal before each `exit` (they skip `Drop`).
    *Accept:* a remote `exit 3` gives local 3; a refused shell exits 4.
 6. **`devices`.** Array becomes `data.devices`; `forget/rename/revoke/restore/vouch` get a

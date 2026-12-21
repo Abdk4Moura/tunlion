@@ -73,7 +73,7 @@ never-flaky model that hangs the whole ladder together is
 
 ## L2 / ssh tunneling
 
-`tunlion netcat`, `tunlion ssh`, `tunlion forward`, and `tunlion pty`
+`tunlion nc`, `tunlion ssh`, `tunlion forward`, and `tunlion pty`
 ride the L2 subsystem, which the CLI flips on when any of these conditions
 hold:
 
@@ -89,7 +89,7 @@ that document spells out the carve-out from the file-transfer hard rule
 that `TUNLION_L2` does *not* also imply a direct default for plain
 `tunlion send`.
 
-The `tunlion shell --ssh` flow bootstraps over the trusted channel first
+The `tunlion ssh` flow bootstraps over the trusted channel first
 (the acceptor reports its host public keys and serving login; nothing is
 written on it) and then hands off to the user's own `ssh` binary, with the
 user's own keys, agent and `~/.ssh/config`. The initiator pins the host keys
@@ -101,7 +101,7 @@ tunlion never writes to `authorized_keys`, `sshd_config` or anything under
 
 A long-lived `tunlion up` daemon exposes a local unix-domain control
 socket at `{TUNLION_CONFIG_DIR}/control.sock`. When a sibling process
-(`tunlion ssh`, `tunlion netcat`, `tunlion forward`) needs to reach a
+(`tunlion ssh`, `tunlion nc`, `tunlion forward`) needs to reach a
 peer that the daemon already holds a live, trusted link to, the sibling
 sends a one-line JSON request to the daemon and gets back a raw byte pipe
 over a **new L2 stream on the existing link**, skipping signaling,
@@ -207,7 +207,7 @@ them. They are still listed in the test-only section.
 | `TUNLION_SSH_PORT` | Integer (22) | Override the port the `tunlion ssh` ProxyCommand dials on the peer. Mirrors `TUNLION_L2_DIALHOST` for the host side. Use this when the peer's sshd is on a non-standard port. |
 | `TUNLION_SSH_USER` | String (the acceptor's reported login, else `$USER`, else `root`) | Login account for the ssh destination. The acceptor's report (the bootstrap-ack `user` field) is authoritative over a local `$USER` guess, which is usually wrong cross-machine (`someone@laptop` vs `root@server`). Set this env only when you want to override that decision. |
 | `TUNLION_SSH_HOSTKEY` | Path to a pubkey file (prod: `/etc/ssh/ssh_host_*.pub`) | Path to a file holding the acceptor's host public keys, one per line. Production reads the standard `/etc/ssh` directory; the gates point this at a throwaway sshd's pubfile so they never touch the system sshd. |
-| `TUNLION_NO_WARM_REUSE` | `1` (unset → enabled) | Force every `tunlion ssh` / `netcat` / `forward` back onto a fresh establish instead of riding the `up` daemon's warm link. Per-process; useful for isolating "is this issue the warm path or the underlying transport?". |
+| `TUNLION_NO_WARM_REUSE` | `1` (unset → enabled) | Force every `tunlion ssh` / `nc` / `forward` back onto a fresh establish instead of riding the `up` daemon's warm link. Per-process; useful for isolating "is this issue the warm path or the underlying transport?". |
 | `TUNLION_BUILD_INFO` | Build-stamp string (set by `build.rs`) | The version string baked into the binary at build time and printed by `tunlion --version`. Not set by users. |
 
 ### Transport / connectivity
@@ -233,7 +233,7 @@ them. They are still listed in the test-only section.
 
 | Variable | Values (default) | What it does |
 | --- | --- | --- |
-| `TUNLION_L2_CANDIDATE_SECS` | Seconds (7) | Per-candidate timer for the L2 initiator (`tunlion ssh` / `netcat` / `forward` / `reach`), from dialing a candidate to "ChannelReady observed". It rotates only a SILENT candidate (one that has sent no signal and whose ICE has no remote description and is not checking or connected): a ghost sid. A candidate that is answering is kept until its hard bound of 15 s (the C3 watchdog time), where it is rotated whatever its connection state. A value of 15 or more rotates every candidate at that value, as before. |
+| `TUNLION_L2_CANDIDATE_SECS` | Seconds (7) | Per-candidate timer for the L2 initiator (`tunlion ssh` / `nc` / `forward` / `reach`), from dialing a candidate to "ChannelReady observed". It rotates only a SILENT candidate (one that has sent no signal and whose ICE has no remote description and is not checking or connected): a ghost sid. A candidate that is answering is kept until its hard bound of 15 s (the C3 watchdog time), where it is rotated whatever its connection state. A value of 15 or more rotates every candidate at that value, as before. |
 | `TUNLION_SEND_TIMEOUT` | Seconds (60) | Establish deadline for `tunlion send`: how long the spinner is allowed to spin waiting for a peer to connect to the offered room, before failing honestly. `0` disables the bound (a long-lived interactive transfer in a tight loop will not cut you off, but an ICE wedge is no longer capped). Once a live data channel opens the bound is disarmed, so big transfers are never interrupted. |
 | `TUNLION_ACK_TIMEOUT` | Seconds (15) | How long the sender waits for the receiver's whole-file `delivery-ack` after every byte has left, before re-probing once (re-sending `file-end` to prompt a possibly-lost ack) and then failing the send honestly if the ack still does not land. The receiver computed a sha256 of every received byte and compared against the sender's offered digest; that ack is the only deterministic "it landed intact" signal. `delivery not confirmed` is the error, never a false "delivered + verified". |
 | `TUNLION_PAIR_GRACE_SECS` | Seconds (60) | Per-candidate budget for the SPAKE2 pairing / ephemeral-ceremony handshake. The first peer whose ceremony confirms becomes the authenticated counterparty; a per-peer budget lets a decoy / wrong-words candidate drop individually without bailing the whole `recv`. The overall backstop (no peer authenticates at all) is the same value. The same knob also bounds the code-path transfer's PAKE confirmation. |
@@ -296,4 +296,4 @@ dropped event, a wedged loop).
 | `TUNLION_TEST_DIRECT_DELAY_MS` | Milliseconds (unset → no delay). Hold an authenticated direct-QUIC link for this long before it is announced, modelling a slow cross-network race. The make-before-break gates use it to show a code transfer starts, and can finish, on the serving WebRTC link instead of waiting for QUIC, and then moves to QUIC mid-file. Not a product knob, only the promotion gate sets it. |
 | `TUNLION_DIRECT_NO_PUBLIC` | `1` (unset → public candidate advertised). Suppress rung-1's public (`whoami`) candidate. Models the common NAT class that does not preserve the source port, the class rung-2's STUN-learned srflx exists to catch. Not a product knob, only the hole-punch gate sets it. |
 | `TUNLION_DIRECT_LOOPBACK_ONLY` | `1` (unset → full candidate set). Pin rung-1 candidates to loopback (`127.0.0.1`). A multi-homed host advertises many local candidates and the simultaneous-open race can then pick a pair that cannot actually carry data; this knob makes same-host gates deterministic by advertising only loopback. Compiled in only under the `test-hooks` cargo feature. |
-| `TUNLION_L2_DIALHOST` | Hostname or IP (production: `127.0.0.1`). The dial target the L2 initiator (`netcat` / `ssh` / `forward`) advertises for the `l2-open` control frame. Production is localhost-only (the SSRF defense); the env is a test-only override so the SSRF gate can drive a non-loopback open and observe the acceptor refuse it. |
+| `TUNLION_L2_DIALHOST` | Hostname or IP (production: `127.0.0.1`). The dial target the L2 initiator (`nc` / `ssh` / `forward`) advertises for the `l2-open` control frame. Production is localhost-only (the SSRF defense); the env is a test-only override so the SSRF gate can drive a non-loopback open and observe the acceptor refuse it. |

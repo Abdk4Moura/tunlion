@@ -237,13 +237,8 @@ pub async fn mount_cmd(
 
         // L2 fallback.
         let exe = std::env::current_exe().unwrap();
-        let exe = exe.to_string_lossy();
-        let mut proxy = format!("{exe} --server {server}");
-        if relay {
-            proxy.push_str(" --relay");
-        }
-        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport, peer_name = crate::device_names::address_form(&peer_name)));
-        cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
+        let proxy = crate::l2::ssh_proxy_command(&exe, server, relay, peer_name, info.rport);
+        cmd.arg("-o").arg(proxy);
         let dest_token = format!("{}@{}", info.login, info.host);
         cmd.arg(format!("{dest_token}:{remote_path}"));
         cmd

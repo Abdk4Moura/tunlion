@@ -227,7 +227,8 @@ Do not use `tunlion shell`; it is an interactive terminal for humans.
 ```bash
 tunlion forward <device>:<port>              # local listener on the same port
 tunlion forward <device>:<port> --lport <n>  # different local port
-tunlion forward <device>:<port> --stdio      # stdin/stdout, e.g. ssh ProxyCommand
+tunlion nc <device> <port>                   # stdin/stdout, e.g. ssh ProxyCommand
+tunlion ssh <device>                         # your own ssh client over tunlion
 ```
 
 `forward` runs until stopped; start it in the background and stop it by its

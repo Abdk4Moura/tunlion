@@ -645,7 +645,7 @@ mod tests {
             let sample: Vec<&str> = match name {
                 "sync" => vec!["sync", ".", "laptop:dir"],
                 "skill" => vec!["skill", "show"],
-                "exec" | "shell" | "mount" | "forward" | "netcat" | "backup" | "revoke" | "ephemeral"
+                "exec" | "shell" | "mount" | "forward" | "nc" | "backup" | "revoke" | "ephemeral"
                 | "completions" => continue,
                 other => vec![other],
             };

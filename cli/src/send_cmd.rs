@@ -1095,7 +1095,7 @@ pub(crate) async fn send_cmd(
     let outgoing = Arc::new(tokio::sync::Mutex::new(outgoing));
     let started = Instant::now();
     let claim_deadline = Duration::from_secs(600);
-    // Bug 6: bound ESTABLISHMENT. netcat/ssh cap how long they hunt for a peer;
+    // Bug 6: bound ESTABLISHMENT. nc/ssh cap how long they hunt for a peer;
     // `send` had no such bound, so an ICE wedge (no candidate pair ever
     // nominates) hung unbounded with the spinner spinning. Cap the time to the
     // FIRST live data channel (ChannelReady); once a channel is up, a long

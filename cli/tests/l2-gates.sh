@@ -14,7 +14,7 @@
 #
 # Topology: side B runs `tunlion up` (the ACCEPTOR: dials localhost targets
 # that the access engine allows A to connect to). Side A runs the initiator
-# subcommands (netcat/forward/ssh). A and B are paired with a code; A's shell
+# subcommands (nc/forward/ssh). A and B are paired with a code; A's shell
 # and connect grants are in B's access store.
 
 set -uo pipefail
@@ -73,7 +73,7 @@ A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
 # ===================================================================== gate 4 ==
 # Capability + SSRF deny. The acceptor must refuse a non-loopback dial target
-# (localhost-only is the default contract; the SSRF defense). Production netcat
+# (localhost-only is the default contract; the SSRF defense). Production nc
 # always dials 127.0.0.1, so the test injects a non-loopback host into the
 # l2-open via TUNLION_L2_DIALHOST (a test-only override) and asserts the
 # acceptor answers l2-close{non-loopback denied}. The TRUSTED capability gate is
@@ -81,7 +81,7 @@ A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 # a link whose proof fails never gets `trusted=true` so its l2-open is denied
 # the same way.
 say 4
-TUNLION_L2_DIALHOST=8.8.8.8 timeout 25 "${A_ENV[@]}" "$BIN" netcat boxb 53 --server "$SERVER" </dev/null >"$WORK/g4.log" 2>&1 || true
+TUNLION_L2_DIALHOST=8.8.8.8 timeout 25 "${A_ENV[@]}" "$BIN" nc boxb 53 --server "$SERVER" </dev/null >"$WORK/g4.log" 2>&1 || true
 if grep -q "non-loopback denied" "$WORK/up.log"; then
   ok "gate4: non-loopback dial refused (l2-close{non-loopback denied})"
 else
@@ -166,11 +166,11 @@ pids+=($!)
 sleep 1
 ss -tlnp 2>/dev/null | grep -q ":$SSHD_PORT " || { echo "## sshd FAILED"; cat "$SSHD/sshd.log"; }
 
-# `tunlion ssh boxb <ssh-args>` -> ssh -o ProxyCommand="tunlion netcat boxb 22".
-# Our sshd listens on $SSHD_PORT, not 22, so we drive netcat directly via
-# ProxyCommand to that port (tunlion ssh hardcodes 22; for the gate we point a
-# custom ProxyCommand at our throwaway sshd to avoid needing real :22).
-PROXY="$BIN --server $SERVER netcat boxb $SSHD_PORT"
+# `tunlion ssh boxb <ssh-args>` -> ssh -o ProxyCommand="tunlion nc boxb 22".
+# Our sshd listens on $SSHD_PORT, not 22, so we drive nc directly via
+# ProxyCommand to that port (tunlion ssh reads TUNLION_SSH_PORT; for the gate we
+# point a custom ProxyCommand at our throwaway sshd to avoid needing real :22).
+PROXY="$BIN --server $SERVER nc boxb $SSHD_PORT"
 OUT=$(TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa timeout 60 ssh \
   -o ProxyCommand="$PROXY" \
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -209,11 +209,11 @@ while True:
 PY
 pids+=($!)
 sleep 1
-# initiator opens a long-lived stream via netcat (stdin held open by a fifo)
+# initiator opens a long-lived stream via nc (stdin held open by a fifo)
 FIFO="$WORK/fifo"; mkfifo "$FIFO"
 ( exec 3>"$FIFO"; sleep 30 ) &  # holds the fifo writer open ~30s
 HOLDER=$!
-TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa timeout 30 "$BIN" netcat boxb $HOLD_PORT --server "$SERVER" <"$FIFO" >"$WORK/nc5.log" 2>&1 &
+TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa timeout 30 "$BIN" nc boxb $HOLD_PORT --server "$SERVER" <"$FIFO" >"$WORK/nc5.log" 2>&1 &
 NC=$!
 sleep 4
 # Kill the initiator; the acceptor's stream must end cleanly (no hang/leak).
@@ -233,7 +233,7 @@ b=c.recv(65536); c.sendall(b); c.close()
 PY
   pids+=($!)
   sleep 1
-  echo -n "PING-AFTER-TEARDOWN" | timeout 25 "${A_ENV[@]}" "$BIN" netcat boxb 9401 --server "$SERVER" >"$WORK/after.out" 2>/dev/null
+  echo -n "PING-AFTER-TEARDOWN" | timeout 25 "${A_ENV[@]}" "$BIN" nc boxb 9401 --server "$SERVER" >"$WORK/after.out" 2>/dev/null
   if grep -q "PING-AFTER-TEARDOWN" "$WORK/after.out" 2>/dev/null; then
     ok "gate5: teardown — initiator killed, acceptor aborted the stream and stayed live (no hang)"
   else

@@ -306,7 +306,7 @@ impl RecvLoop<'_> {
         });
         // The bootstrap only REPORTS: this device's ssh host keys (read, so the
         // initiator can pin them), the serving account and whether an sshd
-        // listens on the port `tunlion shell --ssh` will dial. Nothing is
+        // listens on the port `tunlion ssh` will dial. Nothing is
         // written: tunlion never edits authorized_keys or the sshd config.
         // The initiator's ssh authenticates with the user's own keys.
         let hostkeys = host.ssh_host_pubkeys();

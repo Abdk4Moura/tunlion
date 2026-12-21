@@ -1837,7 +1837,20 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Shell { peer, ssh, request, for_, args } => {
+        Cmd::Ssh { peer, args } => {
+            require_known_device(&peer)?;
+            // #219: a device whose invitation ceiling excludes shell can never
+            // serve one, and the denial was surfacing as a silent hang (the
+            // acceptor's l2-close is only sent when the acceptor is ON). Say so
+            // before opening anything, matching the #206 mount pre-check.
+            if let Some(caps) = principal_ceiling_for(&peer) {
+                if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
+                    bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
+                }
+            }
+            l2::ssh_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), &args, relay).await
+        }
+        Cmd::Shell { peer, request, for_, args } => {
             let opened_flow = ui_caps.interactive && (peer.is_none() || interactive_requested());
             let peer = match peer {
                 Some(peer) => peer,
@@ -1873,44 +1886,26 @@ pub(crate) async fn async_main() -> Result<()> {
                 eprintln!();
                 eprintln!("  {}", ui::paint(ui::Tone::Brand, "REMOTE TERMINAL"));
                 eprintln!("  device   {peer}", peer = crate::device_names::shown(&peer));
-                eprintln!(
-                    "  channel  {}",
-                    if ssh {
-                        "SSH over Tunlion"
-                    } else {
-                        "native encrypted PTY"
-                    }
-                );
+                eprintln!("  channel  native encrypted PTY");
                 eprintln!("  access   the remote device enforces its shell grant and OS account");
-                eprintln!(
-                    "  command  tunlion shell {}{}",
-                    command_arg(&peer),
-                    if ssh { " --ssh" } else { "" }
-                );
+                eprintln!("  command  tunlion shell {}", command_arg(&peer));
                 let confirmation = prompt_line("\n  Press Enter to open it, or type cancel: ")?;
                 if confirmation.eq_ignore_ascii_case("cancel") {
                     bail!("cancelled");
                 }
             }
-            if ssh {
-                if request {
-                    crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
-                }
-                l2::ssh_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), &args, relay).await
-            } else {
-                let ctx = crate::access_ask::AskCtx {
-                    peer: peer.clone(),
-                    verb: "shell",
-                    request: request_window(request, for_.as_deref())?,
-                    interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
-                };
-                let (server, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
-                crate::access_ask::with_ask(&ctx, move |_ask| {
-                    let (addr, args) = (addr.clone(), args.clone());
-                    async move { l2::pty_cmd(server, &addr, relay, args).await }
-                })
-                .await
-            }
+            let ctx = crate::access_ask::AskCtx {
+                peer: peer.clone(),
+                verb: "shell",
+                request: request_window(request, for_.as_deref())?,
+                interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            };
+            let (server, addr) = (server.as_str(), crate::device_names::DeviceAddr::new(peer.as_str()));
+            crate::access_ask::with_ask(&ctx, move |_ask| {
+                let (addr, args) = (addr.clone(), args.clone());
+                async move { l2::pty_cmd(server, &addr, relay, args).await }
+            })
+            .await
         }
         Cmd::Exec {
             peer,
@@ -2065,7 +2060,6 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Forward {
             target,
             lport,
-            stdio,
             socks,
             port,
             bind,
@@ -2077,7 +2071,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // command that could never work.
             #[cfg(not(feature = "forward-server"))]
             {
-                let _ = (target, lport, stdio, socks, port, bind, http_port, allow_remote);
+                let _ = (target, lport, socks, port, bind, http_port, allow_remote);
                 crate::bail_usage!(
                     "this build has no forward/proxy server (compiled without the `forward-server` feature)"
                 );
@@ -2096,13 +2090,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     ),
                     None => crate::bail_usage!("forward needs <device>:<port>, e.g. `tunlion forward laptop:5432`"),
                 };
-                if stdio {
-                    // #202: the netcat shape - pipe stdio to the peer's port (the
-                    // ssh ProxyCommand contract). `forward` owns the role; --stdio
-                    // is the second plumbing.
-                    require_known_device(&peer)?;
-                    l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
-                } else if socks {
+                if socks {
                     l2::proxy_cmd(&server, &bind, port, http_port, relay, allow_remote).await
                 } else {
                     require_known_device(&peer)?;
@@ -2119,11 +2107,10 @@ pub(crate) async fn async_main() -> Result<()> {
         } => crate::platform::win_pty::relay(cols, rows, &resize, &argv),
         #[cfg(feature = "test-hooks")]
         Cmd::WinPtySmoke { mode } => crate::platform::win_pty_smoke(&mode),
-        Cmd::Netcat { peer, rport } => {
-            // Hidden one-release alias for the netcat shape, now forward --stdio.
+        Cmd::Nc { peer, port } => {
             #[cfg(not(feature = "forward-server"))]
             {
-                let _ = (peer, rport);
+                let _ = (peer, port);
                 crate::bail_usage!(
                     "this build has no forward/proxy server (compiled without the `forward-server` feature)"
                 );
@@ -2131,7 +2118,7 @@ pub(crate) async fn async_main() -> Result<()> {
             #[cfg(feature = "forward-server")]
             {
                 require_known_device(&peer)?;
-                l2::netcat_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), rport, relay).await
+                l2::nc_cmd(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), port, relay).await
             }
         }
         Cmd::Expose {

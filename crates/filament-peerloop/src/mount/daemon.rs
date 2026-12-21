@@ -167,15 +167,9 @@ pub async fn handle_mount(
         d.clone() // L3 direct: user@<device>.<mesh>, no ProxyCommand
     } else {
         // L2 fallback: user@tunlion-peer with ProxyCommand
-        let exe = host.current_exe();
-        let exe = exe.to_string_lossy();
-        let mut proxy = format!("{exe} --server {server}");
-        if relay {
-            proxy.push_str(" --relay");
-        }
-        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport));
+        let proxy = crate::l2::ssh_proxy_command(&host.current_exe(), server, relay, peer_name, info.rport);
         args.push("-o".into());
-        args.push(format!("ProxyCommand={proxy}"));
+        args.push(proxy);
         format!("{}@{}", info.login, info.host)
     };
 

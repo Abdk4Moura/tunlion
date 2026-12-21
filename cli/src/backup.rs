@@ -70,13 +70,7 @@ pub async fn backup_cmd(
     } else {
         // L2 fallback: add ProxyCommand.
         let exe = std::env::current_exe()?;
-        let exe = exe.to_string_lossy();
-        let mut proxy = format!("{exe} --server {server}");
-        if relay {
-            proxy.push_str(" --relay");
-        }
-        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport, peer_name = crate::device_names::address_form(&peer_name)));
-        ssh_cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
+        ssh_cmd.arg("-o").arg(crate::l2::ssh_proxy_command(&exe, server, relay, peer_name, info.rport));
         dest_token = format!("{}@{}", info.login, info.host);
     }
 
@@ -132,11 +126,7 @@ pub async fn backup_cmd(
                     dest_token = d;
                 } else {
                     let exe = std::env::current_exe()?;
-                    let exe = exe.to_string_lossy();
-                    let mut proxy = format!("{exe} --server {server}");
-                    if relay { proxy.push_str(" --relay"); }
-                    proxy.push_str(&format!(" forward {peer_name}:{} --stdio", retry.rport, peer_name = crate::device_names::address_form(&peer_name)));
-                    ssh_cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
+                    ssh_cmd.arg("-o").arg(crate::l2::ssh_proxy_command(&exe, server, relay, peer_name, retry.rport));
                     dest_token = format!("{}@{}", retry.login, retry.host);
                 }
                 let ssh_args: Vec<String> = ssh_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();

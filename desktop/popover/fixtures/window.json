@@ -790,7 +790,7 @@
    "daemon": false,
    "default": "1h",
    "group": "Shell",
-   "help": "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
+   "help": "SSH certificate lifetime for `tunlion ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
    "key": "ssh.cert_ttl",
    "kind": "text",
    "origin": "default",

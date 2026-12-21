@@ -1263,7 +1263,7 @@ Stated so nobody implements a guess and calls it the contract:
   signal inside the card, so a compromised device key is reachable
   until every published card expires.
 
-## ssh (`tunlion shell --ssh`): no system ssh changes
+## ssh (`tunlion ssh`): no system ssh changes
 
 tunlion never modifies the system ssh setup on any device: no write under
 `/etc/ssh`, no `sshd_config`, `TrustedUserCAKeys` or principals edit, no
@@ -1280,13 +1280,13 @@ line in any `authorized_keys`, and no sshd reload or restart.
 - `ssh-sign-request` is retired: B refuses it with an `l2-close` naming the
   removal. No ssh certificate is issued.
 
-## Warm forward + ssh session reuse (`forward --stdio`, `shell --ssh`)
+## Warm forward + ssh session reuse (`nc`, `ssh`)
 
-Every `shell --ssh` invocation pays for a link and an ssh handshake. These
+Every `tunlion ssh` invocation pays for a link and an ssh handshake. These
 rules make the second invocation cheaper. Additive: a peer that does not
 implement them behaves exactly as before, only slower.
 
-- WARM FIRST: `forward --stdio` (the ssh ProxyCommand shape) asks the local
+- WARM FIRST: `tunlion nc` (the ssh ProxyCommand shape) asks the local
   daemon for a stream first (control socket, unix). On a hit, stdio bridges
   the daemon-opened stream with no new signaling and no new establishment;
   on a miss it falls back to a fresh establish with the existing clear
@@ -1295,18 +1295,18 @@ implement them behaves exactly as before, only slower.
   refusal.
 - B-SIDE ENFORCEMENT, as implemented (the security property). Revocation
   happens in B's store and A may never learn of it, so the guarantee lives on B. What ends an
-  established `shell --ssh` session:
+  established `tunlion ssh` session:
   - Forgetting A, revoking A's device certificate, and A's delegated
     deadline passing all close it. B's L2 revoke ticker calls
     `live_session_cut` for every daemon-served stream, including the one
-    `forward --stdio B:22` opens, and that check covers exactly these
+    `tunlion nc B 22` opens, and that check covers exactly these
     three.
   - Revoking A's shell grant (`tunlion revoke <A> shell`) also closes it:
     the same ticker calls `live_capability_cut` for the stream's shell
     capability, so an established ssh stream ends once B no longer grants
     A shell.
   - Live PTY and exec sessions end through their own rechecks.
-  - `shell --ssh` prefers L3, so this L2 ticker governs only the tunnel
+  - `tunlion ssh` prefers L3, so this L2 ticker governs only the tunnel
     fallback.
   There is no ControlMaster or ControlPersist use, so no multiplexed
   session exists to outlive its authorization.

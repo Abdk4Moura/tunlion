@@ -12,9 +12,9 @@
 // will eventually carry is the only piece deferred.
 //
 // Three surfaces, smallest-primitive-first (each is sugar over the one below):
-//   * `tunlion netcat <peer> <rport>`            stdio  <-> one L2 stream
+//   * `tunlion nc <peer> <rport>`                stdio  <-> one L2 stream
 //   * `tunlion forward <lport> <peer> <rport>`   local TCP listener; conn=stream
-//   * `tunlion shell --ssh <peer> [args...]`             real ssh -o ProxyCommand=netcat
+//   * `tunlion ssh <peer> [args...]`             real ssh -o ProxyCommand=tunlion nc
 //
 // The ACCEPTOR (the side that dials the localhost target) is NOT a subcommand:
 // it lives inside `tunlion up` / `tunlion recv`, gated on the existing
@@ -50,6 +50,7 @@ pub(crate) use proxy::{
 };
 #[cfg(feature = "forward-server")]
 pub use proxy::proxy_cmd;
+pub(crate) use filament_peerloop::l2::ssh_proxy_command;
 pub use proxy::{bind_auto_proxy, proxy_serve};
 pub(crate) use proxy::MeshFail;
 
@@ -115,7 +116,7 @@ pub(crate) use filament_peerloop::l2::{
 // ------------------------------------------------------------ INITIATOR side --
 
 /// Holds the signaling client + WebRTC peer that back a brought-up link so the
-/// CALLER decides their fate. A long-lived consumer (netcat/forward) calls
+/// CALLER decides their fate. A long-lived consumer (nc/forward) calls
 /// `forget()` to keep the link alive for the process lifetime (byte-identical to
 /// the old `std::mem::forget`). A short-lived consumer (the shell bootstrap)
 /// calls `close().await` to TEAR THE LINK DOWN before opening a second link to
@@ -749,7 +750,7 @@ async fn bring_up_to_known_in_span(
     // `connect_signaling` returns, it can land before the socket.io connection is
     // fully ready and be silently dropped, the server then never runs `_do_join`,
     // never emits `welcome`, and this loop waits for a Welcome that never comes,
-    // stranding `tunlion shell --ssh` in "waiting for known device" (~30% of attempts in
+    // stranding `tunlion ssh` in "waiting for known device" (~30% of attempts in
     // the isolated repro). So we RE-EMIT join on the same cadence as the
     // re-subscribe below until Welcome lands (idempotent: a repeat join to the
     // same solo room is a no-op server-side once it took).
@@ -794,8 +795,8 @@ async fn bring_up_to_known_in_span(
     // KnownPeer we bind a quinn endpoint + advertise our candidates (mirrors
     // `start_direct` in main.rs); when the peer's transport-offer arrives we
     // consume this endpoint into the race. UNCONDITIONAL here: `bring_up_to_known`
-    // only ever serves L2 (netcat/ssh/forward), which always wants direct, and
-    // `tunlion shell --ssh`/`netcat` do NOT set TUNLION_L2 in their own env, so gating
+    // only ever serves L2 (nc/ssh/forward), which always wants direct, and
+    // `tunlion ssh`/`nc` do NOT set TUNLION_L2 in their own env, so gating
     // on `direct_enabled()` would kill the direct dial on the live path. main.rs
     // gates because it ALSO serves file transfer; this function never does.
     let mut endpoint: Option<quinn::Endpoint> = None;
@@ -832,7 +833,7 @@ async fn bring_up_to_known_in_span(
     };
 
     // Distinct wording for the shell-auth pre-flight so the two sequential
-    // bring-ups of `tunlion shell --ssh` (the bootstrap link, then the netcat data link)
+    // bring-ups of `tunlion ssh` (the bootstrap link, then the nc data link)
     // do not read as a flap/retry of one connection. "bootstrap" has its own
     // wording; "reconnect" is silent (post-warm resume check — the link was
     // already up; re-reporting it after a clean logout is noise).
@@ -1513,7 +1514,7 @@ async fn bring_up_to_known_in_span(
 // ------------------------------------------------------------- DOCTOR PROBE --
 //
 // `tunlion doctor <device>` drives this: an "establish then drop" probe that
-// runs the EXACT same bring-up as netcat (`bring_up_to_known` with role
+// runs the EXACT same bring-up as nc (`bring_up_to_known` with role
 // "doctor"), opens one L2 stream so the L2Open round trip is exercised, then
 // IMMEDIATELY tears the link down. It never opens a shell or moves payload. The
 // point is to surface WHERE establishment is slow or stalls, using the same
@@ -1540,7 +1541,7 @@ pub struct ProbeOutcome {
     pub path: Option<crate::net::PathInfo>,
 }
 
-/// Establish a link to `peer` exactly as netcat would, then drop it. Returns the
+/// Establish a link to `peer` exactly as nc would, then drop it. Returns the
 /// per-phase timings + verdict. Reuses `bring_up_to_known` (role "doctor"), so
 /// the phases/budgets are identical to a real connect, and cleans up BOTH the
 /// link (LinkGuard::close) and the mux (no leaked streams/pumps).
@@ -1579,7 +1580,7 @@ pub async fn establish_probe_within(
     match tokio::time::timeout(deadline, bring_up_to_known_in_span(server, peer, relay, "doctor", span_id.clone())).await {
         Ok(Ok((t, rx, guard, mut diag))) => {
             // The link is up (Ready recorded). Exercise the L2Open round trip the
-            // same way netcat does: pump inbound events, open one stream (sends
+            // same way nc does: pump inbound events, open one stream (sends
             // l2-open), record `up`. We do NOT wait on payload; the open is the
             // last establishment rung we care about.
             let mux = Mux::new(t, crate::host_impl::cli_host());
@@ -1999,8 +2000,8 @@ async fn open_mount_stream(
 
 /// Pump this process's stdio over a connected warm-reuse socket: stdin -> sock,
 /// sock -> stdout. Exit when the remote half closes (sock read EOF), the same
-/// "session over" semantics the cold netcat path has. Its OWN `tokio::io::stdin()`
-/// is fine here because netcat is a single-shot ProxyCommand (one process, one
+/// "session over" semantics the cold nc path has. Its OWN `tokio::io::stdin()`
+/// is fine here because nc is a single-shot ProxyCommand (one process, one
 /// attach, no reconnect): the singleton is created once and never handed off.
 async fn pump_stdio_over(sock: tunlion_client::ControlStream) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(sock);
@@ -2018,7 +2019,7 @@ async fn pump_stdio_over(sock: tunlion_client::ControlStream) -> Result<()> {
 
 /// `tunlion forward <peer> <port>`: wire this process's stdio to a service the peer
 /// EXPOSED on its overlay address, over L3 (the overlay-port counterpart of
-/// `netcat`; also an ssh ProxyCommand for an overlay-exposed sshd). Goes through the
+/// `nc`; also an ssh ProxyCommand for an overlay-exposed sshd). Goes through the
 /// local daemon, which resolves the peer to its verified overlay address and dials
 /// it, so it works from a userspace node with no kernel route.
 pub async fn dial_cmd(peer: &crate::device_names::DeviceAddr, port: u16) -> Result<()> {
@@ -2031,10 +2032,10 @@ pub async fn dial_cmd(peer: &crate::device_names::DeviceAddr, port: u16) -> Resu
     }
 }
 
-/// `tunlion netcat <peer> <rport>`: wire this process's stdio to one L2 stream.
+/// `tunlion nc <peer> <rport>`: wire this process's stdio to one L2 stream.
 /// This is the ssh ProxyCommand primitive.
 #[cfg(feature = "forward-server")]
-pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rport: u16, relay: bool) -> Result<()> {
+pub async fn nc_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rport: u16, relay: bool) -> Result<()> {
     // WARM-LINK FAST PATH: if a local `up` daemon already holds a link to `peer`,
     // ride it (no signaling, no establishment, ~1s saved). Skipped under --relay
     // (the user forced a relay path; a warm link may be direct) and self-heals: any
@@ -2079,7 +2080,7 @@ pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rp
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion netcat: can't reach '{peer}'", peer = peer.shown()),
+                &format!("tunlion nc: can't reach '{peer}'", peer = peer.shown()),
                 &format!(
                     "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
                     peer = peer.shown()
@@ -2108,7 +2109,7 @@ pub async fn netcat_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rp
     // L2Open round trip: open the stream and wait for the acceptor's l2-open-ack
     // (the stream-is-live confirmation) before declaring the link Up. The ack is
     // consumed by pump_initiator, so we instead wait for the FIRST inbound byte
-    // or a bounded grace, the practical "stream usable" signal for stdio netcat.
+    // or a bounded grace, the practical "stream usable" signal for stdio nc.
     diag.enter(crate::diag::Phase::L2Open);
     let (sid, mut rx_pipe) = open_stream(&mux, rport).await?;
     // The link is now usable end to end (the ssh handshake will flow). Record

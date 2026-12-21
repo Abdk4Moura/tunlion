@@ -55,7 +55,7 @@ behavioural suite on all three): `ubuntu-latest`, `macos-latest`,
 | `send --to` remembered device (daemon peer) | PENDING/RED (#214) | PENDING/RED | PENDING/RED |
 | `receive` nearby-network / auto-room | NO | NO | NO |
 | `shell <device>` native PTY | GREEN (pty_one_shot_exec_smoke) | GREEN | GREEN |
-| `shell --ssh` | BROKEN (0.8.5 netcat ProxyCommand) | BROKEN | BROKEN |
+| `ssh` | BROKEN (0.8.5 nc ProxyCommand) | BROKEN | BROKEN |
 | `reach` | NO | NO | NO |
 | `forward` / `--socks` | NO | NO | NO |
 | `expose` | NO | NO | NO |
@@ -125,7 +125,7 @@ Top of the list by cost to a release:
    settings, `id`, `addr`: NO tests on any platform.
 4. `mount` integration gate exists as `mount-gates.sh` but runs NOWHERE.
 5. Web browser half exists as Playwright scripts but runs NOWHERE.
-6. `shell --ssh` BROKEN by the 0.8.5 netcat ProxyCommand gap (shipped finding).
+6. `ssh` BROKEN by the 0.8.5 nc ProxyCommand gap (shipped finding).
 
 ## Blocker note: why the join + send-to cells cannot be green today
 
