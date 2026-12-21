@@ -1572,6 +1572,17 @@ impl L3 {
         });
     }
 
+    /// Stop a link's datagram pump and drop its registry entry, keeping its
+    /// routes and admitted-key binding for continuity until a replacement
+    /// announces. The pump's transport handle is released; a retired link's
+    /// socket goes with it once the route table stops naming it.
+    pub async fn end_link_pump(&self, pid: &str) {
+        self.pump_links.forget(pid);
+        if let Some(r) = self.readers.lock().await.remove(pid) {
+            r.abort();
+        }
+    }
+
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
     /// on a transient link drop (that would break continuity across a repair);
     /// reserved for an explicit device-forget path. Kept for that use.
@@ -1661,6 +1672,9 @@ impl MeshTunnel for L3 {
     }
     async fn remove_by_pid(&self, pid: &str) {
         L3::remove_by_pid(self, pid).await
+    }
+    async fn end_link_pump(&self, pid: &str) {
+        L3::end_link_pump(self, pid).await
     }
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::accept_seq(self, pubkey, seq).await

@@ -457,18 +457,26 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
-                            .links
-                            .iter()
-                            .map(|(sid, l)| {
-                                (sid.clone(), l.swept_key(), l.peer_daemon, l.direct_route == filament_transport::lan::ROUTE_LAN)
-                            })
-                            .collect();
-                        for old in crate::recv::identity::superseded_daemon_links_lan(&held, &pid, &cert.device_pub) {
-                            log.debug(&format!(
-                                "  {pid} proved the device {old} was: retiring the earlier daemon link"
-                            ));
-                            conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+                        for old in crate::recv::dispatch::retire_superseded_daemon_links(
+                            &mut *conn,
+                            &pid,
+                            &cert.device_pub,
+                        ) {
+                            forget_dropped_fleet_link(
+                                &old,
+                                fleet_pending,
+                                fleet_verified,
+                                fleet_standing,
+                                fleet_deferred_offers,
+                                fleet_unlisted_hellos,
+                                None::<&mut HashMap<String, ()>>,
+                                None::<&mut HashMap<String, ()>>,
+                            );
+                            #[cfg(feature = "mesh")]
+                            if let Some(m) = l3.as_ref() {
+                                m.end_link_pump(&old).await;
+                            }
+                            sync_tasks.cancel_sync_for_pid(&old, log.as_ref()).await;
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {

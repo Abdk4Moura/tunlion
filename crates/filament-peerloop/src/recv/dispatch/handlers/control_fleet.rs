@@ -484,7 +484,7 @@ impl RecvLoop<'_> {
                         // Admission carries no capability: what the
                         // sibling may do here is the access engine's
                         // decision, keyed by the proven device key.
-                        let fresh = admit_verified_fleet_hello(
+                        let (fresh, retired) = admit_verified_fleet_hello(
                             &mut *conn,
                             &mut *fleet_standing,
                             &mut *fleet_verified,
@@ -494,6 +494,23 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
+                        for old in retired {
+                            forget_dropped_fleet_link(
+                                &old,
+                                fleet_pending,
+                                fleet_verified,
+                                fleet_standing,
+                                fleet_deferred_offers,
+                                fleet_unlisted_hellos,
+                                None::<&mut HashMap<String, ()>>,
+                                None::<&mut HashMap<String, ()>>,
+                            );
+                            #[cfg(feature = "mesh")]
+                            if let Some(m) = l3.as_ref() {
+                                m.end_link_pump(&old).await;
+                            }
+                            sync_tasks.cancel_sync_for_pid(&old, log.as_ref()).await;
+                        }
                         // Two siblings that dialed each other over local
                         // discovery hold two links: keep the one the lower
                         // device key dialed, on both ends (#932).

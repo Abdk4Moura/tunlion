@@ -3399,7 +3399,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     let old = link_epoch(&conn, pid).expect("installed");
     assert!(admit_verified_fleet_hello(
         &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
-    ));
+    ).0);
     standing.greeted(pid, old);
     assert!(conn.link(pid).unwrap().is_sibling_link(), "the hello did not admit a sibling");
 
@@ -3434,7 +3434,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // does not drop it.
     assert!(admit_verified_fleet_hello(
         &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
-    ));
+    ).0);
     let l = conn.link(pid).unwrap();
     assert!(matches!(l.principal_kind, PrincipalKind::FleetSibling));
     assert!(l.is_sibling_link(), "the link did not become a sibling again");
@@ -3468,7 +3468,7 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
     conn.links.insert(pid.into(), new);
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
-    admit_verified_fleet_hello(
+    let (_, retired) = admit_verified_fleet_hello(
         &mut conn,
         &mut standing,
         &mut verified,
@@ -3478,6 +3478,7 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
         key,
         u64::MAX,
     );
+    assert_eq!(retired, ["sid-old"], "the retired daemon link was not reported for cleanup");
     assert!(conn.links.contains_key(pid), "the verified replacement link was dropped");
     assert!(
         !conn.links.contains_key("sid-old"),
@@ -11106,7 +11107,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     assert!(warm_link_for(&conn, "mac").is_none(), "placed before any proof");
 
     // The hello verified on the WebRTC binding: placed.
-    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     let before = conn.transport_epoch(pid);
@@ -11129,7 +11130,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     );
 
     // The hello verifies on the new transport: placed again.
-    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
