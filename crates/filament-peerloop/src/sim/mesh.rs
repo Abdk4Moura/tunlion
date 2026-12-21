@@ -107,6 +107,7 @@ impl MeshTunnel for SimMesh {
     async fn remove_by_pid(&self, pid: &str) {
         self.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
     }
+    async fn end_link_pump(&self, _pid: &str) {}
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         let mut g = self.last_seq.lock().unwrap_or_else(|e| e.into_inner());
         match g.get(pubkey) {

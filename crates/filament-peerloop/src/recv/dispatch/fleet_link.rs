@@ -229,29 +229,14 @@ pub fn link_epoch(conn: &Conn, pid: &str) -> Option<fleet_bind::Epoch> {
     })
 }
 
-/// Record a verified fleet hello: the verdict, stamped with the binding epoch
-/// it was earned on, and the link's sibling standing. `verified_name` is
-/// resolved by the caller from the PROVEN certificate key, never from a name
-/// the peer sent. Returns whether the verdict is new for this pid.
-#[allow(clippy::too_many_arguments)]
-pub fn admit_verified_fleet_hello(
+/// Retire every earlier daemon link a proof of `device_pub` on `proven`
+/// supersedes. Returns the retired sids so the receive loop can drop their L3
+/// pump and per-link state with them.
+pub fn retire_superseded_daemon_links(
     conn: &mut Conn,
-    standing: &mut fleet_bind::Standing,
-    verified: &mut std::collections::HashSet<String>,
-    pid: &str,
-    verified_name: Option<String>,
-    owner_pub: [u8; 32],
-    device_pub: [u8; 32],
-    cert_expires: u64,
-) -> bool {
-    let fresh = verified.insert(pid.to_string());
-    if let Some(e) = link_epoch(conn, pid) {
-        standing.verified(pid, e);
-    }
-    if let Some(l) = conn.link_mut(pid) {
-        l.verified_name = verified_name;
-        l.admit_fleet(owner_pub, device_pub, cert_expires);
-    }
+    proven: &str,
+    device_pub: &[u8; 32],
+) -> Vec<String> {
     let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
         .links
         .iter()
@@ -264,13 +249,42 @@ pub fn admit_verified_fleet_hello(
             )
         })
         .collect();
-    for old in crate::recv::identity::superseded_daemon_links_lan(&held, pid, &device_pub) {
+    let retired = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub);
+    for old in &retired {
         conn.log.debug(&format!(
-            "  {pid} proved the device {old} was: retiring the earlier daemon link"
+            "  {proven} proved the device {old} was: retiring the earlier daemon link"
         ));
-        conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+        conn.retire_link(old, crate::conn::DropReason::ReplacementProven);
     }
-    fresh
+    retired
+}
+
+/// Record a verified fleet hello: the verdict, stamped with the binding epoch
+/// it was earned on, and the link's sibling standing. `verified_name` is
+/// resolved by the caller from the PROVEN certificate key, never from a name
+/// the peer sent. Returns whether the verdict is new for this pid, and the
+/// earlier daemon links it retired.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_verified_fleet_hello(
+    conn: &mut Conn,
+    standing: &mut fleet_bind::Standing,
+    verified: &mut std::collections::HashSet<String>,
+    pid: &str,
+    verified_name: Option<String>,
+    owner_pub: [u8; 32],
+    device_pub: [u8; 32],
+    cert_expires: u64,
+) -> (bool, Vec<String>) {
+    let fresh = verified.insert(pid.to_string());
+    if let Some(e) = link_epoch(conn, pid) {
+        standing.verified(pid, e);
+    }
+    if let Some(l) = conn.link_mut(pid) {
+        l.verified_name = verified_name;
+        l.admit_fleet(owner_pub, device_pub, cert_expires);
+    }
+    let retired = retire_superseded_daemon_links(conn, pid, &device_pub);
+    (fresh, retired)
 }
 
 /// Forget the loop's fleet state for a link this end is dropping as a

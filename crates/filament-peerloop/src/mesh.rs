@@ -391,6 +391,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn reconcile_routes(&self);
     /// Retract every route a link id installed.
     async fn remove_by_pid(&self, pid: &str);
+    /// Stop this link's datagram pump and drop its registry entry, keeping its
+    /// routes and admitted-key binding until a replacement announces.
+    async fn end_link_pump(&self, pid: &str);
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Whether `seq` from `pubkey` would be accepted, without recording it.

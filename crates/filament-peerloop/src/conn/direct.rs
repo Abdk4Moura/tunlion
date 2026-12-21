@@ -776,6 +776,19 @@ impl RetiredAttempt {
 const LOCAL_TCP_TRANSPORT: bool = false;
 
 
+/// Does a live link already serving `pid` make another direct attempt for this
+/// intent a duplicate? A Normal dial always yields to a live link; a Fleet
+/// dial yields only to a live DIRECT link (a WebRTC fallback still needs the
+/// fleet direct path); a Probe or Promote deliberately dials alongside one.
+fn live_link_blocks_direct(intent: DirectIntent, live: bool, direct: bool) -> bool {
+    live
+        && match intent {
+            DirectIntent::Normal => true,
+            DirectIntent::Fleet => direct,
+            DirectIntent::Probe | DirectIntent::Promote => false,
+        }
+}
+
 impl Conn {
     /// Hold a WebRTC offer or candidate that cannot be answered yet because our
     /// direct attempt for that sid is still pending (`prepare_build` refuses
@@ -1622,7 +1635,9 @@ impl Conn {
         // bypasses on purpose (it dials ALONGSIDE the serving relay link and
         // never touches `links`, so it cannot disturb an establish it did not
         // create).
-        if intent == DirectIntent::Normal && self.has_live_transport(pid) {
+        let live = self.has_live_transport(pid);
+        let direct = self.links.get(pid).is_some_and(|l| l.direct);
+        if live_link_blocks_direct(intent, live, direct) {
             return; // already linked via a live transport
         }
 
@@ -2921,5 +2936,23 @@ impl Conn {
             let _ = self.take_direct_pending(&pid);
         }
         fell_back
+    }
+}
+
+#[cfg(test)]
+mod live_link_blocks_direct_tests {
+    use super::{DirectIntent, live_link_blocks_direct};
+
+    /// A live direct link stops a duplicate Fleet dial, while a WebRTC
+    /// fallback still lets Fleet arm its direct path; Normal still yields to
+    /// any live link and Probe/Promote still dial alongside it.
+    #[test]
+    fn a_live_direct_link_stops_a_duplicate_fleet_dial() {
+        assert!(live_link_blocks_direct(DirectIntent::Fleet, true, true));
+        assert!(!live_link_blocks_direct(DirectIntent::Fleet, true, false));
+        assert!(!live_link_blocks_direct(DirectIntent::Fleet, false, true));
+        assert!(live_link_blocks_direct(DirectIntent::Normal, true, false));
+        assert!(!live_link_blocks_direct(DirectIntent::Probe, true, true));
+        assert!(!live_link_blocks_direct(DirectIntent::Promote, true, true));
     }
 }
