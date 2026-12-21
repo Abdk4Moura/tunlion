@@ -744,22 +744,21 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ),
     ));
     // Kernel or userspace overlay: the one mode decision says which the host
-    // gets; userspace means no other app reaches a device.
-    if crate::daemon_alive().is_some() {
+    // gets; userspace means no other app reaches a device. The row always
+    // prints, saying why when the overlay was refused.
+    {
         let l3 = crate::l3_state::current().await;
-        if crate::l3_state::is_ready(&l3) {
-            let (tone, word, notes) = crate::l3_state::doctor_overlay_row(
-                crate::tun::host_platform(),
-                crate::tun::kernel_rights(),
-                crate::tun::overlay_preference(),
-                &l3,
-            );
-            if notes.is_empty() {
-                ui::say(&format!("  {:<13} {}", "overlay", ui::paint(tone, word)));
-            } else {
-                for note in notes {
-                    ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(tone, word), ui::paint(Tone::Dim, &note)));
-                }
+        let (tone, word, notes) = crate::l3_state::doctor_overlay_row(
+            crate::tun::host_platform(),
+            crate::tun::kernel_rights(),
+            crate::tun::overlay_preference(),
+            &l3,
+        );
+        if notes.is_empty() {
+            ui::say(&format!("  {:<13} {}", "overlay", ui::paint(tone, word)));
+        } else {
+            for note in notes {
+                ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(tone, word), ui::paint(Tone::Dim, &note)));
             }
         }
     }

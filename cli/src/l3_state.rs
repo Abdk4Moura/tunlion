@@ -175,15 +175,29 @@ pub(crate) fn doctor_overlay_row(
     preference: OverlayPreference,
     state: &Value,
 ) -> (crate::ui::Tone, &'static str, Vec<String>) {
-    match filament_peerloop::l3::tun::overlay_mode(platform, rights, preference) {
+    let mode = filament_peerloop::l3::tun::overlay_mode(platform, rights, preference);
+    let word = match mode {
+        L3Mode::Userspace => "USERSPACE",
+        L3Mode::Kernel | L3Mode::Auto => "KERNEL",
+    };
+    if !is_ready(state) {
+        let reason = state["reason"].as_str().unwrap_or("no live overlay endpoint");
+        let note = if state["state"].as_str() == Some("starting") {
+            format!("starting: {reason}")
+        } else {
+            format!("refused: {reason}")
+        };
+        return (crate::ui::Tone::Warn, word, vec![note]);
+    }
+    match mode {
         L3Mode::Userspace => (
             crate::ui::Tone::Warn,
-            "USERSPACE",
+            word,
             vec![userspace_note(platform == OverlayPlatform::Macos)],
         ),
         L3Mode::Kernel | L3Mode::Auto => (
             crate::ui::Tone::Ok,
-            "KERNEL",
+            word,
             native_notes(state)
                 .into_iter()
                 .filter(|n| n.starts_with("native IPv4"))
@@ -377,7 +391,8 @@ mod tests {
     }
 
     /// Doctor reports KERNEL or USERSPACE from the same decision function for
-    /// every platform and rights combination.
+    /// every platform and rights combination, and a refused overlay row still
+    /// prints that word with `refused: <reason>`.
     #[test]
     fn doctor_overlay_row_reports_the_mode_decision() {
         use filament_peerloop::l3::tun::{overlay_mode, KernelRights::*, OverlayPlatform::*, OverlayPreference::Auto};
@@ -393,5 +408,10 @@ mod tests {
                 }
             }
         }
+        let refused = serde_json::to_value(L3Status::down("none", "the network helper refused: utun6 holds the address")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(Macos, Present, Auto, &refused);
+        assert_eq!(tone, crate::ui::Tone::Warn);
+        assert_eq!(word, "KERNEL", "the row still follows overlay_mode");
+        assert_eq!(notes, vec!["refused: the network helper refused: utun6 holds the address".to_string()]);
     }
 }

@@ -343,7 +343,7 @@ mod tests {
         let note = protocol_note(protocol_in(&older)).unwrap();
         assert!(note.contains(&format!("protocol {}", PROTOCOL - 1)) && note.contains("tunlion up --install"), "{note}");
         // A helper installed with a build stamp instead of a protocol.
-        let stamped = ours.replace("--protocol</string><string>2", "--build</string><string>0.9.4+abc1234");
+        let stamped = ours.replace(&format!("--protocol</string><string>{PROTOCOL}"), "--build</string><string>0.9.4+abc1234");
         assert_eq!(protocol_in(&stamped), None);
         assert!(protocol_note(None).unwrap().contains("predates"));
         // `serve` takes the recorded protocol and nothing malformed.
