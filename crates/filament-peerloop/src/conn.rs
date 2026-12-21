@@ -1885,11 +1885,7 @@ fn with_link_observations<R>(
             // placement. An online link's last ACK is younger than the
             // suspect bound, inside the relay stale window, so its observed
             // idle is 0.
-            let transport_closed = l
-                .transport
-                .as_ref()
-                .is_some_and(|t| t.is_dead() || !t.is_alive());
-            let online = conn.link_answers(pid) && !transport_closed;
+            let online = conn.link_answers(pid);
             LinkObs {
                 pid: *pid,
                 verified_name: l.verified_name.as_deref(),

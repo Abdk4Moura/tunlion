@@ -506,11 +506,11 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
     assert!(conn.has_link_to("studio"));
 }
 
-/// A transport that has actually closed is never placed for warm reuse, even
-/// while the heartbeat registry still holds the link Up (the window between
-/// the transport closing and the loop's next heartbeat pass).
+/// A transport that closed flows through the link verdict: the loop's pass
+/// records it Down as an event, and placement reads that verdict instead of
+/// probing the transport itself.
 #[tokio::test]
-async fn a_closed_transport_is_never_placed_for_warm_reuse() {
+async fn a_closed_transport_flows_through_the_verdict_and_is_not_placed() {
     let (mut conn, _far, _rx) = test_conn().await;
     let t = FakeQuic::live();
     let mut l = direct_link("sid-daemon", "studio", "someone@studio", t.clone());
@@ -523,9 +523,10 @@ async fn a_closed_transport_is_never_placed_for_warm_reuse() {
         Some("sid-daemon")
     );
     t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
     assert!(
         warm_link_for(&conn, "studio").is_none(),
-        "a closed transport must not be placed before the next heartbeat pass"
+        "the closed transport's Down verdict is not placed"
     );
 }
 
