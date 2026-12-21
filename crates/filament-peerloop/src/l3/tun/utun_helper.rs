@@ -1754,7 +1754,7 @@ ff00::/8                                ::1                                     
         let fd = owned.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "utun fd must be close-on-exec");
-        let out = std::process::Command::new("/bin/sh")
+        let out = crate::process::command("/bin/sh")
             .arg("-c")
             .arg(format!("if [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi"))
             .output()
