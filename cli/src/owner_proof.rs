@@ -1171,6 +1171,45 @@ struct LocalKeyAdd {
     key_file: Result<()>,
 }
 
+/// The name carried by `device`'s existing `Enrol` in `store`. Refuses when
+/// there is none, it has no name, or existing enrolments disagree on the name.
+fn existing_enrolment_name(store: &Store, device: &DeviceKey) -> Result<String, String> {
+    let mut seen = false;
+    let mut names: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut note = |object: &Object| {
+        if let Object::Enrol { device: d, name, .. } = object {
+            if d == device {
+                seen = true;
+                names.insert(name.as_ref().filter(|n| !n.trim().is_empty()).cloned());
+            }
+        }
+    };
+    for (_, signed) in store.iter() {
+        match &signed.object {
+            Object::Batch { items } => {
+                for item in items {
+                    note(&item.object);
+                }
+            }
+            object => note(object),
+        }
+    }
+    if !seen {
+        return Err("cannot add an owner key: this device has no enrolment to carry its name".into());
+    }
+    if names.len() == 1 {
+        if let Some(Some(name)) = names.iter().next() {
+            return Ok(name.clone());
+        }
+        return Err("cannot add an owner key: this device's enrolment has no name".into());
+    }
+    let listed: Vec<String> = names.iter().map(|name| name.clone().unwrap_or_else(|| "(no name)".into())).collect();
+    Err(format!(
+        "cannot add an owner key: this device's enrolment names are ambiguous ({})",
+        listed.join(", ")
+    ))
+}
+
 /// Add an owner-device key for this device: refuse first if the key file
 /// holds the key of a credential that was not removed, then generate the key
 /// in memory, sign the credential with `sign` (which can therefore never be
@@ -1207,6 +1246,7 @@ fn add_local_owner_device_key(
             return Err(err(ExitKind::Denied, msg));
         }
     }
+    let enrol_name = existing_enrolment_name(ps.store(), &target_dev).map_err(|msg| err(ExitKind::Denied, msg))?;
     let (pkcs8, pub_bytes) = new_owner_device_key()?;
     let obj = Object::CredAdd {
         cred: Credential {
@@ -1222,6 +1262,13 @@ fn add_local_owner_device_key(
     // does not count, unless the phrase declared it.
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner key"))?;
     ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    // The device holding the new key is one of the owner's devices by this
+    // credential: enrol it under the key with the name it already has, so its
+    // membership does not depend on the older owner credential that signed its
+    // earlier Enrol and promotion never renames it.
+    let enrol = Object::Enrol { device: target_dev, until: None, name: Some(enrol_name) };
+    let signed_enrol = Signed::sign(enrol, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec());
+    ps.insert_signed(&signed_enrol).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
     let _ = tunlion_client::tell_daemon_access_changed(config_dir, tunlion_client::Confirm::DoNotWait);
     let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
@@ -4418,6 +4465,10 @@ mod tests {
     /// A phrase-genesis store with this device enrolled, as `tunlion setup`
     /// leaves it without an owner-device key.
     fn phrase_store(dir: &TempDir) -> (PersistentAccessStore, RecoveryPhrase, DeviceKey) {
+        phrase_store_enrols(dir, &[Some("laptop")])
+    }
+
+    fn phrase_store_enrols(dir: &TempDir, enrol_names: &[Option<&str>]) -> (PersistentAccessStore, RecoveryPhrase, DeviceKey) {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let (_dev_kp, dev_key) = gen_ed();
@@ -4430,7 +4481,13 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None, name: None })).unwrap();
+        for name in enrol_names {
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Enrol { device: dev_key, until: None, name: name.map(str::to_string) },
+            ))
+            .unwrap();
+        }
         (ps, phrase, dev_key)
     }
 
@@ -4528,6 +4585,50 @@ mod tests {
     }
 
     #[test]
+    fn add_local_owner_device_key_enrols_this_device_under_the_new_key_with_its_existing_name() {
+        let dir = TempDir::new("adddev-enrol");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let added = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| Ok((sign_phrase(&phrase, obj), None))).unwrap();
+        added.key_file.unwrap();
+        let promoted_names: Vec<Option<String>> = ps
+            .store()
+            .of_kind(Kind::Enrol)
+            .filter(|(_, s)| s.signer == PublicKey::ed25519(added.public))
+            .filter_map(|(_, s)| match &s.object {
+                Object::Enrol { device, name, .. } if *device == dev => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            promoted_names,
+            vec![Some("laptop".to_string())],
+            "adding an owner key on this device must enrol it under that key with exactly its existing name"
+        );
+    }
+
+    #[test]
+    fn add_local_owner_device_key_refuses_without_an_existing_enrolment_or_name_or_with_conflicting_names() {
+        for (tag, names, expected) in [
+            ("adddev-no-enrol", &[][..], "no enrolment"),
+            ("adddev-no-name", &[None][..], "has no name"),
+            ("adddev-two-names", &[Some("laptop"), Some("desk")][..], "ambiguous"),
+        ] {
+            let dir = TempDir::new(tag);
+            let (mut ps, _phrase, dev) = phrase_store_enrols(&dir, names);
+            let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, _obj| {
+                panic!("must refuse before signing")
+            });
+            let err = match res {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("{tag}: owner add succeeded"),
+            };
+            assert!(err.contains(expected), "{tag}: {err}");
+            assert!(!owner_device_key_path(&dir.0).exists(), "{tag}: wrote a key file");
+            assert!(!ps.store().of_kind(Kind::CredAdd).any(|(_, s)| matches!(&s.object, Object::CredAdd { cred } if cred.held_on == Some(dev))), "{tag}: recorded a credential");
+        }
+    }
+
+    #[test]
     fn add_device_never_offers_the_key_being_added() {
         let dir = TempDir::new("adddev-offer");
         let (mut ps, phrase, dev) = phrase_store(&dir);
@@ -4577,6 +4678,7 @@ mod tests {
         let (first_kp, first_pub) = read_owner_device_key(&dir.0).expect("key file");
         let dir2 = TempDir::new("adddev-rank1-other");
         let (_kp, dev2) = gen_ed();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev2, until: None, name: Some("desk".into()) })).unwrap();
         let added = add_local_owner_device_key(&dir2.0, &mut ps, "desk", dev2, |_ps, obj| {
             Ok((Signed::sign(obj, PublicKey::ed25519(first_pub), |m| first_kp.sign(m).as_ref().to_vec()), None))
         })
