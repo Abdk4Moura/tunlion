@@ -870,25 +870,25 @@ pub async fn handle_warm_pty(
         keep,
         account,
         resume_from,
-    } = &req.kind
+        hold_until,
+    } = req.kind.clone()
     else {
         return;
     };
-    let resume_from = *resume_from;
-    let (peer, session, cols, rows, term, cmd, ask, keep, account) = (
-        peer.clone(),
-        session.clone(),
-        *cols,
-        *rows,
-        term.clone(),
-        cmd.clone(),
-        *ask,
-        *keep,
-        account.clone(),
-    );
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        // A replacement link for the peer is still connecting (its key, caps
+        // or heartbeat still landing): hold the shell open until it is Up or
+        // the hold runs out, the same decision as a warm exec. Nothing was
+        // sent to the peer yet, so holding is safe.
+        let now = filament_transport::clock::Instant::now();
+        let held_out = hold_until.is_some_and(|until| now >= until);
+        if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
+            conn.log.debug(&format!("warm-pty: '{peer}' held, its link is still connecting"));
+            conn.hold_request(req);
+        } else {
+            req.reject("no warm link to that peer").await;
+        }
         return;
     };
     let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);

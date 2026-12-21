@@ -256,3 +256,32 @@ fn cli_link_verdict_guard() {
         hits.join("\n")
     );
 }
+
+
+/// The liveness verdict is a pure function of query time (`verdict_at(now)`).
+/// Nobody may read a stored verdict: a process frozen past the ACK windows
+/// would keep serving a stale `Up` until the next loop pass.
+#[test]
+fn no_caller_reads_a_stored_liveness_verdict() {
+    let mut scanned = 0;
+    let mut hits = Vec::new();
+    for (rel, source) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        let rel = rel.as_str();
+        if rel.ends_with("link_verdict_guard.rs") {
+            continue;
+        }
+        scanned += 1;
+        for (i, line) in tunlion_source_scan::production(&source).lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains(".verdict()") {
+                hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(scanned > 50, "guard scanned only {scanned} files");
+    assert!(
+        hits.is_empty(),
+        "read the liveness verdict at query time with verdict_at(now):\n{}",
+        hits.join("\n")
+    );
+}

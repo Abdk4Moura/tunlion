@@ -1140,6 +1140,10 @@ pub struct Conn {
     link_epoch: u64,
     /// Warm exec requests held for a link still in flight (`hold_request`).
     held_execs: std::sync::Mutex<HeldExecs>,
+    /// Links that just left, with the names/key they were known by, so a warm
+    /// request arriving while their replacement is still connecting can wait
+    /// for that replacement instead of failing with "no link".
+    recently_dropped: std::sync::Mutex<Vec<RecentDrop>>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1441,6 +1445,14 @@ pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(
 /// before it answers "no warm path" (the client's reply wait is 15 s).
 pub const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A link that just left, with the peer names and key it was known by, kept
+/// only for the replacement-in-flight window.
+struct RecentDrop {
+    names: Vec<String>,
+    key: Option<[u8; 32]>,
+    at: Instant,
+}
+
 /// The requests held, and the link epoch they were last checked at.
 #[derive(Default)]
 struct HeldExecs {
@@ -1482,12 +1494,15 @@ impl Conn {
             return Vec::new();
         }
         guard.checked_at = self.link_epoch;
-        let in_flight = proof_in_flight(self, now);
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
         for mut req in std::mem::take(&mut guard.held) {
             let serve = match req.kind.holdable() {
-                Some((peer, hold_until)) => !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some(),
+                Some((peer, hold_until)) => {
+                    hold_until.is_some_and(|u| now >= u)
+                        || warm_link_for(self, peer).is_some()
+                        || !replacement_connecting(self, peer, now)
+                }
                 None => true,
             };
             if serve { ready.push(req) } else { waiting.push(req) }
@@ -1495,6 +1510,77 @@ impl Conn {
         guard.held = waiting;
         ready
     }
+
+    fn note_recent_drop(&self, link: &Link) {
+        let now = Instant::now();
+        let mut drops = self.recently_dropped.lock().unwrap_or_else(|e| e.into_inner());
+        drops.retain(|d| now.saturating_duration_since(d.at) < PROOF_IN_FLIGHT);
+        let mut names = Vec::new();
+        if let Some(n) = link.verified_name.as_ref() {
+            names.push(n.clone());
+        }
+        if let Some((n, _)) = link.expected_secret.as_ref() {
+            names.push(n.clone());
+        }
+        if let Some(b) = link.lan_binding.as_ref() {
+            names.push(b.name.clone());
+        }
+        if !link.name.is_empty() {
+            names.push(link.name.clone());
+        }
+        if let Some(n) = link.info["name"].as_str() {
+            names.push(n.to_string());
+        }
+        drops.push(RecentDrop {
+            names,
+            key: crate::access_gate::peer_device_key(link),
+            at: now,
+        });
+    }
+}
+
+/// Could this link be `peer` while it is still connecting? Uses every name it
+/// carries (proven or dialed), its authenticated LAN reservation and any key
+/// it has proved/announced; a display/roster name is a hint for waiting only,
+/// never for routing or authority.
+fn link_mentions_peer(l: &Link, peer: &str) -> bool {
+    let name_match = |n: &str| crate::device_name::name_matches(n, peer);
+    l.verified_name.as_deref().is_some_and(name_match)
+        || l.expected_secret.as_ref().is_some_and(|(n, _)| name_match(n))
+        || l.lan_binding.as_ref().is_some_and(|b| name_match(&b.name))
+        || name_match(&l.name)
+        || l.info["name"].as_str().is_some_and(name_match)
+        || crate::access_gate::peer_device_key(l)
+            .is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
+}
+
+/// Is a replacement link for `peer` still connecting? True while a live fresh
+/// link that could be this peer has not become a warm path yet (key, caps or
+/// heartbeat still landing), or its old link just dropped within the proof
+/// window. `take_ready_held` re-checks on every link-epoch event, so the held
+/// request is served when the replacement's up event lands, or given up at
+/// `WARM_HOLD`.
+pub fn replacement_connecting(conn: &Conn, peer: &str, now: Instant) -> bool {
+    if proof_in_flight(conn, now) {
+        return true;
+    }
+    let fresh = conn.links.values().any(|l| {
+        let fresh = l
+            .established_at
+            .is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
+        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
+        fresh && alive && link_mentions_peer(l, peer)
+    });
+    if fresh {
+        return true;
+    }
+    let drops = conn.recently_dropped.lock().unwrap_or_else(|e| e.into_inner());
+    drops.iter().any(|d| {
+        now.saturating_duration_since(d.at) < PROOF_IN_FLIGHT
+            && (d.names.iter().any(|n| crate::device_name::name_matches(n, peer))
+                || d.key
+                    .is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k)))
+    })
 }
 
 /// Is a live link to a device's daemon still proving which device it is? A
@@ -1843,6 +1929,7 @@ impl Conn {
             verdict_board: VerdictBoard::default(),
             link_epoch: 0,
             held_execs: std::sync::Mutex::new(HeldExecs::default()),
+            recently_dropped: std::sync::Mutex::new(Vec::new()),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -3088,6 +3175,11 @@ impl Conn {
             // Every link leaves through here, so this is the one place a
             // close says why.
             self.log.note(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
+            let no_replacement = why.starts_with("refused")
+                || matches!(why, "Refused" | "OwnerCut" | "PeerGone");
+            if !no_replacement {
+                self.note_recent_drop(l);
+            }
         }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown

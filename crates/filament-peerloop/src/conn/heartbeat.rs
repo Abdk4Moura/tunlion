@@ -91,7 +91,7 @@ impl Conn {
     pub fn observe_heartbeats(&mut self) -> Vec<RedialIntent> {
         let links = &self.links;
         self.heartbeat
-            .retain(|pid, _| links.get(pid).is_some_and(|l| l.transport.is_some()));
+            .retain(|pid, _, _| links.get(pid).is_some_and(|l| l.transport.is_some()));
         let now = now_ms();
         if let Some((longest_ms, secs)) = self.pass_gap.pass(now) {
             self.log.say(&format!(
