@@ -172,6 +172,7 @@ GFROM=$(( $(wc -l < "$PEER_LOG") + 1 ))
 H grant "$PEER_KEY" shell --on "$OWNER_KEY" --json >>"$EV/setup.log" 2>&1 || die "grant peer shell on owner"
 wait_log "$PEER_LOG" "$GFROM" 'access store: [0-9]+ object\(s\) applied from' 60 || die "peer never held the shell grant: $(tail -20 "$PEER_LOG")"
 wait_log "$HOST_LOG" "$HFROM" 'L3 route to' 60 || die "owner never installed the L3 peer route: $(tail -20 "$HOST_LOG")"
+wait_log "$HOST_LOG" "$HFROM" "names: 'peer' served on this host" 60 || die "owner never served the peer name: $(tail -20 "$HOST_LOG")"
 
 out=$(ping -6 -c1 -W 3 peer 2>&1); rc=$?
 printf '%s\n' "$out" > "$EV/baseline-ping.txt"
@@ -271,6 +272,7 @@ if [ -n "$CHILD_PID" ]; then
   wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || ready=0
   wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || ready=0
   wait_log "$HOST_LOG" "$HFROM" 'L3 route to' 60 || ready=0
+  wait_log "$HOST_LOG" "$HFROM" "names: 'peer' served on this host" 60 || ready=0
   if [ "$ready" = 1 ]; then
     out=$(ping -6 -c1 -W 3 peer 2>&1); rc=$?
     T1=$(monotonic_ms); elapsed=$((T1 - T0))

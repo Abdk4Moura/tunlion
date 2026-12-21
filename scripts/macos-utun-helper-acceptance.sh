@@ -254,7 +254,8 @@ chaos_start() {
 chaos_ready() { # from-line
   wait_log "$CFG/daemon.log" "$1" 'L3 overlay .* on tunlion0' 60 \
     && wait_log "$CFG/daemon.log" "$1" 'L3 route to' 60 \
-    && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60
+    && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60 \
+    && wait_log "$CFG/daemon.log" "$1" "names: '${PEER_NAME}' served on this host" 60
 }
 chaos_route_live() { # [max seconds]: one HTTP GET by overlay IP, same validated token
   local secs="${1:-20}" got

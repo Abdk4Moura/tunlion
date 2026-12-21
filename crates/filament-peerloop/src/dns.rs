@@ -332,6 +332,18 @@ impl Zone {
         }
     }
 
+    /// The device names the bare form resolves to now: not shadowed or ambiguous.
+    pub fn served_names(&self) -> BTreeSet<String> {
+        let mut names: Vec<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .filter(|n| matches!(self.lookup(n), Lookup::Found(_)))
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The one device `name` means, or nothing.
     pub fn resolve(&self, name: &str) -> Option<&Entry> {
         match self.lookup(name) {
@@ -831,6 +843,14 @@ mod tests {
         other[0] ^= 0x80;
         assert_ne!(mesh_label(&other), "aerukz4jvp");
         assert_eq!(mesh_name_problem(&mesh_label(&root)), None);
+    }
+
+    /// Only names whose bare form resolves now are served: shadowed and
+    /// ambiguous ones are left out, so an announcement never precedes them.
+    #[test]
+    fn served_names_skips_shadowed_and_ambiguous() {
+        let z = zone(Some("homelab"), &[("dvps", 1), ("printer", 2), ("laptop", 3), ("laptop", 4)], &["printer"]);
+        assert_eq!(z.served_names().into_iter().collect::<Vec<_>>(), vec!["dvps"]);
     }
 
     /// Both the label and the local mesh name resolve; the local mesh name never replaces it.

@@ -59,6 +59,8 @@ struct State {
     /// A live check found the OS registration missing; the next rebuild
     /// applies it again within the failure backoff.
     reapply: bool,
+    /// Device names whose being served was already announced.
+    served_said: BTreeSet<String>,
 }
 
 /// The OS registration, as far as this daemon knows it.
@@ -86,6 +88,11 @@ pub(crate) fn backoff(attempts: u32) -> u64 {
 /// except one this host already resolves, which it would capture. Pure.
 pub(crate) fn desired(apexes: &[String], host_domains: &[String]) -> Vec<String> {
     apexes.iter().filter(|a| dns::domain_taken(a, host_domains).is_none()).cloned().collect()
+}
+
+/// Names served bare now that were not served bare before. Pure.
+pub(crate) fn newly_served(before: &BTreeSet<String>, now: &BTreeSet<String>) -> Vec<String> {
+    now.difference(before).cloned().collect()
 }
 
 /// The domains the live check asks the OS about: the wanted set without a
@@ -758,11 +765,26 @@ impl NameService {
         }
         // Only the validated names the zone holds ever reach the OS.
         let apexes: Vec<String> = zone.apexes().into_iter().map(str::to_string).collect();
-        if let Ok(mut z) = self.zone.write() {
-            *z = zone;
+        let served = zone.served_names();
+        if self.zone.write().map(|mut z| *z = zone).is_ok() {
+            self.announce_served(served);
         }
         let dev = self.dev()?;
         Some(RebuiltZone { dev, search, apexes, now })
+    }
+
+    /// Announce each bare name when the zone starts serving it, after the
+    /// swap, so a waiter seeing the line finds the zone already serving it.
+    fn announce_served(&self, served: BTreeSet<String>) {
+        let fresh = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = newly_served(&st.served_said, &served);
+            st.served_said = served;
+            fresh
+        };
+        for name in fresh {
+            self.log.debug(&format!("  names: '{name}' served on this host"));
+        }
     }
 
     /// Record what the OS registration did, and say it once.
@@ -1433,6 +1455,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the rebuild latch is still set after the rebuild ended");
+    }
+
+    #[test]
+    fn newly_served_lists_only_names_added_since_the_last_announcement() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(newly_served(&set(&[]), &set(&["peer", "owner"])), vec!["owner", "peer"]);
+        assert_eq!(newly_served(&set(&["owner", "peer"]), &set(&["peer", "owner"])), Vec::<String>::new());
+        assert_eq!(newly_served(&set(&["owner"]), &set(&["peer", "owner"])), vec!["peer"]);
+        assert_eq!(newly_served(&set(&["owner", "peer"]), &set(&["owner"])), Vec::<String>::new());
+    }
+
+    /// A served device name is announced once, after the zone has it, so a
+    /// gate can wait for that event instead of guessing when the check settled.
+    #[test]
+    fn a_served_name_is_announced_once_after_it_is_live() {
+        let log = Arc::new(crate::host::VecLog::new());
+        let svc = Arc::new(NameService::new(
+            Some("tunlion-test0".into()),
+            Arc::new(|| HostAccess::default()),
+            log.clone(),
+            None,
+        ));
+        let now = now_secs();
+        {
+            let mut st = svc.state.lock().unwrap();
+            st.entries = vec![entry("peer", 1)];
+            st.checked.insert("peer".into(), (Upstream::Absent, now));
+        }
+        assert!(svc.rebuild_zone().is_some());
+        assert!(svc.zone().resolve("peer").is_some(), "the event is only safe after the zone serves it");
+        let lines: Vec<String> = log.take().into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lines.iter().filter(|l| l.contains("names: 'peer' served on this host")).count(), 1, "{lines:?}");
+        assert!(svc.rebuild_zone().is_some());
+        let lines: Vec<String> = log.take().into_iter().map(|(_, l)| l).collect();
+        assert!(!lines.iter().any(|l| l.contains("names: 'peer' served on this host")), "said once: {lines:?}");
     }
 
     #[test]
