@@ -42,6 +42,8 @@
 #   $1 = tunlion binary   $2 = work dir   $3 = invite dir (from the Linux job)
 set -uo pipefail
 BIN="$1"; WORK="$2"; INV="$3"
+# shellcheck source=cli/tests/lib/wait_log.sh
+source "$(cd "$(dirname "$0")" && pwd)/../cli/tests/lib/wait_log.sh"
 EV="$WORK/evidence"; CFG="$WORK/config"; H="$WORK/home"
 trap 'cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
 mkdir -p "$EV" "$CFG" "$H"
@@ -239,6 +241,190 @@ for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
+
+# ---- chaos: SIGKILL with a live remote exec child, and a second address owner --
+# wait_log (cli/tests/lib/wait_log.sh) follows the daemon log over a private
+# FIFO with read -t; no sleep, poll or process-substitution $!.
+chaos_start() {
+  CHAOS_FROM=$(( $(wc -l < "$CFG/daemon.log" 2>/dev/null || echo 0) + 1 ))
+  env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 \
+    "$BIN" up --dir "$WORK/drop" >>"$CFG/daemon.log" 2>&1 </dev/null &
+  CHAOS_DPID=$!
+}
+chaos_ready() { # from-line
+  wait_log "$CFG/daemon.log" "$1" 'L3 overlay .* on tunlion0' 60 \
+    && wait_log "$CFG/daemon.log" "$1" 'L3 route to' 60 \
+    && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60
+}
+chaos_ping() { # seconds
+  local out rc
+  out=$(bounded "$1" ping6 -c1 -i1 "$PEER_NAME" 2>&1); rc=$?
+  printf '%s\n' "$out" > "$EV/chaos-ping.txt"
+  [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "from $PEER_V6"
+}
+chaos_cleanup() {
+  [ -n "${CHILD_PID:-}" ] && kill -9 "$CHILD_PID" 2>/dev/null || true
+  [ -n "${HOLDER_PID:-}" ] && kill -9 "$HOLDER_PID" 2>/dev/null || true
+  if [ "${CHAOS_DIR_CREATED:-0}" = 1 ]; then rm -rf "$CHAOS_DIR"; fi
+}
+trap 'chaos_cleanup; cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
+
+# The one-run probe secret comes only from the private invitation artifact.
+# Its hash selects a private temp directory on the Mac; the secret itself is
+# never logged, placed in a URL, or accepted as a request parameter.
+CHAOS_DIR_CREATED=0
+CHAOS_SECRET=$(cat "$INV/chaos.secret" 2>/dev/null || true)
+if [ -z "$CHAOS_SECRET" ]; then
+  rec chaos-secret FAIL "private invitation artifact has no chaos secret"
+  CHAOS_SECRET=unavailable
+else
+  rec chaos-secret PASS "one-run granular secret read from the private invitation artifact"
+fi
+CHAOS_HASH=$(printf '%s' "$CHAOS_SECRET" | shasum -a 256 | cut -c1-32)
+CHAOS_DIR="/private/tmp/tl-chaos-$CHAOS_HASH"
+if (umask 077; mkdir "$CHAOS_DIR" 2>/dev/null); then
+  CHAOS_DIR_CREATED=1
+else
+  rec chaos-private-dir FAIL "could not create private chaos temp directory"
+fi
+
+T down --yes >>"$EV/mac.log" 2>&1 || true
+chaos_start
+if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+  rec chaos-baseline-ping PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 before SIGKILL"
+else
+  rec chaos-baseline-ping FAIL "before SIGKILL: $(tail -5 "$EV/chaos-ping.txt" 2>/dev/null)"
+fi
+
+CHILD_FIFO="$CHAOS_DIR/fifo"
+mkfifo "$CHILD_FIFO" 2>/dev/null || true
+MAC_KEY=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read()[-32:].hex())' "$CFG/overlay.ed25519")
+gfrom=$(( $(wc -l < "$CFG/daemon.log") + 1 ))
+grant=$(curl -fsS --max-time 15 -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/chaos/grant/$MAC_KEY" 2>&1); grc=$?
+if [ "$grc" = 0 ] && [ "$grant" = "ok" ] && wait_log "$CFG/daemon.log" "$gfrom" 'access store: [0-9]+ object\(s\) applied from' 60; then
+  rec chaos-grant PASS "owner signed shell for itself on the Mac; Mac applied the grant"
+else
+  rec chaos-grant FAIL "grant rc=$grc reply='$grant'"
+fi
+exec_reply=$(curl -fsS --max-time 15 -X POST -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/chaos/exec" 2>&1); erc=$?
+if [ "$erc" = 0 ]; then
+  CHILD_PID=$(bounded 60 /bin/cat "$CHILD_FIFO" 2>/dev/null | tr -d '\r\n')
+else
+  CHILD_PID=""
+fi
+case "$CHILD_PID" in
+  ''|*[!0-9]*) rec chaos-remote-child FAIL "no remote exec child pid (exec reply '$exec_reply')"; CHILD_PID="";;
+  *) if kill -0 "$CHILD_PID" 2>/dev/null; then
+       lsof -nP -p "$CHILD_PID" > "$EV/chaos-child-fds.txt" 2>&1 || true
+       rec chaos-remote-child PASS "remote exec child $CHILD_PID is alive on the Mac"
+       if grep -qi 'utun_control' "$EV/chaos-child-fds.txt"; then
+         rec chaos-child-no-inherited-fd FAIL "remote exec child $CHILD_PID inherited the utun fd"
+       else
+         rec chaos-child-no-inherited-fd PASS "remote exec child $CHILD_PID has no inherited utun fd"
+       fi
+     else
+       rec chaos-remote-child FAIL "remote exec child $CHILD_PID gone before SIGKILL"
+     fi;;
+esac
+
+if [ -n "$CHILD_PID" ]; then
+  DPID=$(daemon_pid)
+  T0=$(monotonic_ms)
+  kill -9 "$DPID" 2>/dev/null
+  wait "$CHAOS_DPID" 2>/dev/null
+  kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-kill PASS "child $CHILD_PID outlived daemon $DPID SIGKILL" || rec chaos-child-survived-kill FAIL "child did not survive daemon SIGKILL"
+  chaos_start
+  if wait_log "$CFG/daemon.log" "$CHAOS_FROM" 'ended [0-9]+ remote command\(s\) a previous daemon left running' 60; then
+    rec chaos-leftover-sweep PASS "the restarted daemon swept the recorded exec leader"
+  else
+    rec chaos-leftover-sweep FAIL "the restarted daemon never logged the leftover sweep: $(tail -10 "$CFG/daemon.log")"
+  fi
+  kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-sweep PASS "setsid child $CHILD_PID survived the restart sweep" || rec chaos-child-survived-sweep FAIL "the sweep killed the escaped child"
+  if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+    T1=$(monotonic_ms); elapsed=$((T1 - T0))
+    if [ "$elapsed" -le 30000 ]; then
+      rec chaos-ping-by-name PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 ${elapsed}ms after SIGKILL (bound 30000ms)"
+    else
+      rec chaos-ping-by-name FAIL "ping6 $PEER_NAME answered after ${elapsed}ms, past 30000ms"
+    fi
+  else
+    rec chaos-ping-by-name FAIL "no kernel L3/name answer after restart: $(tail -8 "$EV/chaos-ping.txt" 2>/dev/null)"
+  fi
+  kill -9 "$CHILD_PID" 2>/dev/null || true
+  CHILD_PID=""
+fi
+
+# A second interface holds our overlay address after its owner is gone: a
+# holder takes the helper's utun fd, closes the connection, and keeps the fd.
+# Protocol 3 (18926687b) requests: open <v6>/128 1280 -> ok utunN + fd, then
+# addr <v4>/32 -> ok.  The old helper leaves our addresses on that utun, so the
+# next daemon's open is refused ("already on another interface").  The helper
+# that owns its utun destroys it when the connection ends (even while the
+# holder's fd is open), so the restarted daemon gets the address.
+T down --yes >>"$EV/mac.log" 2>&1 || true
+wait "$CHAOS_DPID" 2>/dev/null || true
+cat > "$WORK/chaos-holder.py" <<'PY'
+import array, os, signal, socket, sys
+sock, v6, v4, fifo = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+def line():
+    b = b""
+    while not b.endswith(b"\n"):
+        c = s.recv(1)
+        if not c: break
+        b += c
+    return b.decode().strip()
+s.sendall(("open %s/128 1280\n" % v6).encode())
+msg, anc, _, _ = s.recvmsg(4096, socket.CMSG_SPACE(16))
+fds = [c[2] for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
+fd = None
+if fds:
+    a = array.array("i")
+    a.frombytes(fds[0][:len(fds[0]) - len(fds[0]) % a.itemsize])
+    fd = a[0]
+if not msg.startswith(b"ok utun") or fd is None:
+    with open(fifo, "w") as f: f.write("open-failed %r\n" % msg)
+    sys.exit(2)
+s.sendall(("addr %s/32\n" % v4).encode())
+reply = line()
+if reply != "ok":
+    with open(fifo, "w") as f: f.write("addr-failed %s\n" % reply)
+    sys.exit(2)
+s.shutdown(socket.SHUT_WR)
+while s.recv(256):
+    pass
+s.close()
+with open(fifo, "w") as f:
+    f.write(str(os.getpid()) + "\n")
+signal.pause()
+PY
+HOLDER_FIFO="$CHAOS_DIR/holder.fifo"
+mkfifo "$HOLDER_FIFO" 2>/dev/null || true
+python3 "$WORK/chaos-holder.py" "$SOCK" "$MY_V6" "$MY_V4" "$HOLDER_FIFO" >"$EV/holder.log" 2>&1 &
+HOLDER_PID=$!
+HOLD_LINE=$(bounded 30 /bin/cat "$HOLDER_FIFO" 2>/dev/null | tr -d '\r\n')
+case "$HOLD_LINE" in
+  ''|*[!0-9]*) rec chaos-second-owner-hold FAIL "holder did not own a utun: $HOLD_LINE"; HOLDER_PID="";;
+  *) rec chaos-second-owner-hold PASS "holder pid $HOLD_LINE still owns $MY_V6 on a utun after the helper session ended";;
+esac
+if [ -n "${HOLDER_PID:-}" ]; then
+  T0=$(monotonic_ms)
+  chaos_start
+  if chaos_ready "$CHAOS_FROM" && chaos_ping 20; then
+    T1=$(monotonic_ms); elapsed=$((T1 - T0))
+    if [ "$elapsed" -le 30000 ]; then
+      rec chaos-second-owner PASS "ping6 $PEER_NAME by name answered ${elapsed}ms after the second owner existed (bound 30000ms)"
+    else
+      rec chaos-second-owner FAIL "answered after ${elapsed}ms, past 30000ms"
+    fi
+  else
+    rec chaos-second-owner FAIL "daemon did not reclaim the address while the second owner's fd stayed open: $(tail -8 "$CFG/daemon.log")"
+  fi
+  kill -9 "$HOLDER_PID" 2>/dev/null || true
+  wait "$HOLDER_PID" 2>/dev/null || true
+  HOLDER_PID=""
+fi
 
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'
