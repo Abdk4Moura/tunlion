@@ -19,7 +19,6 @@
 //! (`ui::*` became a log sink, `overlay::*` became `self.overlay`, store reads
 //! became `self.store`, and `fleet_renewal` became the library module).
 
-use crate::recv::SendControlBounded;
 use crate::conn::Conn;
 use crate::host::{LogSink, Tone};
 use crate::identity::{principal_after_proof, ProofFacts};
@@ -125,6 +124,7 @@ impl IdentityService {
         t: &Arc<dyn Transport>,
         pid: &str,
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        fail: Option<(&Conn, &str)>,
     ) {
         if let Ok(own_dpub) = self.overlay.public_key_bytes() {
             {
@@ -139,11 +139,7 @@ impl IdentityService {
                     "receiver_device_pub": hex::encode(own_dpub),
                     "binding_type": 0x03,
                 });
-                if let Err(e) = t.send_control_bounded(&challenge).await {
-                    self.log.say(&format!(
-                        "l2: identity challenge to {pid} could NOT be sent ({e})"
-                    ));
-                }
+                crate::recv::spawn_control_send(t.clone(), challenge, fail);
             }
         }
     }
@@ -152,7 +148,7 @@ impl IdentityService {
     /// readiness sites call this one method so their ordering cannot diverge.
     pub async fn issue_proven_challenge_and_hold(
         &self,
-        _conn: &Conn,
+        conn: &Conn,
         pid: &str,
         t: &Arc<dyn Transport>,
         pending_proven: &Arc<Mutex<HashMap<String, (Arc<dyn Transport>, Instant)>>>,
@@ -170,7 +166,7 @@ impl IdentityService {
                 (t.clone(), Instant::now() + PROVEN_CHALLENGE_DEADLINE),
             );
         }
-        self.send_identity_challenge(t, pid, identity_nonces)
+        self.send_identity_challenge(t, pid, identity_nonces, Some((conn, pid)))
             .await;
     }
 
@@ -193,12 +189,7 @@ impl IdentityService {
             "receiver_device_pub": hex::encode(recv_dpub),
             "binding_type": 0x03,
         });
-        if let Err(e) = t.send_control_bounded(&challenge).await {
-            self.log.say(&format!(
-                "l2: identity challenge to {pid} could NOT be sent ({e}); the peer cannot prove until this link carries frames"
-            ));
-            return false;
-        }
+        crate::recv::spawn_control_send(t.clone(), challenge, None);
         true
     }
 
@@ -273,9 +264,11 @@ impl IdentityService {
     }
 
     async fn say_identity_unavailable(t: &Arc<dyn Transport>, nonce_hex: &str) {
-        let _ = t
-            .send_control_bounded(&json!({ "type": "identity-unavailable", "nonce": nonce_hex }))
-            .await;
+        crate::recv::spawn_control_send(
+            t.clone(),
+            json!({ "type": "identity-unavailable", "nonce": nonce_hex }),
+            None,
+        );
     }
 
     /// Answer a challenge addressed to us, proving device-key possession.
@@ -352,14 +345,7 @@ impl IdentityService {
         let msg = link_possession_message(&nonce_arr, &ours, &theirs, &local_cert, &recv_dpub_arr);
         if let Ok(sig) = self.overlay.sign(&msg) {
             let payload = expose_answer(&nonce_arr, &local_cert, &sig);
-            match t.send_control_bounded(&payload).await {
-                Ok(()) => self
-                    .log
-                    .debug("identity challenge answered (identity-expose sent)"),
-                Err(e) => self.log.say(&format!(
-                    "l2: identity-expose could NOT be sent ({e}); the challenger will see no proof"
-                )),
-            }
+            crate::recv::spawn_control_send(t.clone(), payload, None);
         } else {
             self.log
                 .debug("identity challenge NOT answered: possession signing failed");
@@ -393,12 +379,7 @@ impl IdentityService {
         };
         let mut payload = expose_answer(nonce, &cert, &sig);
         payload["binding_type"] = json!(0x03);
-        match t.send_control_bounded(&payload).await {
-            Ok(()) => self.log.debug("identity challenge answered with this device's self-certificate"),
-            Err(e) => self.log.say(&format!(
-                "l2: identity-expose could NOT be sent ({e}); the challenger will see no proof"
-            )),
-        }
+        crate::recv::spawn_control_send(t.clone(), payload, None);
     }
 
     /// Ask a peer to renew our certificate, if it is time and we are a fleet
@@ -414,9 +395,11 @@ impl IdentityService {
             return;
         }
         if let Some(t) = conn.transport_of(pid) {
-            let _ = t
-                .send_control_bounded(&json!({"type": "identity-cert-renew-request"}))
-                .await;
+            crate::recv::spawn_control_send(
+                t,
+                json!({"type": "identity-cert-renew-request"}),
+                Some((conn, pid)),
+            );
         }
     }
 
@@ -1226,6 +1209,7 @@ mod tests {
         let cap = Arc::new(Capture::default());
         let t: Arc<dyn Transport> = cap.clone();
         svc.respond_to_identity_challenge(&t, &challenge(), fps.map(|(a, b)| (a.to_string(), b.to_string()))).await;
+        tokio::task::yield_now().await;
         cap.last()
     }
 

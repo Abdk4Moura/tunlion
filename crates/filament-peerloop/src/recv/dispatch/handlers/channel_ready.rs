@@ -1,7 +1,6 @@
 //! A link's control channel is ready: the hellos, challenges and replays it starts.
 
 use super::*;
-use crate::recv::SendControlBounded;
 
 impl RecvLoop<'_> {
     /// `Ev::ChannelReady(pid, t)`.
@@ -159,13 +158,13 @@ impl RecvLoop<'_> {
         // And whether this is the device's daemon: a peer daemon places
         // warm-reuse requests only on a link that says so, never on one
         // to a `shell`/`exec` client of this device (`caps_message`).
-        let _ = t.send_control_bounded(&caps_message(*l2_enabled, daemon)).await;
+        crate::recv::spawn_control_send(t.clone(), caps_message(*l2_enabled, daemon), Some((&conn, &pid)));
         // Local discovery: every time a paired device links, by any
         // route, tell it every address we have, so it can find us later
         // with no server (spec section 8). Only to a proven identity; a
         // sibling's is proven by its fleet-hello, and gets the hello then.
         if let (Some(svc), true) = (conn.lan.as_ref(), conn.link(&pid).and_then(crate::lan_glue::hello_identity).is_some()) {
-            let _ = t.send_control_bounded(&svc.hello_json()).await;
+            crate::recv::spawn_control_send(t.clone(), svc.hello_json(), Some((&conn, &pid)));
         }
         // L3 (serve_tun mesh): on a datagram-capable (direct) link, send a
         // SIGNED announce of our overlay address, bound to THIS link's
@@ -281,13 +280,15 @@ impl RecvLoop<'_> {
                     .and_modify(|c| c.note_sent(now))
                     .or_insert_with(|| fleet_bind::Challenge::new(e, nonce.clone(), now));
             }
-            let sent = t
-                .send_control_bounded(&json!({
+            crate::recv::spawn_control_send(
+                t.clone(),
+                json!({
                     "type": "l3-nonce",
                     "nonce": base64::engine::general_purpose::STANDARD.encode(&nonce),
-                }))
-                .await
-                .is_ok();
+                }),
+                Some((&conn, &pid)),
+            );
+            let sent = true;
             if ports.identity.fleet_rv().is_some() {
                 let prefix = nonce_prefix(&nonce);
                 if minted {
@@ -352,7 +353,8 @@ impl RecvLoop<'_> {
                         .make_fleet_hello(&sign_cb, &ports.env.display_name)
                     {
                         Ok(hello) => {
-                            let sent = t.send_control_bounded(&hello).await.is_ok();
+                            crate::recv::spawn_control_send(t.clone(), hello, Some((&conn, &pid)));
+                            let sent = true;
                             // Stamped only once it went out, so a failed
                             // send stays owed and the next ChannelReady
                             // retries it.
@@ -380,7 +382,7 @@ impl RecvLoop<'_> {
         if let Some(l3) = l3.as_ref() {
             if let Some(sign_cb) = signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref()) {
                 if let Some(ann) = l3.make_announce(&sign_cb) {
-                    let _ = t.send_control_bounded(&ann.to_json()).await;
+                    crate::recv::spawn_control_send(t.clone(), ann.to_json(), Some((&conn, &pid)));
                 }
             }
             if let Some(cb) = in_binding(&t, &pid, &bind_ours, link_fps.as_ref()) {
@@ -562,9 +564,7 @@ impl RecvLoop<'_> {
             } {
                 let mac =
                     proof_for(&sec, &conn.my_uid, &conn.my_uid, &uid, &my_fp, &their_fp);
-                let _ = t
-                    .send_control_bounded(&json!({ "type": "pair-proof", "mac": mac }))
-                    .await;
+                crate::recv::spawn_control_send(t.clone(), json!({ "type": "pair-proof", "mac": mac }), Some((&conn, &pid)));
             }
         }
         // L1-a: on the `recv <code>` path, this peer is a CANDIDATE sender.
