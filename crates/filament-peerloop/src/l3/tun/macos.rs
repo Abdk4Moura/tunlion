@@ -18,6 +18,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
 
@@ -116,6 +117,44 @@ pub(crate) fn destroy_utun(name: &str) -> Result<()> {
         bail!("ifconfig {name} destroy: {}", err.trim());
     }
     Ok(())
+}
+
+/// The addresses currently on `name`, or `None` when the interface does not
+/// exist. Both IP families; the interface's link entry is enough to know it
+/// exists even when it has no addresses left.
+pub(crate) fn interface_addrs(name: &str) -> Result<Option<Vec<IpAddr>>, String> {
+    use std::ffi::CStr;
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return Err(format!("getifaddrs: {}", std::io::Error::last_os_error()));
+    }
+    let mut exists = false;
+    let mut addrs = Vec::new();
+    let mut p = ifap;
+    while !p.is_null() {
+        let ifa = unsafe { &*p };
+        if !ifa.ifa_name.is_null() && unsafe { CStr::from_ptr(ifa.ifa_name) }.to_bytes() == name.as_bytes() {
+            exists = true;
+            if !ifa.ifa_addr.is_null() {
+                match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
+                    libc::AF_INET => {
+                        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                        addrs.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                        addrs.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        p = unsafe { (*p).ifa_next };
+    }
+    if !ifap.is_null() {
+        unsafe { libc::freeifaddrs(ifap) };
+    }
+    Ok(exists.then_some(addrs))
 }
 
 /// A utun device plus an async handle on its fd. Dropping it closes the fd; the
@@ -373,6 +412,30 @@ pub async fn add_addr_async(cidr: &str, dev: &str) -> Result<()> {
     tokio::task::spawn_blocking(move || alias(&cidr, &dev))
         .await
         .map_err(|e| anyhow::anyhow!("addr task failed: {e}"))?
+}
+
+/// Remove the exact owned address from `dev`. Needs root. Removing an address
+/// that is already gone is success: teardown is idempotent.
+pub(crate) fn remove_addr(addr: IpAddr, dev: &str) -> Result<()> {
+    let (fam, addr) = match addr {
+        IpAddr::V4(a) => ("inet", a.to_string()),
+        IpAddr::V6(a) => ("inet6", format!("{a}/128")),
+    };
+    let out = crate::l3::command("/sbin/ifconfig")
+        .args([dev, fam, &addr, "-alias"])
+        .output()
+        .context("exec ifconfig")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let benign = err.contains("does not exist")
+            || err.contains("No such file")
+            || err.contains("Can't assign requested address")
+            || err.contains("No such process");
+        if !benign {
+            bail!("ifconfig {dev} {fam} {addr} -alias: {}", err.trim());
+        }
+    }
+    Ok(())
 }
 
 /// The root half of `add_addr`.

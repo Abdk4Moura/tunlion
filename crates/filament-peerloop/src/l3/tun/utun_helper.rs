@@ -667,6 +667,81 @@ impl Ownership {
     }
 }
 
+/// The live interface and routing state a retired lease's cleanup reads and
+/// changes. The macOS helper runs it against `ifconfig`, `route` and `netstat`;
+/// tests run it against an in-memory table.
+trait LeaseHost {
+    /// The addresses on `dev`, or `None` when `dev` does not exist.
+    fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String>;
+    fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String>;
+    fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String>;
+    fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String>;
+    fn destroy(&mut self, dev: &str) -> Result<(), String>;
+}
+
+/// An address the kernel puts on a utun by itself: IPv6 link-local and
+/// multicast. Anything else left on the old interface is foreign state.
+fn kernel_managed_addr(addr: IpAddr) -> bool {
+    matches!(addr, IpAddr::V6(v6) if v6.is_unicast_link_local() || v6.is_multicast())
+}
+
+/// Remove what a retired lease still owns on its old utun, verify the addresses
+/// and routes are released, then destroy the interface only when no foreign
+/// state or live lease makes that unsafe. A held descriptor can keep the
+/// interface alive and make `destroy` fail; that is best effort once its state
+/// is gone, while real removal or verification failures are returned.
+fn cleanup_lease(host: &mut impl LeaseHost, lease: &Lease, live: Option<&Lease>) -> Result<(), String> {
+    if live.is_some_and(|l| l.name == lease.name) {
+        return Err(format!("retired utun {} is now owned by a live connection", lease.name));
+    }
+    let before_addrs = host.interface_addrs(&lease.name)?;
+    let before_routes = host.routes()?;
+    let owned_addrs: Vec<IpAddr> = match &before_addrs {
+        Some(cur) => lease.addrs.iter().copied().filter(|a| cur.contains(a)).collect(),
+        None => Vec::new(),
+    };
+    let owned_routes: Vec<Prefix> = lease
+        .routes
+        .iter()
+        .copied()
+        .filter(|net| before_routes.iter().any(|(r, dev)| r == net && dev == &lease.name))
+        .collect();
+    if owned_addrs.is_empty() && owned_routes.is_empty() {
+        // The interface is gone, or it no longer holds anything this lease put
+        // there. Either way it is released; never delete an unverified identity.
+        return Ok(());
+    }
+    for addr in &owned_addrs {
+        host.remove_addr(&lease.name, *addr)?;
+    }
+    for net in &owned_routes {
+        host.remove_route(&lease.name, *net)?;
+    }
+    let after_addrs = host.interface_addrs(&lease.name)?;
+    let after_routes = host.routes()?;
+    if let Some(addr) = after_addrs.as_ref().and_then(|cur| lease.addrs.iter().find(|a| cur.contains(a))) {
+        return Err(format!("{addr} is still on {}", lease.name));
+    }
+    if let Some((net, _)) = after_routes.iter().find(|(r, dev)| dev == &lease.name && lease.routes.contains(r)) {
+        return Err(format!("route {net} is still on {}", lease.name));
+    }
+    // Destruction is only safe when an owned address proved this is the old
+    // interface and nothing foreign remains on it.
+    let Some(addrs) = after_addrs else { return Ok(()); };
+    if owned_addrs.is_empty() {
+        return Ok(());
+    }
+    let foreign_addr = addrs.into_iter().any(|a| !kernel_managed_addr(a));
+    let foreign_route = after_routes.iter().any(|(r, dev)| dev == &lease.name && !kernel_managed_addr(r.addr));
+    if foreign_addr || foreign_route {
+        return Ok(());
+    }
+    if let Err(e) = host.destroy(&lease.name) {
+        eprintln!("could not destroy {} after releasing its addresses and routes: {e}", lease.name);
+    }
+    Ok(())
+}
+
 /// Wrap a descriptor the daemon or helper just received or opened, with
 /// FD_CLOEXEC set on it: no exec child (a shell, a command, an adb server)
 /// may inherit it and keep the utun alive after the daemon is gone.
@@ -839,7 +914,7 @@ mod shell {
                 let _ = scutil(&dns_script(None));
                 let leases = ownership().retire_all();
                 for lease in &leases {
-                    if let Err(e) = remove_lease(lease) {
+                    if let Err(e) = cleanup_lease(&mut SystemLeaseHost, lease, None) {
                         eprintln!("could not remove {} on helper exit: {e}", lease.name);
                     }
                 }
@@ -885,12 +960,17 @@ mod shell {
         /// The connection ended (EOF, daemon stop, crash): its utun and DNS
         /// keys go with it, even on an unwind.
         fn drop(&mut self) {
-            let lease = ownership().retire(self.conn);
+            let (lease, live) = {
+                let mut o = ownership();
+                let lease = o.retire(self.conn);
+                let live = o.live().cloned();
+                (lease, live)
+            };
             if let Some(ref lease) = lease {
                 if let Err(e) = scutil(&dns_script(None)) {
                     eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
                 }
-                match remove_lease(lease) {
+                match cleanup_lease(&mut SystemLeaseHost, lease, live.as_ref()) {
                     Ok(()) => ownership().retired_done(&lease.name),
                     Err(e) => eprintln!("could not remove {} after its connection ended: {e}", lease.name),
                 }
@@ -911,25 +991,40 @@ mod shell {
         OWNERSHIP.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Remove a retired lease's routes and interface. The helper's own copy
-    /// of the descriptor is closed separately; the interface is destroyed
-    /// explicitly, never left to fd lifetime (a child of the daemon may once
-    /// have inherited it).
-    fn remove_lease(lease: &Lease) -> Result<(), String> {
-        for net in &lease.routes {
-            if let Err(e) = super::super::macos::route(false, &net.to_string(), &lease.name) {
-                eprintln!("could not remove route {net} on {}: {e:#}", lease.name);
-            }
+    /// The retired lease cleanup against the live macOS network state.
+    struct SystemLeaseHost;
+
+    impl LeaseHost for SystemLeaseHost {
+        fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String> {
+            super::super::macos::interface_addrs(dev)
         }
-        super::super::macos::destroy_utun(&lease.name).map_err(|e| format!("{e:#}"))
+
+        fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String> {
+            routing_table().map_err(|e| format!("{e:#}"))
+        }
+
+        fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String> {
+            super::super::macos::remove_addr(addr, dev).map_err(|e| format!("{e:#}"))
+        }
+
+        fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String> {
+            super::super::macos::route(false, &net.to_string(), dev).map_err(|e| format!("{e:#}"))
+        }
+
+        fn destroy(&mut self, dev: &str) -> Result<(), String> {
+            super::super::macos::destroy_utun(dev).map_err(|e| format!("{e:#}"))
+        }
     }
 
-    /// Retry removing utuns whose owner connection ended; a new open waits
-    /// for the old one to be gone first, never refusing its addresses.
+    /// Remove utuns whose owner connection ended; a new open waits for the
+    /// old one's addresses and routes to be released first.
     fn remove_retired() -> Result<(), String> {
-        let retired = ownership().retired();
+        let (retired, live) = {
+            let o = ownership();
+            (o.retired(), o.live().cloned())
+        };
         for lease in retired {
-            remove_lease(&lease)
+            cleanup_lease(&mut SystemLeaseHost, &lease, live.as_ref())
                 .map_err(|e| format!("the previous utun {} holding its addresses could not be removed: {e}", lease.name))?;
             ownership().retired_done(&lease.name);
         }
@@ -1740,6 +1835,258 @@ ff00::/8                                ::1                                     
         assert!(own.del_route(c1, p("10.66.0.0/24")).is_ok());
         assert!(own.retire(c1).is_some());
         assert!(own.live().is_none());
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ifaces: std::collections::BTreeMap<String, Vec<IpAddr>>,
+        routes: Vec<(Prefix, String)>,
+        ops: Vec<String>,
+        fail_iface_read: Option<String>,
+        fail_route_read: Option<String>,
+        fail_remove_addr: Option<String>,
+        fail_remove_route: Option<String>,
+        fail_destroy: Option<String>,
+        ignore_remove_addr: bool,
+        ignore_remove_route: bool,
+    }
+
+    impl LeaseHost for MockHost {
+        fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String> {
+            if let Some(e) = &self.fail_iface_read {
+                return Err(e.clone());
+            }
+            Ok(self.ifaces.get(dev).cloned())
+        }
+
+        fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String> {
+            if let Some(e) = &self.fail_route_read {
+                return Err(e.clone());
+            }
+            Ok(self.routes.clone())
+        }
+
+        fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String> {
+            self.ops.push(format!("remove-addr {dev} {addr}"));
+            if let Some(e) = &self.fail_remove_addr {
+                return Err(e.clone());
+            }
+            if !self.ignore_remove_addr {
+                if let Some(cur) = self.ifaces.get_mut(dev) {
+                    cur.retain(|a| *a != addr);
+                }
+            }
+            Ok(())
+        }
+
+        fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String> {
+            self.ops.push(format!("remove-route {dev} {net}"));
+            if let Some(e) = &self.fail_remove_route {
+                return Err(e.clone());
+            }
+            if !self.ignore_remove_route {
+                self.routes.retain(|(r, d)| !(r == &net && d == dev));
+            }
+            Ok(())
+        }
+
+        fn destroy(&mut self, dev: &str) -> Result<(), String> {
+            self.ops.push(format!("destroy {dev}"));
+            if let Some(e) = &self.fail_destroy {
+                return Err(e.clone());
+            }
+            self.ifaces.remove(dev);
+            Ok(())
+        }
+    }
+
+    fn owned_lease(name: &str) -> Lease {
+        Lease {
+            conn: 1,
+            name: name.to_string(),
+            addrs: vec![a(ME6), a(ME4)],
+            routes: vec![p("fdf1:1af7:c30d::/48"), p("198.18.0.0/15")],
+        }
+    }
+
+    /// The holder keeps the utun fd open, so `destroy` fails with EINVAL. The
+    /// lease still releases its exact v4/v6 addresses and routes first, and
+    /// verifies they are gone before the best-effort destroy.
+    #[test]
+    fn retiring_a_lease_releases_its_addresses_and_routes_while_a_fd_holds_the_utun() {
+        let lo6 = a("fe80::1");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let route4 = p("198.18.0.0/15");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), lo6])].into(),
+            routes: vec![
+                (route6, "utun4".into()),
+                (route4, "utun4".into()),
+                (p("fe80::/64"), "utun4".into()),
+                (p("ff00::/8"), "utun4".into()),
+            ],
+            fail_destroy: Some("ifconfig utun4 destroy: ifconfig: SIOCIFDESTROY: Invalid argument".into()),
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.ifaces["utun4"], vec![lo6], "only the kernel link-local address stays");
+        assert_eq!(
+            host.routes,
+            vec![(p("fe80::/64"), "utun4".to_string()), (p("ff00::/8"), "utun4".to_string())],
+            "only the kernel IPv6 link routes stay"
+        );
+        assert_eq!(
+            host.ops,
+            vec![
+                format!("remove-addr utun4 {ME6}"),
+                format!("remove-addr utun4 {ME4}"),
+                format!("remove-route utun4 {route6}"),
+                format!("remove-route utun4 {route4}"),
+                "destroy utun4".to_string(),
+            ],
+            "remove exact owned state, then destroy last"
+        );
+    }
+
+    #[test]
+    fn cleanup_destroys_the_old_utun_when_only_kernel_state_remains() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into()), (p("ff00::/8"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(!host.ifaces.contains_key("utun4"), "a safely empty old utun is destroyed");
+        assert_eq!(host.ops.last().map(String::as_str), Some("destroy utun4"));
+    }
+
+    #[test]
+    fn cleanup_leaves_foreign_addresses_and_routes_and_never_destroys_them() {
+        let foreign4 = a("192.0.2.10");
+        let foreign_route = p("10.20.0.0/16");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let lo6 = a("fe80::1");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), foreign4, lo6])].into(),
+            routes: vec![(route6, "utun4".into()), (foreign_route, "utun4".into()), (p("fe80::/64"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let mut lease = owned_lease("utun4");
+        lease.routes = vec![route6];
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.ifaces["utun4"], vec![foreign4, lo6], "foreign address stays");
+        assert_eq!(
+            host.routes,
+            vec![(foreign_route, "utun4".to_string()), (p("fe80::/64"), "utun4".to_string())],
+            "foreign route stays"
+        );
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "unsafe to destroy: {:?}", host.ops);
+    }
+
+    #[test]
+    fn cleanup_never_deletes_unverified_or_foreign_state() {
+        let foreign4 = a("192.0.2.10");
+        let lo6 = a("fe80::1");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![foreign4, lo6]), ("utun5".to_string(), vec![a("198.18.200.1")])].into(),
+            routes: vec![(route6, "utun5".into()), (p("10.20.0.0/16"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        let before_ifaces = host.ifaces.clone();
+        let before_routes = host.routes.clone();
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(host.ops.is_empty(), "no delete on an unverified interface or another interface's route: {:?}", host.ops);
+        assert_eq!(host.ifaces, before_ifaces);
+        assert_eq!(host.routes, before_routes);
+    }
+
+    #[test]
+    fn cleanup_never_touches_an_interface_a_live_lease_owns() {
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(p("fdf1:1af7:c30d::/48"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        let live = Lease { conn: 2, ..lease.clone() };
+        let before_ifaces = host.ifaces.clone();
+        let before_routes = host.routes.clone();
+        let err = cleanup_lease(&mut host, &lease, Some(&live)).unwrap_err();
+        assert!(err.contains("live"), "{err}");
+        assert!(host.ops.is_empty(), "{:?}", host.ops);
+        assert_eq!(host.ifaces, before_ifaces);
+        assert_eq!(host.routes, before_routes);
+    }
+
+    #[test]
+    fn cleanup_removes_only_what_is_left_and_destroys_only_with_an_address_verified_identity() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.routes, vec![], "the stale owned route is removed");
+        assert_eq!(
+            host.ops,
+            vec![format!("remove-route utun4 {route6}")],
+            "an interface with no owned address left is not destroyed"
+        );
+    }
+
+    #[test]
+    fn cleanup_propagates_failures_and_verifies_removal_before_destroying() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let route4 = p("198.18.0.0/15");
+        let lease = owned_lease("utun4");
+        let fresh = || MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into()), (route4, "utun4".into())],
+            ..MockHost::default()
+        };
+
+        let mut host = fresh();
+        host.fail_iface_read = Some("getifaddrs failed".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("getifaddrs failed"));
+        assert!(host.ops.is_empty());
+
+        let mut host = fresh();
+        host.fail_route_read = Some("netstat unreadable".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("netstat unreadable"));
+        assert!(host.ops.is_empty());
+
+        let mut host = fresh();
+        host.fail_remove_addr = Some("ifconfig utun4 inet6: Operation not permitted".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("Operation not permitted"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ignore_remove_addr = true;
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("still on utun4"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.fail_remove_route = Some("route delete: Operation not permitted".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("Operation not permitted"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ignore_remove_route = true;
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("still on utun4"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ifaces.remove("utun4");
+        host.routes.clear();
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(host.ops.is_empty(), "an already gone utun needs no commands: {:?}", host.ops);
     }
 
     /// A descriptor the daemon receives is close-on-exec: a child it spawns
