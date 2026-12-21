@@ -170,48 +170,10 @@ impl RecvLoop<'_> {
     /// way a duplicate does: its fleet state and any sync task go with it.
     #[cfg(feature = "fleet")]
     pub(in crate::recv::dispatch) async fn on_link_keep(&mut self, pid: String, v: Value) {
-        let RecvLoop {
-            ref log,
-            ref mut ports,
-            ref mut conn,
-            ref sync_tasks,
-            fleet: FleetLinks {
-                ref mut fleet_pending,
-                ref mut fleet_verified,
-                ref mut fleet_deferred_offers,
-                ref mut fleet_unlisted_hellos,
-                ref mut fleet_standing,
-                ..
-            },
-            mesh: MeshState {
-                #[cfg(feature = "mesh")]
-                ref mut l3_seen,
-                #[cfg(feature = "mesh")]
-                ref mut l3_verified,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        let Some(mine) = ports.identity.local_device_cert() else { return };
-        for dup in conn.arbiter_frame(&pid, &v, &mine.device_pub) {
-            log.debug(&format!("link arbiter: closing {dup}, the device keeps another link"));
-            #[cfg(feature = "mesh")]
-            let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
-            #[cfg(not(feature = "mesh"))]
-            let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
-            forget_dropped_fleet_link(
-                &dup,
-                fleet_pending,
-                fleet_verified,
-                fleet_standing,
-                fleet_deferred_offers,
-                fleet_unlisted_hellos,
-                l3s,
-                l3v,
-            );
-            conn.close_duplicate(&dup);
-            sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
+        let Some(mine) = self.ports.identity.local_device_cert() else { return };
+        for dup in self.conn.arbiter_frame(&pid, &v, &mine.device_pub) {
+            self.log.debug(&format!("link arbiter: closing {dup}, the device keeps another link"));
+            self.drop_duplicate_link(&dup).await;
         }
     }
 
@@ -222,6 +184,23 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
         event_source: Option<net::SourceId>,
+    ) {
+        let mut duplicates = Vec::new();
+        self.fleet_hello(pid, v, event_source, &mut duplicates).await;
+        for dup in duplicates {
+            self.drop_duplicate_link(&dup).await;
+        }
+    }
+
+    /// Read and answer one fleet hello; duplicate links the arbiter closes
+    /// are returned to `on_fleet_hello` to drop at its borrow boundary.
+    #[cfg(feature = "fleet")]
+    async fn fleet_hello(
+        &mut self,
+        pid: String,
+        v: Value,
+        event_source: Option<net::SourceId>,
+        duplicates: &mut Vec<String>,
     ) {
         let RecvLoop {
             ref log,
@@ -258,10 +237,6 @@ impl RecvLoop<'_> {
             },
             mesh: MeshState {
                 ref l3,
-                #[cfg(feature = "mesh")]
-                ref mut l3_seen,
-                #[cfg(feature = "mesh")]
-                ref mut l3_verified,
                 ..
             },
             ..
@@ -568,23 +543,7 @@ impl RecvLoop<'_> {
                         let dropped_self = dups.contains(&pid);
                         for dup in dups {
                             log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
-                            #[cfg(feature = "mesh")]
-                            let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
-                            #[cfg(not(feature = "mesh"))]
-                            let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
-                            forget_dropped_fleet_link(
-                                &dup,
-                                fleet_pending,
-                                fleet_verified,
-                                fleet_standing,
-                                fleet_deferred_offers,
-                                fleet_unlisted_hellos,
-                                l3s,
-                                l3v,
-                            );
-                            // Drop first: its close releases a sync task parked in a write.
-                            conn.close_duplicate(&dup);
-                            sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
+                            duplicates.push(dup);
                         }
                         if dropped_self {
                             // Every arm writes its verdict exactly once.

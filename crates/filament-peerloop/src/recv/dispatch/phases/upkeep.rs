@@ -6,6 +6,12 @@ use super::*;
 impl RecvLoop<'_> {
     /// Links whose transport died (budget phase `link-health`).
     pub(in crate::recv::dispatch) async fn link_health(&mut self) {
+        // A close an arbiter decided where no caller could close (an unlink)
+        // is carried out.
+        for pid in std::mem::take(&mut self.conn.arbiter_closes) {
+            self.log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
+            self.drop_duplicate_link(&pid).await;
+        }
         let RecvLoop {
             ref log,
             #[cfg(feature = "pty-server")]
@@ -33,12 +39,6 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        // A close an arbiter decided where no caller could close (an unlink)
-        // is carried out.
-        for pid in std::mem::take(&mut conn.arbiter_closes) {
-            log.debug(&format!("link arbiter: closing {pid}, the device keeps another link"));
-            conn.close_duplicate(&pid);
-        }
         // Link self-heal (#3): drop links whose transport has DIED so the KnownPeer
         // re-dial (re-pushed on signaling reconnect + periodic sync) can rebuild
         // them. Same action as the on-demand DropLink handler, just proactive; the

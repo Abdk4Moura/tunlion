@@ -52,6 +52,17 @@ impl RecvLoop<'_> {
     /// What the store lanes finished, applied in order (budget phase
     /// `store-lane`).
     pub(in crate::recv::dispatch) async fn store_lane(&mut self) -> Result<()> {
+        let mut duplicates = Vec::new();
+        let result = self.apply_store_done(&mut duplicates).await;
+        for pid in duplicates {
+            self.drop_duplicate_link(&pid).await;
+        }
+        result
+    }
+
+    /// Apply this pass's store-lane results, collecting arbiter duplicate
+    /// links for [`Self::store_lane`] to drop at its borrow boundary.
+    async fn apply_store_done(&mut self, duplicates: &mut Vec<String>) -> Result<()> {
         let RecvLoop {
             ref log,
             ref host,
@@ -463,7 +474,7 @@ impl RecvLoop<'_> {
                         if let Some(mine) = ports.identity.local_device_cert() {
                             for old in conn.arbiter_link_ready(&pid, &mine.device_pub) {
                                 log.debug(&format!("  link arbiter: closing {old}, the device keeps another link"));
-                                conn.close_duplicate(&old);
+                                duplicates.push(old);
                             }
                         }
                         identity_nonces.remove(&pid);
