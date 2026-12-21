@@ -10392,8 +10392,12 @@ struct AtAddr {
 }
 impl AtAddr {
     fn new(addr: std::net::SocketAddr, alive: bool) -> Self {
-        Self { addr, alive,
-            binding: vec![0xaa; 32], beat_nonce: std::sync::Mutex::new(None) }
+        Self {
+            addr,
+            alive,
+            binding: vec![0xaa; 32],
+            beat_nonce: std::sync::Mutex::new(None),
+        }
     }
 }
 #[async_trait::async_trait]
@@ -10663,6 +10667,21 @@ fn lan_proof_only(pid: &str, ip: &str, key: [u8; 32], principal: PrincipalKind) 
     l
 }
 
+/// An admitted fleet sibling's daemon LAN link on channel binding `binding`.
+fn sibling_lan(pid: &str, ip: &str, binding: u8, sib: [u8; 32]) -> Link {
+    let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
+    l.identity_proven_fps = None;
+    l.identity_binding = BindingStrength::None;
+    l.transport = Some(Arc::new(AtAddr {
+        binding: vec![binding; 32],
+        ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true)
+    }));
+    l.admit_fleet([1; 32], sib, u64::MAX);
+    l.verified_name = Some("sib".into());
+    l.peer_daemon = true;
+    l
+}
+
 /// A fleet LAN link that proved a key by possession alone (its own, a
 /// self-certificate or any certificate it holds) is still unverified: it is
 /// closed at the deadline and counts toward the per-address and total caps.
@@ -10709,19 +10728,11 @@ async fn a_lan_fleet_link_proven_only_by_possession_stays_unverified() {
 #[tokio::test]
 async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
     let sib = [9u8; 32];
-    let link = |pid: &str, ip: &str, b: u8| {
-        let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
-        l.identity_proven_fps = None;
-        l.transport = Some(Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) }));
-        l.admit_fleet([1; 32], sib, u64::MAX);
-        l.peer_daemon = true;
-        l
-    };
     for keeper in [true, false] {
         let ours = if keeper { [0u8; 32] } else { [0xffu8; 32] };
         let (mut conn, _far, _rx) = test_conn().await;
-        conn.links.insert("lan-a".into(), link("lan-a", "192.168.1.7", 1));
-        conn.links.insert("lan-z".into(), link("lan-z", "192.168.1.9", 2));
+        conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 1, sib));
+        conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 2, sib));
         conn.observe_heartbeats();
         conn.observe_heartbeats();
         assert!(conn.arbiter_link_ready("lan-z", &ours).is_empty(), "keeper {keeper}: closed on a ready");
@@ -10751,19 +10762,9 @@ async fn an_admitted_sibling_link_is_closed_only_by_the_keeper_after_the_ack() {
 #[tokio::test]
 async fn work_for_a_fleet_sibling_rides_the_kept_link() {
     let sib = [9u8; 32];
-    let link = |pid: &str, ip: &str, b: u8| {
-        let mut l = lan_proof_only(pid, ip, sib, PrincipalKind::OwnerDevice);
-        l.identity_proven_fps = None;
-        l.identity_binding = BindingStrength::None;
-        l.transport = Some(Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) }));
-        l.admit_fleet([1; 32], sib, u64::MAX);
-        l.verified_name = Some("sib".into());
-        l.peer_daemon = true;
-        l
-    };
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.links.insert("lan-a".into(), link("lan-a", "192.168.1.7", 2));
-    conn.links.insert("lan-z".into(), link("lan-z", "192.168.1.9", 1));
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 2, sib));
+    conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 1, sib));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     let higher = [0xffu8; 32];
@@ -10776,6 +10777,66 @@ async fn work_for_a_fleet_sibling_rides_the_kept_link() {
     assert_eq!(placed.as_deref(), Some("lan-a"), "work went on a link the keeper does not keep");
 }
 
+/// Two duplicate bound LAN links to one sibling: the old placement tie-break
+/// (age then pid) picks lan-a (higher binding), the arbiter keeps lan-z
+/// (lower binding). Placement rides the kept link, including after the
+/// keeper's ack names lan-a to close and before that close removes it; when
+/// the kept link cannot serve, nothing falls back to the closing duplicate.
+#[tokio::test]
+async fn placement_rides_the_kept_duplicate_lan_link() {
+    let sib = [9u8; 32];
+    let ours = [0u8; 32];
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 2, sib));
+    conn.links.insert("lan-z".into(), sibling_lan("lan-z", "192.168.1.9", 1, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-z"] {
+        assert!(
+            matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
+            "premise: {pid} is Up, the verdict access_link_up observes"
+        );
+    }
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-z", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-z"));
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-z"),
+        "placement rode the old pick lan-a, not the kept link"
+    );
+    let ack = serde_json::json!({ "type": crate::conn::LINK_KEEP_ACK, "binding": hex::encode([1u8; 32]), "epoch": 2 });
+    assert_eq!(conn.arbiter_frame("lan-z", &ack, &ours), vec!["lan-a".to_string()]);
+    assert!(conn.links.contains_key("lan-a"), "premise: the ack names the loser before the caller closes it");
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-z"),
+        "placement rode the closing duplicate"
+    );
+    // The kept link no longer serves this peer: old placement picks lan-a
+    // (the closing duplicate); placement must return no work instead.
+    conn.links.get_mut("lan-z").unwrap().verified_name = Some("elsewhere".into());
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the closing duplicate"
+    );
+    // With the kept link gone from the arbiter, there is no kept decision:
+    // still never the duplicate waiting to close.
+    conn.arbiter_link_gone("lan-z");
+    assert_eq!(conn.arbiter_primary(&sib), None);
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the closing duplicate with no kept link"
+    );
+    conn.links.remove("lan-a");
+    assert_eq!(warm_link_for(&conn, "sib").map(|(pid, _)| pid), None);
+}
+
 /// #965 review: a device's arbiter counts only links on which the sibling's
 /// key is PROVEN. A second link that merely carries the key, unproven, is
 /// neither kept nor closed by it.
@@ -10786,26 +10847,34 @@ async fn a_devices_arbiter_counts_only_proven_links() {
     let at = |ip: &str, b: u8| -> Arc<dyn Transport> {
         Arc::new(AtAddr { binding: vec![b; 32], ..AtAddr::new(format!("{ip}:4000").parse().unwrap(), true) })
     };
-    let mut proven = lan_proof_only("lan-p", "192.168.1.7", sib, PrincipalKind::OwnerDevice);
-    proven.identity_proven_fps = None;
-    proven.transport = Some(at("192.168.1.7", 2));
-    proven.admit_fleet([1; 32], sib, u64::MAX);
-    proven.peer_daemon = true;
+    let proven = sibling_lan("lan-p", "192.168.1.7", 2, sib);
     let mut unproven = direct_link("lan-u", "sib", "sib", at("192.168.1.8", 1));
     unproven.trusted = false;
     unproven.direct_route = filament_transport::lan::ROUTE_LAN.into();
     unproven.identity_device_pub = Some(sib);
     unproven.peer_daemon = true;
+    // Proven by possession alone, but a command process rather than the
+    // daemon: never weighed by the arbiter and never placed on for a name.
+    let mut proof_only = lan_proof_only("lan-q", "192.168.1.9", sib, PrincipalKind::OwnerDevice);
+    proof_only.transport = Some(at("192.168.1.9", 0));
+    proof_only.verified_name = Some("sib".into());
     conn.links.insert("lan-p".into(), proven);
     conn.links.insert("lan-u".into(), unproven);
+    conn.links.insert("lan-q".into(), proof_only);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     assert!(conn.arbiter_link_ready("lan-p", &[0u8; 32]).is_empty());
     assert!(conn.arbiter_link_ready("lan-u", &[0u8; 32]).is_empty());
-    // Only the proven link joined the arbiter; the unproven one (with the
-    // lower binding) is not weighed and is never the kept link.
+    assert!(conn.arbiter_link_ready("lan-q", &[0u8; 32]).is_empty());
+    // Only the proven daemon link joined the arbiter; the unproven and the
+    // proof-only non-daemon links (with lower bindings) are not weighed.
     assert_eq!(conn.arbiters.get(&sib).map(|a| a.held().count()), Some(1));
     assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-p"));
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-p"),
+        "placement rode a proof-only non-daemon link"
+    );
 }
 
 /// The CLI end that offered first answers the peer's later renegotiation (a

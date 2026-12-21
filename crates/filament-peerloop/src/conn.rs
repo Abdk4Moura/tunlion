@@ -1680,27 +1680,24 @@ pub fn warm_link_for_in(
     secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
     with_link_observations(conn, devices, secret_revoked, |links| {
-        match place(Work::Interactive, peer, links) {
-            Placement::Reuse { pid } => {
-                // Work for a device goes on the link both ends keep of its
-                // links (`link_arbiter`), when that one serves the request.
-                // The device is the one the arbiter holds the link under (a
-                // fleet admission is not an identity proof, so the placement
-                // view's proven key can be absent for a sibling link).
-                let kept = conn
-                    .links
-                    .get(&pid)
-                    .and_then(Conn::arbiter_key)
-                    .and_then(|k| conn.arbiter_primary(&k));
-                let pid = match kept {
-                    Some(k) if k != pid && links.iter().any(|l| l.pid == k && crate::link_manager::serves_requests(l, peer)) => k,
-                    _ => pid,
-                };
-                let t = conn.links.get(&pid)?.transport.clone()?;
-                Some((pid, t))
+        let Placement::Reuse { pid } = place(Work::Interactive, peer, links) else {
+            return None;
+        };
+        // One link decision for a device with an arbiter: its kept link, or
+        // no work when that link cannot serve. Never the old placement's
+        // guess, which may be the duplicate the arbiter is closing.
+        let pid = match conn.links.get(&pid).and_then(Conn::arbiter_key) {
+            Some(key) if conn.arbiters.contains_key(&key) => {
+                let kept = conn.arbiter_primary(&key)?;
+                if !links.iter().any(|l| l.pid == kept && crate::link_manager::serves_requests(l, peer)) {
+                    return None;
+                }
+                kept
             }
-            Placement::Establish => None,
-        }
+            _ => pid,
+        };
+        let t = conn.links.get(&pid)?.transport.clone()?;
+        Some((pid, t))
     })
 }
 
