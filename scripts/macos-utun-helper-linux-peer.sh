@@ -111,13 +111,18 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(b"bad key\n")
             try:
                 phrase = subprocess.check_output(["sudo", "-n", "cat", PHRASE])
-                p = subprocess.run(owner_argv("grant", OWNER_KEY, "shell", "--on", key,
-                                              "--phrase-file", "-", "--yes", "--json"),
-                                   input=phrase, capture_output=True)
+                queued = subprocess.run(owner_argv("grant", OWNER_KEY, "shell", "--on", key, "--json"),
+                                        capture_output=True)
+                if queued.returncode not in (0, 17):
+                    return self.reply(("grant failed rc %d\n" % queued.returncode).encode())
+                if queued.returncode == 17:
+                    confirmed = subprocess.run(owner_argv("pending", "confirm", "--phrase-file", "-",
+                                                          "--yes", "--json"),
+                                               input=phrase, capture_output=True)
+                    if confirmed.returncode != 0:
+                        return self.reply(("pending confirm failed rc %d\n" % confirmed.returncode).encode())
             except Exception:
                 return self.reply(b"grant setup error\n")
-            if p.returncode != 0:
-                return self.reply(("grant failed rc %d\n" % p.returncode).encode())
             return self.reply(b"ok\n")
         if len(parts) == 3 and parts[0] == "probe":
             addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
