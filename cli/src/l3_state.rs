@@ -13,7 +13,8 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use filament_peerloop::mesh::L3Status;
+use filament_peerloop::l3::tun::{KernelRights, OverlayPlatform, OverlayPreference};
+use filament_peerloop::mesh::{L3Mode, L3Status};
 
 /// How long a `ready` file record stays trustworthy without a refresh. The
 /// daemon rewrites it about once a second while its endpoint is live.
@@ -156,14 +157,39 @@ pub fn not_ready_note(state: &Value) -> Option<String> {
 }
 
 /// What the userspace overlay means, plainly, with the exact command that gives
-/// kernel mode. On macOS the network helper; elsewhere the system service,
-/// which gets CAP_NET_ADMIN from systemd (one sudo, asked by the command). Pure.
+/// kernel mode. On macOS the network helper; elsewhere the installed service,
+/// which sets up the TUN capability and names (one sudo, asked by the command). Pure.
 pub fn userspace_note(macos: bool) -> String {
     format!(
         "L3 userspace: other apps can't reach devices by name or IP (ping, ssh, a browser); only tunlion's own commands do. \
-         Install the system service for kernel mode: {}",
-        if macos { "tunlion up --install   (installs the network helper)" } else { "tunlion up --install --system   (asks for sudo once)" }
+         Install the kernel overlay for all apps (kernel mode: {}).",
+        if macos { "tunlion up --install   (installs the network helper)" } else { "tunlion up --install   (asks for sudo once)" }
     )
+}
+
+/// The doctor's overlay row: the mode word from the one overlay-mode decision,
+/// plus the userspace explanation or the kernel v4 problem. Pure.
+pub(crate) fn doctor_overlay_row(
+    platform: OverlayPlatform,
+    rights: KernelRights,
+    preference: OverlayPreference,
+    state: &Value,
+) -> (crate::ui::Tone, &'static str, Vec<String>) {
+    match filament_peerloop::l3::tun::overlay_mode(platform, rights, preference) {
+        L3Mode::Userspace => (
+            crate::ui::Tone::Warn,
+            "USERSPACE",
+            vec![userspace_note(platform == OverlayPlatform::Macos)],
+        ),
+        L3Mode::Kernel | L3Mode::Auto => (
+            crate::ui::Tone::Ok,
+            "KERNEL",
+            native_notes(state)
+                .into_iter()
+                .filter(|n| n.starts_with("native IPv4"))
+                .collect(),
+        ),
+    }
 }
 
 /// Warnings for a READY endpoint that still is not what a person expects from
@@ -348,5 +374,24 @@ mod tests {
                 .unwrap()
                 .contains("no running tunlion daemon")
         );
+    }
+
+    /// Doctor reports KERNEL or USERSPACE from the same decision function for
+    /// every platform and rights combination.
+    #[test]
+    fn doctor_overlay_row_reports_the_mode_decision() {
+        use filament_peerloop::l3::tun::{overlay_mode, KernelRights::*, OverlayPlatform::*, OverlayPreference::Auto};
+        let kernel = serde_json::to_value(L3Status::ready("kernel")).unwrap();
+        for platform in [Linux, Macos, Windows, Android, Other] {
+            for rights in [Present, Missing, Unavailable] {
+                let expected = if overlay_mode(platform, rights, Auto) == L3Mode::Kernel { "KERNEL" } else { "USERSPACE" };
+                let (_, word, notes) = doctor_overlay_row(platform, rights, Auto, &kernel);
+                assert_eq!(word, expected, "{platform:?} {rights:?}");
+                if expected == "USERSPACE" {
+                    assert_eq!(notes.len(), 1);
+                    assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
+                }
+            }
+        }
     }
 }

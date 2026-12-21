@@ -16,6 +16,8 @@ mod process;
 mod service;
 mod install_service;
 pub(crate) use install_service::install_system_service;
+mod overlay;
+pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
 /// The Touch ID helper process; its own arms live here, never in the caller.
@@ -51,7 +53,7 @@ pub use service::{ANDROID_NO_INSTALL, ServiceHost};
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{
-    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, Posture, lend_from_argv, posture_words, service_posture, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, windows_command_line,
+    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, Posture, lend_from_argv, posture_words, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, process_is_elevated, service_posture, windows_command_line,
 };
 #[cfg(target_os = "macos")]
 use self::service::LAUNCHD_LABEL;
@@ -1509,6 +1511,20 @@ pub(crate) fn daemon_account() -> (String, bool) {
     #[cfg(not(unix))]
     {
         (std::env::var("USERNAME").unwrap_or_else(|_| "user".into()), false)
+    }
+}
+
+/// Ensure the systemd-resolved polkit rule for the current user is installed.
+/// Returns true when it is in place or root needs none; false where there is
+/// no such rule or it could not be written.
+pub(crate) fn ensure_resolved_polkit_rule() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        install_service::ensure_resolved_polkit_rule()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 

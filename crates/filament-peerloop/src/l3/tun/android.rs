@@ -68,3 +68,8 @@ pub fn l3_blocker() -> Option<String> {
     Some(NO_KERNEL_TUN.to_string())
 }
 
+/// Android has no kernel TUN an app can open.
+pub fn kernel_rights() -> super::KernelRights {
+    super::KernelRights::Unavailable
+}
+

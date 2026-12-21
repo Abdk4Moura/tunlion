@@ -278,10 +278,9 @@ pub(crate) async fn up_cmd(
             ));
         }
         let exe = std::env::current_exe()?;
-        // macOS: the user service runs unprivileged, so its kernel overlay
-        // needs the network helper. Offered first, so the service's first
-        // start already finds it.
-        platform::network_helper_offer(caps);
+        // Install the platform's kernel-overlay right first, so the service's
+        // first start already finds it (macOS helper, Linux cap + polkit).
+        let _ = platform::prepare_overlay(caps, true);
         // An Err here names the step that failed and the command to finish by
         // hand; nothing below claims success unless this returned Ok.
         host.install_user(&exe, &daemon_argv)?;
@@ -429,12 +428,19 @@ pub(crate) async fn up_cmd(
         // what runs, how to look at it, and exits with its own code.
         return Err(already_running_exit(pid));
     }
+    // The daemon is not running yet: acquire the kernel-overlay right now,
+    // before a detached child or this attached daemon starts.
+    let overlay_reexec = platform::prepare_overlay(caps, false);
     if detach {
         // --detach: spawn the daemon in the background, redirect its console to
         // {config}/daemon.log, return to the shell. The child writes the pidfile
-        // and serves detached (survives closing this terminal).
+        // and serves detached (survives closing this terminal). It runs the
+        // freshly granted Linux capability on exec, so no re-exec is needed here.
         return detach_up(&daemon_argv).await;
     }
+    // A Linux file capability applies on the next exec of the binary. Replace
+    // this process once so the attached daemon has the kernel TUN right.
+    platform::reexec_after_overlay_grant(overlay_reexec)?;
     // SINGLE-INSTANCE ELECTION, atomic, before anything is written. The pidfile
     // check above is read-then-write: N concurrent starts all read "nobody" and
     // all proceed. The lock is held for this daemon's whole life (the guard

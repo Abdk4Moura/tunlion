@@ -402,6 +402,15 @@ pub fn l3_blocker() -> Option<String> {
     None
 }
 
+/// Wintun adapter creation needs an elevated token.
+pub fn kernel_rights() -> super::KernelRights {
+    if process_is_elevated() {
+        super::KernelRights::Present
+    } else {
+        super::KernelRights::Missing
+    }
+}
+
 
 fn netsh(args: &[&str]) -> Result<()> {
     let out = crate::l3::command("netsh").args(args).output().context("exec netsh")?;
