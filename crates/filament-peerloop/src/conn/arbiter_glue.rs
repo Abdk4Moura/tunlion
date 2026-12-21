@@ -33,7 +33,7 @@ impl Conn {
     fn arbiter_held(&self, pid: &str) -> Option<Held> {
         let l = self.links.get(pid)?;
         let binding = l.transport.as_ref()?.channel_binding()?;
-        let up = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
+        let up = self.link_liveness(pid).answering();
         let route = l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten();
         // path_rank prefers the higher rank; the arbiter orders lower first.
         let rank = u8::MAX - crate::link_manager::path_rank_of(l.direct, route);
