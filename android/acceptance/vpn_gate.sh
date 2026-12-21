@@ -140,6 +140,9 @@ adb install -r "$APP_APK" >/dev/null
 adb install -r "$TEST_APK" >/dev/null
 adb install -r "$PROBE_APK" >/dev/null
 adb install -r "$PROBE_TEST_APK" >/dev/null
+# The VPN consent dialog is the person's one-time grant; this automation
+# grants that consent for the app before the test turns the VPN on.
+adb shell appops set com.tunlion.android ACTIVATE_VPN allow
 
 coproc CTRL { exec python3 -u "$ROOT/android/acceptance/vpn_control.py" 19090; }
 CTRL_PID=$!
