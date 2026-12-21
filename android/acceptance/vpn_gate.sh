@@ -12,6 +12,7 @@ PROBE_TEST_APK="${PROBE_TEST_APK:-$ROOT/probe-test-apk/probe-debug-androidTest.a
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tunlion-vpn-gate.XXXXXX")"
 RESULTS="$ROOT/android/acceptance/results"
 mkdir -p "$RESULTS" "$WORK/host" "$WORK/www_mesh" "$WORK/www_exit"
+mkfifo "$WORK/mesh-ready" "$WORK/exit-ready"
 PIDS=()
 FAIL=0
 EXIT_NS="tunlion-vpn-exit"
@@ -19,6 +20,14 @@ EXIT_VETH="vpnx0"
 EXIT_TARGET="198.51.100.99"
 pass() { echo "PASS: $*"; }
 bad() { echo "FAIL: $*"; FAIL=1; }
+wait_ready() {
+    local name=$1 fifo=$2 log=$3 line
+    if ! line="$(timeout 60 head -n 1 "$fifo")" || [ "$line" != "ready" ]; then
+        echo "$name did not become ready"
+        cat "$log" 2>/dev/null || true
+        exit 1
+    fi
+}
 
 have_root() { [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; }
 if [ "$(id -u)" = 0 ]; then SUDO=""; elif sudo -n true 2>/dev/null; then SUDO="sudo"; else SUDO=""; fi
@@ -114,8 +123,9 @@ echo "::add-mask::$PAIR_CODE"
 # own interface addresses (which the overlay gate refuses as unroutable).
 echo "TUNLION_MESH_OK" > "$WORK/www_mesh/index.html"
 echo "TUNLION_EXIT_OK" > "$WORK/www_exit/index.html"
-python3 -m http.server 18080 --bind 127.0.0.1 --directory "$WORK/www_mesh" >"$WORK/mesh-http.log" 2>&1 &
+python3 "$ROOT/android/acceptance/vpn_http.py" --bind 127.0.0.1 --port 18080 --directory "$WORK/www_mesh" --ready "$WORK/mesh-ready" >"$WORK/mesh-http.log" 2>&1 &
 PIDS+=("$!")
+wait_ready "mesh HTTP target" "$WORK/mesh-ready" "$WORK/mesh-http.log"
 $SUDO sysctl -qw net.ipv4.ip_forward=1
 $SUDO ip netns add "$EXIT_NS"
 $SUDO ip link add "$EXIT_VETH" type veth peer name vpnx1
@@ -130,8 +140,8 @@ $SUDO iptables -I FORWARD 1 -p tcp -d "$EXIT_TARGET" --dport 18082 -i tunlion0 -
 $SUDO iptables -I FORWARD 2 -p tcp -s "$EXIT_TARGET" --sport 18082 -i "$EXIT_VETH" -o tunlion0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 $SUDO iptables -I FORWARD 3 -p tcp -d "$EXIT_TARGET" --dport 18082 ! -i tunlion0 -j REJECT --reject-with tcp-reset
 $SUDO iptables -I OUTPUT 1 -p tcp -d "$EXIT_TARGET" --dport 18082 -j REJECT --reject-with tcp-reset
-$SUDO ip netns exec "$EXIT_NS" python3 -m http.server 18082 --bind "$EXIT_TARGET" --directory "$WORK/www_exit" >"$WORK/exit-http.log" 2>&1 &
-sleep 1
+$SUDO ip netns exec "$EXIT_NS" python3 "$ROOT/android/acceptance/vpn_http.py" --bind "$EXIT_TARGET" --port 18082 --directory "$WORK/www_exit" --ready "$WORK/exit-ready" >"$WORK/exit-http.log" 2>&1 &
+wait_ready "exit HTTP target" "$WORK/exit-ready" "$WORK/exit-http.log"
 
 # Fresh installs: an existing identity/config would poison the join.
 adb uninstall com.tunlion.android >/dev/null 2>&1 || true
