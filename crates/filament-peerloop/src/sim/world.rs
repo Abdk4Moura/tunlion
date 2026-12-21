@@ -1332,7 +1332,7 @@ async fn send_ctl_req(
     kind: ReqKind,
 ) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (client, server) = ControlStream::pair().await.ok()?;
+    let (client, server) = ControlStream::sim_pair();
     let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {

@@ -88,7 +88,7 @@ test-hooks = []
 debug-logs = []
 # The deterministic simulation (src/sim). It models fleet members, so it
 # compiles the fleet and overlay code it exercises.
-sim = ["mesh", "fleet", "filament-transport/sim", "filament-signal/sim", "tokio/test-util", "tunlion-objects/hash-count"]
+sim = ["mesh", "fleet", "filament-transport/sim", "filament-signal/sim", "tokio/test-util", "tunlion-objects/hash-count", "tunlion-client/sim"]
 
 [dependencies]
 # Wipes key material on every path, including drops and early returns.
