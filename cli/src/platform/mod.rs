@@ -28,10 +28,10 @@ pub(crate) mod fido;
 #[cfg(test)]
 mod tests;
 pub use control::{
-    SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir,
+    SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir, read_sockets,
     sweep_stale_temp_files, warm_daemon_missing,
 };
-pub(crate) use control::{control_sock_path_if_served, read_socket_path, serve_control, SYSTEM_READ_SOCKET};
+pub(crate) use control::{control_sock_path_if_served, read_socket_path, serve_control};
 pub use locks::{
     DevicesFileLock, InstanceLock, LockHolder, create_private_dir_all,
     instance_lock_holder,
@@ -158,10 +158,24 @@ impl Paths {
     pub fn config_dir() -> PathBuf {
         #[cfg(test)]
         audit_unlocked_config_read();
-        if let Ok(d) = std::env::var("TUNLION_CONFIG_DIR") {
-            return PathBuf::from(d);
+        if let Some(d) = Self::explicit_config_dir() {
+            return d;
         }
         Self::platform_config_dir()
+    }
+
+    /// The config directory named by `TUNLION_CONFIG_DIR`, if one was chosen
+    /// explicitly (empty counts as unset).
+    fn explicit_config_dir() -> Option<PathBuf> {
+        std::env::var_os("TUNLION_CONFIG_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Whether this process was given an explicit config directory: it reads
+    /// only that directory's sockets, never the system service's.
+    pub fn config_dir_explicit() -> bool {
+        Self::explicit_config_dir().is_some()
     }
 
     fn platform_config_dir() -> PathBuf {

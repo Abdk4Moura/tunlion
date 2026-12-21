@@ -237,15 +237,19 @@ mod imp {
         // socket sits beside it; the system service's is in /run/tunlion).
         // The read sockets answer only read verbs and may be another
         // account's (the system service's), so their owner is not checked.
-        let mut s = match ControlStream::connect(&control_sock_path()).await {
-            Ok(s) => s,
-            Err(_) => match ControlStream::connect_to(&read_sock_path(), Peer::AnyUser).await {
-                Ok(s) => s,
-                Err(_) => ControlStream::connect_to(std::path::Path::new(crate::platform::SYSTEM_READ_SOCKET), Peer::AnyUser)
-                    .await
-                    .ok()?,
-            },
-        };
+        // An explicit config directory never tries the system service's.
+        let mut sock = None;
+        for (path, peer) in crate::platform::read_sockets(
+            &control_sock_path(),
+            std::env::var_os("RUNTIME_DIRECTORY").as_deref(),
+            crate::platform::Paths::config_dir_explicit(),
+        ) {
+            if let Ok(s) = ControlStream::connect_to(&path, peer).await {
+                sock = Some(s);
+                break;
+            }
+        }
+        let Some(mut s) = sock else { return None };
         let mut line = verb.wire().to_string();
         line.push('\n');
         let sent = async {

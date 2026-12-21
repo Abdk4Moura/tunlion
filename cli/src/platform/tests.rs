@@ -72,6 +72,36 @@ fn mode_tmp(name: &str) -> PathBuf {
     d
 }
 
+/// The read sockets a request tries: an explicit config directory never falls
+/// back to the system service's socket, while the default directory does.
+#[test]
+fn read_sockets_with_an_explicit_config_never_falls_back_to_the_system_socket() {
+    use tunlion_client::Peer;
+    let control = Path::new("/tmp/cfg/control.sock");
+    let runtime = std::ffi::OsStr::new("/run/tunlion");
+
+    let explicit = read_sockets(control, Some(runtime), true);
+    assert_eq!(
+        explicit,
+        vec![
+            (PathBuf::from("/tmp/cfg/control.sock"), Peer::SameUser),
+            (PathBuf::from("/tmp/cfg/read.sock"), Peer::AnyUser),
+        ],
+        "an explicit config directory reads only its own sockets"
+    );
+
+    let default = read_sockets(control, None, false);
+    assert_eq!(
+        default.iter().map(|(p, _)| p.as_path()).collect::<Vec<_>>(),
+        vec![
+            control,
+            Path::new("/tmp/cfg/read.sock"),
+            Path::new(crate::platform::control::SYSTEM_READ_SOCKET),
+        ],
+        "the default config directory also tries the system read socket"
+    );
+}
+
 /// The inbox peers write into is owner-only, and content directories are
 /// never world-writable, whatever the umask (it can only remove bits from
 /// the explicit modes, so these hold under umask 0 as well).

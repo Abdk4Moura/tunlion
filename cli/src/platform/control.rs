@@ -12,6 +12,27 @@ pub(super) use tunlion_client::socket_path::private_dir_check;
 /// and the read socket in it: the one place another local account looks.
 pub const SYSTEM_READ_SOCKET: &str = "/run/tunlion/read.sock";
 
+/// The sockets a read request tries in order: this config directory's control
+/// socket (owner only), its read socket, and, only without an explicit config
+/// directory, the system service's read socket. An explicit `TUNLION_CONFIG_DIR`
+/// reads that config or nothing, never another daemon's stores.
+pub fn read_sockets(
+    control: &Path,
+    runtime_dir: Option<&std::ffi::OsStr>,
+    explicit_config: bool,
+) -> Vec<(PathBuf, tunlion_client::Peer)> {
+    use tunlion_client::Peer;
+    let read = read_socket_path(control, if explicit_config { None } else { runtime_dir });
+    let mut sockets = vec![
+        (control.to_path_buf(), Peer::SameUser),
+        (read.clone(), Peer::AnyUser),
+    ];
+    if !explicit_config && read != Path::new(SYSTEM_READ_SOCKET) {
+        sockets.push((PathBuf::from(SYSTEM_READ_SOCKET), Peer::AnyUser));
+    }
+    sockets
+}
+
 /// Where the read-only socket is bound: in the service's runtime directory
 /// when systemd gave it one, else beside the control socket. Pure.
 pub fn read_socket_path(control: &Path, runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
