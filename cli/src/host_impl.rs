@@ -250,6 +250,7 @@ impl HostServices for CliHost {
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),
             names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
+            upstream_dns: Vec::new(),
         };
         Box::pin(async move {
             filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)

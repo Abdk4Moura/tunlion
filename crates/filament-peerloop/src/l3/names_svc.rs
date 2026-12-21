@@ -428,6 +428,10 @@ pub(crate) struct NameService {
     pub(crate) log: Arc<dyn LogSink>,
     /// Where settled verdicts persist (`None`: memory only).
     cache: Option<PathBuf>,
+    /// The phone's upstream resolvers, supplied by the host (Android has no
+    /// resolv.conf to read). Used for bare-name shadow checks and kept in the
+    /// shape the checks expect.
+    upstream: Vec<IpAddr>,
     zone: RwLock<Zone>,
     state: Mutex<State>,
     running: AtomicBool,
@@ -453,12 +457,20 @@ impl NameService {
             access,
             log,
             cache,
+            upstream: Vec::new(),
             zone: RwLock::new(Zone::default()),
             state: Mutex::new(State { checked, known, ..State::default() }),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             done: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Use these upstream resolvers instead of reading `/etc/resolv.conf` for
+    /// the bare-name shadow checks. An empty list leaves the host path alone.
+    pub(crate) fn with_upstream(mut self, upstream: Vec<IpAddr>) -> NameService {
+        self.upstream = upstream;
+        self
     }
 
     fn dev(&self) -> Option<String> {
@@ -703,8 +715,13 @@ impl NameService {
             })
             .unwrap_or_default();
         let hosts = read_hosts_names();
-        // Read once per rebuild (on Windows it costs a PowerShell run).
-        let (servers, search) = read_resolv_conf();
+        // Read once per rebuild (on Windows it costs a PowerShell run). A host
+        // that injected its upstream resolvers (Android) uses those directly.
+        let (servers, search) = if self.upstream.is_empty() {
+            read_resolv_conf()
+        } else {
+            (self.upstream.clone(), Vec::new())
+        };
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
@@ -1104,7 +1121,12 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
         }
         Ok(windows_registration_matches(&String::from_utf8_lossy(&out.stdout), want))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (dev, want);
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
     {
         let _ = (dev, want);
         Ok(false)
@@ -1119,12 +1141,46 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
 /// systemd-resolved answers every single-label lookup with a temporary
 /// failure, which would never settle. The hosts file is checked separately.
 fn check_elsewhere(label: &str, servers: &[IpAddr], search: &[String], mesh: Option<&str>) -> Upstream {
-    let mut forms = dns::shadow_queries(label, search, mesh).into_iter();
-    let root = forms.next().unwrap_or_default();
-    let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &port53(servers))).collect();
-    let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
-    verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
-    dns::fold_verdicts(&verdicts)
+    let forms = dns::shadow_queries(label, search, mesh);
+    // Android's system resolver sends every lookup to the VPN's resolver,
+    // including the app's own lookups. Asking the phone's upstream servers
+    // directly avoids reading our own served answer back as "elsewhere". A
+    // phone resolver that cannot answer a single label (SERVFAIL or timeout:
+    // an emulator's stub resolver, or a link whose resolver does not recurse
+    // bare names) offers no name to preserve, so the mesh name is served and
+    // the check runs again on the settled recheck interval.
+    #[cfg(target_os = "android")]
+    {
+        let servers = port53(servers);
+        let mut verdicts = Vec::new();
+        for form in forms {
+            for t in [dns::TYPE_A, dns::TYPE_AAAA] {
+                verdicts.push(dns::upstream_verdict(&[ask_upstream(&form, t, &servers)]));
+            }
+        }
+        return android_shadow_verdict(dns::fold_verdicts(&verdicts));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut forms = forms.into_iter();
+        let root = forms.next().unwrap_or_default();
+        let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &port53(servers))).collect();
+        let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
+        verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
+        dns::fold_verdicts(&verdicts)
+    }
+}
+
+/// The shadow verdict on Android, where the VPN resolver receives every
+/// lookup: a phone resolver that cannot answer a single label (SERVFAIL or
+/// timeout) has no name to preserve, so the mesh name is served and the check
+/// reruns on the settled interval. A name that resolves stays shadowed. Pure.
+#[cfg(any(target_os = "android", test))]
+fn android_shadow_verdict(verdict: Upstream) -> Upstream {
+    match verdict {
+        Upstream::Unknown => Upstream::Absent,
+        v => v,
+    }
 }
 
 /// One absolute name through the system resolver. Pure apart from the call.
@@ -1404,7 +1460,15 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(target_os = "android")]
+async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+    // The VpnService.Builder owns DNS server and search-domain registration on
+    // Android; the zone is served through that interface and the plan exposes
+    // the same responder and bare-name domain.
+    Ok(Applied::all(domains))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
 async fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
 }
@@ -1439,6 +1503,13 @@ mod signed_label_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_android_upstream_that_cannot_answer_a_single_label_serves_the_mesh_name() {
+        assert_eq!(android_shadow_verdict(Upstream::Unknown), Upstream::Absent);
+        assert_eq!(android_shadow_verdict(Upstream::Absent), Upstream::Absent);
+        assert_eq!(android_shadow_verdict(Upstream::Resolves), Upstream::Resolves);
+    }
 
     /// A rebuild that panics still releases the single-flight latch, so the
     /// next refresh rebuilds. Left set, names never re-registered for the

@@ -30,6 +30,7 @@ use filament_peerloop::recv::store::{
 };
 use filament_peerloop::recv::MeshTunnel;
 use filament_transport::net::{Ev, Transport};
+use crate::vpn::VpnState;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -146,6 +147,7 @@ pub struct CoreHost {
     settings: CoreSettings,
     overlay: OverlayKey,
     control: Option<ControlSlot>,
+    vpn: Arc<VpnState>,
 }
 
 /// The daemon engine's control channel, kept inside this process. No socket
@@ -194,6 +196,7 @@ impl CoreHost {
             settings,
             overlay,
             control: None,
+            vpn: Arc::new(VpnState::default()),
         }
     }
 
@@ -201,6 +204,13 @@ impl CoreHost {
     /// them. Only the Core's own daemon engine is composed this way.
     pub(crate) fn with_control(mut self, slot: ControlSlot) -> Self {
         self.control = Some(slot);
+        self
+    }
+
+    /// Share the Core's VPN state with the engine host: the Android plan,
+    /// exit-node choice and live L3 endpoint.
+    pub(crate) fn with_vpn(mut self, vpn: Arc<VpnState>) -> Self {
+        self.vpn = vpn;
         self
     }
 }
@@ -271,10 +281,23 @@ impl HostServices for CoreHost {
     }
 
     fn settings_get_str(&self, key: &str) -> Option<String> {
+        if self.vpn.active() && key == "tun-addr" {
+            // The VPN descriptor is the kernel endpoint; the engine starts the
+            // overlay with it as soon as the Core starts. The platform mode
+            // itself is the one overlay_mode decision (Android reports kernel
+            // exactly while the descriptor is present).
+            return Some("auto".to_string());
+        }
         self.settings.setting(key, None)
     }
 
     fn settings_get_str_for(&self, key: &str, peer: Option<&str>) -> Option<String> {
+        if self.vpn.active() && key == "accept-routes" {
+            // The route capability in the signed ceiling still gates which
+            // prefixes are installed; the VPN accepts routes so an exit node
+            // chosen in the app takes effect without a link restart.
+            return Some("true".to_string());
+        }
         self.settings.setting(key, peer)
     }
 
@@ -346,6 +369,56 @@ impl HostServices for CoreHost {
 
 
 
+
+    #[cfg(feature = "vpn")]
+    fn hostname(&self) -> String {
+        crate::Core::own_device_name(&self.root)
+    }
+
+    #[cfg(feature = "vpn")]
+    fn overlay_identity(&self) -> Result<filament_overlay::Identity, String> {
+        self.overlay.identity().map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "vpn")]
+    fn l3_start<'a>(
+        &'a self,
+        cidr: &'a str,
+        mtu: u32,
+        identity: Option<filament_overlay::Identity>,
+        mode: filament_peerloop::mesh::L3Mode,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<dyn MeshTunnel>, String>> + Send + 'a>,
+    > {
+        let root = self.root.clone();
+        let vpn = self.vpn.clone();
+        let seq = Arc::new(filament_overlay::announce_seq_for_path(&root.join("overlay.announce-seq")));
+        let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&root);
+        let self_key = self.overlay.existing_public_key_bytes();
+        let upstream = self.vpn.upstream_dns();
+        Box::pin(async move {
+            let access_root = root.clone();
+            let opts = filament_peerloop::l3::L3Options {
+                advertised_prefixes: Vec::new(),
+                signaling_addrs: Vec::new(),
+                log: log.clone(),
+                next_seq: Arc::new(move || seq.next()),
+                access: Arc::new(move || core_access_inputs(&access_root, self_key)),
+                names_cache: Some(root.join("names-checked.json")),
+                upstream_dns: upstream,
+            };
+            let l3 = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
+                .await
+                .map_err(|e| e.to_string())?;
+            vpn.set_l3(l3.clone());
+            Ok(l3 as Arc<dyn MeshTunnel>)
+        })
+    }
+
+    #[cfg(feature = "vpn")]
+    fn l3_state_report(&self, status_json: &str) {
+        crate::engine_log::engine_log(&self.root).debug(&format!("  l3 state: {status_json}"));
+    }
 
     fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
         existing_device_key(self.overlay.path())?.public_key_bytes().ok()
@@ -468,6 +541,32 @@ impl HostServices for CoreHost {
             "relay": _relay,
         })
     }
+}
+
+/// The host access inputs the L3 inbound gate reads, from this Core's explicit
+/// config directory. A missing store fails closed; a corrupt store returns an
+/// empty verified store so no peer is admitted.
+#[cfg(feature = "vpn")]
+fn core_access_inputs(root: &std::path::Path, self_key: Option<[u8; 32]>) -> filament_peerloop::l3::HostAccess {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let now_utc = filament_peerloop::access_store::now_utc_secs();
+    if PersistentAccessStore::has_files(root) {
+        return match PersistentAccessStore::open_shared(root) {
+            Ok(ps) => filament_peerloop::l3::HostAccess {
+                self_key,
+                store: Some(ps.store_arc()),
+                local: ps.local_state().clone(),
+                now_utc,
+            },
+            Err(_) => filament_peerloop::l3::HostAccess {
+                self_key,
+                store: Some(Arc::new(tunlion_objects::Store::new([0u8; 32]))),
+                now_utc,
+                ..Default::default()
+            },
+        };
+    }
+    filament_peerloop::l3::HostAccess { self_key, now_utc, ..Default::default() }
 }
 
 /// The real `RecvIdentity` composition. All trust-bearing methods forward to

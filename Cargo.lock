@@ -4354,6 +4354,7 @@ dependencies = [
  "tunlion-access",
  "tunlion-client",
  "tunlion-objects",
+ "tunlion-overlay",
  "tunlion-owner-proof",
  "tunlion-peerloop",
  "tunlion-signal",

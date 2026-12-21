@@ -601,6 +601,27 @@ Lookups use the petname (`verified_name`), never the broadcast display name. A
 signaling close is current only when it carries the live client id and the same
 link generation.
 
+## Android VPN (VpnService)
+
+The Core owns the VPN's routing, DNS and exit-node decisions; the app supplies
+only the platform facts. `vpn_plan()` returns the `VpnPlan` for
+`VpnService.Builder`: the device's overlay addresses, routes (the tunlion overlay
+prefixes by default), the resolver on the overlay (`RESPONDER_V6`) and search
+domains, plus the exit-node choice and known devices. `vpn_set_exit_node(name)`
+adds `0.0.0.0/0` and `::/0` through `l3::exit_route`; passing `None` removes
+them. `vpn_install_tun(fd, upstream_dns)` hands the Core the descriptor from
+`VpnService.Builder.establish()` and the phone's current upstream resolvers; the
+Core adopts it as the platform TUN (`filament_peerloop::l3::tun::android`), so
+the one `overlay_mode` decision reports kernel while the VPN is up. The app
+calls `vpn_replace_tun(fd)` with a newly established descriptor after applying
+an updated plan (exit node on or off) and `vpn_clear_tun()` when turning off.
+
+The VPN interface gives the responder as its DNS server and `b.<mesh>` as a
+search domain. Mesh names are answered locally; other names are forwarded to
+the upstream resolvers over the app's own sockets, which the VPN excludes with
+`addDisallowedApplication(packageName)` so tunlion's links and upstream DNS
+never loop through the tunnel.
+
 ## What a caller must not do
 
 - Do not `Runtime.exec` the CLI and call that this library.

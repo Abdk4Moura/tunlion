@@ -7,6 +7,11 @@ package com.tunlion.android
 interface TunlionCore {
     fun status(): CoreStatus
     suspend fun refresh(): CoreStatus
+    /** The core's VPN interface plan; null until the core has this phone's identity. */
+    suspend fun vpnPlan(): CoreVpnPlan? = null
+    /** Choose an exit node by device name, or clear it with null. Core decides the routes. */
+    suspend fun setExitNode(name: String?): CoreResult =
+        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build has no VPN")
     suspend fun prepareIdentity(): String
     /** A servable name for this phone to start from, from the core. The person may edit it. */
     suspend fun suggestDeviceName(): String = ""
@@ -225,6 +230,16 @@ data class CoreDeviceFacts(
     val deviceKeyFull: String?,
 )
 
+data class CoreVpnPrefix(val address: String, val prefix: Int)
+data class CoreVpnPlan(
+    val addresses: List<CoreVpnPrefix>,
+    val routes: List<CoreVpnPrefix>,
+    val dnsServer: String,
+    val searchDomains: List<String>,
+    val exitNode: String?,
+    val exitNodes: List<String>,
+)
+
 data class CoreStatus(
     val statusLoaded: Boolean = false,
     val identityLoaded: Boolean = false,
@@ -251,6 +266,9 @@ data class CoreStatus(
     val enrollmentReason: String? = null,
     /** Spoken-code enrollment is linked. Separate from invitations: the core has no code-enrollment surface yet. */
     val codeEnrollmentSupported: Boolean = false,
+    /** The core's chosen exit node and the devices it offers as choices. */
+    val vpnExitNode: String? = null,
+    val vpnExitNodes: List<String> = emptyList(),
 ) {
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING

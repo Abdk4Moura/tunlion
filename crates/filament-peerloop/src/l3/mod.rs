@@ -171,6 +171,10 @@ pub struct L3Options {
     /// Where the device-name checks' settled verdicts persist, so a daemon
     /// restarted offline still serves the bare names it had cleared.
     pub names_cache: Option<std::path::PathBuf>,
+    /// Upstream DNS resolvers to forward non-mesh VPN queries to and to use for
+    /// bare-name shadow checks. Supplied by the host on Android, where there is
+    /// no resolv.conf to read.
+    pub upstream_dns: Vec<IpAddr>,
 }
 
 impl Default for L3Options {
@@ -183,6 +187,7 @@ impl Default for L3Options {
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             access: Arc::new(HostAccess::default),
             names_cache: None,
+            upstream_dns: Vec::new(),
         }
     }
 }
@@ -561,6 +566,8 @@ pub struct L3 {
     _gate_refresher: Option<tokio::task::JoinHandle<()>>,
     /// The host's access inputs, for a refresh on demand.
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
+    /// Upstream resolvers for forwarded VPN DNS queries.
+    upstream_dns: Vec<IpAddr>,
 }
 
 type ExitRoutePlan = Vec<Vec<String>>;
@@ -669,7 +676,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache } = opts;
+        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache, upstream_dns } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -725,7 +732,7 @@ impl L3 {
             access.clone(),
             log.clone(),
             names_cache,
-        ));
+        ).with_upstream(upstream_dns.clone()));
         let (health, health_owner) = health::channel(log.clone());
         // The inbound gate. Our overlay addresses are ours even where no
         // interface carries them (the userspace netstack).
@@ -782,6 +789,7 @@ impl L3 {
             gate: gate.clone(),
             _gate_refresher: Some(gate_refresher),
             access,
+            upstream_dns,
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -804,6 +812,8 @@ impl L3 {
         let size_counts = self.too_big.clone();
         let endpoint_alive = self.endpoint_alive.clone();
         let health = self.health.clone();
+        let upstream_dns = self.upstream_dns.clone();
+        let log = self.log.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
@@ -822,10 +832,30 @@ impl L3 {
                 };
                 let Some(dst) = dest_ip(&buf[..n]) else { continue };
                 // A name query to the responder is answered right here, back
-                // into the TUN; it never reaches a peer.
+                // into the TUN; it never reaches a peer. On a VPN with no split
+                // DNS, names outside the mesh go to the phone's own upstream.
                 if dst == IpAddr::V6(dns::RESPONDER_V6) {
-                    if let Some(reply) = dns::udp6_reply(&buf[..n], &names_svc.zone()) {
-                        let _ = endpoint.send_tun(&reply, &health).await;
+                    match dns::vpn_query(&buf[..n], &names_svc.zone()) {
+                        Some(dns::VpnQuery::Reply(reply)) => {
+                            log.debug(&format!("  dns: local reply {} bytes to the VPN resolver client", reply.len()));
+                            let _ = endpoint.send_tun(&reply, &health).await;
+                        }
+                        Some(dns::VpnQuery::Forward { client, sport, query }) => {
+                            log.debug(&format!("  dns: forward {} byte query from {client}#{sport} to {} upstream(s)", query.len(), upstream_dns.len()));
+                            let endpoint = endpoint.clone();
+                            let health = health.clone();
+                            let upstreams = upstream_dns.clone();
+                            tokio::spawn(async move {
+                                match forward_dns(&query, &upstreams).await {
+                                    Some(response) => {
+                                        let pkt = dns::wrap_udp6_response(client, sport, &response);
+                                        let _ = endpoint.send_tun(&pkt, &health).await;
+                                    }
+                                    None => {}
+                                }
+                            });
+                        }
+                        None => log.debug("  dns: ignored a packet to the responder that was not a query"),
                     }
                     continue;
                 }
@@ -865,6 +895,19 @@ impl L3 {
         if let Some(old) = self.reader.lock().await.replace(handle) {
             old.abort();
         }
+    }
+
+    /// Replace the live kernel endpoint with a fresh descriptor-backed TUN
+    /// (Android VpnService re-establishing the interface for a new route set).
+    /// Routes, peers, pumps and names stay; only the packet endpoint and its
+    /// reader are swapped.
+    #[cfg(target_os = "android")]
+    pub async fn replace_fd_tun(&self) -> Result<()> {
+        let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(IFNAME, &self.cidr, self.mtu).await?);
+        self.endpoint.replace(tun).await;
+        self.endpoint_alive.store(true, Ordering::Relaxed);
+        self.start_reader().await;
+        Ok(())
     }
 
     /// Where every datagram went, per peer link (`Transport::datagram_report`
@@ -1410,6 +1453,15 @@ impl L3 {
     /// Install or withdraw an accepted DEFAULT route, using policy routing so it
     /// cannot capture the traffic that carries it. See `exit_route`.
     async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
+        // On Android the VPN interface's route set is the one decision: the
+        // app installs `0.0.0.0/0` and `::/0` from the core plan when an exit
+        // node is chosen, and its own sockets are disallowed from the VPN so
+        // the route cannot capture the link carrying it.
+        #[cfg(target_os = "android")]
+        {
+            let _ = defaults;
+            return;
+        }
         if !policy_route::supported() {
             if !defaults.is_empty() {
                 self.log.say(&format!(
@@ -1836,6 +1888,39 @@ async fn open_kernel(
         }
     }
     Ok(tun)
+}
+
+/// Ask each upstream DNS server in turn for one forwarded query. Bounded per
+/// server; the first valid DNS response with the query's id wins.
+async fn forward_dns(query: &[u8], upstreams: &[IpAddr]) -> Option<Vec<u8>> {
+    if query.len() < 12 || upstreams.is_empty() {
+        return None;
+    }
+    let id = [query[0], query[1]];
+    for server in upstreams {
+        let bind = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else { continue };
+        if sock.connect((*server, dns::DNS_PORT)).await.is_err() {
+            continue;
+        }
+        if sock.send(query).await.is_err() {
+            continue;
+        }
+        let mut buf = vec![0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Ok(Ok(n)) = tokio::time::timeout(left, sock.recv(&mut buf)).await else { break };
+            if n >= 12 && buf[0] == id[0] && buf[1] == id[1] && (buf[2] & 0x80) != 0 {
+                buf.truncate(n);
+                return Some(buf);
+            }
+        }
+    }
+    None
 }
 
 /// Turn the OS hostname (when the host has one) into the short mesh label.
@@ -2737,6 +2822,7 @@ mod tests {
             advertised: Vec::new(),
             signaling: Vec::new(),
             next_seq: std::sync::Arc::new(|| 1),
+            upstream_dns: Vec::new(),
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),

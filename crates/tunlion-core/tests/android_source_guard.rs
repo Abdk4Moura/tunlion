@@ -47,6 +47,13 @@ const RULES: &[Rule] = &[
     Rule { needle: "\"tlk_", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
     Rule { needle: "devices.json", also: None, use_instead: "the core's device list", allowed: &[] },
     Rule { needle: "access/local.json", also: None, use_instead: "the core's status", allowed: &[] },
+    Rule { needle: "0.0.0.0/0", also: None, use_instead: "the core's VpnPlan routes; an exit node never decides default routes in Kotlin", allowed: &[] },
+    Rule { needle: "::/0", also: None, use_instead: "the core's VpnPlan routes; an exit node never decides default routes in Kotlin", allowed: &[] },
+    Rule { needle: "fdf1:1af7:c30d", also: None, use_instead: "the core's VpnPlan addresses, DNS server and routes", allowed: &[] },
+    Rule { needle: "198.18.0.0", also: None, use_instead: "the core's VpnPlan routes", allowed: &[] },
+    Rule { needle: "addRoute(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
+    Rule { needle: "addDnsServer(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
+    Rule { needle: "addDisallowedApplication(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
 ];
 
 fn is_comment(line: &str) -> bool {

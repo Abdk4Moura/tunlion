@@ -75,6 +75,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val snapshot = session.status()
         val devices = session.devices().map(::coreDevice)
         val counts = session.deviceCounts()
+        val vpn = try { session.vpnPlan() } catch (_: CoreException) { null }
         // The typed status is the only source for whether invitations are
         // linked. The binding exposing preview/join is not a claim that this
         // build enables enrollment, and a hardcoded true would be a guess.
@@ -99,6 +100,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             // Code redemption is linked in this build (Core::redeem_join_code);
             // the typed failure, when there is one, says so on screen.
             codeEnrollmentSupported = true,
+            vpnExitNode = vpn?.exitNode,
+            vpnExitNodes = vpn?.exitNodes ?: emptyList(),
             transfers = history.records().takeLast(20).reversed().map {
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
@@ -131,6 +134,40 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     override suspend fun suggestDeviceName(): String = withContext(Dispatchers.IO) { session.suggestDeviceName(Build.MODEL) }
 
     override fun discardIdentity() { pending?.close(); pending = null }
+
+    private fun mapVpnPlan(plan: uniffi.tunlion_core.VpnPlan) = CoreVpnPlan(
+        addresses = plan.addresses.map { CoreVpnPrefix(it.address, it.prefix.toInt()) },
+        routes = plan.routes.map { CoreVpnPrefix(it.address, it.prefix.toInt()) },
+        dnsServer = plan.dnsServer,
+        searchDomains = plan.searchDomains,
+        exitNode = plan.exitNode,
+        exitNodes = plan.exitNodes,
+    )
+
+    override suspend fun vpnPlan(): CoreVpnPlan? = withContext(Dispatchers.IO) {
+        try { mapVpnPlan(session.vpnPlan()) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { null }
+    }
+
+    override suspend fun setExitNode(name: String?): CoreResult = guarded {
+        withContext(Dispatchers.IO) {
+            try {
+                session.vpnSetExitNode(name)
+                if (EngineState.phase.value == EnginePhase.AVAILABLE) {
+                    context.startService(Intent(context, AvailabilityService::class.java).setAction("reconfigure"))
+                }
+                CoreResult.Success
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: CoreException) { coreFailure(error) }
+        }
+    }
+
+    /** Native plan for the VPN service to apply. */
+    internal fun vpnPlanNative(): uniffi.tunlion_core.VpnPlan = session.vpnPlan()
+    internal fun installVpnTun(fd: Int, upstreamDns: List<String>) = session.vpnInstallTun(fd, upstreamDns)
+    internal fun replaceVpnTun(fd: Int) = session.vpnReplaceTun(fd)
+    internal fun clearVpnTun() = session.vpnClearTun()
 
     override suspend fun start(): CoreResult = guarded {
         if (transfer.isLocked) return@guarded CoreResult.Failure(CoreErrorKind.DENIED, "Wait for the transfer to finish before turning availability on.")
