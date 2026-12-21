@@ -452,13 +452,15 @@ that follows it is the recovery (CONTRACT.md I-GAP): a two-minute outage that
 exhausts both ends' ladders re-links within one window.
 
 A MEMBER of the mesh (a presence the registry vouches for, dialled by the
-warm tick) is the exception, in one decision (`member_redial_due`): its
-window is capped at the heal-detection bound (`MEMBER_HEAL_BOUND`, 30 s), and
-a local network change (`note_network_change`: the interface set differs
-from the last tick's) dials it at once. A partition that heals elsewhere
-makes no event on this device, so a dial is the only way to find the path
-back; the bound is the longest that takes, and a member that never answers
-costs one ladder per bound.
+warm tick) whose retiring link had been live is the exception, in one
+decision (`member_redial_due`): its window is capped at the heal-detection
+bound (`MEMBER_HEAL_BOUND`, 30 s), and a local network change
+(`note_network_change`: the interface set differs from the last tick's) dials
+it at once. A partition that heals elsewhere makes no event on this device,
+so a dial is the only way to find the path back; the bound is the longest
+that takes. A member whose ladder ran out without its link ever coming up
+keeps the normal retirement window, so a sid that never answers backs off to
+one ladder per half hour instead of one per bound.
 
 Making the upgrade path hold between two daemons needed five fixes it never
 had: the relay-committed WebRTC link now carries its pair binding (it was born

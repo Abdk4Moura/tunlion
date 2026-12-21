@@ -848,28 +848,29 @@ impl LinkPetname for Link {
 pub const RETIRED_SID_TTL: Duration = Duration::from_secs(2 * 60);
 pub const RETIRED_SID_TTL_CAP: Duration = Duration::from_secs(30 * 60);
 
-/// The heal-detection bound: a member presence that holds no live link is
-/// dialled again at least this often, whatever its retry ladders earned. A
-/// partition that heals elsewhere makes no event here (the sid stays on
-/// signaling and nothing signals), so only a dial finds the path back, and
-/// this is the longest that takes; a local network change dials at once
+/// The heal-detection bound: a member whose retiring link had been live and
+/// now holds no link is dialled again at least this often. A partition that
+/// heals elsewhere makes no event here (the sid stays on signaling and
+/// nothing signals), so only a dial finds the path back, and this is the
+/// longest that takes; a local network change dials at once
 /// (`member_redial_due`). 30 s: inside the rule book's settle bound (75 s,
 /// proofs/rulebook/real.py BOUND) with a ladder and an exchange to spare,
 /// where the 2 minute first window alone would not be. A member that never
-/// answers costs one ladder per bound (the warm tick restarted one every ten
-/// seconds before any window). Strangers keep the longer windows
-/// (`retired_sid_ttl`).
+/// answered keeps its full retirement window (`retired_sid_ttl`): a ladder
+/// per half hour, never a fresh one every 30 seconds.
 pub const MEMBER_HEAL_BOUND: Duration = Duration::from_secs(30);
 
 /// The one member-redial decision: whether a member presence with no live
 /// link is dialled now. Not retired: yes. Retired by an exhausted ladder
 /// (`retired`: when, how many times): once its window has passed, the window
-/// capped at [`MEMBER_HEAL_BOUND`], or once the local network changed after
-/// the retirement. A digest suppression with no retirement record is never
-/// redialled here. Pure.
+/// capped at [`MEMBER_HEAL_BOUND`] only when its retiring link `from_live`
+/// (a link that had answered, now partitioned), or once the local network
+/// changed after the retirement. A digest suppression with no retirement
+/// record is never redialled here. Pure.
 pub fn member_redial_due(
     suppressed: bool,
     retired: Option<(Instant, u32)>,
+    from_live: bool,
     net_changed_at: Option<Instant>,
     now: Instant,
 ) -> bool {
@@ -877,7 +878,9 @@ pub fn member_redial_due(
         return true;
     }
     let Some((at, level)) = retired else { return false };
-    now.duration_since(at) >= retired_sid_ttl(level).min(MEMBER_HEAL_BOUND) || net_changed_at.is_some_and(|c| c > at)
+    let ttl = retired_sid_ttl(level);
+    let window = if from_live { ttl.min(MEMBER_HEAL_BOUND) } else { ttl };
+    now.duration_since(at) >= window || net_changed_at.is_some_and(|c| c > at)
 }
 
 /// The retirement window for a sid retired `level` times before. Pure.
@@ -2548,6 +2551,7 @@ impl Conn {
         member_redial_due(
             self.digest.suppressed_digest_adoptions.contains(pid),
             self.digest.retired_at.get(pid).copied(),
+            self.digest.retired_from_live.contains(pid),
             self.resil.net_changed_at,
             Instant::now(),
         )
@@ -2557,7 +2561,8 @@ impl Conn {
     /// longer each time the same sid is given up on again. The level survives
     /// the re-adoption a lapsed window allows (that is a re-announce, not the
     /// sid answering); only `note_sid_contact` or the sid leaving resets it.
-    pub(super) fn retire_sid(&mut self, pid: &str) {
+    /// `from_live` records whether the retiring link had been live.
+    pub(super) fn retire_sid(&mut self, pid: &str, from_live: bool) {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         let level = self
             .digest
@@ -2565,6 +2570,23 @@ impl Conn {
             .get(pid)
             .map_or(0, |(_, level)| level.saturating_add(1));
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+        self.set_retired_from_live(pid, from_live);
+    }
+
+    /// Record whether the retiring link `pid` had been live (not still
+    /// Connecting): only a retired live link earns the member heal bound.
+    pub(super) fn retiring_link_was_live(&self, pid: &str) -> bool {
+        self.links
+            .get(pid)
+            .is_some_and(|l| l.presence != Presence::Connecting)
+    }
+
+    fn set_retired_from_live(&mut self, pid: &str, from_live: bool) {
+        if from_live {
+            self.digest.retired_from_live.insert(pid.to_string());
+        } else {
+            self.digest.retired_from_live.remove(pid);
+        }
     }
 
     /// File a presence entry (`{id, name, uid, channel}`) in the roster
@@ -2598,6 +2620,7 @@ impl Conn {
         *ends = ends.saturating_add(1);
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+        self.digest.retired_from_live.remove(pid);
     }
 
     /// Test entry for a local network change now (`note_network_change`).
@@ -2606,27 +2629,42 @@ impl Conn {
         self.resil.net_changed_at = Some(Instant::now());
     }
 
-    /// Test entry for a sid retired `level` times before, the last time `ago`.
+    /// Test entry for a sid retired `level` times before, the last time `ago`,
+    /// whose retiring link had not been live.
     #[cfg(test)]
     pub(crate) fn retire_sid_ago_for_test(&mut self, pid: &str, level: u32, ago: Duration) {
+        self.retire_sid_ago_inner(pid, level, ago, false);
+    }
+
+    /// Test entry for a sid retired `level` times before, the last time `ago`,
+    /// after a link that had been live (a partition).
+    #[cfg(test)]
+    pub(crate) fn retire_sid_from_live_ago_for_test(&mut self, pid: &str, level: u32, ago: Duration) {
+        self.retire_sid_ago_inner(pid, level, ago, true);
+    }
+
+    #[cfg(test)]
+    fn retire_sid_ago_inner(&mut self, pid: &str, level: u32, ago: Duration, from_live: bool) {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         let at = Instant::now().checked_sub(ago).expect("a past instant");
         self.digest.retired_at.insert(pid.to_string(), (at, level));
+        self.set_retired_from_live(pid, from_live);
     }
 
     /// Test entry for a ladder giving up on `pid` (`retire_sid`).
     #[cfg(test)]
     pub(crate) fn retire_sid_for_test(&mut self, pid: &str) {
-        self.retire_sid(pid);
+        self.retire_sid(pid, false);
     }
 
     /// `retire_sid` without raising the level: the retirement window stays
     /// what the sid's history earned. For a ladder stop that says nothing
     /// about the path (the sid left, or never offered).
-    pub(super) fn retire_sid_holding_level(&mut self, pid: &str) {
+    pub(super) fn retire_sid_holding_level(&mut self, pid: &str, from_live: bool) {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
         let level = self.digest.retired_at.get(pid).map_or(0, |(_, level)| *level);
         self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+        self.set_retired_from_live(pid, from_live);
     }
 
     /// The sid `pid` sent us the signal payload `data`. It is there either way,
@@ -2655,6 +2693,7 @@ impl Conn {
     pub fn note_sid_contact(&mut self, pid: &str) {
         self.builds.departed.remove(pid);
         self.digest.retired_at.remove(pid);
+        self.digest.retired_from_live.remove(pid);
         if self.digest.suppressed_digest_adoptions.remove(pid) {
             self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
             // A retired sid that signals starts a fresh ladder. Only here:
@@ -3361,6 +3400,7 @@ impl Conn {
         // The sid is gone from signaling for good: its retirement level is
         // moot, and a direct link to it ends by its departure, not its path.
         self.digest.retired_at.remove(pid);
+        self.digest.retired_from_live.remove(pid);
         let pid_owned = pid.to_string();
         self.note_sid_departed(&pid_owned);
         let pid = pid_owned.as_str();

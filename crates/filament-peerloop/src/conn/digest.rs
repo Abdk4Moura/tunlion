@@ -82,6 +82,10 @@ pub struct DigestTracker {
     /// ladder or the link cap (`Conn::retire_sid`), and how many times it was
     /// retired before (the window doubles, `conn::retired_sid_ttl`).
     pub(super) retired_at: SimHashMap<String, (Instant, u32)>,
+    /// Sids whose retiring link had been live (not still Connecting): only
+    /// those are healed on `MEMBER_HEAL_BOUND`; a sid that never answered
+    /// keeps its full retirement window.
+    pub(super) retired_from_live: SimHashSet<String>,
     /// How many times each sid's link ended while its device was not a
     /// member (`Conn::retire_sid_unadmitted`). Kept apart from `retired_at`:
     /// a sid's signal lifts its retirement (`note_sid_contact`), and a

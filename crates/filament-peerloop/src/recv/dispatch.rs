@@ -2292,10 +2292,10 @@ pub(in crate::recv::dispatch) async fn dial_unlinked_members(
         // and lifts a retirement, and this runs on every warm-hold tick, which
         // restarted a fresh five-rung ladder ten seconds after each
         // exhaustion, forever, toward a sid that never answers. So a member
-        // whose ladder gave up waits for the one member-redial decision: its
-        // window, capped at the heal-detection bound, or a local network
-        // change. Contact from the sid itself (`note_sid_contact`) or a new
-        // sid still dials at once.
+        // whose ladder gave up waits for the one member-redial decision: the
+        // heal bound only when its link had been live, else its retirement
+        // window, or a local network change. Contact from the sid itself
+        // (`note_sid_contact`) or a new sid still dials at once.
         if !conn.member_redial_due(&pid) {
             log.debug(&format!(
                 "member {pid} not dialled: its retry ladder gave up; it is dialled again within the heal bound or on a network change"
@@ -2359,6 +2359,27 @@ mod member_presence_tests {
         assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "a retired member was dialled again");
     }
 
+    /// dovm, 2026-12-20: the unnamed device 1bec never answered a link (every
+    /// build stayed Connecting), yet `dial_unlinked_members` dialled it again
+    /// at the heal bound after each exhausted ladder, forever. The heal bound
+    /// is for a member whose link was live before the partition; a sid retired
+    /// without a live link keeps its normal retirement window.
+    #[tokio::test]
+    async fn a_member_whose_link_never_came_up_waits_out_its_retired_window() {
+        use crate::conn::MEMBER_HEAL_BOUND;
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let mut conn = member_conn(sio);
+        let pid = "sid-never-linked";
+        conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
+        conn.retire_sid_ago_for_test(pid, 0, MEMBER_HEAL_BOUND + std::time::Duration::from_secs(1));
+        assert!(conn.sid_retired(pid), "within its 2 minute retirement window");
+        let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
+        super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
+            .await
+            .expect("dial");
+        assert!(conn.sid_retired(pid), "a member that never answered was dialled at the heal bound");
+    }
+
     fn member_conn(sio: filament_signal::Client) -> crate::conn::Conn {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         crate::conn::Conn::for_command(
@@ -2378,18 +2399,18 @@ mod member_presence_tests {
 
     /// The rule book's heal (setup b, owned_join c, owned_join a, partition b,
     /// remove a, heal): a partition that heals elsewhere makes no event on
-    /// this device, so a member whose ladders gave up during it is found again
-    /// only by a dial. A member retired four times (a 30 minute window) is
-    /// still dialled once the heal-detection bound has passed since its last
-    /// retirement: the bound on finding a healed path, whatever the ladders
-    /// earned.
+    /// this device, so a member whose ladder gave up after its link had been
+    /// live is found again only by a dial. Retired four times (a 30 minute
+    /// window), it is still dialled once the heal-detection bound has passed
+    /// since its last retirement: the bound on finding a healed path, whatever
+    /// the ladders earned.
     #[tokio::test]
     async fn a_member_retired_longer_than_the_heal_bound_is_dialled_again() {
         let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
         let mut conn = member_conn(sio);
         let pid = "sid-healed";
         conn.roster.insert(pid.into(), json!({"id": pid, "uid": "core-r-1-2", "name": "device", "channel": "mesh"}));
-        conn.retire_sid_ago_for_test(pid, 4, crate::conn::RETIRED_SID_TTL + std::time::Duration::from_secs(1));
+        conn.retire_sid_from_live_ago_for_test(pid, 4, crate::conn::RETIRED_SID_TTL + std::time::Duration::from_secs(1));
         assert!(conn.sid_retired(pid), "within its 30 minute window");
         let access: std::collections::BTreeSet<String> = ["mesh".to_string()].into();
         super::dial_unlinked_members(&mut conn, &access, &None, &Default::default(), &crate::host::NoLog)
@@ -2423,13 +2444,15 @@ mod member_presence_tests {
         use std::time::Duration;
         let at = filament_transport::clock::now();
         let s = Duration::from_secs(1);
-        assert!(member_redial_due(false, None, None, at), "not retired: dialled");
-        assert!(!member_redial_due(true, None, None, at + MEMBER_HEAL_BOUND), "a digest suppression alone is not redialled here");
-        assert!(!member_redial_due(true, Some((at, 0)), None, at + s), "within its window");
-        assert!(member_redial_due(true, Some((at, 0)), None, at + MEMBER_HEAL_BOUND), "its window passed");
-        assert!(member_redial_due(true, Some((at, 4)), None, at + MEMBER_HEAL_BOUND), "a long window is capped at the heal bound");
-        assert!(member_redial_due(true, Some((at, 4)), Some(at + s), at + s + s), "a network change after the retirement");
-        assert!(!member_redial_due(true, Some((at + s, 4)), Some(at), at + s + s), "a network change before it is not one");
+        assert!(member_redial_due(false, None, false, None, at), "not retired: dialled");
+        assert!(!member_redial_due(true, None, false, None, at + MEMBER_HEAL_BOUND), "a digest suppression alone is not redialled here");
+        assert!(!member_redial_due(true, Some((at, 0)), true, None, at + s), "within its window");
+        assert!(member_redial_due(true, Some((at, 0)), true, None, at + MEMBER_HEAL_BOUND), "a live link's window is capped at the heal bound");
+        assert!(member_redial_due(true, Some((at, 4)), true, None, at + MEMBER_HEAL_BOUND), "a long window is capped at the heal bound");
+        assert!(!member_redial_due(true, Some((at, 0)), false, None, at + MEMBER_HEAL_BOUND), "a member that never answered is not healed at the bound");
+        assert!(member_redial_due(true, Some((at, 0)), false, None, at + crate::conn::RETIRED_SID_TTL), "its normal retirement window dials");
+        assert!(member_redial_due(true, Some((at, 4)), true, Some(at + s), at + s + s), "a network change after the retirement");
+        assert!(!member_redial_due(true, Some((at + s, 4)), true, Some(at), at + s + s), "a network change before it is not one");
     }
 
     /// One way to link a member the registry vouches for: the warm tick and a
