@@ -100,6 +100,8 @@ mkdir -p "$HOST_CFG" "$PEER_CFG" "$HOST_DROP" "$PEER_DROP"
 backend_start "$BACKEND" "$PYV" "$WORK/backend.log" \
   PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1
 PIDS+=("$BACKEND_PID")
+wait_log "$WORK/backend.log" 1 'wsgi starting up|Running on|Listening' 30 \
+  || die "signaling server did not start"
 
 ip netns add "$NS" || die "ip netns add $NS"
 NS_CREATED=1
@@ -136,12 +138,19 @@ OWNER_V4=$(H addr --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin
 log "owner overlay $OWNER_V4 $OWNER_V6"
 
 curl -fsS --max-time 30 "$URL/api/health" >/dev/null || die "signaling server did not start"
-H add --for peer --expires 2h --out "$WORK/peer.key" --yes >>"$EV/setup.log" 2>&1 || die "owner invitation"
+# An owned-device join key makes the peer one of the owner's fleet devices,
+# so the owner's store grant is gossiped to it.  The file invitation path
+# creates a paired device instead, which receives no access-store objects.
+H join-key create --own-devices --name peer --expires 2h --phrase-file - --json \
+  <"$WORK/phrase.txt" >"$WORK/peer.key.json" 2>>"$EV/setup.log" || die "owner join key"
+chmod 600 "$WORK/peer.key.json"
+"$PYV" -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/peer.key.json" \
+  > "$WORK/peer.key" || die "peer join key token"
+chmod 600 "$WORK/peer.key"
 P set server "$URL" >>"$EV/setup.log" 2>&1 || die "peer set server"
 P set l3-mode kernel >>"$EV/setup.log" 2>&1 || die "peer l3-mode"
-P join --invite-file "$WORK/peer.key" --name peer --yes >>"$EV/setup.log" 2>&1 || die "peer join"
 PFROM=1
-P up --dir "$PEER_DROP" >>"$PEER_LOG" 2>&1 </dev/null &
+P --name-as peer up --join-key-file - --dir "$PEER_DROP" >>"$PEER_LOG" 2>&1 <"$WORK/peer.key" &
 PIDS+=($!)
 wait_log "$PEER_LOG" "$PFROM" 'L3 overlay .* on tunlion0' 60 || die "peer kernel L3 never ready: $(tail -20 "$PEER_LOG")"
 PEER_V6=$(P addr --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
@@ -150,7 +159,8 @@ wait_log "$HOST_LOG" "$HFROM" "fleet device 'peer' joined the mesh" 60 || die "o
 
 # The owner signs a device-layer shell grant for the peer on itself (target is
 # this device, so it signs directly and does not queue a pending confirmation).
-# Wait for the peer's daemon to apply the store object before exec on the owner.
+# The grant is host-local and in the owner store when the command returns; the
+# peer waits for its own applied event before it is asked to exec on the owner.
 OWNER_KEY=$("$PYV" -c 'import sys; print(open(sys.argv[1],"rb").read()[-32:].hex())' "$HOST_CFG/overlay.ed25519")
 PEER_KEY=$("$PYV" -c 'import sys; print(open(sys.argv[1],"rb").read()[-32:].hex())' "$PEER_CFG/overlay.ed25519")
 GFROM=$(( $(wc -l < "$PEER_LOG") + 1 ))
