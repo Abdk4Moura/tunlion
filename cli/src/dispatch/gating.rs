@@ -48,6 +48,7 @@ pub(super) fn state_check_exempt(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Reset
             | Cmd::Down
+            | Cmd::Restart
             | Cmd::Logs { .. }
             | Cmd::Config { .. }
             | Cmd::Completions { .. }

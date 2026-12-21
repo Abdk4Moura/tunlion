@@ -39,7 +39,7 @@ pub use locks::{
 pub use process::{
     Escalate, FORCED_STOP_NOTE, StopAsk, TreeSignal, ask_daemon_to_stop, boot_token,
     contain_with_daemon, die_with_daemon, escalate, own_process_group, owner_only_mode,
-    process_exists, process_group_alive, process_start_token, process_stopped,
+    process_exists, process_group_alive, process_is_detached, process_start_token, process_stopped,
     signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone,
 };
 #[cfg(windows)]

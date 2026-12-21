@@ -20,7 +20,7 @@ the exit codes that command can return.
    `ok` is true exactly when the exit code is 0, and a failure is one object:
    `{"ok":false,"error":{"code":"unknown_device","exit":3,"message":"..."}}`.
 3. In a noninteractive tool session, prompts do not appear; commands that need
-   confirmation (`down`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
+   confirmation (`down`, `restart`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
    action. A noninteractive `setup` needs `--name`, `--posture`, `--phrase-out <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
    explicitly asked. `tunlion demo` is a tour for people at a terminal; do not
    run it.
@@ -254,9 +254,15 @@ over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 
 ```bash
 tunlion up --detach     # background daemon, survives the terminal closing
+tunlion restart -y      # stop and start it the way it runs; prints new pid and version
 tunlion down -y         # stop it
 ```
 
+After replacing the binary, `tunlion restart -y` stops and starts the daemon in
+the mode it was running: an installed service through its service manager, a
+`--detach` daemon with its flags. It waits until the new daemon is serving and
+prints its pid and version. It does not stop an attached `tunlion up`: that
+terminal owns starting it, and the command says so.
 Do not add `--install` unless the user asked; it creates a login service.
 Who may open a shell or run a command here is decided by the access engine
 per open (a grant), never by an `up` flag.

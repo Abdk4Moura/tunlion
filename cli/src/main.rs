@@ -178,6 +178,9 @@ pub(crate) use first_screen::{classify_bare_token, first_screen_actions};
 /// `tunlion update`.
 mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
+/// `tunlion restart`: stop the daemon and start it again the way it was running.
+mod restart;
+pub(crate) use restart::restart_cmd;
 mod owner_proof;
 mod pending_view;
 /// Roaming owner keys: a security key or a phone, usable from any device.
@@ -212,7 +215,7 @@ pub(crate) use identity_flow::{join_cmd, local_device_cert, open_enrollment};
 pub(crate) use identity_flow::principal_from_records;
 /// The inspect commands and their state helpers.
 mod status_cmd;
-pub(crate) use status_cmd::{detach_up, delegated_device_state, mesh_enrolment, requests_cmd, status_cmd, tour_cmd};
+pub(crate) use status_cmd::{detach_up, delegated_device_state, mesh_enrolment, requests_cmd, restart_detached, status_cmd, tour_cmd};
 /// Identity, principal and capability state helpers.
 mod identity_state;
 pub(crate) use identity_state::{capability_list_summary, cert_revoked_for, certify_local_device, effective_principal_deadline, mark_lapsed_now, mint_capability, persisted_principal_for_cert, principal_ceiling_for, require_known_device, revoke_recheck_interval, sanitize_device_name, set_device_cert_revoked, set_device_revoked};
@@ -1661,7 +1664,7 @@ fn kill_failure(pid: u32, status: &std::process::ExitStatus) -> Option<String> {
     ))
 }
 
-fn down_cmd() -> Result<()> {
+pub(crate) fn stop_daemon() -> Result<Option<u32>> {
     // The pidfile names the daemon; a daemon whose pidfile is gone (an older
     // `down` deleted it while the process lived on) is still found through the
     // pid it recorded in the election lock it holds.
@@ -1777,13 +1780,17 @@ fn down_cmd() -> Result<()> {
                 note_override.unwrap_or_else(|| how.note()),
                 launchd_note.unwrap_or_default()
             ));
-            Ok(())
+            Ok(Some(pid))
         }
         None => {
             ui::say("  not running");
-            Ok(())
+            Ok(None)
         }
     }
+}
+
+fn down_cmd() -> Result<()> {
+    stop_daemon().map(|_| ())
 }
 
 
