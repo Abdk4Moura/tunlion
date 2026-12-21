@@ -1734,30 +1734,33 @@ fn with_link_observations<R>(
         .collect();
     let links: Vec<LinkObs<'_>> = observed
         .iter()
-        .map(|(pid, l, lan_device_name)| LinkObs {
-            pid: *pid,
-            verified_name: l.verified_name.as_deref(),
-            identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
-            lan_device_name: lan_device_name.as_deref(),
-            has_transport: l.transport.is_some(),
-            // Placement reads the manager verdict: Up, or Suspect (a missed
-            // heartbeat means keep going; only Down is lost). An Up link's
-            // last ACK is younger than the suspect bound, inside the
-            // relay stale window, so its observed idle is 0.
-            alive: {
-                let v = conn.link_liveness(pid);
-                v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
-            },
-            direct: l.direct,
-            route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
-            idle_ms: if conn.link_liveness(pid).answering() {
-                0
-            } else {
-                l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
-            },
-            age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
-            peer_daemon: l.peer_daemon,
-            device_key: crate::access_gate::peer_device_key(l),
+        .map(|(pid, l, lan_device_name)| {
+            // One link_online decision for devices, reach and exec: the link
+            // is online at the registry's answering verdict (`link_answers`),
+            // the same one `devices` lists by. Suspect is silence, not online:
+            // continuity keeps a session's existing route, never a new
+            // placement. An online link's last ACK is younger than the
+            // suspect bound, inside the relay stale window, so its observed
+            // idle is 0.
+            let online = conn.link_answers(pid);
+            LinkObs {
+                pid: *pid,
+                verified_name: l.verified_name.as_deref(),
+                identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
+                lan_device_name: lan_device_name.as_deref(),
+                has_transport: l.transport.is_some(),
+                alive: online,
+                direct: l.direct,
+                route: l.direct.then(|| crate::route_kind::RouteKind::parse(&l.direct_route)).flatten(),
+                idle_ms: if online {
+                    0
+                } else {
+                    l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
+                },
+                age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
+                peer_daemon: l.peer_daemon,
+                device_key: crate::access_gate::peer_device_key(l),
+            }
         })
         .collect();
     f(&links)

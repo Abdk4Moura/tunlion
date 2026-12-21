@@ -282,13 +282,13 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
             )?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
-            // only at the manager's Up verdict: identity proven and the
-            // heartbeat answering on this generation. An open transport
-            // alone proves nothing.
-            let verdict = conn.link_liveness(pid);
-            if !verdict.answering() {
+            // only at the manager's Up verdict, the one `link_answers`
+            // decision reach and exec place by. An open transport alone
+            // proves nothing.
+            if !conn.link_answers(pid) {
                 return None;
             }
+            let verdict = conn.link_liveness(pid);
             Some(json!({
                 "name": &name,
                 "warm": true,
