@@ -10849,8 +10849,49 @@ async fn placement_rides_the_kept_duplicate_lan_link() {
         None,
         "placement fell back to the closing duplicate with no kept link"
     );
-    conn.links.remove("lan-a");
+    // The closing duplicate cannot rejoin through ready or a heartbeat refresh.
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_refresh("lan-a").is_empty());
+    assert_eq!(conn.arbiters[&sib].held().count(), 0, "the closing duplicate was re-admitted");
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid),
+        None,
+        "placement fell back to the re-admitted closing duplicate"
+    );
+    assert_eq!(conn.drop_link("lan-a", DropReason::OwnerCut), DropOutcome::Closing);
+    assert!(!conn.arbiters.contains_key(&sib), "the empty arbiter outlived its closing duplicate");
     assert_eq!(warm_link_for(&conn, "sib").map(|(pid, _)| pid), None);
+}
+
+/// The last registered link leaving retires the device's arbiter, so a
+/// verified relay replacement with no channel binding is placed by ordinary
+/// placement instead of being blocked by an empty historical arbiter.
+#[tokio::test]
+async fn last_registered_link_leaving_retires_the_arbiter_for_an_unbound_replacement() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    conn.links.insert("lan-old".into(), sibling_lan("lan-old", "192.168.1.7", 1, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready("lan-old", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib).as_deref(), Some("lan-old"));
+    assert_eq!(conn.drop_link("lan-old", DropReason::OwnerCut), DropOutcome::Closing);
+    assert_eq!(conn.arbiter_primary(&sib), None);
+    assert!(!conn.arbiters.contains_key(&sib), "the empty arbiter outlived its last held link");
+
+    let mut relay = sibling_lan("relay-new", "198.51.100.9", 0, sib);
+    relay.transport = Some(FakeQuic::live());
+    relay.direct = false;
+    relay.direct_route = "relay".into();
+    conn.links.insert("relay-new".into(), relay);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("relay-new"),
+        "an empty historical arbiter blocked the verified unbound replacement"
+    );
 }
 
 /// #965 review: a device's arbiter counts only links on which the sibling's
@@ -10978,10 +11019,9 @@ async fn real_direct_adoption_removes_the_stale_arbiter_binding() {
         conn.adopt_direct(pid, new, "direct-quic"),
         DirectAdoption::Adopted { .. }
     ));
-    assert_eq!(
-        conn.arbiters[&sib].held().count(),
-        0,
-        "the old binding stayed after the adoption"
+    assert!(
+        !conn.arbiters.contains_key(&sib),
+        "the old binding kept an empty arbiter after the adoption"
     );
     let link = conn.links.get_mut(pid).unwrap();
     link.identity_device_pub = Some(sib);

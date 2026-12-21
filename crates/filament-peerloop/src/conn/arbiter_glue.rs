@@ -123,14 +123,19 @@ impl Conn {
         self.arbiter_act(key, actions)
     }
 
-    /// The one unlink: a link that leaves leaves its arbiter. Sends go out now;
-    /// a close it leads to is held for the next caller that closes.
+    /// The one unlink: a link that leaves leaves its arbiter. An arbiter with
+    /// no held or closing link is retired, so a device's later unbound link is
+    /// not blocked by an empty history. Sends go out now; a close it leads to
+    /// is held for the next caller that closes.
     pub(super) fn arbiter_link_gone(&mut self, pid: &str) {
         let Some((key, held)) = self.arbiter_entry(pid) else {
             return;
         };
         let Some(arb) = self.arbiters.get_mut(&key) else { return };
         let actions = arb.on_gone(&held.binding);
+        if arb.is_empty() {
+            self.arbiters.remove(&key);
+        }
         let closes = self.arbiter_act(key, actions);
         self.arbiter_closes.extend(closes);
     }

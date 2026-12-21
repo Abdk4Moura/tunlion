@@ -75,6 +75,8 @@ pub enum Action {
 pub struct Arbiter {
     keeper: bool,
     held: Vec<Held>,
+    /// Links this arbiter closed that have not left yet; never held again.
+    closing: Vec<Binding>,
     primary: Option<Binding>,
     epoch: u64,
     /// Keeper: the keep it announced; follower: the keep it was told.
@@ -85,7 +87,15 @@ pub struct Arbiter {
 
 impl Arbiter {
     pub fn new(keeper: bool) -> Arbiter {
-        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None }
+        Arbiter {
+            keeper,
+            held: Vec::new(),
+            closing: Vec::new(),
+            primary: None,
+            epoch: 0,
+            announced: None,
+            acked: None,
+        }
     }
 
     /// The link work goes on now.
@@ -98,8 +108,16 @@ impl Arbiter {
         self.held.iter().map(|h| &h.binding)
     }
 
+    /// No link is held and none it closed is still waiting to leave.
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.closing.is_empty()
+    }
+
     /// A link to the device is ready (or its rank or verdict changed).
     pub fn on_ready(&mut self, h: Held) -> Vec<Action> {
+        if self.closing.contains(&h.binding) {
+            return Vec::new();
+        }
         match self.held.iter_mut().find(|x| x.binding == h.binding) {
             Some(x) => *x = h,
             None => self.held.push(h),
@@ -110,6 +128,7 @@ impl Arbiter {
     /// A link is gone (its verdict is Down, or it closed): it leaves the set.
     pub fn on_gone(&mut self, binding: &Binding) -> Vec<Action> {
         self.held.retain(|h| &h.binding != binding);
+        self.closing.retain(|b| b != binding);
         if self.primary.as_ref() == Some(binding) {
             self.primary = None;
         }
@@ -166,6 +185,7 @@ impl Arbiter {
                 let rest: Vec<Binding> = self.held.iter().filter(|h| h.binding != k).map(|h| h.binding.clone()).collect();
                 for b in rest {
                     self.held.retain(|h| h.binding != b);
+                    self.closing.push(b.clone());
                     out.push(Action::Close { binding: b });
                 }
             }
