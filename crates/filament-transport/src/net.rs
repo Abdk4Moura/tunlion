@@ -1486,6 +1486,13 @@ pub fn polite_role(my_uid: &str, peer_uid: &str, my_id: &str, peer_id: &str) -> 
     if my_uid == peer_uid && my_id == peer_id {
         bail!("polite-role identity tuple collision: uid={my_uid:?} sid={my_id:?}");
     }
+    // The native CLI is the polite answerer against a browser: the browser's
+    // ICE controller re-nominates from the relay pair to its server-reflexive
+    // pair, while the CLI controller keeps the relay-to-relay pair.
+    let cli_me = my_uid.starts_with("cli-");
+    if cli_me != peer_uid.starts_with("cli-") {
+        return Ok(cli_me);
+    }
     Ok((my_uid, my_id) > (peer_uid, peer_id))
 }
 

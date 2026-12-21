@@ -329,6 +329,11 @@ export function politeRole({ myUid, peerUid, myId, peerId }) {
   if (myUid === peerUid && myId === peerId) {
     throw new Error(`politeRole identity tuple collision: uid=${myUid} sid=${myId}`)
   }
+  // The native CLI is the polite answerer against a browser: the browser's
+  // ICE controller re-nominates from the relay pair to its server-reflexive
+  // pair, while the CLI controller keeps the relay-to-relay pair.
+  const cliMe = myUid.startsWith('cli-')
+  if (cliMe !== peerUid.startsWith('cli-')) return cliMe
   return myUid > peerUid || (myUid === peerUid && myId > peerId)
 }
 
