@@ -87,10 +87,10 @@ fn channel_ready_sends_control_through_the_bounded_helper() {
         let text = tunlion_source_scan::workspace_read(file);
         for (i, line) in tunlion_source_scan::production(&text).lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
-            if code.contains(".send_control(") && !code.contains("send_control_bounded(") {
+            if code.contains(".send_control") {
                 hits.push(format!("{file}:{}: {}", i + 1, line.trim()));
             }
         }
     }
-    assert!(hits.is_empty(), "unbounded send_control on the daemon loop:\n{}", hits.join("\n"));
+    assert!(hits.is_empty(), "control sends must go through spawn_control_send, never awaited on the daemon loop:\n{}", hits.join("\n"));
 }
