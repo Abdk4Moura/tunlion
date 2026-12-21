@@ -1741,7 +1741,7 @@ mod tests {
         with_engine(j1s.store(), Some(&j1), j1s.local_state(), 1001, |e, _| {
             let me = device_id(&j1);
             assert!(!e.owner_enrolled(&me), "key-joined is not owner-enrolled");
-            assert!(!e.everyone(&me), "key-joined is never in Everyone");
+            assert!(!e.everyone(&me), "key-joined is not owner-enrolled");
             assert_eq!(e.groups(&me).into_iter().collect::<Vec<_>>(), vec!["ci".to_string()]);
         });
         assert!(is_self_ephemeral_key_joined(j1s.store(), &j1, j1s.local_state(), 1001));

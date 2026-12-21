@@ -214,7 +214,7 @@ pub fn grantee_words(g: &Grantee, names: &Names) -> String {
     match g {
         Grantee::Device(dk) => names.device(dk),
         Grantee::Group(n) => format!("devices in group {n}"),
-        Grantee::All => "every device of yours".to_string(),
+        Grantee::All => "every member of your mesh".to_string(),
         Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
     }
 }

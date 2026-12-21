@@ -126,7 +126,8 @@ pub enum GrantVerb {
 pub enum Grantee {
     Device(DeviceKey),
     Group(String),
-    /// Everyone: the devices enrolled with owner proof.
+    /// Everyone: every live member of the mesh (devices enrolled with owner
+    /// proof and devices joined with a join key).
     All,
     /// A mesh by its owner's fingerprint.
     Mesh(Hash),

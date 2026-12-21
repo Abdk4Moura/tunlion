@@ -226,11 +226,11 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     );
 
     // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DVPS):
-    // Grantee::All (`grant-folders-all`) applies only to owner-enrolled devices (`everyone`),
-    // so before a group grant CI1 gets NoGrant (not NoChain/FailClosed), proving it is in-mesh.
+    // Grantee::All (`grant-folders-all`) covers every live mesh member, so CI1 gets
+    // Folders like an owner-enrolled device while it is in the mesh.
     assert_eq!(
         eng.decide(&pop_id, &ci1_id, &Ask::Use(Verb::Folders)),
-        (false, Reason::NoGrant),
+        (true, Reason::Grant),
     );
     // With an explicit group grant to `"ci"`, CI1 is allowed before Left(now+600) and
     // refused with Cascade at now+600 when Left ends its membership.

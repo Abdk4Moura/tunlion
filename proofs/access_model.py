@@ -945,6 +945,11 @@ class Engine:
             return self.member_until(d) > self.now
         return self.owner_enrolled(d)
 
+    def all_members(self, d):
+        """The live members of the mesh the `all` grantee covers: devices
+        enrolled with owner proof and devices joined with a join key."""
+        return self.member_until(d) > self.now
+
     def groups(self, d):
         g = {o[2] for o in self.of("tag") if o[1] == d and self.cred_ok(o[-1]) and GROUP_KIND[o[2]] == "devices"}
         kj = self.key_join(d)
@@ -995,17 +1000,23 @@ class Engine:
             return True
         if frm[0] == "group":
             return frm[1] in self.groups(s)
-        if frm in (("all",), ("mesh", "M")):
+        if frm == ("all",):
+            return self.all_members(s)
+        if frm == ("mesh", "M"):
             return self.everyone(s)
         if frm == ("mesh", "L"):
             return ("lmember", s, "L") in self.set
         return False
 
     def grantee_until(self, frm, s):
-        """How long s keeps matching the grantee `frm`: Everyone lasts while s's
-        enrolment with owner proof does, a group joined by an auth key while
-        that admission does; a device, a tag and a linked mesh do not end."""
-        if frm in (("all",), ("mesh", "M")):
+        """How long s keeps matching the grantee `frm`: the all grantee while s
+        is a live member of the mesh (owner-enrolled or key-joined), the own
+        mesh while s's enrolment with owner proof does, a group joined by an
+        auth key while that admission does; a device, a tag and a linked mesh
+        do not end."""
+        if frm == ("all",):
+            return self.member_until(s)
+        if frm == ("mesh", "M"):
             return self.owner_enrolled_until(s)
         if frm[0] == "group":
             tagged = any(o[1] == s and o[2] == frm[1] and self.cred_ok(o[-1]) and GROUP_KIND[o[2]] == "devices"
@@ -1736,8 +1747,8 @@ def check_decision(e, objs, local, now, q, got, tr):
     if not ok:
         return f"CASCADE violated: {t} allows {s} {verb} on a grant whose basis has ended"
     if inside == "M" and not any(o[0] == "enrol" and o[1] == s and e.cred_ok(o[-1]) for o in e.objs):
-        if all(g[1] in (("all",), ("mesh", "M")) for g in live):
-            return f"KEYJOIN violated: key-joined {s} reached through Everyone"
+        if all(g[1] == ("mesh", "M") for g in live):
+            return f"KEYJOIN violated: key-joined {s} reached through the mesh as a group"
     return None
 
 
@@ -4797,7 +4808,7 @@ ENGINE_MUTANTS = [
     ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
     ("ephemeral-forever", "KEYJOIN", "an ephemeral enrolment outlives the device's departure"),
     ("self-left-ignored", "KEYJOIN", "a device that left keeps its key membership in its own view"),
-    ("key-in-everyone", "KEYJOIN", "a key-joined device is part of Everyone"),
+    ("key-in-everyone", "EXPOSE|KEYJOIN", "a key-joined device joins the owner-enrolled Everyone of the LAN and own-mesh rules"),
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
     # a cut recorder's redemption counting is also what FREEZE's strip check sees
     ("any-recorder", "KEYJOIN|FREEZE", "a redemption recorded by any device counts"),

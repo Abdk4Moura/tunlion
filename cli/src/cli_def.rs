@@ -842,8 +842,9 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
         /// Who can reach it (comma-separated): device names or device keys,
-        /// or `mine` (every device of yours as the mesh counts them when it
-        /// connects, so one you add later reaches it too; never a runner).
+        /// or `mine` (every live member of your mesh, owner-enrolled or
+        /// key-joined, as the mesh counts them when it connects, so one that
+        /// joins later reaches it too).
         /// A device named `mine` is named as `name:mine` (or by its key). A name with no known key is
         /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
@@ -1360,7 +1361,8 @@ pub(crate) enum KeyAction {
     /// Create a join key with owner proof. Prints its tlk_ token once.
     Create {
         /// A group the joining devices go into (repeatable). Key-joined
-        /// devices are in these groups only, never in Everyone.
+        /// devices belong to these groups, while the owner's default files
+        /// grant (`all`) also covers them.
         #[arg(long = "group", value_name = "NAME")]
         groups: Vec<String>,
         /// Make the key for ONE OF YOUR OWN devices instead of a group: the

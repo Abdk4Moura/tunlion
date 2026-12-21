@@ -936,7 +936,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// "Everyone": the devices enrolled with owner proof.
+    /// "Everyone" for the LAN and own-mesh rules: the devices enrolled with
+    /// owner proof. The `Grantee::All` grantee covers every live member
+    /// (owner-enrolled or key-joined); see `grantee_matches`.
     pub fn everyone(&self, d: &str) -> bool {
         self.owner_enrolled(d)
     }
@@ -1006,18 +1008,20 @@ impl<'a> Engine<'a> {
         match frm {
             Grantee::Device(d) => d == s,
             Grantee::Group(g) => self.groups(s).contains(g),
-            Grantee::All => self.everyone(s),
+            Grantee::All => self.member_until(s) > self.now,
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.everyone(s),
             Grantee::Mesh(m) => self.link_member(s).any(|x| x == m),
         }
     }
 
-    /// How long `s` keeps matching the grantee `frm`: Everyone lasts while
-    /// `s`'s enrolment with owner proof does, a group joined by an auth key
-    /// while that admission does; a device, a tag and a linked mesh do not end.
+    /// How long `s` keeps matching the grantee `frm`: `All` while `s` is a
+    /// live member of the mesh (owner-enrolled or key-joined), the own mesh
+    /// while `s`'s enrolment with owner proof does, a group joined by an auth
+    /// key while that admission does; a device, a tag and a linked mesh do
+    /// not end.
     fn grantee_until(&self, frm: &Grantee, s: &str) -> Time {
         match frm {
-            Grantee::All => self.owner_enrolled_until(s),
+            Grantee::All => self.member_until(s),
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.owner_enrolled_until(s),
             Grantee::Group(g) => {
                 let tagged = self.objs.iter().any(|o| {

@@ -1160,10 +1160,11 @@ mod tests {
         assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("192.168.1.255"), 80)));
 
-        // Key-joined peer reaches granted 8096, denied port 22 and routes.
+        // Key-joined peer reaches granted 8096, denied port 22, and reaches
+        // the route granted to everyone while it is a live member.
         assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)));
         assert!(!g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 22)));
-        assert!(!g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a("10.66.0.5"), 80)));
+        assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a("10.66.0.5"), 80)));
 
         // Paired outsider reaches granted 8096 while heard recently, never routes.
         assert!(g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a(ME4), 8096)));

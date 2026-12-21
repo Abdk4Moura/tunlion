@@ -209,8 +209,8 @@ fn resolve_target(port: u16, to: &Option<String>) -> String {
     }
 }
 
-/// `--peer mine`: every device of this owner, never a runner (a key-joined
-/// device is never "everyone": the engine's `Grantee::All` is owner-enrolled).
+/// `--peer mine`: every live member of the owner's mesh, owner-enrolled or
+/// key-joined (the engine's `Grantee::All` decides at packet arrival).
 pub(crate) const PEER_MINE: &str = "mine";
 
 pub(crate) fn is_keyword(peer: &str, kw: &str) -> bool {
@@ -1038,8 +1038,8 @@ mod tests {
     }
 
     /// The picker starts with the owner's own devices ticked; its answer is
-    /// saved as `mine` or names. There is no everyone row: a runner joined by
-    /// a key is not in `mine`, and `mine` is the only wide answer.
+    /// saved as `mine` or names. There is no everyone row: `mine` is the
+    /// only wide answer.
     #[test]
     fn the_picker_preselects_own_devices_and_saves_keywords() {
         let v = vec![r("air", 4, Kind::Own), r("mac", 3, Kind::Own), r("ana-phone", 2, Kind::Person), r("ci-7", 1, Kind::Runner)];
@@ -1302,10 +1302,11 @@ mod tests {
         );
     }
 
-    /// F30a: `mine` is the owner's own devices as the engine decides them
-    /// when a packet arrives (`Grantee::All`: enrolled with owner proof, live),
-    /// never the list of devices known when `expose` ran. A device enrolled
-    /// later reaches the port with no second `expose`.
+    /// F30a: `mine` is every live member of the owner's mesh as the engine
+    /// decides them when a packet arrives (`Grantee::All`: owner-enrolled or
+    /// key-joined, live, not cut), never the list of devices known when
+    /// `expose` ran. A device that joined later reaches the port with no
+    /// second `expose`.
     #[test]
     fn mine_is_a_live_grantee_not_a_snapshot() {
         for word in ["mine", "MINE", " mine "] {

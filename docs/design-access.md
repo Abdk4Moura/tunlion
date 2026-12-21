@@ -106,8 +106,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    and that includes a `forward` to a loopback target. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
-   the devices it names (`mine` is the owner's own devices, decided
-   when a packet arrives, so a device enrolled later reaches it; with no
+   the devices it names (`mine` is every live member of the owner's mesh,
+   owner-enrolled or key-joined, decided when a packet arrives, so a device
+   that joins later reaches it; with no
    `--peer` it asks at a terminal and refuses elsewhere, and a port saved
    before that rule is `mine`), and `unexpose`
    revokes those grants. The one exception: a
@@ -439,9 +440,11 @@ What should your devices be able to do with each other?
 
 **Groups** ("groups" in the UI, `tag` in the CLI) are created on demand, never
 built in, suggested once when useful (at the 4th device: [Make a group] [Not
-now]; "Not now" is final). A device can be in several groups. "Everyone" means
-the devices enrolled with owner proof; key-joined devices are only in their
-key's groups.
+now]; "Not now" is final). A device can be in several groups. "Everyone"
+(the `all` grantee on rules) means every live member of the mesh: devices
+enrolled with owner proof and devices joined with a join key. Key-joined
+devices belong only to the key's groups and stay explicit-only for network
+reach (section 9).
 
 ```
 Who can do what
@@ -638,10 +641,12 @@ devices only once you approve it.
     revocation, or an owner removal or freeze (of it or of its recorder). A
     record dated ahead of the receiver's clock is refused. Cross-member
     liveness (signed "heard" attestations) is not gossiped yet.
-- **Scope.** Key-joined devices belong only to the key's groups: not to
-  Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
-  never count as "heard from the mesh", and get no history gossip. A key never
-  carries owner powers. CI runners are just key-joined devices.
+- **Scope.** Key-joined devices belong only to the key's groups and not to
+  the owner-enrolled mesh group: they never count as "heard from the mesh",
+  and get no history gossip. They are explicit-only peers for network reach
+  (rule 6), while the owner's default files grant (`all`) covers them like
+  owner-enrolled devices. A key never carries owner powers. CI runners are
+  just key-joined devices.
 - **The token** is about 35 characters: `tlk_` plus, in base58, an 8-byte key
   ID and a 16-byte secret. The full signed `AuthKey` record lives in the mesh
   and is gossiped like any object; no server holds it. It carries the groups,

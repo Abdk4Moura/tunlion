@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tunlion_access::{
-    Ask, Engine, Freeze, Grant, GrantVerb, Grantee, Interfaces, Local, Object, Ports, Service, Signer, Target, Verb,
-    World, FOREVER,
+    Ask, Engine, Freeze, Grant, GrantVerb, Grantee, Interfaces, Local, Object, Ports, Reason, Revoked, Service, Signer,
+    Target, Verb, World, FOREVER,
 };
 
 fn cred(c: &str) -> Signer {
@@ -163,7 +163,7 @@ fn an_ephemeral_membership_ends_when_a_member_records_the_departure() {
 }
 
 #[test]
-fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_granted() {
+fn a_key_joined_device_is_in_its_groups_and_the_default_files_grant() {
     let (mut objs, local) = genesis();
     let w = world();
     objs.push(authkey("k2", None, FOREVER, false));
@@ -179,17 +179,40 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     objs.push(Object::Publish { device: "pop".into(), service: "web".into(), port: 9000, signer: Signer::device("pop") });
     let e = Engine::new(&objs, &local, &w, 5);
     assert!(e.in_mesh("ci1"));
-    assert!(!e.everyone("ci1"), "a key-joined device is never Everyone");
     assert!(!e.owner_enrolled("ci1"));
     assert_eq!(e.groups("ci1").into_iter().collect::<Vec<_>>(), vec!["ci".to_string()]);
     // Granted service: allowed. A listening port it was not granted: refused,
-    // where an owner-enrolled device reaches it like a LAN.
+    // where an owner-enrolled device reaches it like a LAN: key-joined peers
+    // stay explicit-only for ports.
     assert!(e.decide("pop", "ci1", &Ask::Connect(Service::Named("web".into()))).0);
     assert!(!e.decide("pop", "ci1", &Ask::Connect(Service::Port(8096))).0);
     assert!(e.decide("pop", "dvps", &Ask::Connect(Service::Port(8096))).0);
-    // The Everyone files grant does not reach it.
-    assert!(!e.decide("pop", "ci1", &Ask::Use(Verb::Files)).0);
-    assert!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)).0);
+    // The owner's default files grant (Grantee::All) covers it like an
+    // owner-enrolled device.
+    assert_eq!(e.decide("pop", "ci1", &Ask::Use(Verb::Files)), (true, Reason::Grant));
+    assert_eq!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)), (true, Reason::Grant));
+    // An explicit never switch and a revoked default grant still refuse it.
+    let mut never = objs.clone();
+    never.push(Object::Never { device: "pop".into(), verb: Verb::Files, signer: cred("phrase") });
+    assert_eq!(
+        Engine::new(&never, &local, &w, 5).decide("pop", "ci1", &Ask::Use(Verb::Files)),
+        (false, Reason::Never),
+        "an explicit never still refuses the key-joined member"
+    );
+    let files = objs
+        .iter()
+        .find_map(|o| match o {
+            Object::Grant(g) if g.from == Grantee::All && g.verb == GrantVerb::Use(Verb::Files) => Some(g.clone()),
+            _ => None,
+        })
+        .expect("genesis holds the default files grant");
+    let mut revoked = objs.clone();
+    revoked.push(Object::Revoke { of: Revoked::Grant(files), signer: cred("phrase") });
+    assert_eq!(
+        Engine::new(&revoked, &local, &w, 5).decide("pop", "ci1", &Ask::Use(Verb::Files)),
+        (false, Reason::NoGrant),
+        "a revoked default files grant no longer covers the key-joined member"
+    );
 }
 
 /// A departure record ends an ephemeral membership only when this device has

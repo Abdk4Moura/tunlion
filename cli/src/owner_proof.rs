@@ -2210,9 +2210,9 @@ pub(crate) fn unshare_port_in_store(
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
 /// (no name is dropped). `mine` is `Grantee::All`, which the engine decides
-/// when a packet arrives (enrolled with owner proof, live, not cut), so a
-/// device enrolled after the expose reaches it; no name is `mine` too (a
-/// binding saved before `--peer` was required).
+/// when a packet arrives (every live mesh member, owner-enrolled or
+/// key-joined, not cut), so a device that joins after the expose reaches it;
+/// no name is `mine` too (a binding saved before `--peer` was required).
 pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
     use crate::expose::{is_keyword, PEER_MINE};
     let Some(names) = peers.filter(|p| !p.is_empty()) else {

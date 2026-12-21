@@ -59,9 +59,11 @@ pub enum GrantVerb {
 pub enum Grantee {
     Device(Id),
     Group(Id),
-    /// Everyone: the devices enrolled with owner proof.
+    /// Every live member of the mesh: devices enrolled with owner proof and
+    /// devices joined with a join key.
     All,
-    /// A mesh by id: our own (the same as `All`) or a linked one.
+    /// A mesh by id: our own (its owner-enrolled devices, like "Everyone" for
+    /// the LAN rule) or a linked one.
     Mesh(Id),
 }
 
@@ -305,7 +307,8 @@ pub struct Interfaces {
 /// Facts the engine is asked about that are not signed objects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct World {
-    /// Our own mesh's id (`Grantee::Mesh` of it means Everyone).
+    /// Our own mesh's id (`Grantee::Mesh` of it covers the owner-enrolled
+    /// devices, as the LAN rule does).
     pub own_mesh: Id,
     /// Groups whose members are devices (a service group never matches a device).
     pub device_groups: BTreeSet<Id>,
