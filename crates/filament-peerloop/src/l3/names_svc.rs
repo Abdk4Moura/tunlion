@@ -53,6 +53,9 @@ struct State {
     /// name -> (verdict, unix seconds checked). Only settled verdicts persist.
     checked: BTreeMap<String, (Upstream, u64)>,
     reg: Reg,
+    /// A domain the OS side refused for good (an older helper's second
+    /// domain): the live check leaves it out until the session is replaced.
+    refused: Option<String>,
     /// A live check found the OS registration missing; the next rebuild
     /// applies it again within the failure backoff.
     reapply: bool,
@@ -83,6 +86,12 @@ pub(crate) fn backoff(attempts: u32) -> u64 {
 /// except one this host already resolves, which it would capture. Pure.
 pub(crate) fn desired(apexes: &[String], host_domains: &[String]) -> Vec<String> {
     apexes.iter().filter(|a| dns::domain_taken(a, host_domains).is_none()).cloned().collect()
+}
+
+/// The domains the live check asks the OS about: the wanted set without a
+/// domain the OS side refused for good. The recorded apply stays `want`. Pure.
+pub(crate) fn live_want(want: &[String], refused: Option<&str>) -> Vec<String> {
+    want.iter().filter(|d| refused != Some(d.as_str())).cloned().collect()
 }
 
 /// Whether to apply `want` now. Pure.
@@ -222,6 +231,13 @@ pub(crate) fn without_ours(mut domains: Vec<String>, apexes: &[String]) -> Vec<S
     let ours: Vec<String> = apexes.iter().map(|a| dns::bare_domain(a)).collect();
     domains.retain(|d| !ours.contains(&dns::canonical(d.trim_start_matches('~'))));
     domains
+}
+
+/// A registration is intact only when the OS readback holds the desired
+/// effective registrations; resolution is asked only after readback passes,
+/// so a qualified answer cannot hide a missing search domain. Pure.
+pub(crate) fn registration_verdict(readback_intact: bool, resolution_intact: Option<bool>) -> bool {
+    readback_intact && resolution_intact != Some(false)
 }
 
 /// Did the OS answer the record with its own overlay address? Pure.
@@ -502,14 +518,17 @@ impl NameService {
     }
 
     fn rebuild_soon(self: &Arc<Self>) -> bool {
-        // Single flight: a rebuild already running picks this one up.
+        // Record the request before claiming the slot: a task that has just
+        // released `running` still checks `again` after dropping its latch,
+        // so storing it after seeing `running == true` can be lost.
+        self.again.store(true, Ordering::Release);
         if self.running.swap(true, Ordering::AcqRel) {
-            self.again.store(true, Ordering::Release);
             return true;
         }
         let me = self.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             self.running.store(false, Ordering::Release);
+            self.again.store(false, Ordering::Release);
             return false;
         };
         // On the runtime: the OS registration is awaited (the network
@@ -558,20 +577,30 @@ impl NameService {
             .await
             .map_err(|e| anyhow!("read resolver settings task failed: {e}"))?;
         let domains = without_ours(host_domains(&dev, &search).await, &apexes);
-        let want = desired(&apexes, &domains);
+        let want = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            live_want(&desired(&apexes, &domains), st.refused.as_deref())
+        };
+        let readback_intact = registration_readback(&dev, &want).await?;
+        if !readback_intact {
+            return Ok(registration_verdict(false, None));
+        }
         let probes = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             live_probes(&zone, &st.merged, &want)
         };
-        if !want.is_empty() && probes.len() == want.len() {
-            let intact = tokio::task::spawn_blocking(move || {
-                probes.iter().all(|(name, entry)| resolves_to_overlay(name, entry))
-            })
-            .await
-            .map_err(|e| anyhow!("name resolution task failed: {e}"))?;
-            return Ok(intact);
-        }
-        registration_readback(&dev, &want).await
+        let resolution_intact = if want.is_empty() || probes.len() != want.len() {
+            None
+        } else {
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    probes.iter().all(|(name, entry)| resolves_to_overlay(name, entry))
+                })
+                .await
+                .map_err(|e| anyhow!("name resolution task failed: {e}"))?,
+            )
+        };
+        Ok(registration_verdict(readback_intact, resolution_intact))
     }
 
     /// Point the rebuilder at `dev` (a replacement device has a new name),
@@ -585,6 +614,7 @@ impl NameService {
         self.set_dev(dev);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.refused = None;
             st.reapply = true;
         }
         if !self.rebuild_soon() {
@@ -746,6 +776,10 @@ impl NameService {
                 // reason that may pass (a resolver timing out) is retried
                 // under the backoff; a helper that does not know the request
                 // (an older protocol) is not, and status asks for a refresh.
+                st.refused = match &applied.refused {
+                    Some((d, _, true)) => Some(dns::canonical(d)),
+                    _ => None,
+                };
                 let (recorded, retry) = record_partial(&want, &applied);
                 st.reg.applied = Some(recorded);
                 match retry {
@@ -1885,6 +1919,29 @@ mod durability_tests {
         assert!(script.contains("InterfaceAlias 'tunlion0'") && script.contains("ConnectionSpecificSuffix"), "{script}");
     }
 
+    /// A permanent refusal is left out of the effective live check only, and
+    /// the original recording contract is unchanged.
+    #[test]
+    fn a_permanent_refusal_is_only_left_out_of_the_live_check() {
+        let want = v(&["lab", "lion"]);
+        assert_eq!(live_want(&want, Some("lion")), v(&["lab"]));
+        assert_eq!(live_want(&want, None), want);
+        assert_eq!(live_want(&want, Some("other")), want);
+        let old = Applied { domains: v(&["lab"]), refused: Some(("lion".into(), "unknown request".into(), true)) };
+        assert_eq!(record_partial(&want, &old), (want.clone(), false));
+    }
+
+    /// A readback mismatch fails closed before resolution, so a shadowed
+    /// first name's qualified answer cannot hide a missing search domain.
+    #[test]
+    fn readback_decides_before_resolution() {
+        assert!(registration_verdict(true, Some(true)));
+        assert!(registration_verdict(true, None));
+        assert!(!registration_verdict(true, Some(false)));
+        assert!(!registration_verdict(false, Some(true)));
+        assert!(!registration_verdict(false, None));
+    }
+
     /// A live miss can ask the serialized owner to apply again, but never
     /// bypasses an active failure backoff.
     #[test]
@@ -1949,6 +2006,38 @@ mod durability_tests {
         svc.repair_registration("tunlion-new0").await.unwrap();
         assert_eq!(svc.dev().as_deref(), Some("tunlion-new0"));
         assert_eq!(svc.rebuild_zone().unwrap().dev, "tunlion-new0");
+    }
+
+    /// Session replacement resets the refused domain remembered for the live
+    /// check, so the new helper is asked for it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_resets_the_permanent_refusal_on_a_new_device() {
+        let svc = Arc::new(NameService::new(
+            Some("tunlion-old0".into()),
+            Arc::new(|| HostAccess::default()),
+            Arc::new(crate::host::NoLog),
+            None,
+        ));
+        svc.state.lock().unwrap().refused = Some("lion".into());
+        svc.repair_registration("tunlion-new0").await.unwrap();
+        assert_eq!(svc.state.lock().unwrap().refused, None);
+    }
+
+    /// Concurrent repairs share the single serialized owner and all wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_repairs_all_settle() {
+        let svc = Arc::new(NameService::new(
+            Some("tunlion-test0".into()),
+            Arc::new(|| HostAccess::default()),
+            Arc::new(crate::host::NoLog),
+            None,
+        ));
+        let (a, b) = tokio::join!(
+            svc.repair_registration("tunlion-test0"),
+            svc.repair_registration("tunlion-test0")
+        );
+        assert!(a.is_ok() && b.is_ok());
+        assert!(!svc.running.load(Ordering::Acquire));
     }
 }
 
