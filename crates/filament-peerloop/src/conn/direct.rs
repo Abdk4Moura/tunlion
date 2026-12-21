@@ -990,6 +990,7 @@ impl Conn {
         let mut pending = self.direct_pending.remove(pid)?;
         pending.cancel.store(true, Ordering::Relaxed);
         self.retire_attempt(pid, pending.attempt, pending.race_task.take());
+        self.answer_upgrade_handoff(pid, false);
         Some(pending)
     }
 
@@ -2199,6 +2200,7 @@ impl Conn {
 
     pub(super) fn refuse_direct_adoption(&mut self, pid: &str, t: Arc<dyn Transport>) -> DirectAdoption {
         self.notify_path_refusal(pid, t, super::PathRefusal::DirectAdoption, true, None);
+        self.answer_upgrade_handoff(pid, false);
         DirectAdoption::Rejected
     }
 
@@ -2412,6 +2414,7 @@ impl Conn {
         // ownership change; fresh workers arrive through the normal Adopted
         // follow-up.
         let _existing_generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
+        let mut retiring = None;
         if let Some(existing) = self.links.get_mut(pid) {
             // A new primary attempt owns a new worker epoch. Old workers were
             // authorized only by the replaced primary, so they must neither
@@ -2423,17 +2426,27 @@ impl Conn {
             for worker in old_workers {
                 worker.force_close();
             }
-            if !existing.direct
-                || existing
-                    .transport
-                    .as_ref()
-                    .map(|t2| t2.is_dead())
-                    .unwrap_or(true)
-            {
-                // A live WebRTC predecessor is not the adopted direct
-                // transport. Retaining it while installing the direct source
-                // drops the incoming connection and leaves a hybrid link.
-                existing.transport = Some(t);
+            // The transport this adoption displaces is retired, not dropped:
+            // a warm send already riding it moves onto the direct path at a
+            // frame boundary while the peer still reads the old path.
+            match existing.transport.take() {
+                Some(old) if !Arc::ptr_eq(&old, &t) => {
+                    retiring = Some(super::stall::RetiringLink {
+                        transport: Some(old),
+                        peer: existing.peer.take(),
+                        direct: existing.direct,
+                        direct_route: existing.direct_route.clone(),
+                        transport_id: existing.transport_id,
+                        generation: existing.generation,
+                        source: existing.source,
+                        attempt: existing.attempt,
+                        identity_binding: existing.identity_binding,
+                        identity_state: existing.identity_state,
+                    });
+                    existing.transport = Some(t.clone());
+                }
+                Some(old) => existing.transport = Some(old),
+                None => existing.transport = Some(t.clone()),
             }
             existing.direct = true;
             existing.direct_route = route.to_string();
@@ -2549,7 +2562,7 @@ impl Conn {
                     info,
                     name,
                     uid,
-                    transport: Some(t),
+                    transport: Some(t.clone()),
                     workers: vec![],
                     generation,
                     source,
@@ -2619,6 +2632,10 @@ impl Conn {
         }
         // Replay anything the standby buffered before adoption. The tags remain,
         // so a second replacement still rejects them at the handler gate.
+        if let Some(old) = retiring {
+            self.retire_replaced_path(pid, old, t.clone());
+        }
+        self.answer_upgrade_handoff(pid, true);
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
         // A relayed QUIC link is a way-station: it moves to direct when a
@@ -2806,6 +2823,7 @@ impl Conn {
         for pid in expired_lan {
             if let Some(pending) = self.direct_pending.remove(&pid) {
                 self.retire_attempt(&pid, pending.attempt, pending.race_task);
+                self.answer_upgrade_handoff(&pid, false);
             }
             self.log.debug(&format!(
                 "tunlion: LAN reservation for {pid} expired; no WebRTC fallback"
@@ -2835,6 +2853,7 @@ impl Conn {
         for pid in expired.into_iter().take(per_call) {
             if let Some(mut p) = self.direct_pending.remove(&pid) {
                 self.retire_attempt(&pid, p.attempt, p.race_task.take());
+                self.answer_upgrade_handoff(&pid, false);
                 let info = self
                     .roster
                     .get(&pid)

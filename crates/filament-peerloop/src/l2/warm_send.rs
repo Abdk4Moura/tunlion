@@ -226,13 +226,13 @@ pub fn copy_link_frame(pid: &str, v: &Value) {
 //
 // A session's frames go through a `HandoffTransport` around the daemon's
 // transport, registered by link (pid). When the link's path is replaced (a
-// relayed link upgrading to direct, `conn::stall::finish_upgrade_switch`),
-// every session on it is moved at a frame boundary by the same barrier a
-// post-PAKE promotion uses (`crate::handoff`): its gate closes, `path-promote`
-// goes out on the old path after the last frame, and once the peer answers
-// `path-promoted` (it has processed every frame the old path carried and
-// reads the new one) the frames continue on the new path from the next chunk.
-// Nothing is resent and the send is never cut.
+// relayed link upgrading to direct, or a cold direct adoption replacing a
+// WebRTC path), every session on it is moved at a frame boundary by the same
+// barrier a post-PAKE promotion uses (`crate::handoff`): its gate closes,
+// `path-promote` goes out on the old path after the last frame, and once the
+// peer answers `path-promoted` (it has processed every frame the old path
+// carried and reads the new one) the frames continue on the new path from the
+// next chunk. Nothing is resent and the send is never cut.
 
 type Answer = tokio::sync::oneshot::Sender<Option<std::sync::Arc<dyn filament_transport::net::Transport>>>;
 
