@@ -211,6 +211,110 @@ pub fn check_hello(
     }
 }
 
+/// What a verified fleet hello is, decided once for the device and the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifiedHello {
+    /// The device's own key: never admitted as a peer.
+    OwnDeviceKey,
+    /// Frozen or removed in the access store: refused, and told with the
+    /// signed objects that cut it.
+    CutInStore,
+    /// Certificate or key revoked: refused.
+    Revoked,
+    /// A sibling the access store does not hold as a member yet: held until
+    /// its enrolment arrives.
+    NotMember,
+    /// Admitted.
+    Admit,
+}
+
+/// The one verdict on a verified fleet hello. A cut device is answered before
+/// the broader revoked check so it receives its signed cut objects; the
+/// broader revoked check answers before membership holds it; a paired or
+/// already-admissible link is admitted. Pure; the store questions are asked
+/// only in the order the verdict needs them.
+pub fn verified_hello(
+    own_key: bool,
+    sibling_link: bool,
+    cut_in_store: impl FnOnce() -> bool,
+    revoked: impl FnOnce() -> bool,
+    admissible: impl FnOnce() -> bool,
+) -> VerifiedHello {
+    if own_key {
+        VerifiedHello::OwnDeviceKey
+    } else if cut_in_store() {
+        VerifiedHello::CutInStore
+    } else if revoked() {
+        VerifiedHello::Revoked
+    } else if sibling_link && !admissible() {
+        VerifiedHello::NotMember
+    } else {
+        VerifiedHello::Admit
+    }
+}
+
+#[cfg(test)]
+mod verified_hello_tests {
+    use super::{VerifiedHello, verified_hello};
+
+    /// One verdict with distinct outcomes: own key first, the access-store cut
+    /// before the broader revoked check (so the cut device is told), a sibling
+    /// held only while the store does not hold it as a member, else admitted.
+    #[test]
+    fn a_verified_hello_has_one_verdict_with_distinct_outcomes() {
+        assert_eq!(verified_hello(true, true, || true, || true, || false), VerifiedHello::OwnDeviceKey);
+        assert_eq!(
+            verified_hello(false, true, || true, || true, || false),
+            VerifiedHello::CutInStore,
+            "a cut device is refused with its signed cut objects, not the broader revoked arm"
+        );
+        assert_eq!(verified_hello(false, true, || false, || true, || false), VerifiedHello::Revoked);
+        assert_eq!(verified_hello(false, true, || false, || false, || false), VerifiedHello::NotMember);
+        assert_eq!(verified_hello(false, true, || false, || false, || true), VerifiedHello::Admit);
+        assert_eq!(
+            verified_hello(false, false, || false, || false, || false),
+            VerifiedHello::Admit,
+            "a paired link is not held for access-store membership"
+        );
+        let asked = std::cell::RefCell::new(Vec::new());
+        let _ = verified_hello(
+            true,
+            true,
+            || {
+                asked.borrow_mut().push("cut");
+                false
+            },
+            || {
+                asked.borrow_mut().push("revoked");
+                false
+            },
+            || {
+                asked.borrow_mut().push("admissible");
+                false
+            },
+        );
+        assert!(asked.borrow().is_empty(), "an own-key hello asks nothing of the store");
+        asked.borrow_mut().clear();
+        let _ = verified_hello(
+            false,
+            true,
+            || {
+                asked.borrow_mut().push("cut");
+                true
+            },
+            || {
+                asked.borrow_mut().push("revoked");
+                false
+            },
+            || {
+                asked.borrow_mut().push("admissible");
+                false
+            },
+        );
+        assert_eq!(*asked.borrow(), ["cut"], "a cut device is not judged by the broader checks");
+    }
+}
+
 /// Why a member refused another owner's fleet hello whose key its access
 /// store does not know yet: said on the refusal, never silence. The device is
 /// greeted again when its enrolment arrives ([`regreet_due`]).
