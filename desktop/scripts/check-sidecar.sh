@@ -48,7 +48,11 @@ case "$triple" in
 
     rpmf=$(single "$bundle/rpm" '*.rpm')
     mkdir -p "$tmp/rpm"
-    (cd "$tmp/rpm" && rpm2cpio "$rpmf" | cpio -idm --quiet)
+    # rpm2cpio can write the whole payload and still exit non-zero when the
+    # rpm config is absent; the cpio archive and the sidecar check decide.
+    rpm2cpio "$rpmf" > "$tmp/rpm.cpio" || true
+    [ -s "$tmp/rpm.cpio" ] || fail "rpm: no cpio payload from $rpmf"
+    (cd "$tmp/rpm" && cpio -idm --quiet < "$tmp/rpm.cpio") || fail "rpm: cannot unpack $rpmf"
     check rpm "$tmp/rpm/usr/bin/tunlion"
 
     ai=$(single "$bundle/appimage" '*.AppImage')

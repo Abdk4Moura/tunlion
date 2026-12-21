@@ -103,7 +103,7 @@ jobs:
       - name: Linux build tools
         if: runner.os == 'Linux'
         run: |
-          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm rpm2cpio cpio
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm rpm2cpio rpm-common cpio
       - name: Build the Touch ID helper (macOS)
         if: contains(matrix.triple, 'apple-darwin')
         shell: bash
