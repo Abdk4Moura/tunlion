@@ -115,6 +115,9 @@ impl Transport for LocalTransport {
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
     }
+    fn force_close(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
