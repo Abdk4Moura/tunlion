@@ -210,7 +210,9 @@ pub(crate) struct Cli {
     /// leave the background service off, as a script would. On grant, revoke,
     /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
     /// queues the change for `pending confirm`: it is never signed without a
-    /// person.
+    /// person. On freeze and remove, `--json` without `--yes` asks for the
+    /// owner unlock (phone, then Touch ID or the OS password) and refuses
+    /// without one.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]

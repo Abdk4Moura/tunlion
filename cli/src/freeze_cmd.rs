@@ -82,7 +82,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "freeze")?;
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Freeze)?;
@@ -300,7 +300,7 @@ pub(crate) async fn remove_cmd(
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "remove")?;
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Remove)?;

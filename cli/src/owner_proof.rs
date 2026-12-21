@@ -334,6 +334,15 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
         Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
         // An enrolment's prompt names the device in words, never key digits.
         Object::Enrol { device, until: None, .. } => enrol_prompt_title(device, name),
+        Object::Freeze { device } => format!(
+            "Freeze {}: its sessions close everywhere",
+            crate::access_target::prompt_name(&crate::access_target::label(device))
+        ),
+        Object::Remove { device } => format!(
+            "Remove {} from your mesh for good",
+            crate::access_target::prompt_name(&crate::access_target::label(device))
+        ),
+        Object::Batch { items } => items.iter().map(|i| touch_reason_named(&i.object, None)).collect::<Vec<_>>().join("; "),
         other => describe_object(other),
     }
 }
@@ -1423,6 +1432,43 @@ pub(crate) fn sign_with_owner_auth_confirmed(
         verifier,
         true,
     )
+}
+
+/// Why an unattended owner action with no owner unlock at hand is refused:
+/// never queued, never the phrase, never the rank-1 key in a file.
+pub(crate) const OWNER_UNLOCK_NEEDED: &str =
+    "refused: without a terminal, this owner action needs the owner key on this device (Touch ID, Windows Hello, or the OS password), and this device holds none that counts here; run the command at its terminal";
+
+/// Sign `object` without a terminal: the owner's phone when one can answer,
+/// then this device's owner key (Touch ID or the OS password). Never the
+/// recovery phrase, never the key held in a file. Refuses when neither is
+/// available; a decline or cancel signs nothing. The phone ask is announced
+/// and can be withdrawn by closing stdin as in [`phone_first_unattended`].
+pub(crate) fn sign_with_owner_auth_unattended(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    let phone_core = crate::phone_ask::core(config_dir);
+    let phone = crate::phone_ask::offer(
+        &*phone_core,
+        tunlion_objects::AskPayload::Object(Box::new(object.clone())),
+        allow_touchid,
+        crate::phone_ask::served_marked(),
+        now_utc_secs(),
+    );
+    if let Some(payload) = &phone {
+        return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload);
+    }
+    if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
+        return sign_object_named(config_dir, object, verifier)
+            .map(|signed| (signed, None))
+            .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
+    }
+    Err(err(ExitKind::Denied, OWNER_UNLOCK_NEEDED))
 }
 
 /// The line before the phrase prompt when this device holds no owner key:

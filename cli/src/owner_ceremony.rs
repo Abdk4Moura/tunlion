@@ -68,6 +68,13 @@ impl Ceremony {
         Ok(Ceremony { mode: owner_sign::mode_here(json, yes, auth)?, consent_given: true })
     }
 
+    /// [`Ceremony::begin`] for `freeze` and `remove`: an unattended --json
+    /// run with no --yes and no named proof unlocks the owner key (phone,
+    /// then Touch ID / Windows Hello / the OS password) instead of queueing.
+    pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
+        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+    }
+
     /// A run whose person already said yes to this exact change (a code join's
     /// "Add it?"): the consent step is over, the signer will not ask again.
     pub(crate) fn consented() -> Ceremony {
@@ -127,6 +134,7 @@ impl Ceremony {
                 Ok(Outcome::Queued { added, count, review })
             }
             Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent_given).await?)),
+            Mode::Unlock => Ok(Outcome::Signed(owner_sign::sign_now_unattended(ps, objects, me, auth, crate::owner_proof::objects_allow_touchid(objects)).await?)),
         }
     }
 

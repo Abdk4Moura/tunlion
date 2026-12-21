@@ -71,8 +71,33 @@ fn unattended_cut_commands_refuse_a_key_prefix() {
         assert!(text.contains("full key"), "{verb} {prefix}: {text}");
     }
     // The full key reaches each command's own decision.
-    store.ok(&["freeze", &other, "--json"], 17);
-    store.ok(&["remove", &other, "--json"], 17);
+    store.ok(&["freeze", &other, "--json", "--yes"], 17);
+    store.ok(&["remove", &other, "--json", "--yes"], 17);
     let text = store.ok(&["unfreeze", &other, "--json"], 2);
     assert!(text.contains("is not frozen"), "{text}");
+}
+
+/// The desktop app's form (`--json`, no `--yes`) is the owner unlock, never
+/// the queue: with no Touch ID or phone here it refuses, and nothing waits
+/// for a later confirmation. `--yes` keeps the scripted queue path.
+#[test]
+fn unattended_cut_commands_refuse_without_the_owner_unlock() {
+    let store = Store::new();
+    std::fs::create_dir(store.cfg()).unwrap();
+    let phrase = store.0.join("phrase.txt");
+    let phrase = phrase.to_str().unwrap();
+    store.ok(&["setup", "--posture", "files", "--phrase-out", phrase, "--yes", "--json"], 0);
+    let other = "ab".repeat(32);
+    for verb in ["freeze", "remove"] {
+        let text = store.ok(&[verb, "--json", "--", &other], 4);
+        assert!(
+            text.contains("Touch ID") && text.contains("owner key"),
+            "{verb} without owner unlock: {text}"
+        );
+        let pending = store.ok(&["pending", "--json"], 0);
+        let v: serde_json::Value = serde_json::from_str(pending.trim()).unwrap();
+        assert_eq!(v["count"], 0, "{verb} queued without an owner unlock: {pending}");
+    }
+    store.ok(&["freeze", &other, "--json", "--yes"], 17);
+    store.ok(&["remove", &other, "--json", "--yes"], 17);
 }

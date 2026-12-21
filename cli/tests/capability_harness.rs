@@ -1056,7 +1056,7 @@ fn access_allow(bin: &Path, server: &str, config_dir: &Path, subject_dir: &Path,
 fn access_freeze(bin: &Path, config_dir: &Path, subject_dir: &Path) {
     let phrase = access_root(bin, config_dir);
     let subject = device_key_hex(subject_dir);
-    access_cli_queued(bin, config_dir, &["freeze", &subject, "--json"]);
+    access_cli_queued(bin, config_dir, &["freeze", &subject, "--json", "--yes"]);
     access_confirm(bin, config_dir, &phrase);
 }
 

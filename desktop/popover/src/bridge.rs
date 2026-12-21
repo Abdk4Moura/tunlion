@@ -106,6 +106,69 @@ pub mod lockdown {
     }
 }
 
+/// `freeze` and `remove` a lost device: the CLI's own verbs, with the owner
+/// unlock the CLI performs without a terminal (Touch ID or the OS password on
+/// this device, or the owner's phone). The window only passes the argv and
+/// reports the CLI's result line; it makes no decision itself.
+pub mod cut {
+    use super::*;
+
+    /// What a freeze or removal came to.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Outcome {
+        Frozen(String),
+        Removed(String),
+        /// The owner cancelled the OS prompt: nothing was signed.
+        Cancelled,
+        Refused(String),
+        /// The CLI did not answer, or claimed nothing.
+        Unknown,
+    }
+
+    /// `tunlion freeze|remove --json -- NAME`. `--` keeps a device name from
+    /// being read as an option. Pure.
+    pub fn argv(action: &str, name: &str) -> Vec<String> {
+        vec![action.into(), "--json".into(), "--".into(), name.into()]
+    }
+
+    /// From the CLI's exit and output. Only `ok: true` for this action claims
+    /// it happened; a refusal is the CLI's own sentence. Pure.
+    pub fn outcome(action: &str, name: &str, r: Option<(i32, String)>) -> Outcome {
+        let Some((code, said)) = r else { return Outcome::Unknown };
+        let v = said
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .or_else(|| serde_json::from_str::<Value>(said.trim()).ok());
+        if code == 0
+            && v.as_ref().is_some_and(|v| v["ok"].as_bool() == Some(true) && v["action"].as_str() == Some(action))
+        {
+            return if action == "freeze" {
+                Outcome::Frozen(format!("{name} is frozen."))
+            } else {
+                Outcome::Removed(format!("{name} is removed."))
+            };
+        }
+        if code == 0 {
+            return Outcome::Unknown;
+        }
+        if said.to_lowercase().contains("cancel") {
+            return Outcome::Cancelled;
+        }
+        let why = v
+            .as_ref()
+            .and_then(|v| v.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::window_model::failure(&said));
+        if why.trim().is_empty() {
+            Outcome::Unknown
+        } else {
+            Outcome::Refused(why)
+        }
+    }
+}
+
 /// `join-key create`: a join key, made with the owner's Touch ID (the CLI asks
 /// for it without a terminal; #1112). The key is a secret: it is shown once,
 /// behind a reveal, and copied on a press.
@@ -305,6 +368,24 @@ pub mod owner_ask {
         report["phone_available"].as_bool() == Some(true)
     }
 
+    /// The integration tests' signal: `ProofRun` reports each result as it
+    /// hands it to the window, so the test can advance Slint's mock clock to
+    /// the window's result timer instead of waiting in real time.
+    #[cfg(feature = "renders")]
+    static RESULT_SIGNAL: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+
+    #[cfg(feature = "renders")]
+    pub fn watch_results(tx: std::sync::mpsc::Sender<()>) {
+        *RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    #[cfg(feature = "renders")]
+    fn signal_result() {
+        if let Some(tx) = RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            let _ = tx.send(());
+        }
+    }
+
     /// An owner action that may wait on the phone: running, cancellable.
     /// Cancel closes the CLI's stdin first (on every OS the CLI then
     /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
@@ -375,6 +456,8 @@ pub mod owner_ask {
                     std::thread::sleep(Duration::from_millis(50));
                 };
                 let _ = tx.send((code, said));
+                #[cfg(feature = "renders")]
+                signal_result();
             });
             Ok(ProofRun { child: slot, stdin, asked, rx })
         }
@@ -507,5 +590,22 @@ mod tests {
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));
         assert_eq!(join_key::argv("ci", true, true, "30d"), ["join-key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
+        assert_eq!(cut::argv("freeze", "studio"), ["freeze", "--json", "--", "studio"]);
+        assert_eq!(cut::argv("remove", "-odd"), ["remove", "--json", "--", "-odd"], "a name is never an option");
+        assert_eq!(
+            cut::outcome("freeze", "studio", Some((0, "{\"ok\":true,\"action\":\"freeze\"}\n".into()))),
+            cut::Outcome::Frozen("studio is frozen.".into())
+        );
+        assert_eq!(
+            cut::outcome("remove", "studio", Some((0, "{\"ok\":true,\"action\":\"remove\"}\n".into()))),
+            cut::Outcome::Removed("studio is removed.".into())
+        );
+        assert_eq!(
+            cut::outcome("freeze", "studio", Some((4, "{\"ok\":false,\"error\":{\"message\":\"refused: Touch ID needed\"}}".into()))),
+            cut::Outcome::Refused("refused: Touch ID needed".into())
+        );
+        assert_eq!(cut::outcome("freeze", "studio", Some((4, "Touch ID: cancelled".into()))), cut::Outcome::Cancelled);
+        assert_eq!(cut::outcome("freeze", "studio", Some((0, "{\"ok\":true,\"action\":\"remove\"}".into()))), cut::Outcome::Unknown, "another action is not this one");
+        assert_eq!(cut::outcome("remove", "studio", None), cut::Outcome::Unknown);
     }
 }

@@ -228,7 +228,7 @@ access_daemon_up() {
 }
 
 access_freeze() {
-  access_owner_cmd env TUNLION_CONFIG_DIR="$1" "$BIN" freeze "$(access_key "$2")" --json || return 1
+  access_owner_cmd env TUNLION_CONFIG_DIR="$1" "$BIN" freeze "$(access_key "$2")" --json --yes || return 1
   access_confirm "$1"
 }
 
