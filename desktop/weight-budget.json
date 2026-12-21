@@ -51,6 +51,13 @@
     "darwin.installed_mb": "42.0 -> 42.2: +0.2 measured (42.0 -> 42.2; CLI +0.18 MB), same cause",
     "darwin.installer_mb": ".dmg 20.36 -> 20.43: +0.07 measured (20.36 -> 20.43), same cause"
   },
+  "_raised_2026_12_21_0e07d7ed1": {
+    "_how": "Raised 2026-12-21, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50517238549 on fresh-mesh bd3de8793, the measurement the block above was set from; measured: run 50703947108 on fresh-mesh 0e07d7ed1. Only the bundled CLI (Linux) and popover grew: Linux CLI 32.29 -> 32.30 MB and popover 16.60 -> 16.67; Windows popover 11.79 -> 11.84 (CLI 41.45 -> 41.44); macOS popover 10.90 -> 10.96 (CLI 25.12 unchanged); desktop and tray unchanged on all three. Linux release CLI built on build-1 at both commits, stripped 33,874,368 -> 33,882,576 bytes (+8,208; .text -1,920; .gcc_except_table +8,116, .eh_frame +1,236): by crate filament_peerloop +14.7 KB (expose receive, owner-join host, member redial, overlay mode), tunlion -11.8 KB (ssh/nc replace shell --ssh and forward --stdio), core/alloc/tokio/std -5.0 KB, tunlion_core +22 B, filament_transport +16 B. Linux popover built on build-1 at both commits, stripped 17,403,008 -> 17,477,632 bytes (+74,624; .text +52,272, .rela.dyn +7,800, .eh_frame +7,216, .data.rel.ro +5,104, .rodata +1,216): by crate tunlion_popover +17.7 KB (freeze/remove bridge and window, UI) and monomorphized Slint code i_slint_core +27.6 KB, slint +6.9 KB, core +96 B; dependency versions unchanged. Cargo.lock is unchanged, nothing test-only is linked, and the 21 non-merge commits since bd3de8793 are product code, so nothing to trim.",
+    "linux.installed_mb": "57.9 -> 58.0: +0.1 measured (57.9 -> 58.0; popover +0.07 and CLI +0.01 MB), the growth above; .AppImage 98.73 fits 100",
+    "linux.installer_mb": ".deb 26.41 -> 26.44 and .rpm 26.42 -> 26.44: +0.03 and +0.02 measured (26.41 -> 26.44 and 26.42 -> 26.44; popover +0.07 MB, CLI +0.01), same cause",
+    "windows.installed_mb": "59.1 -> 59.2: +0.1 measured (59.1 -> 59.2; popover +0.05 MB, CLI flat), same cause; -setup.exe 16.76 fits and is unchanged",
+    "darwin.installer_mb": ".dmg 20.43 -> 20.45: +0.02 measured (20.43 -> 20.45; popover +0.06 MB, CLI flat), same cause; installed 42.2 fits and is unchanged"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -59,10 +66,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 57.9,
+    "installed_mb": 58.0,
     "installer_mb": {
-      ".deb": 26.41,
-      ".rpm": 26.42,
+      ".deb": 26.44,
+      ".rpm": 26.44,
       ".AppImage": 100
     }
   },
@@ -73,7 +80,7 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 59.1,
+    "installed_mb": 59.2,
     "installer_mb": {
       "-setup.exe": 16.76
     }
@@ -87,7 +94,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 42.2,
     "installer_mb": {
-      ".dmg": 20.43
+      ".dmg": 20.45
     }
   }
 }
