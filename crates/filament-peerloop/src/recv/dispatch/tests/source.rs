@@ -205,13 +205,13 @@ fn no_handler_touches_disk_outside_the_allowlist() {
     //   a run_blocking closure retiring a stream.
     // - dispatch/fleet_link.rs fleet_trace_append std::fs:: the opt-in
     //   fleet trace append (a debug sink file, capped appends).
-    // - handlers on_channel_ready / phases apply_store_done / upkeep liveness
+    // - handlers on_channel_ready / phases store_lane / upkeep liveness
     //   devices_touch: inside run_blocking closures.
     // - handlers/control_fleet.rs announce_store_check: the off-loop
     //   helper itself, called only from the priority lane job.
     // - handlers/control_files.rs std::fs::: partial-file metadata and
     //   removal on the cancel/offer paths.
-    // - handlers/control_fleet.rs fleet_hello: upsert inside its StoreLane job.
+    // - handlers/control_fleet.rs on_fleet_hello: upsert inside its StoreLane job.
     // - handlers/control_pair.rs: provisional load on pair-keep, devices
     //   store-new on pair-intro.
     // - handlers/stdin.rs on_stdin_line devices_remove: a local command.
@@ -240,13 +240,13 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         ),
         (
             "dispatch/handlers/control_fleet.rs",
-            "fleet_hello",
+            "on_fleet_hello",
             "devices_upsert_atomic(",
         ),
         ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),
         ("dispatch/handlers/control_pair.rs", "on_pair_keep", "load_provisional_identity("),
         ("dispatch/handlers/stdin.rs", "on_stdin_line", "devices_remove("),
-        ("dispatch/phases/store_done.rs", "apply_store_done", "devices_touch("),
+        ("dispatch/phases/store_done.rs", "store_lane", "devices_touch("),
         ("dispatch/phases/upkeep.rs", "liveness", "devices_touch("),
     ];
     let allowed: std::collections::BTreeSet<(String, String, String)> = allowlist

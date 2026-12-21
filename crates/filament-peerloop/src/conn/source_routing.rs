@@ -14,9 +14,6 @@ pub enum PathRefusal {
     IncumbentUp,
     RescueParked,
     HalfOpen,
-    /// The two ends keep another link to this device (`link_arbiter`); the
-    /// frame names the kept binding.
-    Duplicate,
 }
 
 impl PathRefusal {
@@ -26,14 +23,7 @@ impl PathRefusal {
             Self::IncumbentUp => "incumbent-up",
             Self::RescueParked => "rescue-parked",
             Self::HalfOpen => "half-open",
-            Self::Duplicate => "duplicate",
         }
-    }
-
-    /// Whether the refused link is closed. A parked rescue stays open: its
-    /// sender may still adopt it, so the receiver keeps it too.
-    pub fn closes(self) -> bool {
-        !matches!(self, Self::RescueParked)
     }
 
     pub(super) fn frame(self, nonce: &str) -> Value {
@@ -49,7 +39,6 @@ impl PathRefusal {
             "incumbent-up" => Some(Self::IncumbentUp),
             "rescue-parked" => Some(Self::RescueParked),
             "half-open" => Some(Self::HalfOpen),
-            "duplicate" => Some(Self::Duplicate),
             _ => None,
         }
     }

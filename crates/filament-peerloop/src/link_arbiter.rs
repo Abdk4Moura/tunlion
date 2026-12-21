@@ -16,11 +16,6 @@
 //! set each end holds at a given moment does not matter: there is one choice,
 //! and nothing is closed before both ends hold it.
 //!
-//! Edge-triggered: a keep goes out when the decision changes (a link joins or
-//! leaves, or the kept link changes) and at no other time; it rides the kept
-//! link's reliable control stream, so it is lost only with that link, which
-//! is itself a change. Nothing here reads a clock.
-//!
 //! Sans-io: the glue feeds links, verdicts and frames in and carries the
 //! actions out. Links are named by their channel binding, never a pid.
 
@@ -75,27 +70,17 @@ pub enum Action {
 pub struct Arbiter {
     keeper: bool,
     held: Vec<Held>,
-    /// Links this arbiter closed that have not left yet; never held again.
-    closing: Vec<Binding>,
     primary: Option<Binding>,
     epoch: u64,
     /// Keeper: the keep it announced; follower: the keep it was told.
     announced: Option<(Binding, u64)>,
-    /// Keeper: the announce the follower acked; follower: the keep it acked.
+    /// Keeper: the announce the follower acked.
     acked: Option<(Binding, u64)>,
 }
 
 impl Arbiter {
     pub fn new(keeper: bool) -> Arbiter {
-        Arbiter {
-            keeper,
-            held: Vec::new(),
-            closing: Vec::new(),
-            primary: None,
-            epoch: 0,
-            announced: None,
-            acked: None,
-        }
+        Arbiter { keeper, held: Vec::new(), primary: None, epoch: 0, announced: None, acked: None }
     }
 
     /// The link work goes on now.
@@ -108,16 +93,8 @@ impl Arbiter {
         self.held.iter().map(|h| &h.binding)
     }
 
-    /// No link is held and none it closed is still waiting to leave.
-    pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.closing.is_empty()
-    }
-
     /// A link to the device is ready (or its rank or verdict changed).
     pub fn on_ready(&mut self, h: Held) -> Vec<Action> {
-        if self.closing.contains(&h.binding) {
-            return Vec::new();
-        }
         match self.held.iter_mut().find(|x| x.binding == h.binding) {
             Some(x) => *x = h,
             None => self.held.push(h),
@@ -128,13 +105,11 @@ impl Arbiter {
     /// A link is gone (its verdict is Down, or it closed): it leaves the set.
     pub fn on_gone(&mut self, binding: &Binding) -> Vec<Action> {
         self.held.retain(|h| &h.binding != binding);
-        self.closing.retain(|b| b != binding);
         if self.primary.as_ref() == Some(binding) {
             self.primary = None;
         }
         if self.announced.as_ref().is_some_and(|(b, _)| b == binding) && !self.keeper {
             self.announced = None;
-            self.acked = None;
         }
         self.settle()
     }
@@ -146,14 +121,31 @@ impl Arbiter {
                 if &binding != on || self.announced.as_ref().is_some_and(|(_, e)| *e > epoch) {
                     return Vec::new();
                 }
-                self.announced = Some((binding, epoch));
-                self.settle()
+                self.announced = Some((binding.clone(), epoch));
+                let mut out = self.settle();
+                // Every keep held here is acked (a re-announce means the last
+                // ack was lost), once.
+                let ack = Action::Send { on: binding.clone(), frame: Frame::KeepAck { binding: binding.clone(), epoch } };
+                if self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
+                    out.push(ack);
+                }
+                out
             }
             (true, Frame::KeepAck { binding, epoch }) => {
-                if &binding == on && self.announced.as_ref() == Some(&(binding.clone(), epoch)) {
+                if self.announced.as_ref() == Some(&(binding.clone(), epoch)) {
                     self.acked = Some((binding, epoch));
                 }
                 self.settle()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The keeper's periodic re-announce of an unacked keep (a lost frame).
+    pub fn reannounce(&mut self) -> Vec<Action> {
+        match (&self.announced, &self.acked) {
+            (Some(a), acked) if self.keeper && acked.as_ref() != Some(a) => {
+                vec![Action::Send { on: a.0.clone(), frame: Frame::Keep { binding: a.0.clone(), epoch: a.1 } }]
             }
             _ => Vec::new(),
         }
@@ -169,7 +161,7 @@ impl Arbiter {
     fn settle(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
         if self.keeper {
-            let Some(k) = keep(&self.held).filter(|h| h.up).map(|h| h.binding.clone()) else {
+            let Some(k) = keep(&self.held).map(|h| h.binding.clone()) else {
                 self.primary = None;
                 return out;
             };
@@ -185,22 +177,18 @@ impl Arbiter {
                 let rest: Vec<Binding> = self.held.iter().filter(|h| h.binding != k).map(|h| h.binding.clone()).collect();
                 for b in rest {
                     self.held.retain(|h| h.binding != b);
-                    self.closing.push(b.clone());
                     out.push(Action::Close { binding: b });
                 }
             }
         } else {
-            // The keeper's choice, once this end holds that link Up; until
-            // then (or after it went) this end's own best guess. Never a close.
-            let told = self
-                .announced
-                .clone()
-                .filter(|(b, _)| self.held.iter().any(|h| &h.binding == b && h.up));
+            // The keeper's choice, once this end holds that link; until then
+            // (or after it went) this end's own best guess. Never a close.
+            let told = self.announced.clone().filter(|(b, _)| self.held.iter().any(|h| &h.binding == b));
             match told {
                 Some((b, e)) => {
+                    let first = self.primary.as_ref() != Some(&b);
                     self.set_primary(b.clone(), &mut out);
-                    if self.acked.as_ref() != Some(&(b.clone(), e)) {
-                        self.acked = Some((b.clone(), e));
+                    if first {
                         out.push(Action::Send { on: b.clone(), frame: Frame::KeepAck { binding: b, epoch: e } });
                     }
                 }

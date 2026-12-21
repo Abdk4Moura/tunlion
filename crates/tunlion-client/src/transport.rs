@@ -36,12 +36,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-enum Stream {
-    Platform(imp::Stream),
-    #[cfg(feature = "sim")]
-    InMemory(tokio::io::DuplexStream),
-}
-
 /// Who may connect to a [`ControlListener`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -65,7 +59,7 @@ pub enum Peer {
 /// One connection on the control channel. Reads and writes raw bytes, with the
 /// stream semantics described in the module docs.
 pub struct ControlStream {
-    inner: Stream,
+    inner: imp::Stream,
 }
 
 impl ControlStream {
@@ -76,56 +70,28 @@ impl ControlStream {
 
     /// Connect to the endpoint at `path`, saying whose it may be.
     pub async fn connect_to(path: &Path, peer: Peer) -> io::Result<Self> {
-        Ok(ControlStream { inner: Stream::Platform(imp::connect(path, peer).await?) })
+        Ok(ControlStream { inner: imp::connect(path, peer).await? })
     }
 
     /// Two connected ends, for handing a request to an in-process loop (the
     /// engine's own control channel, tests).
     pub async fn pair() -> io::Result<(Self, Self)> {
         let (a, b) = imp::pair().await?;
-        Ok((
-            ControlStream { inner: Stream::Platform(a) },
-            ControlStream { inner: Stream::Platform(b) },
-        ))
-    }
-
-    /// Two connected in-memory ends with a bounded buffer, for simulated
-    /// senders and query requests. Real socket readiness is serviced off the
-    /// paused simulation clock and can resume after virtual time advances, so
-    /// simulated pairs must not touch the kernel.
-    #[cfg(feature = "sim")]
-    pub fn sim_pair() -> (Self, Self) {
-        let (a, b) = tokio::io::duplex(framed::MAX_CHUNK);
-        (
-            ControlStream { inner: Stream::InMemory(a) },
-            ControlStream { inner: Stream::InMemory(b) },
-        )
+        Ok((ControlStream { inner: a }, ControlStream { inner: b }))
     }
 
     /// A second handle on this stream, only to ask whether the far end went
-    /// away. `None` when the platform could not make one (handle exhaustion),
-    /// or for an in-memory pair that has no kernel peer to probe; the caller
-    /// then never sees a hangup, which is the old behaviour.
+    /// away. `None` when the platform could not make one (handle exhaustion);
+    /// the caller then never sees a hangup, which is the old behaviour.
     pub fn hangup_probe(&self) -> Option<HangupProbe> {
-        match &self.inner {
-            Stream::Platform(inner) => imp::hangup_probe(inner).map(HangupProbe),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(_) => None,
-        }
+        imp::hangup_probe(&self.inner).map(HangupProbe)
     }
 
     /// Resolves once the far end's handle is closed, as the kernel sees it:
-    /// the event a hangup probe answers to. Test support only; panics for an
-    /// in-memory pair, which has no kernel handle.
+    /// the event a hangup probe answers to. Test support only.
     #[cfg(test)]
     pub(crate) async fn far_end_closed(&mut self) {
-        match &mut self.inner {
-            Stream::Platform(inner) => imp::far_end_closed(inner).await,
-            #[cfg(feature = "sim")]
-            Stream::InMemory(_) => {
-                panic!("far_end_closed is a kernel probe; in-memory control pairs have no kernel peer")
-            }
-        }
+        imp::far_end_closed(&mut self.inner).await
     }
 
     /// The two halves, each usable from its own task.
@@ -136,35 +102,19 @@ impl ControlStream {
 
 impl AsyncRead for ControlStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().inner {
-            Stream::Platform(inner) => Pin::new(inner).poll_read(cx, buf),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(inner) => Pin::new(inner).poll_read(cx, buf),
-        }
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for ControlStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().inner {
-            Stream::Platform(inner) => Pin::new(inner).poll_write(cx, buf),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(inner) => Pin::new(inner).poll_write(cx, buf),
-        }
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().inner {
-            Stream::Platform(inner) => Pin::new(inner).poll_flush(cx),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(inner) => Pin::new(inner).poll_flush(cx),
-        }
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().inner {
-            Stream::Platform(inner) => Pin::new(inner).poll_shutdown(cx),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(inner) => Pin::new(inner).poll_shutdown(cx),
-        }
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -194,7 +144,7 @@ impl ControlListener {
 
     /// The next connection.
     pub async fn accept(&mut self) -> io::Result<ControlStream> {
-        Ok(ControlStream { inner: Stream::Platform(self.inner.accept().await?) })
+        Ok(ControlStream { inner: self.inner.accept().await? })
     }
 }
 
@@ -212,7 +162,7 @@ mod framed {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     /// The largest chunk one write carries.
-    pub(super) const MAX_CHUNK: usize = 64 * 1024;
+    const MAX_CHUNK: usize = 64 * 1024;
 
     enum ReadState {
         /// Reading a chunk's 4-byte little-endian length.
@@ -1043,11 +993,7 @@ mod tests {
         let _l = ControlListener::bind(&p, Access::Owner).unwrap();
         let c = ControlStream::connect(&p).await.unwrap();
         let me = imp::current_user_sid().unwrap();
-        let h = match &c.inner {
-            Stream::Platform(inner) => inner.get_ref().handle(),
-            #[cfg(feature = "sim")]
-            Stream::InMemory(_) => panic!("a connected client must be a platform pipe"),
-        };
+        let h = c.inner.get_ref().handle();
         assert_eq!(imp::owner_of(h).unwrap(), me, "the pipe is owned by this user");
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();

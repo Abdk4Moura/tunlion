@@ -1910,7 +1910,16 @@ async fn broker_fleet_rendezvous(
     // and picking it handed the secret to a process that
     // never joins, so the send timed out as unreachable.
     let broker_link = crate::conn::warm_link_for(&conn, &name)
-        .filter(|(pid, _)| fleet_verified.contains(pid));
+        .filter(|(pid, _)| fleet_verified.contains(pid))
+        .or_else(|| {
+            conn.links.iter().find_map(|(pid, l)| {
+                (fleet_verified.contains(pid)
+                    && l.verified_name.as_deref() == Some(name.as_str()))
+                .then(|| l.transport.clone().map(|t| (pid.clone(), t)))
+                .flatten()
+                .filter(|(_, t)| t.is_alive())
+            })
+        });
     match broker_link {
         Some((pid, t)) => {
             let secret = fresh_secret();

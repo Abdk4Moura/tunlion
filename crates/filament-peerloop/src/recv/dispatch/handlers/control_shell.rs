@@ -467,11 +467,6 @@ impl RecvLoop<'_> {
                 &v,
             ).await;
             self.log.debug(&format!("path refusal from {pid} ({}): {}", reason.wire(), answer.describe()));
-            // Acked first, then the link leaves: no work is placed on a link
-            // the peer closed, from this frame on.
-            if reason.closes() {
-                self.conn.on_link_close(&pid, event_source);
-            }
             return Ok(Step::NextPass);
         }
         // The refusal carries the signed objects that cut this device, when the

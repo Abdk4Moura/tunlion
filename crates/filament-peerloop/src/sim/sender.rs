@@ -126,7 +126,7 @@ async fn session(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or("no-control-socket")?;
-    let (client, server) = ControlStream::sim_pair();
+    let (client, server) = ControlStream::pair().await.map_err(|_| "socketpair")?;
     tx.send(Req {
         kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true, hold_until: None },
         sock: server,

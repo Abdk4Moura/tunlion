@@ -55,7 +55,7 @@ impl RecvLoop<'_> {
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
             ));
             // Drop first: its close releases a sync task parked in a write.
-            let _ = conn.retire_link(&pid, crate::conn::DropReason::WedgedLink);
+            conn.retire_link(&pid, crate::conn::DropReason::WedgedLink);
             sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
             #[cfg(feature = "pty-server")]
             crate::recv::servers::shell::retire_link(

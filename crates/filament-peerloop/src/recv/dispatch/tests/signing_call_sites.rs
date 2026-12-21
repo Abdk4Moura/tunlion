@@ -29,8 +29,6 @@ const NONCE_FN: &str = concat!("fn on_l3", "_nonce(");
 const HELLO_ARM: &str = concat!("Some(fleet::", "HELLO) =>");
 const HELLO_CALL: &str = concat!("self.on_fleet", "_hello(pid, v, event_source)");
 const HELLO_FN: &str = concat!("fn on_fleet", "_hello(");
-const HELLO_BODY_FN: &str = concat!("fn fleet", "_hello(");
-const HELLO_DELEGATE: &str = concat!("self.fleet", "_hello(pid, v, event_source, &mut duplicates)");
 
 /// The text of the arm's method, from its `fn` to its closing brace.
 fn method(fn_needle: &str) -> (usize, &'static str) {
@@ -144,13 +142,7 @@ fn a_reflected_challenge_is_refused_before_it_is_stored() {
 #[test]
 fn our_own_key_is_refused_before_admission() {
     routes(HELLO_ARM, HELLO_CALL);
-    let (_, wrapper) = method(HELLO_FN);
-    assert_eq!(
-        wrapper.matches(HELLO_DELEGATE).count(),
-        1,
-        "the fleet-hello wrapper delegates once to fleet_hello"
-    );
-    let (arm, body) = method(HELLO_BODY_FN);
+    let (arm, body) = method(HELLO_FN);
     let guard = arm + body.find(HELLO_OWN_GUARD).expect("own-key guard in the fleet-hello arm");
     let admit = arm + body.find(ADMIT).expect("admission in the fleet-hello arm");
     assert!(guard < admit, "the own-key guard must precede admission");

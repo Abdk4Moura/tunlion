@@ -229,22 +229,16 @@ pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
     }
 }
 
-/// THE rank of a path from its direct flag and route kind, higher is
-/// preferred: a QUIC link over a direct or local path (2), a QUIC link over a
-/// TURN relay (1), a WebRTC link (0). The one place paths are ranked
-/// (docs/design/quic-over-turn.md 4.4). Pure.
-pub fn path_rank_of(direct: bool, route: Option<crate::route_kind::RouteKind>) -> u8 {
+/// THE rank of a link's path, higher is preferred: a QUIC link over a direct
+/// or local path (2), a QUIC link over a TURN relay (1), a WebRTC link (0).
+/// The one place paths are ranked (docs/design/quic-over-turn.md 4.4). Pure.
+pub fn path_rank(l: &LinkObs<'_>) -> u8 {
     use crate::route_kind::RouteKind;
-    match (direct, route) {
+    match (l.direct, l.route) {
         (false, _) => 0,
         (true, Some(RouteKind::Relay)) => 1,
         (true, _) => 2,
     }
-}
-
-/// THE rank of a link's path ([`path_rank_of`] over the link's own facts).
-pub fn path_rank(l: &LinkObs<'_>) -> u8 {
-    path_rank_of(l.direct, l.route)
 }
 
 /// THE order between two links to one device, for everything that picks one

@@ -169,7 +169,7 @@ impl Conn {
             // answer it cannot give, only adds a stall. So do exactly what it
             // does: replace the link now (the pending is registered, so the
             // fallback reaper still has an attempt to expire).
-            let _ = self.retire_link(pid, DropReason::PeerGone);
+            self.retire_link(pid, DropReason::PeerGone);
             return Promotion::Replaced;
         }
         if armed {
@@ -468,42 +468,33 @@ impl Conn {
     /// it. Nothing is re-offered: what was offered on WebRTC is answered on
     /// whichever path the peer is using.
     pub(super) fn lead_moves(&mut self, pid: &str) {
-        let (t, route, answer, gate) = {
-            let Some(st) = self.promote.entries.get_mut(pid) else {
-                return;
-            };
-            if st.handed || st.gate.as_ref().is_none_or(|g| !g.asked()) {
-                return; // not an answer to anything we asked
-            }
-            let Some((t, route)) = st.standby.clone() else {
-                return;
-            };
-            let Some(attempt) = t.attempt_id() else {
-                t.force_close();
-                return;
-            };
-            if t.source_id().is_none() || st.attempt != Some(attempt) {
-                t.force_close();
-                return;
-            }
-            if self.links.get(pid).is_some_and(|link| {
-                link.attempt == Some(attempt)
-                    && link
-                        .transport
-                        .as_ref()
-                        .is_some_and(|live| Arc::ptr_eq(live, &t))
-            }) {
-                return; // duplicate of the already-active link
-            }
-            let answer = st.answer.take();
-            let gate = st.gate.clone();
-            st.handed = true;
-            (t, route, answer, gate)
+        let Some(st) = self.promote.entries.get_mut(pid) else {
+            return;
         };
-        // The gate switches to the direct path when the answer lands; drop the
-        // serving link's old binding before that swap.
-        self.arbiter_link_gone(pid);
-        match answer {
+        if st.handed || st.gate.as_ref().is_none_or(|g| !g.asked()) {
+            return; // not an answer to anything we asked
+        }
+        let Some((t, route)) = st.standby.clone() else {
+            return;
+        };
+        let Some(attempt) = t.attempt_id() else {
+            t.force_close();
+            return;
+        };
+        if t.source_id().is_none() || st.attempt != Some(attempt) {
+            t.force_close();
+            return;
+        }
+        if self.links.get(pid).is_some_and(|link| {
+            link.attempt == Some(attempt)
+                && link
+                    .transport
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, &t))
+        }) {
+            return; // duplicate of the already-active link
+        }
+        match st.answer.take() {
             Some(answer) if !answer.is_closed() => {
                 let _ = answer.send(Some(t.clone()));
             }
@@ -511,11 +502,12 @@ impl Conn {
                 // Our barrier already gave up (the answer crossed our
                 // `path-stay`), but the peer has moved and will close the old
                 // path, so follow it rather than strand the transfer there.
-                if let Some(g) = &gate {
+                if let Some(g) = &st.gate {
                     g.force_switch(t.clone());
                 }
             }
         }
+        st.handed = true;
         let verdict = self.adopt_direct(pid, t.clone(), route);
         let tkey = match verdict {
             DirectAdoption::Adopted { tkey, .. } => tkey,
@@ -552,7 +544,6 @@ impl Conn {
     /// moved, so its channel keeps being read for `RETIRE_GRACE`, then closes.
     /// The active slot stays with the peer; the caller installs the successor.
     pub(super) fn retire_serving_link(&mut self, pid: &str) {
-        self.arbiter_link_gone(pid);
         let peer = self.links.get_mut(pid).and_then(|l| {
             // On the lead end this is the handoff gate, which now forwards to
             // the direct link: closing it with the link would close that.
@@ -560,7 +551,7 @@ impl Conn {
             l.peer.take()
         });
         let was_active = self.is_active(pid);
-        let _ = self.retire_link(pid, DropReason::ReplacementProven);
+        self.retire_link(pid, DropReason::ReplacementProven);
         if was_active {
             self.active = Some(pid.to_string());
         }

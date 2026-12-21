@@ -274,52 +274,6 @@ pub fn forget_dropped_fleet_link<D, U, A, B>(
     }
 }
 
-impl RecvLoop<'_> {
-    /// Drop a link the arbiter does not keep: forget its fleet and L3 state,
-    /// close its transport (releasing any sync task parked in a write), then
-    /// cancel and join the sync tasks it carried.
-    pub(in crate::recv::dispatch) async fn drop_duplicate_link(&mut self, pid: &str) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ref sync_tasks,
-            fleet: FleetLinks {
-                ref mut fleet_pending,
-                ref mut fleet_verified,
-                ref mut fleet_standing,
-                ref mut fleet_deferred_offers,
-                ref mut fleet_unlisted_hellos,
-                ..
-            },
-            mesh: MeshState {
-                #[cfg(feature = "mesh")]
-                ref mut l3_seen,
-                #[cfg(feature = "mesh")]
-                ref mut l3_verified,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        #[cfg(feature = "mesh")]
-        let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
-        #[cfg(not(feature = "mesh"))]
-        let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
-        forget_dropped_fleet_link(
-            pid,
-            fleet_pending,
-            fleet_verified,
-            fleet_standing,
-            fleet_deferred_offers,
-            fleet_unlisted_hellos,
-            l3s,
-            l3v,
-        );
-        conn.close_duplicate(pid);
-        sync_tasks.cancel_sync_for_pid(pid, log.as_ref()).await;
-    }
-}
-
 /// An arm the cooldown refused while nothing was pending: what to arm once
 /// the cooldown ends (proofs/link_manager_model.py R3). Recorded with what
 /// the refused site knew, so firing it reads nothing from the store.

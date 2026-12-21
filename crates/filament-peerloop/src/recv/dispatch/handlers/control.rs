@@ -100,12 +100,6 @@ impl RecvLoop<'_> {
                 self.on_fleet_hello(pid, v, event_source).await;
                 Step::Proceed
             }
-            // Which of a device's links stays (`link_arbiter`).
-            #[cfg(feature = "fleet")]
-            Some(crate::conn::LINK_KEEP | crate::conn::LINK_KEEP_ACK) => {
-                self.on_link_keep(pid, v).await;
-                Step::Proceed
-            }
             // A sibling's daemon brokered a private meeting place for one of
             // its one-shots. Join it, so the one-shot meets exactly us.
             //
