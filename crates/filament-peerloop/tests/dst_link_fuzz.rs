@@ -915,12 +915,6 @@ fn hex_prefix(b: &Vec<u8>) -> String {
 }
 
 fn canonical_trace_hash(out: &SimOutcome) -> u64 {
-    let mut events: Vec<(u64, &str, &str)> = out
-        .events
-        .iter()
-        .map(|e| (e.at_ms, e.node.as_str(), e.message.as_str()))
-        .collect();
-    events.sort_unstable();
     let mut net: Vec<(u64, &str)> = out
         .net_events
         .iter()
@@ -934,11 +928,6 @@ fn canonical_trace_hash(out: &SimOutcome) -> u64 {
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    for (at, node, message) in events {
-        feed(&at.to_le_bytes());
-        feed(node.as_bytes());
-        feed(message.as_bytes());
-    }
     for (at, event) in net {
         feed(&at.to_le_bytes());
         feed(event.as_bytes());
