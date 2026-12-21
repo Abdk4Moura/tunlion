@@ -3193,6 +3193,14 @@ impl Conn {
             self.link_epoch += 1;
         }
         if let Some(l) = old.as_ref() {
+            if let Some(t) = l.transport.as_ref() {
+                crate::recv::forget_control_writer(t);
+            }
+            for w in &l.workers {
+                crate::recv::forget_control_writer(w);
+            }
+        }
+        if let Some(l) = old.as_ref() {
             // Every link leaves through here, so this is the one place a
             // close says why.
             self.log.note(&format!("link closed ({why}): {}", self.link_facts(pid, l)));

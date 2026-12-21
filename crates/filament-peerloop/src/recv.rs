@@ -82,20 +82,34 @@ fn control_writers() -> &'static std::sync::Mutex<std::collections::HashMap<usiz
     CONTROL_WRITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn writer_key(t: &Arc<dyn filament_transport::net::Transport>) -> usize {
+    Arc::as_ptr(t) as *const () as usize
+}
+
+/// Forget the writer for a transport whose link is leaving: its queued frames
+/// and task are done. Only that key is touched (no map iteration), so the
+/// writer order stays deterministic under replay.
+pub(crate) fn forget_control_writer(t: &Arc<dyn filament_transport::net::Transport>) {
+    let key = writer_key(t);
+    control_writers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
 pub(crate) fn spawn_control_send(
     t: Arc<dyn filament_transport::net::Transport>,
     msg: serde_json::Value,
     fail: Option<(&crate::conn::Conn, &str)>,
 ) {
-    let key = Arc::as_ptr(&t) as *const () as usize;
+    let key = writer_key(&t);
     let queued = QueuedControl {
         msg,
         fail: fail.map(|(conn, pid)| (conn.tx.clone(), pid.to_string())),
     };
     let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
-    writers.retain(|_, w| !w.tx.is_closed() && w.transport.strong_count() > 0);
     if let Some(w) = writers.get(&key) {
-        if w.tx.send(queued.clone()).is_ok() {
+        if w.transport.strong_count() > 0 && !w.tx.is_closed() && w.tx.send(queued.clone()).is_ok() {
             return;
         }
     }
