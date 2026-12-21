@@ -166,6 +166,7 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref mut conn,
             ref mut loop_budget,
+            mesh: MeshState { ref l3, .. },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -174,6 +175,10 @@ impl RecvLoop<'_> {
         // here. Probe for a direct path while serving on relay; verify-before-
         // upgrade cuts over only on a confirmed-stable direct standby.
         loop_budget.enter("upgrade-prober");
-        conn.tick_upgrade_prober().await;
+        if conn.tick_upgrade_prober().await {
+            if let Some(m) = l3.as_ref() {
+                m.check_overlay();
+            }
+        }
     }
 }

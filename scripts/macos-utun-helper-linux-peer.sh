@@ -21,6 +21,9 @@
 #                             "joined", "no_route_before", "no_route_after"}
 #   GET /claimed              the Mac joined (the invitation artifact can go)
 #   GET /done                 the Mac finished
+#   GET /chaos/grant/<key>    sign the owner device a shell grant on the Mac
+#   POST /chaos/exec          start a remote exec on the Mac whose setsid child
+#                             holds the inherited utun fd on an unfixed build
 #
 # `start` brings the owner, daemon and server up and writes a one-claim
 # invitation to $3/invite (published as a run artifact). `wait` deletes that
@@ -45,6 +48,8 @@ T --version | tee -a "$EV/peer.log"
 if [ "$MODE" = start ]; then
 T setup --posture files --primary-device --name "$PEER_NAME" --phrase-out "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
+OWNER_KEY=$(sudo python3 -c 'import sys; print(open(sys.argv[1],"rb").read()[-32:].hex())' "$CFG/overlay.ed25519") \
+  || die "owner overlay key"
 nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
   >"$EV/daemon.log" 2>&1 </dev/null &
 ready=""
@@ -63,10 +68,20 @@ log "overlay v4=$V4 v6=$V6"
 
 TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf 'tunlion-macos-utun %s\n' "$TOKEN" > "$WORK/token.txt"
+# One-run secret for the Mac's chaos probe requests, carried only in the
+# private invitation artifact and never printed or placed in a URL.
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$INV/chaos.secret"
+chmod 600 "$INV/chaos.secret"
 cat > "$WORK/probe.py" <<'PY'
-import http.server, ipaddress, json, os, subprocess, sys
+import hashlib, hmac, http.server, ipaddress, json, os, shlex, subprocess, sys
 TOKEN = open(sys.argv[1], "rb").read()
 BIN, CFG2, NS, OUTDIR = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+CFG, PHRASE, OWNER_KEY, MAC_NAME = sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9]
+SECRET = open(sys.argv[10], "rb").read().strip().decode()
+CHAOS_FIFO = "/private/tmp/tl-chaos-" + hashlib.sha256(SECRET.encode()).hexdigest()[:32] + "/fifo"
+def owner_argv(*args):
+    return ["sudo", "-n", "env", f"TUNLION_CONFIG_DIR={CFG}", "TUNLION_COLOR=never",
+            "TUNLION_NONINTERACTIVE=1", BIN, *args]
 def outsider_status():
     p = subprocess.run(["sudo", "ip", "netns", "exec", NS, "env", f"TUNLION_CONFIG_DIR={CFG2}", "TUNLION_COLOR=never",
                         BIN, "status", "--json"], capture_output=True, text=True)
@@ -88,6 +103,27 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(TOKEN)
         if parts in (["done"], ["claimed"]):
             return self.reply(b"done\n")
+        if len(parts) == 3 and parts[0] == "chaos" and parts[1] == "grant":
+            if not hmac.compare_digest(self.headers.get("X-Chaos-Secret", ""), SECRET):
+                self.send_response(403); self.end_headers(); return
+            key = parts[2]
+            if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+                return self.reply(b"bad key\n")
+            try:
+                phrase = subprocess.check_output(["sudo", "-n", "cat", PHRASE])
+                queued = subprocess.run(owner_argv("grant", OWNER_KEY, "shell", "--on", key, "--json"),
+                                        capture_output=True)
+                if queued.returncode not in (0, 17):
+                    return self.reply(("grant failed rc %d\n" % queued.returncode).encode())
+                if queued.returncode == 17:
+                    confirmed = subprocess.run(owner_argv("pending", "confirm", "--phrase-file", "-",
+                                                          "--yes", "--json"),
+                                               input=phrase, capture_output=True)
+                    if confirmed.returncode != 0:
+                        return self.reply(("pending confirm failed rc %d\n" % confirmed.returncode).encode())
+            except Exception:
+                return self.reply(b"grant setup error\n")
+            return self.reply(b"ok\n")
         if len(parts) == 3 and parts[0] == "probe":
             addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
             host = f"[{addr}]" if addr.version == 6 else str(addr)
@@ -111,10 +147,33 @@ class H(http.server.BaseHTTPRequestHandler):
                 "status_error": err + err2,
             }).encode(), "application/json")
         self.send_response(404); self.end_headers()
+    def do_POST(self):
+        if self.path.strip("/") != "chaos/exec":
+            self.send_response(404); self.end_headers(); return
+        if not hmac.compare_digest(self.headers.get("X-Chaos-Secret", ""), SECRET):
+            self.send_response(403); self.end_headers(); return
+        child = ("import os,signal,sys;os.setsid();"
+                 "f=os.open(sys.argv[1],os.O_WRONLY);"
+                 "os.write(f,(str(os.getpid())+'\\n').encode());"
+                 "os.close(f);signal.pause()")
+        leader = "import signal;signal.pause()"
+        cmd = ("/usr/bin/python3 -c %s %s </dev/null >/dev/null 2>&1 & "
+               "exec /usr/bin/python3 -c %s" %
+               (shlex.quote(child), shlex.quote(CHAOS_FIFO), shlex.quote(leader)))
+        log = open(os.path.join(OUTDIR, "chaos-exec.log"), "ab")
+        try:
+            p = subprocess.Popen(owner_argv("exec", MAC_NAME, "--",
+                                            "/bin/sh", "-c", cmd),
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True)
+        except Exception:
+            self.send_response(500); self.end_headers(); return
+        self.reply(("ok %d\n" % p.pid).encode())
 http.server.ThreadingHTTPServer(("127.0.0.1", 9766), H).serve_forever()
 PY
 mkdir -p "$WORK/outsider"
-nohup python3 "$WORK/probe.py" "$WORK/token.txt" "$BIN" "$CFG2" "$NS" "$WORK/outsider" >"$EV/http.log" 2>&1 </dev/null &
+nohup python3 "$WORK/probe.py" "$WORK/token.txt" "$BIN" "$CFG2" "$NS" "$WORK/outsider" \
+  "$CFG" "$WORK/rec.txt" "$OWNER_KEY" "$MAC_NAME" "$INV/chaos.secret" >"$EV/http.log" 2>&1 </dev/null &
 sleep 1
 curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe server not answering"
 # `expose` binds the v6 overlay address only, so the v4 arm gets its own

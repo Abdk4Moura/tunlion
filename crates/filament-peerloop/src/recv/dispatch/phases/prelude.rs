@@ -18,6 +18,7 @@ impl RecvLoop<'_> {
             ref sync_tasks,
             ref writer_tasks,
             ref mut loop_budget,
+            mesh: MeshState { ref l3, .. },
             run: RunArgs {
                 ref mut dir,
                 keep_open,
@@ -190,6 +191,11 @@ impl RecvLoop<'_> {
         }
         if daemon {
             cleanup.watchdog.tick(log.clone());
+            if cleanup.watchdog.take_wake() {
+                if let Some(m) = l3.as_ref() {
+                    m.check_overlay();
+                }
+            }
             #[cfg(feature = "sim")]
             {
                 let sim_hold = crate::sim_rt::take_sim_inline_stall_ms();

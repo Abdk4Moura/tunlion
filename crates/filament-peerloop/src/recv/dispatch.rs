@@ -1749,6 +1749,8 @@ async fn recv_run(
             l3_rejudged: HashMap::new(),
             #[cfg(feature = "mesh")]
             l3_status,
+            #[cfg(feature = "mesh")]
+            l3_last_ready: None,
             l3_status_json,
             #[cfg(feature = "mesh")]
             last_l3_tick,

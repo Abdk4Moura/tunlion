@@ -343,10 +343,11 @@ impl RecvLoop<'_> {
                     }
                     req.reply(&json!({ "ok": true, "told": told })).await;
                 } else if matches!(&req.kind, ReqKind::Wake) {
-                    // Nothing to do here: receiving this event IS the point.
-                    // The loop now runs its top-level arm gate this same
-                    // iteration, so a just-minted invitation's enrollment
-                    // channel is subscribed before the joiner can arrive.
+                    // The loop runs its top-level arm gate this same iteration,
+                    // and the overlay re-checks its owned OS state now.
+                    if let Some(m) = l3.as_ref() {
+                        m.check_overlay();
+                    }
                     req.reply(&json!({ "ok": true })).await;
                 } else if matches!(&req.kind, ReqKind::L3State) {
                     // `addr`/`devices --json`/`expose`: report the LIVE

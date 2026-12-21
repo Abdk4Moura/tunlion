@@ -1128,7 +1128,8 @@ impl Conn {
         changed
     }
 
-    pub async fn tick_upgrade_prober(&mut self) {
+    /// Returns whether the local interface set changed since the last tick.
+    pub async fn tick_upgrade_prober(&mut self) -> bool {
         // Observe verdicts here, not only in the receive loop: processes
         // without one (the one-shot CLI sender) never advance a registry
         // verdict otherwise, and finish_upgrade_switch's Up edge could
@@ -1163,11 +1164,11 @@ impl Conn {
         // reads it too.
         let net_changed = self.note_network_change();
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
-            return;
+            return net_changed;
         }
         self.move_links_off_rotated_allocations();
         if self.resil.upgrade_probe.is_empty() {
-            return;
+            return net_changed;
         }
         if net_changed {
             // DEBUG, resilience internal (upgrade-probe trigger).
@@ -1284,6 +1285,7 @@ impl Conn {
             // mark_probe_failed on budget expiry; whichever fires first wins).
             self.start_upgrade_probe(&pid, &secret).await;
         }
+        net_changed
     }
 
     /// P5 (GAP-6): VERIFY-before-upgrade. A direct standby has connected for

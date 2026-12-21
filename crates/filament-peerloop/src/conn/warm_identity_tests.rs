@@ -12094,6 +12094,16 @@ fn adopt_direct_reads_no_roster_name() {
     assert!(info, "the one roster read is not the link's display info");
 }
 
+/// An interface change is reported to the loop once, and an unchanged set is
+/// not a change.
+#[tokio::test]
+async fn tick_upgrade_prober_reports_an_interface_change_once() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    conn.resil.iface_snapshot = vec!["192.0.2.0/24".into()];
+    assert!(conn.tick_upgrade_prober().await, "a changed interface set reports");
+    assert!(!conn.tick_upgrade_prober().await, "the same set reports nothing");
+}
+
 /// A link built on a binding no pairing holds (the fleet rendezvous secret)
 /// is born with no owner-device standing: the empty ceiling, until a verified
 /// fleet hello admits it as a sibling. Only a pairing's secret, which the

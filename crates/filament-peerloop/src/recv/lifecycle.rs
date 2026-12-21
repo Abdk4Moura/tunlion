@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
 use crate::host::LogSink;
@@ -148,6 +148,7 @@ pub struct LoopWatchdog {
     phase: Phase,
     last_tick_ms: Arc<AtomicU64>,
     tick_count: Arc<AtomicU64>,
+    wake_seen: Arc<AtomicBool>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     observe_every: std::time::Duration,
@@ -187,6 +188,7 @@ impl LoopWatchdog {
             phase: Phase::Idle,
             last_tick_ms: Arc::new(AtomicU64::new(0)),
             tick_count: Arc::new(AtomicU64::new(0)),
+            wake_seen: Arc::new(AtomicBool::new(false)),
             stop: None,
             thread: None,
             observe_every,
@@ -221,6 +223,12 @@ impl LoopWatchdog {
         self.tick_count.load(Ordering::Relaxed)
     }
 
+    /// True once after the observer saw the whole process pause, so the loop
+    /// re-checks what the OS kept across the wake.
+    pub(crate) fn take_wake(&self) -> bool {
+        self.wake_seen.swap(false, Ordering::AcqRel)
+    }
+
     /// Stamp this iteration. The first call starts the observer; later calls
     /// only move the heartbeat. Once stopped, this is a no-op: a stale tick
     /// must not start a second observer.
@@ -241,6 +249,7 @@ impl LoopWatchdog {
         }
         let (stop, stopped) = mpsc::channel();
         let last_tick_ms = Arc::clone(&self.last_tick_ms);
+        let wake_seen = Arc::clone(&self.wake_seen);
         let observe_every = self.observe_every;
         let threshold_secs = self.threshold_secs;
         let exit = self.exit.clone();
@@ -259,6 +268,7 @@ impl LoopWatchdog {
                 let dump_on_stall = |_: &dyn LogSink| {};
                 observe(
                     last_tick_ms,
+                    wake_seen,
                     stopped,
                     observe_every,
                     threshold_secs,
@@ -338,6 +348,7 @@ impl Drop for LoopWatchdog {
 
 fn observe(
     last_tick_ms: Arc<AtomicU64>,
+    wake_seen: Arc<AtomicBool>,
     stopped: mpsc::Receiver<()>,
     observe_every: std::time::Duration,
     threshold_secs: u64,
@@ -357,8 +368,9 @@ fn observe(
         if paused(woke_ms, now, observe_every) {
             // The whole process was paused (this thread overslept by far more
             // than scheduling jitter). The loop never had a chance to run, so
-            // the window restarts here.
+            // the window restarts here and the loop re-checks the overlay.
             resumed_ms = now;
+            wake_seen.store(true, Ordering::Release);
         }
         woke_ms = now;
         let last = last_tick_ms.load(Ordering::Relaxed).max(resumed_ms);
@@ -716,8 +728,20 @@ mod tests {
         assert!(!paused(10_000, 11_000, every));
         assert!(!paused(10_000, 10_000 + 1_000 + PAUSE_SLACK_MS, every));
         assert!(paused(10_000, 10_000 + 1_001 + PAUSE_SLACK_MS, every));
+        // Wall time advancing across a suspend is a pause even when the
+        // observer wakes on time.
+        assert!(paused(10_000, 70_000, every));
         // A clock stepped backwards is not a pause.
         assert!(!paused(10_000, 5_000, every));
+    }
+
+    #[test]
+    fn an_observed_pause_is_handed_to_the_loop_once() {
+        let watchdog = LoopWatchdog::new();
+        assert!(!watchdog.take_wake());
+        watchdog.wake_seen.store(true, Ordering::Release);
+        assert!(watchdog.take_wake(), "the loop must see a detected pause");
+        assert!(!watchdog.take_wake(), "one pause is checked once");
     }
 
     #[test]

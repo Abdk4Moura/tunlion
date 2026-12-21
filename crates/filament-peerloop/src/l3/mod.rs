@@ -129,6 +129,7 @@ impl PumpLinks {
     }
 }
 pub mod exit_route;
+mod health;
 mod names_svc;
 pub mod resolve1;
 pub use crate::access_store::mesh_label_of;
@@ -426,8 +427,71 @@ pub fn ifname() -> &'static str {
     crate::mesh::IFNAME
 }
 
+/// The packet endpoint shared by the TUN reader and the peer pumps. It can be
+/// cleared and replaced in place when the OS device is lost, without replacing
+/// the endpoint, routes, pumps or names that ride it.
+struct Endpoint {
+    tun: tokio::sync::RwLock<Option<Arc<dyn TunDevice>>>,
+    name: std::sync::RwLock<String>,
+}
+
+impl Endpoint {
+    fn new(tun: Arc<dyn TunDevice>) -> Endpoint {
+        let name = tun.name().to_string();
+        Endpoint {
+            tun: tokio::sync::RwLock::new(Some(tun)),
+            name: std::sync::RwLock::new(name),
+        }
+    }
+
+    fn name(&self) -> String {
+        self.name.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        // Clone the device out of the slot: no lock is held across device I/O,
+        // so a stale reader or send can never hold up an in-place reopen.
+        let tun = self.tun.read().await.clone();
+        let Some(tun) = tun else { return Err(anyhow!("overlay endpoint closed")) };
+        tun.recv(buf).await
+    }
+
+    /// Every TUN send failure wakes overlay health, so no write path is silent.
+    async fn send_tun(&self, packet: &[u8], health: &health::Health) -> bool {
+        let tun = self.tun.read().await.clone();
+        let sent = match tun {
+            Some(tun) => tun.send(packet).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            health.request();
+        }
+        sent
+    }
+
+    async fn clear(&self) {
+        self.tun.write().await.take();
+    }
+
+    async fn replace(&self, tun: Arc<dyn TunDevice>) {
+        *self.name.write().unwrap_or_else(|e| e.into_inner()) = tun.name().to_string();
+        *self.tun.write().await = Some(tun);
+    }
+}
+
 pub struct L3 {
-    tun: Arc<dyn TunDevice>,
+    endpoint: Arc<Endpoint>,
+    /// The single TUN -> datagram reader; aborted and replaced when the device
+    /// is reopened.
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Parameters needed to reopen the kernel device in place.
+    cidr: String,
+    mtu: u32,
+    crypto: bool,
+    address_v4: Option<Ipv4Addr>,
+    v4_required: bool,
+    /// The endpoint's single serialized health owner.
+    health: health::Health,
     /// overlay dest IP -> the transport that peer's packets ride. Read on the TUN hot
     /// path, written as links come and go. A dual-stack peer has TWO entries here (its
     /// v6 ULA and its v4 address) both pointing at the same transport. The hot path
@@ -616,6 +680,7 @@ impl L3 {
             mode
         };
         let crypto = identity.is_some();
+        let v4_required = mode == L3Mode::Kernel;
         // This node's v4 overlay address (crypto mode), derived from its identity key.
         // Passed to the kernel path so the TUN also carries our v4 address + route.
         let my_v4 = identity.as_ref().map(|id| id.addr_v4());
@@ -652,15 +717,16 @@ impl L3 {
             },
         };
         let userspace = netstack.is_some();
+        let endpoint = Arc::new(Endpoint::new(tun));
         let endpoint_alive = Arc::new(AtomicBool::new(true));
-        let pump_alive = endpoint_alive.clone();
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let names_svc = Arc::new(names_svc::NameService::new(
-            if userspace { None } else { Some(tun.name().to_string()) },
+            if userspace { None } else { Some(endpoint.name()) },
             access.clone(),
             log.clone(),
             names_cache,
         ));
+        let (health, health_owner) = health::channel(log.clone());
         // The inbound gate. Our overlay addresses are ours even where no
         // interface carries them (the userspace netstack).
         let overlay: Vec<IpAddr> = identity
@@ -687,7 +753,14 @@ impl L3 {
             })
         };
         let l3 = Arc::new(L3 {
-            tun: tun.clone(),
+            endpoint: endpoint.clone(),
+            reader: Mutex::new(None),
+            cidr: cidr.to_string(),
+            mtu,
+            crypto,
+            address_v4: my_v4,
+            v4_required,
+            health: health.clone(),
             routes: routes.clone(),
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
@@ -711,23 +784,39 @@ impl L3 {
             access,
         });
         let _ = names_svc.spawn_rebuilder();
+        l3.start_reader().await;
+        // The single health owner lives only as long as the endpoint (weak
+        // backend); the startup check runs after the endpoint is built.
+        let _ = health_owner.spawn(Arc::downgrade(&l3));
+        l3.health.request();
+        Ok(l3)
+    }
 
-        // TUN -> datagram: one reader for the whole node. Each packet's dest IP
-        // selects the peer link (cryptokey-routing style). A miss (no route) is
-        // counted by the gate; a packet too big for its link is answered
-        // (too_big.rs); a send error is the lossy plane's own drop.
-        let size_counts = l3.too_big.clone();
+    /// Spawn the one TUN -> datagram reader for the current endpoint. Each
+    /// packet's dest IP selects the peer link (cryptokey-routing style); a miss
+    /// is counted by the gate, an oversize packet gets the router answer
+    /// (too_big.rs), and a send error on the TUN wakes overlay health.
+    fn spawn_reader(&self) -> tokio::task::JoinHandle<()> {
+        let endpoint = self.endpoint.clone();
+        let routes = self.routes.clone();
+        let gate = self.gate.clone();
+        let names_svc = self.names_svc.clone();
+        let size_counts = self.too_big.clone();
+        let endpoint_alive = self.endpoint_alive.clone();
+        let health = self.health.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
-                let n = match tun.recv(&mut buf).await {
+                let n = match endpoint.recv(&mut buf).await {
                     Ok(0) => {
-                        pump_alive.store(false, Ordering::Relaxed);
+                        endpoint_alive.store(false, Ordering::Relaxed);
+                        health.request();
                         break; // endpoint closed
                     }
                     Ok(n) => n,
                     Err(_) => {
-                        pump_alive.store(false, Ordering::Relaxed);
+                        endpoint_alive.store(false, Ordering::Relaxed);
+                        health.request();
                         break; // TUN/netstack dead -> endpoint is gone
                     }
                 };
@@ -736,7 +825,7 @@ impl L3 {
                 // into the TUN; it never reaches a peer.
                 if dst == IpAddr::V6(dns::RESPONDER_V6) {
                     if let Some(reply) = dns::udp6_reply(&buf[..n], &names_svc.zone()) {
-                        let _ = tun.send(&reply).await;
+                        let _ = endpoint.send_tun(&reply, &health).await;
                     }
                     continue;
                 }
@@ -752,7 +841,7 @@ impl L3 {
                         }
                         too_big::Fit::Reply(r) => {
                             size_counts.replied.fetch_add(1, Ordering::Relaxed);
-                            let _ = tun.send(&r).await;
+                            let _ = endpoint.send_tun(&r, &health).await;
                         }
                         too_big::Fit::Fragments(fs) => {
                             size_counts.fragmented.fetch_add(1, Ordering::Relaxed);
@@ -768,8 +857,14 @@ impl L3 {
                     gate.unrouted();
                 }
             }
-        });
-        Ok(l3)
+        })
+    }
+
+    async fn start_reader(&self) {
+        let handle = self.spawn_reader();
+        if let Some(old) = self.reader.lock().await.replace(handle) {
+            old.abort();
+        }
     }
 
     /// Where every datagram went, per peer link (`Transport::datagram_report`
@@ -781,7 +876,7 @@ impl L3 {
         let mut tun = serde_json::Map::new();
         if self.netstack.is_none() {
             for k in ["tx_packets", "tx_dropped", "rx_packets", "rx_dropped"] {
-                let p = format!("/sys/class/net/{}/statistics/{k}", self.tun.name());
+                let p = format!("/sys/class/net/{}/statistics/{k}", self.endpoint.name());
                 if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|v| v.trim().parse::<u64>().ok()) {
                     tun.insert(k.into(), v.into());
                 }
@@ -826,6 +921,12 @@ impl L3 {
     pub fn l3_live(&self) -> bool {
         self.endpoint_alive.load(Ordering::Relaxed)
             && self.netstack.as_ref().map_or(true, |ns| ns.poll_task_running())
+    }
+
+    /// Queue the single overlay health owner to re-check owned OS state.
+    /// Non-blocking: the event worker and signal paths only wake the owner.
+    pub fn check_overlay(&self) {
+        self.health.request();
     }
 
     /// Access the overlay identity (crypto mode only).
@@ -1100,7 +1201,8 @@ impl L3 {
         self.gate.peer_up(pid, petname, ips.clone(), device_key);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
         // each packet passes the inbound gate, then the TUN demuxes by dest).
-        let tun = self.tun.clone();
+        let endpoint = self.endpoint.clone();
+        let health = self.health.clone();
         let t_reader = t.clone();
         let gate = self.gate.clone();
         let pump_pid = pid.to_string();
@@ -1123,7 +1225,7 @@ impl L3 {
                             for pkt in batch.drain(..) {
                                 gate.received(&pump_pid);
                                 if gate.inbound(&pump_pid, &pkt) {
-                                    if tun.send(&pkt).await.is_ok() {
+                                    if endpoint.send_tun(&pkt, &health).await {
                                         gate.delivered(&pump_pid);
                                     } else {
                                         tun_err.fetch_add(1, Ordering::Relaxed);
@@ -1427,7 +1529,7 @@ impl L3 {
         self.sync_exit_route(&live_defaults).await;
         let desired: std::collections::HashSet<String> =
             subnets.into_iter().map(|(n, l)| format!("{n}/{l}")).collect();
-        let dev = self.tun.name().to_string();
+        let dev = self.endpoint.name();
         self.sync_kernel_subnets_with(
             desired,
             move |cidr| {
@@ -1435,7 +1537,7 @@ impl L3 {
                 async move { tun::add_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
             },
             {
-                let dev = self.tun.name().to_string();
+                let dev = self.endpoint.name();
                 move |cidr| {
                     let dev = dev.clone();
                     async move { tun::del_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
@@ -1525,6 +1627,9 @@ impl MeshTunnel for L3 {
     }
     fn l3_live(&self) -> bool {
         L3::l3_live(self)
+    }
+    fn check_overlay(&self) {
+        L3::check_overlay(self)
     }
     fn native_v4_problem(&self) -> Option<String> {
         if L3::is_userspace(self) {
@@ -2580,11 +2685,28 @@ mod tests {
     // registration). Routing bookkeeping is the
     // same in kernel and userspace mode - it is a RouteTable: exact host routes
     // plus advertised prefixes, consulted in that order.
+    use super::{NetstackTun, TunDevice, IFNAME};
+
     fn test_l3() -> std::sync::Arc<super::L3> {
-        use super::*;
         let ns = std::sync::Arc::new(NetstackTun::open(IFNAME, "fdf1:1af7:c30d::1/128", 1280).unwrap());
+        test_l3_with_tun(ns.clone() as std::sync::Arc<dyn TunDevice>, Some(ns))
+    }
+
+    fn test_l3_with_tun(
+        tun: std::sync::Arc<dyn TunDevice>,
+        netstack: Option<std::sync::Arc<NetstackTun>>,
+    ) -> std::sync::Arc<super::L3> {
+        use super::*;
+        let (health, _owner) = health::channel(std::sync::Arc::new(crate::host::NoLog));
         std::sync::Arc::new(L3 {
-            tun: ns.clone() as std::sync::Arc<dyn TunDevice>,
+            endpoint: std::sync::Arc::new(Endpoint::new(tun)),
+            reader: tokio::sync::Mutex::new(None),
+            cidr: "fdf1:1af7:c30d::1/128".into(),
+            mtu: 1280,
+            crypto: false,
+            address_v4: None,
+            v4_required: false,
+            health,
             routes: std::sync::Arc::new(tokio::sync::Mutex::new(RouteTable::default())),
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
@@ -2596,7 +2718,7 @@ mod tests {
             exit_route_state: tokio::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
-            netstack: Some(ns),
+            netstack,
             log: std::sync::Arc::new(crate::host::NoLog),
             advertised: Vec::new(),
             signaling: Vec::new(),
@@ -2612,6 +2734,97 @@ mod tests {
             _gate_refresher: None,
             access: std::sync::Arc::new(super::HostAccess::default),
         })
+    }
+
+    struct DeadTun;
+    #[async_trait::async_trait]
+    impl TunDevice for DeadTun {
+        fn name(&self) -> &str {
+            "dead0"
+        }
+        async fn recv(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+            Err(anyhow::anyhow!("device gone"))
+        }
+        async fn send(&self, _packet: &[u8]) -> anyhow::Result<usize> {
+            Err(anyhow::anyhow!("send failed"))
+        }
+    }
+
+    struct HangingSendTun {
+        started: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl TunDevice for HangingSendTun {
+        fn name(&self) -> &str {
+            "hang0"
+        }
+        async fn recv(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+            std::future::pending().await
+        }
+        async fn send(&self, _packet: &[u8]) -> anyhow::Result<usize> {
+            self.started.store(true, std::sync::atomic::Ordering::Release);
+            std::future::pending().await
+        }
+    }
+
+    /// A send stuck on a stale device must not hold the endpoint slot lock and
+    /// block an in-place reopen.
+    #[tokio::test]
+    async fn a_hanging_tun_send_does_not_hold_the_endpoint_lock() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l3 = test_l3_with_tun(Arc::new(HangingSendTun { started: started.clone() }), None);
+        let send = {
+            let endpoint = l3.endpoint.clone();
+            let health = l3.health.clone();
+            tokio::spawn(async move { endpoint.send_tun(b"\x45", &health).await })
+        };
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), l3.endpoint.clear())
+            .await
+            .expect("a hanging send held the endpoint lock across reopen");
+        send.abort();
+    }
+
+    /// Every failed TUN write and the reader's loss wake the one health owner,
+    /// while the public check is synchronous and forwards through MeshTunnel.
+    #[tokio::test]
+    async fn failed_tun_sends_reader_loss_and_check_overlay_wake_health() {
+        let l3 = test_l3_with_tun(std::sync::Arc::new(DeadTun), None);
+        let before = l3.health.requests();
+        assert!(!l3.endpoint.send_tun(b"\x45", &l3.health).await, "dead TUN send fails");
+        assert_eq!(l3.health.requests(), before + 1, "failed TUN send wakes health");
+
+        l3.check_overlay();
+        assert_eq!(l3.health.requests(), before + 2, "event worker's check wakes health");
+        let tunnel: std::sync::Arc<dyn super::MeshTunnel> = l3.clone();
+        tunnel.check_overlay();
+        assert_eq!(l3.health.requests(), before + 3, "MeshTunnel forwards check_overlay");
+
+        let before_reader = l3.health.requests();
+        l3.start_reader().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while l3.health.requests() == before_reader {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader loss did not wake health");
+        assert!(!l3.l3_live(), "a dead reader is not live");
+    }
+
+    /// The endpoint's first health check is queued by startup, not by a caller.
+    #[tokio::test]
+    async fn startup_queues_a_health_check() {
+        use super::{Identity, L3, L3Mode};
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let id = Identity::from_pkcs8(doc.as_ref()).unwrap();
+        let l3 = L3::start(&format!("{}/128", id.addr()), 1280, Some(id), L3Mode::Userspace)
+            .await
+            .unwrap();
+        assert!(l3.health.requests() >= 1, "startup must queue a health check after construction");
     }
 
     /// A published `ready` is not immortal: when the endpoint pump dies, the
