@@ -521,13 +521,22 @@ pub(crate) async fn send_cmd(
     // that link fails; when there is not, nothing changes. Codes and --relay
     // keep their own paths. Asked before anything is offered, so a miss is
     // free.
-    // A device known here only through its join key has no pair secret: the
-    // daemon's link to it is the only way to it, relayed or not, and a send
-    // to it never looks for it any other way (never by a presence name).
+    // A member reached only over the daemon's link (a join-key member, or an
+    // owner device met on the mesh when this device holds no fleet secret to
+    // dial it cold) has no pair secret: the daemon's link is the only way to
+    // it, relayed or not, and a send to it never looks for it any other way
+    // (never by a presence name).
     let key_target: Option<DeviceAddr> = to
         .as_ref()
         .filter(|_| !use_code)
-        .filter(|t| crate::device_names::is_key_member_only(t.address_form()))
+        .filter(|t| {
+            let name = t.address_form();
+            daemon_link_only(
+                crate::device_names::is_key_member_only(name),
+                crate::device_names::is_unpaired_owner_device(name),
+                fleet_indexed_name(name) && fleet::rv().is_some(),
+            )
+        })
         .cloned();
     if relay {
         if let Some(n) = key_target.as_ref() {
@@ -726,7 +735,10 @@ pub(crate) async fn send_cmd(
         },
         _ => None,
     };
-    if brokered_target.is_none() && std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1") {
+    if brokered_target.is_none()
+        && key_target.is_none()
+        && std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1")
+    {
         if let Some(target) = to.as_ref() {
             let t = target.address_form();
             if fleet_indexed_name(t)
@@ -4499,6 +4511,13 @@ fn daemon_link_name(to: &str, pairing: Option<(String, String)>, fleet_indexed: 
         .or_else(|| fleet_indexed(to).then(|| to.to_string()))
 }
 
+/// May this target be reached only over the daemon's link? A join-key member
+/// always; an owner device this device met only when there is no fleet secret
+/// and indexed record to dial it cold. Pure.
+fn daemon_link_only(key_member_only: bool, unpaired_owner_device: bool, fleet_dialable: bool) -> bool {
+    key_member_only || (unpaired_owner_device && !fleet_dialable)
+}
+
 #[cfg(test)]
 mod answer_owed_tests {
     use super::{answer_owed, Outgoing};
@@ -4714,7 +4733,7 @@ mod exit_drain_tests {
 
 #[cfg(test)]
 mod daemon_link_name_tests {
-    use super::daemon_link_name;
+    use super::{daemon_link_name, daemon_link_only};
 
     /// A fleet sibling, which holds no pair secret, is a device the daemon
     /// may hold a link to, exactly like a paired one (#930). Before, a fleet
@@ -4726,6 +4745,18 @@ mod daemon_link_name_tests {
         assert_eq!(daemon_link_name("laptop", laptop.clone(), fleet).as_deref(), Some("Laptop"), "the stored name");
         assert_eq!(daemon_link_name("charlie", None, fleet).as_deref(), Some("charlie"));
         assert_eq!(daemon_link_name("stranger", None, fleet), None);
+    }
+
+    /// A member reached only over the daemon's link is the send's whole path:
+    /// a join-key member always, and an owner device this device met when it
+    /// has no fleet secret and indexed record to dial cold. A fleet-dialable
+    /// owner device keeps the fleet path.
+    #[test]
+    fn a_member_without_a_cold_route_is_reached_over_the_daemon_link() {
+        assert!(daemon_link_only(true, false, true), "a join-key member");
+        assert!(daemon_link_only(false, true, false), "an owner device with no fleet secret");
+        assert!(!daemon_link_only(false, true, true), "a fleet-dialable owner device");
+        assert!(!daemon_link_only(false, false, false));
     }
 }
 

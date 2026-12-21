@@ -301,10 +301,13 @@ pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
 /// for a sibling met for the first time.
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
-        filament_peerloop::recv::store::record_label(d)
-            .map(|n| n.eq_ignore_ascii_case(name))
-            .unwrap_or(false)
-            && d["secret"].as_str().is_none()
+        d["secret"].as_str().is_none()
+            && (filament_peerloop::recv::store::record_label(d)
+                .map(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+                || filament_peerloop::recv::store::record_key(d)
+                    .map(|k| filament_peerloop::device_ref::DeviceRef::matches_key(name, &k))
+                    .unwrap_or(false))
     })
 }
 
@@ -391,6 +394,32 @@ pub(crate) async fn apply_reconfigure(
         // relay/server are bound into the establishment + signaling setup at
         // startup; changing them safely needs a fresh `tunlion up`.
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod fleet_indexed_name_tests {
+    use super::fleet_indexed_name;
+    use serde_json::json;
+
+    /// A fleet-indexed record is reachable by its label and by the key address
+    /// every command resolves that label to.
+    #[test]
+    fn a_fleet_record_is_indexed_by_label_and_key_address() {
+        let _cfg = crate::tests::scratch_config_dir("fleet-indexed-name");
+        let dir = crate::settings::config_dir();
+        let key = [0xabu8; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let records = json!([
+            {"label": "dev-a", "deviceKey": hex::encode(key)},
+            {"label": "laptop", "deviceKey": hex::encode([0xcdu8; 32]), "secret": "ab".repeat(32)},
+        ]);
+        filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+        assert!(fleet_indexed_name("dev-a"), "by label");
+        assert!(fleet_indexed_name(&key_name), "by the resolved key name");
+        assert!(fleet_indexed_name(&hex::encode(key)), "by the full key");
+        assert!(!fleet_indexed_name("laptop"), "a paired record is not fleet-indexed");
+        assert!(!fleet_indexed_name("stranger"));
     }
 }
 
