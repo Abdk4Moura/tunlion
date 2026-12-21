@@ -11,8 +11,8 @@ use crate::l2::{self, Mux};
 use crate::limits::MAX_ATTEMPTS;
 #[cfg(feature = "mesh")]
 use crate::mesh::{
-    accept_advertised, advertised_prefixes, l3_mode_word, sanitize_host, L3Mode, L3Status,
-    RouteAcceptance, RoutePolicy, IFNAME,
+    accept_advertised, advertised_prefixes, host_overlay_mode, l3_mode_word, sanitize_host,
+    L3Mode, L3Status, OverlayPreference, RouteAcceptance, RoutePolicy, IFNAME,
 };
 use crate::present::{Ask, Presentation};
 use crate::recv::ceremony::{Ceremony, Inbound as PakeInbound};
@@ -908,11 +908,11 @@ async fn recv_run(
                     // Endpoint selection goes through the one overlay-mode
                     // decision: the persisted preference, then this platform's
                     // kernel right as the process has it now.
-                    let preference = crate::l3::tun::OverlayPreference::from_setting(
+                    let preference = OverlayPreference::from_setting(
                         host.settings_get_str("l3-mode").as_deref(),
                         std::env::var("TUNLION_L3_USERSPACE").as_deref() == Ok("1"),
                     );
-                    let mode = crate::l3::tun::host_overlay_mode(preference);
+                    let mode = host_overlay_mode(preference);
                     // Publish `starting` BEFORE the endpoint is created. A slow
                     // TUN/Wintun/netstack start otherwise leaves siblings reading
                     // the old `down` (or a stale record) and calling an address

@@ -52,99 +52,9 @@ pub enum WintunFailure {
     Other,
 }
 
-use crate::mesh::L3Mode;
-
-/// The OS a kernel-overlay decision is made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayPlatform {
-    Linux,
-    Macos,
-    Windows,
-    Android,
-    Other,
-}
-
-impl OverlayPlatform {
-    /// The platform this binary is running on.
-    pub const fn host() -> Self {
-        if cfg!(target_os = "linux") {
-            Self::Linux
-        } else if cfg!(target_os = "macos") {
-            Self::Macos
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else if cfg!(target_os = "android") {
-            Self::Android
-        } else {
-            Self::Other
-        }
-    }
-
-    /// These platforms have a kernel TUN backend a right can unlock.
-    pub const fn has_kernel_backend(self) -> bool {
-        matches!(self, Self::Linux | Self::Macos | Self::Windows)
-    }
-}
-
-/// The kernel-TUN right this process has now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelRights {
-    /// A kernel TUN can be opened now (root, CAP_NET_ADMIN, helper, elevated).
-    Present,
-    /// The platform can grant the right with one privilege step; it is not in place.
-    Missing,
-    /// No grant can give this process a kernel TUN (Android, blocked host, unknown OS).
-    Unavailable,
-}
-
-/// What the caller asked for, before the platform and rights are applied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayPreference {
-    /// Kernel when the platform and rights allow it, userspace otherwise.
-    Auto,
-    /// Require the kernel TUN; start fails if it cannot open.
-    RequireKernel,
-    /// Force the zero-privilege userspace netstack.
-    Userspace,
-}
-
-impl OverlayPreference {
-    /// Resolve the persisted `l3-mode` setting and the `--userspace`/env override.
-    /// The environment override wins over the setting, as it always has.
-    pub fn from_setting(setting: Option<&str>, userspace_env: bool) -> Self {
-        if userspace_env {
-            Self::Userspace
-        } else {
-            match setting {
-                Some("kernel") => Self::RequireKernel,
-                Some("userspace") => Self::Userspace,
-                _ => Self::Auto,
-            }
-        }
-    }
-}
-
-/// The one overlay-mode decision: kernel only where the platform has a kernel
-/// backend and the right is present; userspace elsewhere. Explicit preferences
-/// override the default.
-pub fn overlay_mode(platform: OverlayPlatform, rights: KernelRights, preference: OverlayPreference) -> L3Mode {
-    match preference {
-        OverlayPreference::Userspace => L3Mode::Userspace,
-        OverlayPreference::RequireKernel => L3Mode::Kernel,
-        OverlayPreference::Auto if platform.has_kernel_backend() && rights == KernelRights::Present => L3Mode::Kernel,
-        OverlayPreference::Auto => L3Mode::Userspace,
-    }
-}
-
-/// The mode for this host with the rights it has now.
-pub fn host_overlay_mode(preference: OverlayPreference) -> L3Mode {
-    overlay_mode(OverlayPlatform::host(), kernel_rights(), preference)
-}
-
-/// The host's platform for callers that make the same decision with injected rights.
-pub const fn host_platform() -> OverlayPlatform {
-    OverlayPlatform::host()
-}
+pub use crate::mesh::{
+    host_overlay_mode, host_platform, overlay_mode, KernelRights, OverlayPlatform, OverlayPreference,
+};
 
 /// Marker in the load error: neither trusted location has a wintun.dll.
 pub const WINTUN_DLL_ABSENT: &str = "wintun.dll not found next to tunlion.exe or in System32";
@@ -272,42 +182,6 @@ mod tests {
         assert_eq!(classify_wintun_failure("TUNSETIFF: Operation not permitted"), None);
     }
 
-    #[test]
-    fn preference_reads_the_setting_and_the_env_override_wins() {
-        use super::OverlayPreference::{Auto, RequireKernel, Userspace};
-        assert_eq!(OverlayPreference::from_setting(None, false), Auto);
-        assert_eq!(OverlayPreference::from_setting(Some("auto"), false), Auto);
-        assert_eq!(OverlayPreference::from_setting(Some("kernel"), false), RequireKernel);
-        assert_eq!(OverlayPreference::from_setting(Some("userspace"), false), Userspace);
-        assert_eq!(OverlayPreference::from_setting(Some("kernel"), true), Userspace);
-    }
-
-    /// The one overlay mode decision: kernel only where the platform has a
-    /// kernel backend and the right is present, userspace otherwise.
-    #[test]
-    fn overlay_mode_covers_every_platform_and_rights_combination() {
-        use crate::mesh::L3Mode::{Kernel, Userspace};
-        use super::OverlayPreference::{Auto, RequireKernel, Userspace as PrefUserspace};
-        use super::{overlay_mode, KernelRights::*, OverlayPlatform::*};
-        for platform in [Linux, Macos, Windows] {
-            assert_eq!(overlay_mode(platform, Present, Auto), Kernel, "{platform:?}");
-            assert_eq!(overlay_mode(platform, Missing, Auto), Userspace, "{platform:?}");
-            assert_eq!(overlay_mode(platform, Unavailable, Auto), Userspace, "{platform:?}");
-        }
-        for platform in [Android, Other] {
-            for rights in [Present, Missing, Unavailable] {
-                assert_eq!(overlay_mode(platform, rights, Auto), Userspace, "{platform:?} {rights:?}");
-            }
-        }
-        for platform in [Linux, Macos, Windows, Android, Other] {
-            for rights in [Present, Missing, Unavailable] {
-                assert_eq!(overlay_mode(platform, rights, PrefUserspace), Userspace, "{platform:?} {rights:?}");
-                // An explicit kernel preference is the caller requiring the
-                // kernel backend; only the decision for auto falls back.
-                assert_eq!(overlay_mode(platform, rights, RequireKernel), Kernel, "{platform:?} {rights:?}");
-            }
-        }
-    }
 }
 
 // Userspace (zero-privilege) overlay backend. Platform-independent (pure smoltcp,
