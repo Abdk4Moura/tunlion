@@ -441,8 +441,9 @@ async fn run_owner_join(
     record: &OwnerJoinRecord,
 ) -> Result<(), CoreError> {
     use filament_peerloop::conn::{AdoptSource, Conn, Presence};
+    use filament_peerloop::expose::open_expose_ack;
     use filament_peerloop::send::ceremony::{
-        build_identity_expose, open_enrol_offer, open_expose_ack, open_identity_expose, pair_v2_caps, partner_for,
+        build_identity_expose, open_enrol_offer, open_identity_expose, pair_v2_caps, partner_for,
         Ceremony, Inbound, Partner,
     };
     use filament_transport::net::Ev;

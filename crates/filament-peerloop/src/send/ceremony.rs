@@ -1137,36 +1137,6 @@ pub fn build_identity_expose(
     Some(json!({"type": "identity-expose", "v": 2, "nonce": hex::encode(n), "sealed": hex::encode(sealed)}))
 }
 
-// PROTOCOL LITERAL: frozen, do not rename (sealed body of identity-expose-ack).
-const EXPOSE_ACK_PLAIN: &str = "tunlion-identity-expose-ack-v1:";
-
-/// The acknowledgement of the peer's `identity-expose` whose nonce is `of`,
-/// sealed under this ceremony's key so only the peer can read it and the
-/// server cannot make one up. Built once per pairing.
-pub fn seal_expose_ack(k: &[u8], of: &str) -> Option<Value> {
-    let (n, sealed) = filament_id::seal_plaintext(
-        &filament_id::sealing_key_from_k(k),
-        format!("{EXPOSE_ACK_PLAIN}{of}").as_bytes(),
-    )
-    .ok()?;
-    Some(json!({
-        "type": crate::expose::ACK_TYPE,
-        "v": 1,
-        "nonce": hex::encode(n),
-        "sealed": hex::encode(sealed),
-    }))
-}
-
-/// Open an `identity-expose-ack`: the nonce of the frame it acknowledges, or
-/// `None` when it does not open under this ceremony's key.
-pub fn open_expose_ack(k: &[u8], data: &Value) -> Option<String> {
-    let nonce: [u8; 12] = hex::decode(data["nonce"].as_str()?).ok()?.as_slice().try_into().ok()?;
-    let sealed = hex::decode(data["sealed"].as_str()?).ok()?;
-    let plain = filament_id::open_sealed(&filament_id::sealing_key_from_k(k), &nonce, &sealed).ok()?;
-    String::from_utf8(plain).ok()?.strip_prefix(EXPOSE_ACK_PLAIN).map(str::to_string)
-}
-
-
 #[cfg(test)]
 pub(crate) fn confirm_pair(a: &mut Ceremony, a_fps: (&str, &str), b: &mut Ceremony, b_fps: (&str, &str)) {
     let (first, first_fps, second, second_fps) = if a.k().is_some() { (a, a_fps, b, b_fps) } else { (b, b_fps, a, a_fps) };
