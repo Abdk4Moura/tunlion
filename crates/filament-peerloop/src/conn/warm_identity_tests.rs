@@ -9765,6 +9765,29 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
     assert!(conn.direct_pending.contains_key("sid-n"));
 }
 
+/// A dial that meets the device's dead direct link must account that link's
+/// end before deciding whether the device is cooling: retiring it records the
+/// second strike, so the dial commits the cooldown instead of arming a fresh
+/// direct link inside it.
+#[tokio::test]
+async fn a_dial_retiring_a_dead_direct_link_starts_the_cooldown_before_dialling() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    conn.links.insert("sid-one".into(), mac_direct("sid-one", FlapQuic::lost_after(4_000)));
+    conn.drop_link("sid-one", DropReason::VerdictDown);
+    let dead = FlapQuic::lost_after(4_000);
+    dead.force_close();
+    conn.links.insert("sid-two".into(), mac_direct("sid-two", dead));
+    conn.start_direct("sid-two", "s-mac").await;
+    assert!(
+        conn.resil.relay_committed.contains("sid-two"),
+        "the dial did not commit the cooldown the retired link started"
+    );
+    assert!(
+        !conn.direct_pending.contains_key("sid-two"),
+        "a direct pending was armed inside the cooldown"
+    );
+}
+
 /// After the cooldown, direct comes back ONLY through the existing upgrade
 /// prober: no probe fires inside the cooldown (not even on a network
 /// change), the standby is not adopted before the verify window holds, and
@@ -10381,6 +10404,28 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
         conn.links.get(pid).is_some_and(|l| l.expected_secret.is_none()),
         "the fleet binding was written onto the link (that would read as a pairing)"
     );
+}
+
+/// The cooling sibling's WebRTC link carries the fleet binding its cancelled
+/// direct attempt had (`accept_transport_hint` keeps it). That binding is a
+/// fleet dial, not a pairing: answering the peer's probe must still resolve
+/// the fleet dial and arm a probe pending.
+#[tokio::test]
+async fn a_probe_for_a_cooling_fleet_sibling_with_its_binding_on_the_link_arms_a_pending() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet-bound";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
+    conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "the probe of a cooling fleet sibling whose link carries the fleet binding armed nothing"
+    );
+    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
 }
 
 /// A live link whose far end is at `remote`.

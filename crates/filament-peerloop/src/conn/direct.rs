@@ -83,6 +83,21 @@ pub(super) fn held_signal_ttl() -> Duration {
     direct::DIRECT_BUDGET + Duration::from_secs(10)
 }
 
+/// The fleet dial a probe for a link can use: the fleet rendezvous binding the
+/// link itself carries (a cancelled fleet dial leaves it on the WebRTC link),
+/// else the fleet rendezvous secret `fleet_rv` for a proved link with no
+/// binding. A pair binding is not a fleet dial.
+fn fleet_dial_of_link(link: &Link, fleet_rv: Option<&str>) -> Option<(String, String)> {
+    if link.identity_binding != BindingStrength::Proven || link.identity_device_pub.is_none() {
+        return None;
+    }
+    match &link.expected_secret {
+        Some((name, _)) if name != FLEET_LINK_NAME => None,
+        Some(binding) => Some(binding.clone()),
+        None => fleet_rv.map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string())),
+    }
+}
+
 /// A peer's WebRTC offer and trickled candidates that arrived while our direct
 /// attempt for that sid was still pending, when no responder may be built yet
 /// (`prepare_build` refuses during a pending). Without this hold the offer was
@@ -1360,6 +1375,25 @@ impl Conn {
             .await
     }
 
+    /// The label a probe dials under when its secret is the fleet rendezvous
+    /// secret: the fleet label the peer's link carries (a cancelled fleet dial
+    /// leaves the binding on the WebRTC link), or the armed probe kept. A pair
+    /// binding's label comes from the device store, never from here.
+    fn fleet_probe_label(&self, pid: &str, secret: &str) -> Option<String> {
+        let on_link = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.as_ref())
+            .is_some_and(|(name, s)| name == FLEET_LINK_NAME && s == secret);
+        let on_probe = self
+            .resil
+            .upgrade_probe
+            .get(pid)
+            .and_then(|u| u.fleet_dial.as_ref())
+            .is_some_and(|(_, s)| s == secret);
+        (on_link || on_probe).then(|| FLEET_LINK_NAME.to_string())
+    }
+
     /// P5 (GAP-6): arm a relay->direct UPGRADE probe, a direct dial run
     /// ALONGSIDE the live relay link. Bypasses the `relay_committed` /
     /// already-linked early-returns of `start_direct` (the whole POINT is to dial
@@ -1368,17 +1402,13 @@ impl Conn {
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
     pub(super) async fn start_upgrade_probe(&mut self, pid: &str, secret: &str) {
-        // The name this dial goes by: the pairing's label, or, for a fleet
-        // sibling (no pairing, only the fleet rendezvous secret), the fleet
-        // name the probe itself holds for that secret.
-        let Some(name) = self.label_for_secret(secret).or_else(|| {
-            self.resil
-                .upgrade_probe
-                .get(pid)
-                .and_then(|u| u.fleet_dial.as_ref())
-                .filter(|(_, s)| s == secret)
-                .map(|(n, _)| n.clone())
-        }) else {
+        // The name this dial goes by: a pairing's label from the store, or,
+        // for a fleet sibling (no pairing, only the fleet rendezvous secret),
+        // the fleet label the link or the armed probe holds for that secret.
+        let Some(name) = self
+            .label_for_secret(secret)
+            .or_else(|| self.fleet_probe_label(pid, secret))
+        else {
             return;
         };
         let name = name.as_str();
@@ -1490,6 +1520,34 @@ impl Conn {
         {
             return;
         }
+        // A probe expects a relay link to be present (it's the one we'd upgrade
+        // AWAY from); only the cold path bails when a link already exists.
+        // #246: a link without a transport and without workers is NOT
+        // necessarily dead. A WebRTC link that just finished `establish` has
+        // exactly that shape: peer present, ICE gathering, presence
+        // Connecting. Judging it dead here is what destroyed the in-flight
+        // ICE agent about a second into the relay fallback, on every 5s direct
+        // retry, forever. A link is dead only when BOTH nothing is serving AND
+        // its peer has reached a terminal state (Failed/Closed) or is absent.
+        // Retire it BEFORE deciding the flap cooldown: its end can record the
+        // second early death, and the dial must see the cooldown it starts.
+        let link_dead = self
+            .links
+            .get(pid)
+            .map(|l| {
+                let peer_live = l.peer.as_ref().map(|p| p.is_live()).unwrap_or(false);
+                link_dead_for(
+                    peer_live,
+                    l.transport.as_ref().map(|t| t.is_dead()).unwrap_or(true),
+                    l.workers.iter().all(|w| w.is_dead()),
+                )
+            })
+            .unwrap_or(false);
+        if link_dead {
+            // The link is already dead, so destroying it loses nothing. Its
+            // PENDING is a different matter, see `supersede`.
+            self.retire_link(pid, DropReason::VerdictDown);
+        }
         // #892: direct to this device kept dying within a minute of setup.
         // While its flap cooldown runs, a Normal dial goes the way a
         // relay-committed one does (WebRTC), and the upgrade prober is armed
@@ -1556,32 +1614,6 @@ impl Conn {
                 self.rearm_committed_prober(pid, until);
             }
             return;
-        }
-        // A probe expects a relay link to be present (it's the one we'd upgrade
-        // AWAY from); only the cold path bails when a link already exists.
-        // #246: a link without a transport and without workers is NOT
-        // necessarily dead. A WebRTC link that just finished `establish` has
-        // exactly that shape: peer present, ICE gathering, presence
-        // Connecting. Judging it dead here is what destroyed the in-flight
-        // ICE agent about a second into the relay fallback, on every 5s direct
-        // retry, forever. A link is dead only when BOTH nothing is serving AND
-        // its peer has reached a terminal state (Failed/Closed) or is absent.
-        let link_dead = self
-            .links
-            .get(pid)
-            .map(|l| {
-                let peer_live = l.peer.as_ref().map(|p| p.is_live()).unwrap_or(false);
-                link_dead_for(
-                    peer_live,
-                    l.transport.as_ref().map(|t| t.is_dead()).unwrap_or(true),
-                    l.workers.iter().all(|w| w.is_dead()),
-                )
-            })
-            .unwrap_or(false);
-        if link_dead {
-            // The link is already dead, so destroying it loses nothing. Its
-            // PENDING is a different matter, see `supersede`.
-            self.retire_link(pid, DropReason::VerdictDown);
         }
         // A stale pending must not BLOCK a fresh attempt, but REMOVING it here
         // would disarm the fallback, and the two are not the same thing.
@@ -2071,13 +2103,10 @@ impl Conn {
         if self.direct_cooldown_for(pid, None).is_some() {
             return;
         }
-        let fleet_dial = self.links.get(pid).and_then(|l| {
-            let proved = l.identity_binding == BindingStrength::Proven && l.identity_device_pub.is_some();
-            (l.expected_secret.is_none() && proved)
-                .then_some(fleet_rv)
-                .flatten()
-                .map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string()))
-        });
+        let fleet_dial = self
+            .links
+            .get(pid)
+            .and_then(|l| fleet_dial_of_link(l, fleet_rv));
         // Our link to it is a relayed QUIC link: answer as a prober of our
         // own, with no commitment (a re-dial still races direct first).
         self.arm_relayed_upgrade(pid);
