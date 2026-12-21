@@ -297,3 +297,87 @@ fn an_unchanged_set_sends_one_keep_and_one_ack_over_many_passes() {
     }
     assert_eq!((keeps, acks), (1, 1), "keeps and acks over an unchanged set");
 }
+
+fn held(b: u8, up: bool) -> Held {
+    Held { binding: vec![b], rank: 0, up }
+}
+
+fn sent(on: &[u8], frame: Frame) -> Action {
+    Action::Send { on: on.to_vec(), frame }
+}
+
+fn keep_frame(b: &[u8], epoch: u64) -> Frame {
+    Frame::Keep { binding: b.to_vec(), epoch }
+}
+
+fn ack(b: &[u8], epoch: u64) -> Frame {
+    Frame::KeepAck { binding: b.to_vec(), epoch }
+}
+
+#[test]
+fn follower_switches_and_acks_only_when_the_kept_link_is_up() {
+    let good = held(5, true);
+    let proving = held(1, false);
+    let mut f = Arbiter::new(false);
+    f.on_ready(good.clone());
+    assert!(f.on_ready(proving.clone()).is_empty());
+    let keep = keep_frame(&proving.binding, 1);
+    assert!(f.on_frame(&proving.binding, keep.clone()).is_empty());
+    assert_eq!(f.primary(), Some(&good.binding));
+    assert!(f.on_ready(proving.clone()).is_empty());
+    let up = Held { up: true, ..proving.clone() };
+    assert_eq!(
+        f.on_ready(up.clone()),
+        vec![
+            Action::Primary { binding: proving.binding.clone() },
+            sent(&proving.binding, ack(&proving.binding, 1)),
+        ]
+    );
+    assert!(f.on_ready(up).is_empty());
+    assert!(f.on_frame(&proving.binding, keep).is_empty());
+}
+
+#[test]
+fn follower_acks_once_at_the_up_edge_when_already_primary() {
+    let proving = held(3, false);
+    let mut f = Arbiter::new(false);
+    f.on_ready(proving.clone());
+    assert_eq!(f.primary(), Some(&proving.binding));
+    let keep = keep_frame(&proving.binding, 7);
+    assert!(f.on_frame(&proving.binding, keep.clone()).is_empty());
+    let up = Held { up: true, ..proving.clone() };
+    assert_eq!(f.on_ready(up.clone()), vec![sent(&proving.binding, ack(&proving.binding, 7))]);
+    assert!(f.on_ready(up).is_empty());
+    assert!(f.on_frame(&proving.binding, keep).is_empty());
+}
+
+#[test]
+fn keeper_ignores_ack_on_another_link() {
+    let a = held(1, true);
+    let z = held(2, true);
+    let mut k = Arbiter::new(true);
+    assert_eq!(
+        k.on_ready(a.clone()),
+        vec![
+            sent(&a.binding, keep_frame(&a.binding, 1)),
+            Action::Primary { binding: a.binding.clone() },
+        ]
+    );
+    assert!(k.on_ready(z.clone()).is_empty());
+    let a_ack = ack(&a.binding, 1);
+    assert!(k.on_frame(&z.binding, a_ack.clone()).is_empty());
+    assert_eq!(k.held().collect::<Vec<_>>(), vec![&a.binding, &z.binding]);
+    assert_eq!(k.on_frame(&a.binding, a_ack), vec![Action::Close { binding: z.binding.clone() }]);
+}
+
+#[test]
+fn keeper_does_not_close_a_duplicate_while_the_kept_link_is_proving() {
+    let a = held(1, false);
+    let z = held(2, false);
+    let mut k = Arbiter::new(true);
+    k.on_ready(a.clone());
+    k.on_ready(z.clone());
+    let out = k.on_frame(&a.binding, ack(&a.binding, 1));
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(k.held().collect::<Vec<_>>(), vec![&a.binding, &z.binding]);
+}

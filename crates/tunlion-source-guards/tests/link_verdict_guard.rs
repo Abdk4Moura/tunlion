@@ -177,6 +177,16 @@ fn link_verdict_guard() {
     assert!(hits.is_empty(), "read the link verdict instead:\n{}", hits.join("\n"));
 }
 
+#[test]
+fn broker_rendezvous_places_through_warm_link_for() {
+    let src = tunlion_source_scan::workspace_read("crates/filament-peerloop/src/recv/dispatch.rs");
+    let prod = tunlion_source_scan::production_keeping_lines(&src);
+    let body = tunlion_source_scan::body_of(&prod, "async fn broker_fleet_rendezvous(", "}");
+    assert!(body.contains("warm_link_for("), "broker must delegate placement to warm_link_for");
+    assert!(body.contains("fleet_verified.contains(pid)"), "broker must keep only fleet_verified links");
+    assert!(!body.contains("conn.links"), "broker must not scan links itself");
+}
+
 /// Strip `#[cfg(test)]` items from a parsed token stream so unit tests on
 /// `Transport` impls are not flagged.
 fn strip_cfg_test(tokens: TokenStream) -> TokenStream {

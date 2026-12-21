@@ -79,7 +79,7 @@ pub struct Arbiter {
     epoch: u64,
     /// Keeper: the keep it announced; follower: the keep it was told.
     announced: Option<(Binding, u64)>,
-    /// Keeper: the announce the follower acked.
+    /// Keeper: the announce the follower acked; follower: the keep it acked.
     acked: Option<(Binding, u64)>,
 }
 
@@ -115,6 +115,7 @@ impl Arbiter {
         }
         if self.announced.as_ref().is_some_and(|(b, _)| b == binding) && !self.keeper {
             self.announced = None;
+            self.acked = None;
         }
         self.settle()
     }
@@ -126,18 +127,11 @@ impl Arbiter {
                 if &binding != on || self.announced.as_ref().is_some_and(|(_, e)| *e > epoch) {
                     return Vec::new();
                 }
-                let again = self.announced.as_ref() == Some(&(binding.clone(), epoch));
-                self.announced = Some((binding.clone(), epoch));
-                let mut out = self.settle();
-                // A keep held here is acked once (the decision it names).
-                let ack = Action::Send { on: binding.clone(), frame: Frame::KeepAck { binding: binding.clone(), epoch } };
-                if !again && self.held.iter().any(|h| h.binding == binding) && !out.contains(&ack) {
-                    out.push(ack);
-                }
-                out
+                self.announced = Some((binding, epoch));
+                self.settle()
             }
             (true, Frame::KeepAck { binding, epoch }) => {
-                if self.announced.as_ref() == Some(&(binding.clone(), epoch)) {
+                if &binding == on && self.announced.as_ref() == Some(&(binding.clone(), epoch)) {
                     self.acked = Some((binding, epoch));
                 }
                 self.settle()
@@ -156,7 +150,7 @@ impl Arbiter {
     fn settle(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
         if self.keeper {
-            let Some(k) = keep(&self.held).map(|h| h.binding.clone()) else {
+            let Some(k) = keep(&self.held).filter(|h| h.up).map(|h| h.binding.clone()) else {
                 self.primary = None;
                 return out;
             };
@@ -176,14 +170,17 @@ impl Arbiter {
                 }
             }
         } else {
-            // The keeper's choice, once this end holds that link; until then
-            // (or after it went) this end's own best guess. Never a close.
-            let told = self.announced.clone().filter(|(b, _)| self.held.iter().any(|h| &h.binding == b));
+            // The keeper's choice, once this end holds that link Up; until
+            // then (or after it went) this end's own best guess. Never a close.
+            let told = self
+                .announced
+                .clone()
+                .filter(|(b, _)| self.held.iter().any(|h| &h.binding == b && h.up));
             match told {
                 Some((b, e)) => {
-                    let first = self.primary.as_ref() != Some(&b);
                     self.set_primary(b.clone(), &mut out);
-                    if first {
+                    if self.acked.as_ref() != Some(&(b.clone(), e)) {
+                        self.acked = Some((b.clone(), e));
                         out.push(Action::Send { on: b.clone(), frame: Frame::KeepAck { binding: b, epoch: e } });
                     }
                 }
