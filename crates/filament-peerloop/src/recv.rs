@@ -59,20 +59,23 @@ use crate::present::{human, Progress as ProgressBar};
 /// A control write the daemon loop owns: one ordered writer per link, never
 /// awaited on the loop, so a dead or half-open peer's flow control cannot park
 /// the daemon and frames on one link keep the order the loop queued them in.
-/// A failed write marks the link dead as an event (`Ev::DropLink`); with no
-/// link identity to name, the transport itself is closed.
-pub(crate) const CONTROL_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-
+/// A write that fails because the transport is actually closed marks the link
+/// dead as an event (`Ev::DropLink`); a slow or contended write on a live
+/// transport keeps the link and retries the frame in order.
 #[derive(Clone)]
 struct QueuedControl {
     msg: serde_json::Value,
     fail: Option<(tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>, String)>,
 }
 
-type ControlWriter = tokio::sync::mpsc::UnboundedSender<QueuedControl>;
+struct ControlWriter {
+    transport: std::sync::Weak<dyn filament_transport::net::Transport>,
+    tx: tokio::sync::mpsc::UnboundedSender<QueuedControl>,
+}
 
-static CONTROL_WRITERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, ControlWriter>>> =
-    std::sync::OnceLock::new();
+static CONTROL_WRITERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, ControlWriter>>,
+> = std::sync::OnceLock::new();
 
 fn control_writers() -> &'static std::sync::Mutex<std::collections::HashMap<usize, ControlWriter>> {
     CONTROL_WRITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -89,8 +92,9 @@ pub(crate) fn spawn_control_send(
         fail: fail.map(|(conn, pid)| (conn.tx.clone(), pid.to_string())),
     };
     let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = writers.get(&key) {
-        if tx.send(queued.clone()).is_ok() {
+    writers.retain(|_, w| !w.tx.is_closed() && w.transport.strong_count() > 0);
+    if let Some(w) = writers.get(&key) {
+        if w.tx.send(queued.clone()).is_ok() {
             return;
         }
     }
@@ -98,25 +102,39 @@ pub(crate) fn spawn_control_send(
     if tx.send(queued).is_err() {
         return;
     }
-    writers.insert(key, tx);
+    let weak = Arc::downgrade(&t);
+    writers.insert(key, ControlWriter { transport: weak.clone(), tx });
     drop(writers);
     tokio::spawn(async move {
-        while let Some(q) = rx.recv().await {
-            let failed = !matches!(
-                tokio::time::timeout(CONTROL_SEND_BOUND, t.send_control(&q.msg)).await,
-                Ok(Ok(()))
-            );
-            if failed {
-                if let Some((event_tx, pid)) = q.fail {
-                    let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
-                } else {
-                    t.force_close();
+        'writer: while let Some(q) = rx.recv().await {
+            loop {
+                let Some(t) = weak.upgrade() else { break 'writer };
+                match t.send_control(&q.msg).await {
+                    Ok(()) => break,
+                    Err(_) => {
+                        if t.is_dead() || !t.is_alive() {
+                            // The transport is actually closed: mark the link
+                            // dead as an event, or close the transport when
+                            // there is no link identity to name.
+                            if let Some((event_tx, pid)) = q.fail.clone() {
+                                let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
+                            } else {
+                                t.force_close();
+                            }
+                            break 'writer;
+                        }
+                        // A slow or contended write on a live transport is
+                        // never a reason to drop the link. Keep this frame at
+                        // the head of the queue and try it again, preserving
+                        // per-link order for everything behind it.
+                        drop(t);
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
                 }
-                break;
             }
         }
         let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
-        if writers.get(&key).is_some_and(|tx| tx.is_closed()) {
+        if writers.get(&key).is_some_and(|w| w.tx.is_closed()) {
             writers.remove(&key);
         }
     });
@@ -1945,5 +1963,50 @@ mod control_writer_tests {
                 .expect("writer ended"));
         }
         assert_eq!(got, vec![1, 2, 3], "frames were reordered on one link");
+    }
+
+    struct BusyOnce {
+        done: tokio::sync::mpsc::UnboundedSender<u64>,
+        first: std::sync::atomic::AtomicBool,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for BusyOnce {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("send lock still busy: link kept");
+            }
+            let n = msg["n"].as_u64().unwrap();
+            let _ = self.done.send(n);
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        async fn flush(&self) -> anyhow::Result<()> { Ok(()) }
+        fn max_payload(&self) -> usize { 1024 }
+        fn force_close(&self) { self.closed.store(true, std::sync::atomic::Ordering::SeqCst); }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    #[tokio::test]
+    async fn a_slow_write_on_a_live_link_keeps_the_link_and_the_frame() {
+        let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
+        let link = Arc::new(BusyOnce {
+            done,
+            first: std::sync::atomic::AtomicBool::new(true),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let t: Arc<dyn Transport> = link.clone();
+        spawn_control_send(t.clone(), json!({"n": 1}), None);
+        spawn_control_send(t.clone(), json!({"n": 2}), None);
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            got.push(tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
+                .await
+                .expect("writer dropped or stalled")
+                .expect("writer ended"));
+        }
+        assert_eq!(got, vec![1, 2], "a contended frame was lost or reordered");
+        assert!(!link.closed.load(std::sync::atomic::Ordering::SeqCst), "a live link was closed on a slow write");
     }
 }

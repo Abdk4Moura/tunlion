@@ -50,7 +50,12 @@ impl RecvLoop<'_> {
         // its streams fail individually, the link stays for the next one.
         // Only a link the manager does not hold Up is dropped here.
         let heartbeat_live = conn.link_liveness(&pid).usable_for_continuity();
-        if conn.links.contains_key(&pid) && !heartbeat_live {
+        let transport_dead = conn
+            .links
+            .get(&pid)
+            .and_then(|l| l.transport.as_ref())
+            .is_some_and(|t| t.is_dead() || !t.is_alive());
+        if conn.links.contains_key(&pid) && (!heartbeat_live || transport_dead) {
             log.debug(&format!(
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
             ));
