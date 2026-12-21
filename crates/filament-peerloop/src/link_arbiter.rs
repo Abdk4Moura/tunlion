@@ -103,6 +103,11 @@ impl Arbiter {
         self.primary.as_ref()
     }
 
+    /// Is this end the keeper for the device?
+    pub fn keeper(&self) -> bool {
+        self.keeper
+    }
+
     /// The links held now, by binding.
     pub fn held(&self) -> impl Iterator<Item = &Binding> {
         self.held.iter().map(|h| &h.binding)

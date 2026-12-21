@@ -4,6 +4,7 @@ name: mesh-matrix
 #   - the fixed journeys of proofs/rulebook on a real mesh, in both service modes;
 #   - 200 random rule-book sequences on a real mesh (shards x sequences below);
 #   - the simulator at 10,000 sequences (tests/dst_rulebook.rs);
+#   - the in-process link fuzzer at its fixed default budget (tests/dst_link_fuzz.rs);
 #   - the fleet-shaped journeys: a fleet built on the PREVIOUS build (legacy invitation
 #     file, reset and re-join, a device left on the old build), upgraded in place, then
 #     every pair probed, with the membership and no-stale-view invariants checked;
@@ -182,8 +183,35 @@ jobs:
         if: always()
         with: {name: sim-fuzz, path: mesh-out}
 
+  dst-link-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mesh-matrix-sim-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mesh-matrix-sim-
+      - name: In-process deterministic link fuzz
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: |
+          set -o pipefail
+          mkdir -p mesh-out
+          cargo test --locked -p tunlion-peerloop --features sim --test dst_link_fuzz --no-run
+          timeout --kill-after=10s 900s cargo test --locked -p tunlion-peerloop --features sim --test dst_link_fuzz -- --nocapture --test-threads=1 2>&1 | tee mesh-out/dst-link-fuzz.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: dst-link-fuzz, path: mesh-out}
+
   gate:
-    needs: [journeys, fuzz, sim-fuzz]
+    needs: [journeys, fuzz, sim-fuzz, dst-link-fuzz]
     if: always()
     runs-on: ubuntu-latest
     steps:

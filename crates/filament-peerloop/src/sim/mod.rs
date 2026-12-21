@@ -8,6 +8,7 @@ pub mod oneshot;
 pub mod semantic;
 pub mod sender;
 pub mod store;
+pub mod link_trace;
 pub mod world;
 
 pub use assertions::{
@@ -20,6 +21,7 @@ pub use semantic::{
     NodeProtoState, ProtoEvent, SemanticAction, SemanticFault, SemanticTrigger, SignalMsgKind,
     StateEdge, StateTransition,
 };
+pub use link_trace::LinkEvent;
 pub use world::{
     CapStatusResult, L3Routes, NodeSpec, OneShotDial, ScheduledFault, SimConfig, SimSend, SimMutant, SimOutcome, SimTraceEntry,
     SimWorld,

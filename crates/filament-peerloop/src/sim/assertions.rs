@@ -182,7 +182,8 @@ pub fn evaluate_oracles(outcome: &SimOutcome, config: &SimConfig) -> Vec<OracleV
                     | Fault::SlowDisk { .. }
                     | Fault::ClearSlowDisk { .. }
                     | Fault::BlackholeData { .. }
-                    | Fault::LosePeerLeft { .. } => {}
+                    | Fault::LosePeerLeft { .. }
+                    | Fault::NetworkChange { .. } => {}
                 }
             }
         } else {

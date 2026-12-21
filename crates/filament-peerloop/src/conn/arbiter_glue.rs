@@ -85,6 +85,22 @@ impl Conn {
         closes
     }
 
+    #[cfg(feature = "sim")]
+    fn record_arbiter(&self, key: [u8; 32]) {
+        let (keeper, primary, held) = match self.arbiters.get(&key) {
+            Some(a) => (a.keeper(), a.primary().cloned(), a.held().cloned().collect()),
+            None => (false, None, Vec::new()),
+        };
+        crate::sim::link_trace::record(crate::sim::LinkEvent::Arbiter {
+            at_ms: filament_transport::clock::now_ms(),
+            uid: self.my_uid.clone(),
+            key,
+            keeper,
+            primary,
+            held,
+        });
+    }
+
     /// `pid` now serves requests for a proven key: it joins that device's
     /// arbiter. Returns the links the arbiter closes.
     pub fn arbiter_link_ready(&mut self, pid: &str, ours: &[u8; 32]) -> Vec<String> {
@@ -93,7 +109,10 @@ impl Conn {
         };
         let keeper = crate::link_arbiter::is_keeper(ours, &key);
         let actions = self.arbiters.entry(key).or_insert_with(|| Arbiter::new(keeper)).on_ready(held);
-        self.arbiter_act(key, actions)
+        let closes = self.arbiter_act(key, actions);
+        #[cfg(feature = "sim")]
+        self.record_arbiter(key);
+        closes
     }
 
     /// A link's verdict changed: refresh its registered device using the
@@ -106,7 +125,10 @@ impl Conn {
             return Vec::new();
         };
         let actions = arb.on_ready(held);
-        self.arbiter_act(key, actions)
+        let closes = self.arbiter_act(key, actions);
+        #[cfg(feature = "sim")]
+        self.record_arbiter(key);
+        closes
     }
 
     /// A `link-keep` or `link-keep-ack` arrived on `pid`. Returns the links the
@@ -120,7 +142,10 @@ impl Conn {
         let arb = self.arbiters.entry(key).or_insert_with(|| Arbiter::new(keeper));
         let mut actions = arb.on_ready(held.clone());
         actions.extend(arb.on_frame(&held.binding, frame));
-        self.arbiter_act(key, actions)
+        let closes = self.arbiter_act(key, actions);
+        #[cfg(feature = "sim")]
+        self.record_arbiter(key);
+        closes
     }
 
     /// The one unlink: a link that leaves leaves its arbiter. An arbiter with
@@ -138,6 +163,8 @@ impl Conn {
         }
         let closes = self.arbiter_act(key, actions);
         self.arbiter_closes.extend(closes);
+        #[cfg(feature = "sim")]
+        self.record_arbiter(key);
     }
 
     /// The peer closed `pid` on purpose and said so (a `link-close`: a path

@@ -124,12 +124,19 @@ pub struct ResilienceState {
 /// are the rule.
 #[cfg(not(feature = "test-hooks"))]
 pub fn direct_flap_params() -> crate::link_manager::FlapParams {
+    #[cfg(feature = "sim")]
+    if let Some(p) = crate::sim_rt::sim_flap_params() {
+        return p;
+    }
     crate::link_manager::FlapParams::DEFAULT
 }
 
 /// See the release-build twin above.
 #[cfg(feature = "test-hooks")]
 pub fn direct_flap_params() -> crate::link_manager::FlapParams {
+    if let Some(p) = crate::sim_rt::sim_flap_params() {
+        return p;
+    }
     let env_ms = |k: &str| {
         std::env::var(k)
             .ok()
