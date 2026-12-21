@@ -11937,8 +11937,8 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
 
 /// A peer whose daemon loop is wedged while its transport lives gets no ack
 /// from its carrier (`LoopProgress`). Seen from here that is ack silence on a
-/// live transport: the verdict must go Suspect, then Down, and a Suspect link
-/// still carries requests (keep going), a Down link does not.
+/// live transport: the verdict must go Suspect, then Down, and neither is
+/// online: `devices` does not list it and reach and exec do not place it.
 #[tokio::test]
 async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -11960,14 +11960,20 @@ async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
     assert!(up(&conn), "premise: {:?}", conn.link_liveness("sid-mac"));
+    assert!(conn.link_answers("sid-mac"), "premise: an Up link is online");
     assert!(warm_link_for(&conn, &key_name).is_some(), "premise: an Up link is placed");
 
     // The peer's loop wedges: the transport is alive and connected, and says
-    // nothing.
+    // nothing. Silence is not online: the one verdict `devices` lists by is
+    // the one placement reads, so reach and exec do not claim it either.
     t.acks_on.store(false, Ordering::Relaxed);
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
-    assert!(warm_link_for(&conn, &key_name).is_some(), "a Suspect link keeps going: it carries the exec at once");
+    assert!(!conn.link_answers("sid-mac"), "a Suspect link is not online: devices does not list it");
+    assert!(
+        warm_link_for(&conn, &key_name).is_none(),
+        "a Suspect link is not online: reach and exec must not place it"
+    );
     conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
     assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
