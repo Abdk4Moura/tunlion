@@ -75,9 +75,9 @@ fn no_blocking_helper_or_store_io_in_async_loop() {
 
 /// A control send awaited on the daemon loop can park forever on a dead or
 /// half-open transport's flow control. The channel-ready path (including its
-/// identity challenge) must use the bounded send.
+/// identity challenge) must queue the send on the per-link ordered writer.
 #[test]
-fn channel_ready_sends_control_through_the_bounded_helper() {
+fn channel_ready_sends_control_through_the_writer() {
     let files = [
         "crates/filament-peerloop/src/recv/dispatch/handlers/channel_ready.rs",
         "crates/filament-peerloop/src/recv/identity.rs",
