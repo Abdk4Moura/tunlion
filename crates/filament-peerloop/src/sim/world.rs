@@ -1336,7 +1336,7 @@ async fn send_ctl_req(
     kind: ReqKind,
 ) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (client, server) = ControlStream::pair().await.ok()?;
+    let (client, server) = ControlStream::sim_pair();
     let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {
@@ -1629,6 +1629,7 @@ impl SimWorld {
             sim_rt::reset_sim_rng(config.seed);
             sim_rt::reset_sim_telemetry();
             reset_assertions();
+            crate::owner_ask::link::reset_sim_state();
             crate::sim::link_trace::reset();
             sim_rt::set_sim_flap_params(config.flap_params);
             sim_rt::set_sim_blocking_inline(true);

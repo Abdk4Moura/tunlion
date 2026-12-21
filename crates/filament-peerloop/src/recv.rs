@@ -815,7 +815,7 @@ pub async fn verify_incoming(inc: &IncomingFile) -> VerifyResult {
     };
     // Sync file to disk before hashing.
     let f = inc.file.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::sim_rt::run_blocking(move || {
         let _ = f.sync_all();
     })
     .await;
@@ -861,7 +861,7 @@ pub async fn verify_incoming(inc: &IncomingFile) -> VerifyResult {
     }
 
     let path = inc.part_path.clone();
-    let got = tokio::task::spawn_blocking(move || full_hash(&path))
+    let got = crate::sim_rt::run_blocking(move || full_hash(&path))
         .await
         .ok()
         .flatten();

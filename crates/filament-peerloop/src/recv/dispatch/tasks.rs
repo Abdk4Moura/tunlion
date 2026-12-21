@@ -70,7 +70,7 @@ pub(super) fn spawn_owner_ask_push(
         let push = async move {
             let keys: Vec<([u8; 32], String)> = links.iter().map(|(d, pid, _)| (*d, pid.clone())).collect();
             let Ok(frames) =
-                tokio::task::spawn_blocking(move || crate::owner_ask::link::due_frames(&dir, &keys)).await
+                crate::sim_rt::run_blocking(move || crate::owner_ask::link::due_frames(&dir, &keys)).await
             else {
                 return;
             };
@@ -126,12 +126,12 @@ pub(super) fn spawn_owner_ask_frame(prev: Option<tokio::task::JoinHandle<()>>, j
         let OwnerAskJob { dir, host, me, peer, who, transport, log, work } = job;
         let (kind, frame, ask_id) = match work {
             OwnerAskWork::Flood(n) => {
-                let _ = tokio::task::spawn_blocking(move || link::note_flood(&dir, &peer, n)).await;
+                let _ = crate::sim_rt::run_blocking(move || link::note_flood(&dir, &peer, n)).await;
                 return;
             }
             OwnerAskWork::Frame { kind, frame, ask_id } => (kind, frame, ask_id),
         };
-        let work = tokio::task::spawn_blocking(move || -> (Option<Value>, Option<&'static str>) {
+        let work = crate::sim_rt::run_blocking(move || -> (Option<Value>, Option<&'static str>) {
             match kind.as_str() {
                 link::ASK => {
                     let sign = |m: &[u8]| host.device_sign_bytes(m).ok();
