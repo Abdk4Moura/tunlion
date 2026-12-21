@@ -1175,6 +1175,8 @@ impl RecvLoop<'_> {
                 #[cfg(feature = "mesh")]
                 ref mut l3_status,
                 #[cfg(feature = "mesh")]
+                ref mut l3_last_ready,
+                #[cfg(feature = "mesh")]
                 ref mut l3_status_json,
                 #[cfg(feature = "mesh")]
                 ref mut last_l3_tick,
@@ -1189,12 +1191,9 @@ impl RecvLoop<'_> {
         if daemon && last_l3_tick.elapsed() >= Duration::from_secs(1) {
             *last_l3_tick = Instant::now();
             if let Some(m) = l3.as_ref() {
-                if l3_status.is_ready() && !m.l3_live() {
-                    *l3_status = L3Status::down(
-                        l3_mode_word(m.is_userspace()),
-                        "the L3 endpoint stopped after it was reported ready",
-                    );
-                    *l3_status_json = serde_json::to_value(&l3_status).unwrap_or_else(|_| {
+                let mode = l3_mode_word(m.is_userspace());
+                if reconcile_l3_status(l3_status, l3_last_ready, m.l3_live(), mode) {
+                    *l3_status_json = serde_json::to_value(&*l3_status).unwrap_or_else(|_| {
                         json!({"state": "down", "mode": "none", "reason": "L3 endpoint lost"})
                     });
                 }
@@ -1421,6 +1420,38 @@ impl RecvLoop<'_> {
     }
 }
 
+/// Reconcile the published endpoint status with liveness: a ready endpoint
+/// that stopped is downgraded and remembered; once live again the exact ready
+/// status (mode, native IPv4 address problem) returns. A status that was never
+/// ready (startup failure or starting) is never promoted. Returns whether the
+/// published status changed.
+#[cfg(feature = "mesh")]
+fn reconcile_l3_status(
+    status: &mut L3Status,
+    last_ready: &mut Option<L3Status>,
+    live: bool,
+    mode: &str,
+) -> bool {
+    if !live {
+        if status.is_ready() {
+            *last_ready = Some(std::mem::replace(
+                status,
+                L3Status::down(mode, "the L3 endpoint stopped after it was reported ready"),
+            ));
+            true
+        } else {
+            false
+        }
+    } else if status.is_ready() {
+        false
+    } else if let Some(ready) = last_ready.take() {
+        *status = ready;
+        true
+    } else {
+        false
+    }
+}
+
 /// What the loop knows of one link when it decides whether to sync it.
 pub(in crate::recv::dispatch) struct LinkSeen {
     pub pid: String,
@@ -1455,6 +1486,65 @@ pub(in crate::recv::dispatch) fn links_due_hello(
         due.push((l.pid.clone(), key));
     }
     due
+}
+
+#[cfg(all(test, feature = "mesh"))]
+mod l3_status_tests {
+    use super::*;
+
+    /// `l3_tick` changes the endpoint status through the one decision, not an
+    /// ad hoc downgrade that cannot be reversed when the endpoint recovers.
+    #[test]
+    fn l3_tick_uses_the_status_decision() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("upkeep.rs"));
+        let start = src.find("async fn l3_tick").expect("l3_tick");
+        let tick = &src[start..];
+        assert!(
+            tick.contains("reconcile_l3_status("),
+            "l3_tick must use reconcile_l3_status"
+        );
+        assert!(
+            tick.contains("l3_last_ready"),
+            "l3_tick must keep the last ready status"
+        );
+        assert_eq!(
+            src.matches("L3Status::down(").count(),
+            1,
+            "only reconcile_l3_status may downgrade the endpoint status"
+        );
+    }
+
+    #[test]
+    fn a_repaired_endpoint_restores_its_ready_status_and_address_problem() {
+        let ready = L3Status::ready("kernel")
+            .with_v4_problem(Some("IPv4 198.18.194.149 not installed on tunlion0: x".into()));
+        let mut status = ready.clone();
+        let mut last_ready = None;
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready);
+
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, false, "kernel"));
+        assert_eq!(status.state, "down");
+        assert_eq!(status.mode, "kernel");
+        assert!(status.reason.is_some());
+
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready, "mode and native IPv4 address problem restored");
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+    }
+
+    #[test]
+    fn a_startup_failure_or_starting_status_is_never_promoted() {
+        let down = L3Status::down("none", "no TUN");
+        let mut status = down.clone();
+        let mut last_ready = None;
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, down, "a startup failure stays down when live flips");
+
+        let mut status = L3Status::starting("kernel");
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status.state, "starting", "starting is not a previous ready");
+    }
 }
 
 #[cfg(test)]

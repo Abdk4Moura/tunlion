@@ -290,6 +290,10 @@ pub(super) struct MeshState {
     pub(super) l3_rejudged: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
+    /// The last ready status, so a repaired endpoint restores its mode and
+    /// native IPv4 address problem instead of staying down after a loss.
+    #[cfg(feature = "mesh")]
+    pub(super) l3_last_ready: Option<L3Status>,
     pub(super) l3_status_json: Value,
     #[cfg(feature = "mesh")]
     pub(super) last_l3_tick: Instant,

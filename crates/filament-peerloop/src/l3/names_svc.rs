@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::anyhow;
+
 use super::dns::{self, Entry, Upstream, Zone};
 use super::gate::HostAccess;
 use crate::host::LogSink;
@@ -51,6 +53,9 @@ struct State {
     /// name -> (verdict, unix seconds checked). Only settled verdicts persist.
     checked: BTreeMap<String, (Upstream, u64)>,
     reg: Reg,
+    /// A live check found the OS registration missing; the next rebuild
+    /// applies it again within the failure backoff.
+    reapply: bool,
 }
 
 /// The OS registration, as far as this daemon knows it.
@@ -81,11 +86,17 @@ pub(crate) fn desired(apexes: &[String], host_domains: &[String]) -> Vec<String>
 }
 
 /// Whether to apply `want` now. Pure.
-pub(crate) fn due(reg: &Reg, want: &Vec<String>, now: u64) -> bool {
+pub(crate) fn due(reg: &Reg, want: &[String], now: u64) -> bool {
     match reg.failed {
-        Some((at, n)) => reg.failed_want.as_ref() != Some(want) || now >= at.saturating_add(backoff(n)),
-        None => reg.applied.as_ref() != Some(want),
+        Some((at, n)) => reg.failed_want.as_deref() != Some(want) || now >= at.saturating_add(backoff(n)),
+        None => reg.applied.as_deref() != Some(want),
     }
+}
+
+/// Whether to apply `want` now, including a live check's request to apply
+/// again: it cannot override an active failure backoff. Pure.
+pub(crate) fn due_with_live(reg: &Reg, want: &[String], now: u64, reapply: bool) -> bool {
+    due(reg, want, now) || (reapply && reg.failed.is_none())
 }
 
 /// Whether applying `want` needs the OS at all. Withdrawing what was never
@@ -213,10 +224,183 @@ pub(crate) fn without_ours(mut domains: Vec<String>, apexes: &[String]) -> Vec<S
     domains
 }
 
+/// Did the OS answer the record with its own overlay address? Pure.
+pub(crate) fn resolution_matches(addrs: &[IpAddr], entry: &Entry) -> bool {
+    addrs.iter().any(|a| match a {
+        IpAddr::V6(v6) => *v6 == entry.v6,
+        IpAddr::V4(v4) => entry.v4 == Some(*v4),
+    })
+}
+
+/// One served record under each wanted apex: the bare name under the first
+/// (which is the searched `b.<mesh>`), qualified under the others. A bare
+/// name the host shadows is asked qualified instead. Pure.
+pub(crate) fn live_probes(zone: &Zone, merged: &[Entry], want: &[String]) -> Vec<(String, Entry)> {
+    let mut out = Vec::new();
+    for (i, apex) in want.iter().enumerate() {
+        let found = merged.iter().find_map(|e| {
+            let bare = if i == 0 { zone.resolve(&e.name) } else { None };
+            let (name, hit) = match bare {
+                Some(hit) if hit.v6 == e.v6 && hit.v4 == e.v4 => (dns::canonical(&e.name), hit),
+                _ => {
+                    let qualified = format!("{}.{}", dns::canonical(&e.name), apex);
+                    let hit = zone.resolve(&qualified)?;
+                    (qualified, hit)
+                }
+            };
+            (hit.v6 == e.v6 && hit.v4 == e.v4).then(|| (name, hit.clone()))
+        });
+        if let Some(probe) = found {
+            out.push(probe);
+        }
+    }
+    out
+}
+
+/// Resolve `name` through the system resolver and match `entry`'s overlay
+/// address. Blocking: callers run it off the runtime.
+fn resolves_to_overlay(name: &str, entry: &Entry) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (name, 0).to_socket_addrs() else { return false };
+    let addrs: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    resolution_matches(&addrs, entry)
+}
+
+/// Linux readback: our link holds exactly the desired plan's domains and the
+/// responder, and nothing stale. Pure.
+pub(crate) fn resolved_registration_matches(
+    link: Option<i32>,
+    rows: &[(i32, String, bool)],
+    has_responder: bool,
+    want: &[String],
+) -> bool {
+    let mut observed: Vec<(String, bool)> = rows
+        .iter()
+        .filter(|(i, _, _)| Some(*i) == link)
+        .map(|(_, d, routing)| (dns::canonical(d.trim_start_matches('~')), *routing))
+        .collect();
+    observed.sort();
+    observed.dedup();
+    match super::resolve1::plan(dns::RESPONDER_V6, want) {
+        Some(plan) => {
+            let mut expected: Vec<(String, bool)> =
+                plan.domains.iter().map(|(d, routing)| (dns::canonical(d), *routing)).collect();
+            expected.sort();
+            expected.dedup();
+            has_responder && observed == expected
+        }
+        None => !has_responder && observed.is_empty(),
+    }
+}
+
+/// macOS readback: the responder blocks and every domain they hold. Pure.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn scutil_responder(scutil: &str) -> (bool, BTreeSet<String>) {
+    fn value(line: &str) -> Option<&str> {
+        line.split_once(':').map(|(_, v)| v.trim())
+    }
+    let responder = dns::RESPONDER_V6.to_string();
+    let mut blocks: Vec<(Vec<String>, bool)> = Vec::new();
+    for line in scutil.lines().map(str::trim) {
+        if line.starts_with("resolver #") {
+            blocks.push((Vec::new(), false));
+            continue;
+        }
+        let Some(block) = blocks.last_mut() else { continue };
+        if line.starts_with("search domain") || line.starts_with("domain") {
+            if let Some(v) = value(line) {
+                let d = dns::canonical(v);
+                if !d.is_empty() {
+                    block.0.push(d);
+                }
+            }
+        } else if line.starts_with("nameserver") {
+            if value(line).is_some_and(|v| dns::canonical(v) == responder) {
+                block.1 = true;
+            }
+        }
+    }
+    let mut has_responder = false;
+    let mut domains = BTreeSet::new();
+    for (d, ours) in blocks {
+        if ours {
+            has_responder = true;
+            domains.extend(d);
+        }
+    }
+    (has_responder, domains)
+}
+
+/// macOS readback compared with the wanted apexes plus the searched bare
+/// domain of the first. Pure.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn scutil_registration_matches(scutil: &str, want: &[String]) -> bool {
+    let (has_responder, observed) = scutil_responder(scutil);
+    let expected: BTreeSet<String> = want
+        .iter()
+        .map(|m| dns::canonical(m))
+        .chain(want.first().map(|m| dns::bare_domain(&dns::canonical(m))))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if expected.is_empty() {
+        !has_responder && observed.is_empty()
+    } else {
+        has_responder && observed == expected
+    }
+}
+
+/// Windows: read back our NRPT rules (`rule|<namespace>|<servers>`) and our
+/// adapter's suffix (`suffix|<value>`). Pure.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_registration_script(dev: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; \
+         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | \
+         ForEach-Object {{ 'rule|' + $_.Namespace + '|' + (($_.NameServers | ForEach-Object {{ $_ -replace '%.*$', '' }}) -join ',') }}; \
+         $s = (Get-DnsClient -InterfaceAlias '{dev}').ConnectionSpecificSuffix; \
+         if ($s) {{ 'suffix|' + $s }} else {{ 'suffix|' }}"
+    )
+}
+
+/// Windows readback compared with the wanted NRPT rules, responder and bare
+/// adapter suffix. Pure.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_registration_matches(readback: &str, want: &[String]) -> bool {
+    let mut rules: Vec<(String, BTreeSet<String>)> = Vec::new();
+    let mut suffix: Option<String> = None;
+    for line in readback.lines().map(|l| l.trim_end_matches('\r').trim()) {
+        if let Some(rest) = line.strip_prefix("rule|") {
+            let Some((namespace, servers)) = rest.split_once('|') else { return false };
+            let namespace = dns::canonical(namespace.trim_start_matches('.'));
+            let servers: BTreeSet<String> = servers
+                .split(',')
+                .map(|s| dns::canonical(s.trim().trim_start_matches('[').trim_end_matches(']')))
+                .filter(|s| !s.is_empty())
+                .collect();
+            rules.push((namespace, servers));
+        } else if let Some(s) = line.strip_prefix("suffix|") {
+            suffix = Some(dns::canonical(s));
+        }
+    }
+    let Some(suffix) = suffix else { return false };
+    let expected: BTreeSet<String> = want.iter().map(|m| dns::canonical(m)).collect();
+    let observed: BTreeSet<String> = rules.iter().map(|(ns, _)| ns.clone()).collect();
+    if rules.len() != expected.len() || observed != expected {
+        return false;
+    }
+    let responder = dns::RESPONDER_V6.to_string();
+    if rules.iter().any(|(_, servers)| servers.len() != 1 || !servers.contains(&responder)) {
+        return false;
+    }
+    let expected_suffix =
+        want.first().map(|m| dns::bare_domain(&dns::canonical(m))).unwrap_or_default();
+    suffix == expected_suffix
+}
+
 pub(crate) struct NameService {
     /// The kernel TUN's name; `None` on the userspace netstack, where there is
     /// no route to the responder and so nothing to register with the OS.
-    dev: Option<String>,
+    dev: RwLock<Option<String>>,
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     pub(crate) log: Arc<dyn LogSink>,
     /// Where settled verdicts persist (`None`: memory only).
@@ -225,6 +409,7 @@ pub(crate) struct NameService {
     state: Mutex<State>,
     running: AtomicBool,
     again: AtomicBool,
+    done: tokio::sync::Notify,
 }
 
 fn now_secs() -> u64 {
@@ -241,7 +426,7 @@ impl NameService {
         let checked = cache.as_deref().map(load_checked).unwrap_or_default();
         let known = cache.as_deref().map(|c| load_known(&known_path(c))).unwrap_or_default();
         NameService {
-            dev,
+            dev: RwLock::new(dev),
             access,
             log,
             cache,
@@ -249,6 +434,19 @@ impl NameService {
             state: Mutex::new(State { checked, known, ..State::default() }),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn dev(&self) -> Option<String> {
+        self.dev.read().map(|d| d.clone()).unwrap_or(None)
+    }
+
+    fn set_dev(&self, dev: &str) {
+        if let Ok(mut slot) = self.dev.write() {
+            if slot.is_some() {
+                *slot = Some(dev.to_string());
+            }
         }
     }
 
@@ -303,16 +501,16 @@ impl NameService {
         out
     }
 
-    fn rebuild_soon(self: &Arc<Self>) {
+    fn rebuild_soon(self: &Arc<Self>) -> bool {
         // Single flight: a rebuild already running picks this one up.
         if self.running.swap(true, Ordering::AcqRel) {
             self.again.store(true, Ordering::Release);
-            return;
+            return true;
         }
         let me = self.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             self.running.store(false, Ordering::Release);
-            return;
+            return false;
         };
         // On the runtime: the OS registration is awaited (the network
         // helper's request, the resolver's bus call), and only the blocking
@@ -332,6 +530,7 @@ impl NameService {
                 me.rebuild_soon();
             }
         });
+        true
     }
 
     /// Keep the zone current: a mesh name signed elsewhere arrives by gossip,
@@ -348,10 +547,80 @@ impl NameService {
         }))
     }
 
+    /// Does the OS resolve a served record to our overlay, or hold the
+    /// registration when there is no record to query? Live truth, never the
+    /// remembered `applied`.
+    pub(super) async fn registration_intact(&self) -> anyhow::Result<bool> {
+        let Some(dev) = self.dev() else { return Ok(true) };
+        let zone = self.zone();
+        let apexes: Vec<String> = zone.apexes().into_iter().map(str::to_string).collect();
+        let (_, search) = tokio::task::spawn_blocking(read_resolv_conf)
+            .await
+            .map_err(|e| anyhow!("read resolver settings task failed: {e}"))?;
+        let domains = without_ours(host_domains(&dev, &search).await, &apexes);
+        let want = desired(&apexes, &domains);
+        let probes = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            live_probes(&zone, &st.merged, &want)
+        };
+        if !want.is_empty() && probes.len() == want.len() {
+            let intact = tokio::task::spawn_blocking(move || {
+                probes.iter().all(|(name, entry)| resolves_to_overlay(name, entry))
+            })
+            .await
+            .map_err(|e| anyhow!("name resolution task failed: {e}"))?;
+            return Ok(intact);
+        }
+        registration_readback(&dev, &want).await
+    }
+
+    /// Point the rebuilder at `dev` (a replacement device has a new name),
+    /// apply again through the existing single-flight owner within the failure
+    /// backoff, and report success only if live resolution or readback now
+    /// confirms the registration.
+    pub(super) async fn repair_registration(self: &Arc<Self>, dev: &str) -> anyhow::Result<()> {
+        if self.dev().is_none() {
+            return Ok(());
+        }
+        self.set_dev(dev);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.reapply = true;
+        }
+        if !self.rebuild_soon() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.reapply = false;
+            return Err(anyhow!("the names rebuild has no runtime"));
+        }
+        self.wait_rebuilt().await;
+        if self.registration_intact().await? {
+            Ok(())
+        } else {
+            Err(anyhow!("name registration on {dev} is not intact after repair"))
+        }
+    }
+
+    async fn wait_rebuilt(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = self.state.lock().unwrap_or_else(|e| e.into_inner()).reapply;
+            if !pending && !self.running.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// One rebuild: the zone (files, the hosts file, the upstream checks:
     /// blocking work, on the blocking pool), then the OS registration, awaited
     /// on the runtime.
     async fn rebuild(self: &Arc<Self>) {
+        let reapply = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut st.reapply)
+        };
         let me = self.clone();
         let Ok(Some(z)) = tokio::task::spawn_blocking(move || me.rebuild_zone()).await else { return };
         // Checked on every rebuild (every 30 s, and on every refresh), so a
@@ -361,10 +630,10 @@ impl NameService {
         let want = desired(&z.apexes, &domains);
         let call = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !due(&st.reg, &want, z.now) {
+            if !due_with_live(&st.reg, &want, z.now, reapply) {
                 return;
             }
-            needs_call(&st.reg, &want, LINK_SCOPED)
+            needs_call(&st.reg, &want, LINK_SCOPED) || (reapply && st.reg.failed.is_none())
         };
         let result = if call { register(&z.dev, &want).await } else { Ok(Applied::all(&want)) };
         if result.is_err() && !want.is_empty() {
@@ -462,7 +731,7 @@ impl NameService {
         if let Ok(mut z) = self.zone.write() {
             *z = zone;
         }
-        let dev = self.dev.clone()?;
+        let dev = self.dev()?;
         Some(RebuiltZone { dev, search, apexes, now })
     }
 
@@ -547,6 +816,7 @@ struct RebuildLatch(Arc<NameService>);
 impl Drop for RebuildLatch {
     fn drop(&mut self) {
         self.0.running.store(false, Ordering::Release);
+        self.0.done.notify_waiters();
     }
 }
 
@@ -558,9 +828,11 @@ impl Drop for NameService {
     /// shutdown, on whichever thread drops the endpoint.
     fn drop(&mut self) {
         #[cfg(any(target_os = "macos", windows))]
-        if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
-            if st.reg.applied.as_ref().is_some_and(|a| !a.is_empty()) {
-                let _ = register_blocking(dev, &[]);
+        if let Some(dev) = self.dev() {
+            if let Ok(st) = self.state.lock() {
+                if st.reg.applied.as_ref().is_some_and(|a| !a.is_empty()) {
+                    let _ = register_blocking(&dev, &[]);
+                }
             }
         }
     }
@@ -733,6 +1005,54 @@ async fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     }
     let _ = dev;
     search.to_vec()
+}
+
+/// What the OS holds for our names, read live on each platform. Used when
+/// there is no served record to ask the system resolver for.
+async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let link = match super::resolve1::ifindex(dev) {
+            Ok(link) => Some(link),
+            Err(_) if want.is_empty() => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        let Ok(rows) = super::resolve1::domains().await else { return Ok(want.is_empty()) };
+        let has_responder = super::resolve1::has_dns(dev, dns::RESPONDER_V6).await;
+        Ok(resolved_registration_matches(link, &rows, has_responder, want))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::task::spawn_blocking(|| super::command("/usr/sbin/scutil").arg("--dns").output())
+            .await
+            .map_err(|e| anyhow!("scutil task failed: {e}"))?;
+        let Ok(out) = out else { return Ok(false) };
+        if !out.status.success() {
+            return Ok(false);
+        }
+        Ok(scutil_registration_matches(&String::from_utf8_lossy(&out.stdout), want))
+    }
+    #[cfg(windows)]
+    {
+        let dev = dev.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            super::command("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &windows_registration_script(&dev)])
+                .output()
+        })
+        .await
+        .map_err(|e| anyhow!("registration readback task failed: {e}"))?;
+        let Ok(out) = out else { return Ok(false) };
+        if !out.status.success() {
+            return Ok(false);
+        }
+        Ok(windows_registration_matches(&String::from_utf8_lossy(&out.stdout), want))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (dev, want);
+        Ok(false)
+    }
 }
 
 /// Does `label` resolve anywhere else on this host: as a single-label name
@@ -1442,6 +1762,193 @@ mod tests {
         // A real host domain under the mesh name still counts.
         let real = without_ours(vec!["office.lab".into()], &["lab".to_string()]);
         assert_eq!(dns::domain_taken("lab", &real), Some("office.lab"));
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    fn probe_entry(name: &str, n: u16) -> Entry {
+        Entry {
+            name: name.into(),
+            v6: std::net::Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 1, 0, 0, 0, n),
+            v4: Some(std::net::Ipv4Addr::new(198, 18, 0, n as u8)),
+        }
+    }
+
+    fn v(x: &[&str]) -> Vec<String> {
+        x.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Live DNS resolution counts only the overlay address of the exact zone
+    /// record: a public answer, another device or no answer is not our names.
+    #[test]
+    fn live_resolution_must_match_the_zone_record_overlay_address() {
+        let e = probe_entry("dvps", 7);
+        assert!(resolution_matches(&[IpAddr::V6(e.v6)], &e));
+        assert!(resolution_matches(&[IpAddr::V4(e.v4.unwrap())], &e));
+        assert!(resolution_matches(&[IpAddr::V4("192.168.1.7".parse().unwrap()), IpAddr::V6(e.v6)], &e));
+        assert!(!resolution_matches(&[IpAddr::V4("192.168.1.7".parse().unwrap())], &e));
+        assert!(!resolution_matches(&[IpAddr::V6(probe_entry("other", 8).v6)], &e));
+        assert!(!resolution_matches(&[], &e));
+    }
+
+    /// The probe is a served record under each wanted apex, never a bare name
+    /// that the host shadows.
+    #[test]
+    fn live_probe_uses_a_served_zone_record_under_each_wanted_apex() {
+        let e = probe_entry("dvps", 7);
+        let z = Zone::new(Some("lab"), vec![e.clone()], &["dvps".to_string()].into_iter().collect())
+            .with_local_name(Some("lion"));
+        let probes = live_probes(&z, &[e.clone()], &v(&["lab", "lion"]));
+        assert_eq!(
+            probes,
+            vec![("dvps.lab".to_string(), e.clone()), ("dvps.lion".to_string(), e.clone())]
+        );
+        assert_eq!(live_probes(&z, &[probe_entry("dvps", 7)], &v(&["lion"])).len(), 1);
+        assert!(live_probes(&z, &[], &v(&["lab"])).is_empty());
+        // An unshadowed first apex is asked bare, which proves the search
+        // domain; the second apex is asked qualified.
+        let clear = Zone::new(Some("lab"), vec![e.clone()], &BTreeSet::new()).with_local_name(Some("lion"));
+        let probes = live_probes(&clear, &[e.clone()], &v(&["lab", "lion"]));
+        assert_eq!(
+            probes,
+            vec![("dvps".to_string(), e.clone()), ("dvps.lion".to_string(), e)]
+        );
+    }
+
+    /// Linux readback: our link holds exactly the desired plan's domains and
+    /// the responder, and nothing stale.
+    #[test]
+    fn resolved_readback_compares_the_plan_and_rejects_missing_or_stale() {
+        let want = v(&["lab", "lion"]);
+        let mut rows = vec![
+            (7, "~lab".to_string(), true),
+            (7, "lion".to_string(), true),
+            (7, "b.lab".to_string(), false),
+            (9, "other".to_string(), true),
+        ];
+        assert!(resolved_registration_matches(Some(7), &rows, true, &want));
+        assert!(!resolved_registration_matches(Some(7), &rows, false, &want), "no responder on the link");
+        rows.remove(2);
+        assert!(!resolved_registration_matches(Some(7), &rows, true, &want), "bare search domain missing");
+        rows.push((7, "b.lab".to_string(), true));
+        assert!(!resolved_registration_matches(Some(7), &rows, true, &want), "routing-only flag wrong");
+        rows[2].2 = false;
+        rows.push((7, "stale".to_string(), true));
+        assert!(!resolved_registration_matches(Some(7), &rows, true, &want), "stale own domain left");
+        // Nothing wanted: the link must hold none of our settings.
+        assert!(resolved_registration_matches(None, &rows, false, &[]));
+        assert!(!resolved_registration_matches(Some(7), &rows, true, &[]));
+        assert!(!resolved_registration_matches(Some(7), &[], true, &[]));
+        assert!(!resolved_registration_matches(None, &rows, false, &want), "no link cannot carry the want");
+    }
+
+    /// macOS readback: the responder blocks hold the wanted apexes and the
+    /// bare search domain, with no stale own domain behind.
+    #[test]
+    fn scutil_readback_requires_responder_domains_and_bare_search() {
+        let want = v(&["lab", "lion"]);
+        let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : corp.example\n  nameserver[0] : 192.168.1.1\n\nresolver #2\n  domain   : lab\n  domain   : lion\n  nameserver[0] : fdf1:1af7:c30d::53\n\nresolver #3\n  search domain[0] : b.lab\n  nameserver[0] : fdf1:1af7:c30d::53\n";
+        assert!(scutil_registration_matches(scutil, &want));
+        let no_bare = scutil.replace("  search domain[0] : b.lab\n  nameserver[0] : fdf1:1af7:c30d::53\n", "");
+        assert!(!scutil_registration_matches(&no_bare, &want), "bare search domain missing");
+        let no_server = scutil.replace("fdf1:1af7:c30d::53", "10.0.0.1");
+        assert!(!scutil_registration_matches(&no_server, &want), "responder missing");
+        let stale = scutil.replace("domain   : lion\n", "domain   : lion\n  domain   : old\n");
+        assert!(!scutil_registration_matches(&stale, &want), "stale own domain left");
+        let foreign = "resolver #1\n  search domain[0] : corp.example\n  nameserver[0] : 192.168.1.1\n";
+        assert!(scutil_registration_matches(foreign, &[]));
+        assert!(!scutil_registration_matches(scutil, &[]), "withdraw left our resolver behind");
+    }
+
+    /// Windows readback: our comment's NRPT rules match the wanted namespaces
+    /// and responder, and the adapter carries the bare suffix.
+    #[test]
+    fn windows_readback_matches_our_nrpt_rules_and_adapter_suffix() {
+        let want = v(&["lab", "lion"]);
+        let rb = "rule|.lab|fdf1:1af7:c30d::53\r\nrule|.lion|fdf1:1af7:c30d::53\r\nsuffix|b.lab\r\n";
+        assert!(windows_registration_matches(rb, &want));
+        let missing = "rule|.lab|fdf1:1af7:c30d::53\r\nsuffix|b.lab\r\n";
+        assert!(!windows_registration_matches(missing, &want), "one domain missing");
+        let wrong_server = rb.replace("rule|.lion|fdf1:1af7:c30d::53", "rule|.lion|10.0.0.1");
+        assert!(!windows_registration_matches(&wrong_server, &want), "wrong responder");
+        let stale = format!("{rb}rule|.old|fdf1:1af7:c30d::53\r\n");
+        assert!(!windows_registration_matches(&stale, &want), "stale own rule left");
+        let wrong_suffix = rb.replace("suffix|b.lab", "suffix|b.lion");
+        assert!(!windows_registration_matches(&wrong_suffix, &want), "bare suffix wrong");
+        assert!(windows_registration_matches("suffix|\r\n", &[]));
+        assert!(!windows_registration_matches(rb, &[]));
+        let script = windows_registration_script("tunlion0");
+        assert!(script.contains("Comment -eq 'tunlion'"), "{script}");
+        assert!(script.contains("InterfaceAlias 'tunlion0'") && script.contains("ConnectionSpecificSuffix"), "{script}");
+    }
+
+    /// A live miss can ask the serialized owner to apply again, but never
+    /// bypasses an active failure backoff.
+    #[test]
+    fn a_live_miss_reapplies_within_the_failure_backoff() {
+        let want = v(&["lab"]);
+        let mut reg = Reg { applied: Some(want.clone()), ..Reg::default() };
+        assert!(!due_with_live(&reg, &want, 100, false));
+        assert!(due_with_live(&reg, &want, 100, true), "live miss reapplies despite remembered applied");
+        reg.failed = Some((100, 1));
+        reg.failed_want = Some(want.clone());
+        assert!(!due_with_live(&reg, &want, 100 + backoff(1) - 1, true), "backoff not bypassed");
+        assert!(due_with_live(&reg, &want, 100 + backoff(1), true));
+    }
+
+    #[tokio::test]
+    async fn no_os_registration_to_check_without_a_kernel_device() {
+        let svc = NameService::new(
+            None,
+            Arc::new(|| HostAccess::default()),
+            Arc::new(crate::host::NoLog),
+            None,
+        );
+        assert!(svc.registration_intact().await.unwrap());
+    }
+
+    /// Repair runs through the existing single-flight rebuild owner and waits
+    /// for it; an active failure backoff is left untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_goes_through_the_serialized_owner_and_respects_backoff() {
+        let svc = Arc::new(NameService::new(
+            Some("tunlion-test0".into()),
+            Arc::new(|| HostAccess::default()),
+            Arc::new(crate::host::NoLog),
+            None,
+        ));
+        let now = now_secs();
+        {
+            let mut st = svc.state.lock().unwrap();
+            st.reg = Reg {
+                applied: None,
+                failed: Some((now, 3)),
+                failed_want: Some(Vec::new()),
+                said: None,
+            };
+        }
+        svc.repair_registration("tunlion-test0").await.unwrap();
+        let st = svc.state.lock().unwrap();
+        assert_eq!(st.reg.failed, Some((now, 3)), "a live miss does not bypass the failure backoff");
+        assert!(!st.reapply && !svc.running.load(Ordering::Acquire));
+    }
+
+    /// A replacement device name is what the rebuilder registers and reads
+    /// back afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_points_the_rebuilder_at_the_replaced_device() {
+        let svc = Arc::new(NameService::new(
+            Some("tunlion-old0".into()),
+            Arc::new(|| HostAccess::default()),
+            Arc::new(crate::host::NoLog),
+            None,
+        ));
+        svc.repair_registration("tunlion-new0").await.unwrap();
+        assert_eq!(svc.dev().as_deref(), Some("tunlion-new0"));
+        assert_eq!(svc.rebuild_zone().unwrap().dev, "tunlion-new0");
     }
 }
 

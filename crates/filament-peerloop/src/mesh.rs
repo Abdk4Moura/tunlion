@@ -367,6 +367,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn l3_live(&self) -> bool {
         true
     }
+    /// Re-check the endpoint's owned OS state after an environment change or
+    /// wake. Synchronous and non-blocking: queue or drop work, never await.
+    fn check_overlay(&self) {}
     /// Why the kernel endpoint's native IPv4 address or route is missing, if it
     /// is. A userspace endpoint has no native address to miss.
     fn native_v4_problem(&self) -> Option<String> {
@@ -578,5 +581,33 @@ mod overlay_mode_tests {
                 assert_eq!(overlay_mode(platform, rights, RequireKernel), Kernel, "{platform:?} {rights:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_check_tests {
+    use tunlion_source_scan::{production, source};
+
+    #[test]
+    fn environment_changes_and_wake_check_the_overlay() {
+        let mesh = production(&source!("mesh.rs"));
+        assert!(mesh.contains("fn check_overlay(&self)"), "trait method");
+        let stub = production(&source!("recv/mesh_stub.rs"));
+        assert!(stub.contains("fn check_overlay(&self)"), "stub method");
+        let ctl = source!("recv/dispatch/phases/ctl.rs");
+        let wake = ctl.split_once("ReqKind::Wake").unwrap().1.split_once("ReqKind::L3State").unwrap().0;
+        assert!(wake.contains(".check_overlay()"), "Wake checks the overlay");
+        let completion = source!("recv/dispatch/phases/completion.rs");
+        let prober = completion.split_once("fn upgrade_prober").unwrap().1;
+        assert!(prober.contains("tick_upgrade_prober().await") && prober.contains(".check_overlay()"), "network change checks");
+        let prelude = source!("recv/dispatch/phases/prelude.rs");
+        let prelude = prelude.split_once("fn prelude").unwrap().1;
+        assert!(prelude.contains("take_wake()") && prelude.contains(".check_overlay()"), "pause/wake checks");
+        let lifecycle = production(&source!("recv/lifecycle.rs"));
+        let observer = lifecycle.split_once("fn observe(").unwrap().1;
+        assert!(observer.contains("wake_seen.store(true") && observer.contains("paused("), "observer hands pause");
+        let l3 = production(&source!("l3/mod.rs"));
+        let concrete = l3.split_once("impl MeshTunnel for L3").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(concrete.contains("fn check_overlay(&self)") && concrete.contains("L3::check_overlay(self)"), "concrete L3 dispatches");
     }
 }
