@@ -96,7 +96,7 @@ log "root kernel-L3 chaos: systemd $(systemctl --version | head -1); $(resolvect
 # The hermetic backend and the two ends: owner daemon on this host, peer daemon
 # in a namespace.  The owner starts first so its own signaling retry supplies
 # the real backend-ready event: first the failed dial, then after the backend
-# starts, "network is back; connected to <server>" before any health request.
+# starts, "signaling reconnected, re-announcing presence" before any health request.
 mkdir -p "$HOST_CFG" "$PEER_CFG" "$HOST_DROP" "$PEER_DROP"
 
 ip netns add "$NS" || die "ip netns add $NS"
@@ -132,7 +132,7 @@ wait_log "$HOST_LOG" "$HFROM" "waiting for network: can't reach the tunlion serv
 backend_start "$BACKEND" "$PYV" "$WORK/backend.log" \
   PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1
 PIDS+=("$BACKEND_PID")
-wait_log "$HOST_LOG" "$HFROM" 'network is back; connected to ' 30 \
+wait_log "$HOST_LOG" "$HFROM" 'signaling reconnected, re-announcing presence' 30 \
   || die "owner daemon never connected to the signaling server: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || die "owner kernel L3 never ready: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || die "owner names never registered: $(tail -30 "$HOST_LOG")"
