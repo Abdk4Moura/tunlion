@@ -43,8 +43,8 @@
 #   K6b  the same with `--for device` on an owner: a script signs nothing.
 #        With the device's key expected (`--expect-key`, as the first run's
 #        hint names it) the Enrol is queued: `"outcome":"queued"`, exit 17.
-#        The owner confirms it with the phrase, and the next add and join
-#        end `"outcome":"member"`.
+#        The owner confirms it with the phrase, and its devices then list it
+#        as one of the owner's own (FLEET).
 #   K6c  the same joined by a device with its own identity: never
 #        `member` (`external`): nothing was certified.
 #   K7   its stdin is a pipe that closes (the program showing the code went
@@ -542,13 +542,23 @@ if [ -n "$KEY" ]; then
   # The owner confirms it with the phrase.
   access_confirm "$DA" >"$WORK/k6b-confirm.log" 2>&1 && c_ok=yes
 fi
-# Added and joined again, it is one of the owner's devices.
-k6b_round "$WORK/k6b.json"
-if [ "$q_ok" = yes ] && [ "$c_ok" = yes ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && k6b_outcome "$WORK/k6b.json" true member; then
-  ok "K6b: add --for device --via code --json: queued (exit 17), confirmed by the owner, then the result says member"
+# Confirmed, it is one of the owner's devices. Adding the same name again is
+# refused (one name, one device), so check the list the confirmation produced.
+TUNLION_CONFIG_DIR="$DA" timeout 20 "$BIN" devices --json >"$WORK/k6b-devices.json" 2>"$WORK/k6b-devices.err"
+drc=$?
+k6b_member() { # FILE: the owner lists laptop6b as its own device (FLEET)
+  "$PYV" - "$1" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1])).get("data", {}).get("devices", [])
+row = [r for r in rows if r.get("name") == "laptop6b"]
+assert row and all(r.get("tier") == "FLEET" and r.get("membership", {}).get("by") == "owner" for r in row), rows
+PY
+}
+if [ "$q_ok" = yes ] && [ "$c_ok" = yes ] && [ "$drc" = 0 ] && k6b_member "$WORK/k6b-devices.json"; then
+  ok "K6b: add --for device --via code --json: queued (exit 17), confirmed by the owner, then one of its devices"
 else
-  bad "K6b: add --for device --via code --json (key=${KEY:+seen} queued rc=$q_rc ok=$q_ok, confirmed=$c_ok, final rc=$rc join=$jrc)"
-  tail -5 "$WORK/k6b-1.json.err"; cat "$WORK/k6b-confirm.log" 2>/dev/null; tail -5 "$WORK/k6b.json.err"; tail -5 "$WORK/k6b.json.join.log"
+  bad "K6b: add --for device --via code --json (key=${KEY:+seen} queued rc=$q_rc ok=$q_ok, confirmed=$c_ok, devices rc=$drc)"
+  tail -5 "$WORK/k6b-1.json.err"; cat "$WORK/k6b-confirm.log" 2>/dev/null; cat "$WORK/k6b-devices.json" 2>/dev/null; cat "$WORK/k6b-devices.err" 2>/dev/null
 fi
 
 say "K6c: add --for device --via code --json joined by a device with its own identity: external, never member"
