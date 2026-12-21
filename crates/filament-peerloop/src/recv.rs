@@ -56,6 +56,31 @@ use sha2::{Digest, Sha256};
 use crate::host::StorageFailure;
 use crate::present::{human, Progress as ProgressBar};
 
+/// A control write on a transport the event loop owns: bounded, so a dead or
+/// half-open peer's flow control cannot park the daemon loop.
+pub(crate) const CONTROL_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub(crate) trait SendControlBounded {
+    fn send_control_bounded<'a>(
+        &'a self,
+        msg: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+}
+
+impl SendControlBounded for Arc<dyn filament_transport::net::Transport> {
+    fn send_control_bounded<'a>(
+        &'a self,
+        msg: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            match tokio::time::timeout(CONTROL_SEND_BOUND, self.send_control(msg)).await {
+                Ok(result) => result,
+                Err(_) => anyhow::bail!("control send timed out"),
+            }
+        })
+    }
+}
+
 #[cfg(feature = "dispatch")]
 pub mod ceremony;
 #[cfg(feature = "dispatch")]
