@@ -42,6 +42,7 @@ single() { # dir glob kind
 case "$triple" in
   *linux*)
     deb=$(single "$bundle/deb" '*.deb')
+    mkdir -p "$tmp/deb"
     dpkg-deb -x "$deb" "$tmp/deb"
     check deb "$tmp/deb/usr/bin/tunlion"
 
