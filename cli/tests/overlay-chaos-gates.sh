@@ -94,14 +94,10 @@ trap cleanup EXIT
 log "root kernel-L3 chaos: systemd $(systemctl --version | head -1); $(resolvectl --version 2>&1 | head -1 || true)"
 
 # The hermetic backend and the two ends: owner daemon on this host, peer daemon
-# in a namespace.  The backend starts before setup; its health is checked once
-# just before the peer needs the signaling server.
+# in a namespace.  The owner starts first so its own signaling retry supplies
+# the real backend-ready event: first the failed dial, then after the backend
+# starts, "network is back; connected to <server>" before any health request.
 mkdir -p "$HOST_CFG" "$PEER_CFG" "$HOST_DROP" "$PEER_DROP"
-backend_start "$BACKEND" "$PYV" "$WORK/backend.log" \
-  PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1
-PIDS+=("$BACKEND_PID")
-wait_log "$WORK/backend.log" 1 'wsgi starting up|Running on|Listening' 30 \
-  || die "signaling server did not start"
 
 ip netns add "$NS" || die "ip netns add $NS"
 NS_CREATED=1
@@ -131,6 +127,13 @@ start_host() {
 : > "$HOST_LOG"; : > "$PEER_LOG"
 HFROM=1
 start_host
+wait_log "$HOST_LOG" "$HFROM" "waiting for network: can't reach the tunlion server yet" 30 \
+  || die "owner daemon did not report the signaling server absent: $(tail -20 "$HOST_LOG")"
+backend_start "$BACKEND" "$PYV" "$WORK/backend.log" \
+  PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1
+PIDS+=("$BACKEND_PID")
+wait_log "$HOST_LOG" "$HFROM" 'network is back; connected to ' 30 \
+  || die "owner daemon never connected to the signaling server: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || die "owner kernel L3 never ready: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || die "owner names never registered: $(tail -30 "$HOST_LOG")"
 OWNER_V6=$(H addr --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
