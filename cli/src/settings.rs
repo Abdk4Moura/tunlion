@@ -1309,10 +1309,7 @@ pub async fn run_set(
                 let userspace = std::env::var("TUNLION_L3_USERSPACE").as_deref() == Ok("1")
                     || get_str("l3-mode", None).as_deref() == Some("userspace");
                 if !userspace && crate::tun::ensure_net_admin_for_l3() {
-                    #[cfg(target_os = "linux")]
-                    if std::io::stdin().is_terminal() || unsafe { libc::geteuid() } == 0 {
-                        crate::platform::ensure_resolved_polkit_rule();
-                    }
+                    crate::platform::ensure_resolved_polkit_rule();
                 }
             }
             Ok(())

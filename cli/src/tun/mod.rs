@@ -8,11 +8,6 @@ pub use filament_peerloop::l3::tun::*;
 
 use filament_peerloop::l3::tun::{KernelRights, OverlayPlatform, OverlayPreference};
 
-/// Internal marker for a re-exec after a Linux capability grant: a file
-/// capability applies on the next exec, and if that exec still lacks it the
-/// grant must not prompt a second time.
-pub(crate) const GRANT_ATTEMPTED_ENV: &str = "TUNLION_L3_GRANT_ATTEMPTED";
-
 /// What `up` should do after preparing the overlay: ready to start the daemon,
 /// or re-exec once because a newly granted Linux file capability needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +42,10 @@ pub(crate) fn prepare_overlay(caps: &crate::UiCapability, refresh_helper: bool) 
     if matches!(platform, OverlayPlatform::Linux | OverlayPlatform::Macos)
         && rights == KernelRights::Missing
     {
-        if caps.interactive && std::env::var_os(GRANT_ATTEMPTED_ENV).is_none() {
+        if caps.interactive && std::env::var_os(crate::platform::GRANT_ATTEMPTED_ENV).is_none() {
             match platform {
                 OverlayPlatform::Linux => {
                     if filament_peerloop::l3::tun::ensure_net_admin_for_l3() {
-                        #[cfg(target_os = "linux")]
                         crate::platform::ensure_resolved_polkit_rule();
                         // The file capability only appears on the next exec.
                         reexec = filament_peerloop::l3::tun::kernel_rights() != KernelRights::Present;
@@ -68,8 +62,7 @@ pub(crate) fn prepare_overlay(caps: &crate::UiCapability, refresh_helper: bool) 
     } else if platform == OverlayPlatform::Linux {
         // A capability granted earlier (set tun-addr, update, manual setcap)
         // still needs the resolved polkit rule for device names.
-        #[cfg(target_os = "linux")]
-        if caps.interactive || unsafe { libc::geteuid() } == 0 {
+        if caps.interactive || crate::platform::process_is_elevated() {
             crate::platform::ensure_resolved_polkit_rule();
         }
     }
