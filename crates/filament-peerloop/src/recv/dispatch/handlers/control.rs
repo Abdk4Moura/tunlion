@@ -442,7 +442,7 @@ impl RecvLoop<'_> {
             //
             // `shell-bootstrap` directly below already refuses explicitly in
             // this exact state. The tunnel open, which is the more common
-            // path (`forward`, `netcat`, ssh), did not, so the two disagreed
+            // path (`forward`, `nc`, ssh), did not, so the two disagreed
             // about whether "off" is something you say or something you
             // silently do.
             //

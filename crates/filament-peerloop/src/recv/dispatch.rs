@@ -821,7 +821,7 @@ async fn recv_run(
             // L2/ssh acceptor, OR when this is the long-lived `up` daemon. Any acceptor
             // MUST answer the initiator's transport-offer (direct-QUIC over the
             // reachable host candidate, e.g. Tailscale) rather than build a colliding
-            // WebRTC peer (glare). For `up --shell` this kills the `tunlion shell --ssh`
+            // WebRTC peer (glare). For `up --shell` this kills the `tunlion ssh`
             // "stuck while connecting" failure; for a plain `up` it kills the up<->up
             // glare/supersede churn (two known daemons each racing to be the WebRTC
             // initiator). See `direct_ok_for`. One-shot send/recv/pair (daemon=false)
@@ -1175,7 +1175,7 @@ async fn recv_run(
     // Warm ssh-bootstrap reply sockets awaiting the peer's ack (see PendingBootstraps).
     // Warm-link reuse: ONLY the registered `up` daemon exposes the local control
     // socket (a short-lived `recv`/`send` must never bind it and steal the
-    // daemon's path). When a sibling `tunlion shell --ssh`/`netcat`/`forward` asks to
+    // daemon's path). When a sibling `tunlion ssh`/`nc`/`forward` asks to
     // reach a peer we already hold a link to, we open a new L2 stream over that
     // warm link instead of making the sibling establish a fresh one. `ctl_tx`
     // was created (and `serve` spawned, when we are the daemon) before the

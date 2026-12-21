@@ -644,7 +644,7 @@ async fn gather_and_offer(job: GatherJob) {
         port,
         my_srflx.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
     ));
-    // Re-send the offer periodically. The L2 initiator (netcat/ssh) subscribes
+    // Re-send the offer periodically. The L2 initiator (nc/ssh) subscribes
     // to the channel AFTER us, so on a late join it can miss BOTH our single
     // fire-once offer AND its own KnownPeer for us (presence delivery is racy),
     // the cross-machine stall. Re-emitting lets it catch a later offer and

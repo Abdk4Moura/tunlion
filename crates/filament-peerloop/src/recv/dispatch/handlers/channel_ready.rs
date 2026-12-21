@@ -542,7 +542,7 @@ impl RecvLoop<'_> {
         // active transfer link (the ChannelReady proof ~5205); the daemon
         // must too, otherwise a passively-held link reaches `✓` but neither
         // end ever sets `verified_name`, so `warm_link_for` rejects it and
-        // the FIRST ssh/pty/netcat to an idle paired peer eats a full cold
+        // the FIRST ssh/pty/nc to an idle paired peer eats a full cold
         // establish. Symmetric by construction: both daemons send, both
         // verify (the `pair-proof` handler below), both can then warm-reuse.
         // No guard, mirroring send_cmd: re-proving on a reconnect is

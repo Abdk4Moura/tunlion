@@ -13,7 +13,7 @@
 #     invitation end), and a parked exec denied for the expiry was re-driven
 #     and RUN once the guest proved its key, because the proof re-bound the
 #     link from the renewed certificate.
-#   * forward ignored the expiry entirely: new `forward` / `forward --stdio`
+#   * forward ignored the expiry entirely: new `forward` / `nc`
 #     opens kept working for minutes, a stream opened before the end was never
 #     cut, and one refused cold forward exited 0 with no message.
 #   * refusals said "outside the device's invitation ceiling" for a capability
@@ -27,7 +27,7 @@
 #       is the owner's grants, so there is no invitation record to end)
 #   PA  POSITIVE exec runs before the end
 #   PB  POSITIVE send is delivered before the end
-#   PC  POSITIVE forward --stdio streams before the end
+#   PC  POSITIVE nc streams before the end
 #   C0  CONTROL: the held exec and the held forward are both still alive just
 #       before the end (a gate that closes everything always proves nothing)
 #   X1c CONTROL: an exec held across the end by a device with no expiry is
@@ -37,7 +37,7 @@
 #       the end as the reason
 #   X3  a NEW exec is refused, exit 4, saying it ended, nothing runs
 #   X4  a NEW forward is refused, exit 4, saying it ended
-#   X5  a NEW forward --stdio is refused, exit 4, saying it ended
+#   X5  a NEW nc is refused, exit 4, saying it ended
 #   X6  a NEW send is refused, exit 4, saying it ended, nothing lands
 #   X7  the owner's devices --json lists no effective caps for the guest, and
 #       no grant of the guest's was renewed past the end
@@ -181,7 +181,7 @@ else
 fi
 
 # ==================================================================== GATE PC ==
-say "PC: before the end, forward --stdio streams"
+say "PC: before the end, nc streams"
 # Evidence only: -v adds the cold-connect debug lines (transport attempts,
 # "candidate unresponsive, rotating") to stderr, and each stream line is
 # stamped with milliseconds since launch so a miss shows where the 6s went.
@@ -200,19 +200,19 @@ pc_stamp() { while IFS= read -r l; do pc_us; printf '+%sms %s\n' "$(( (pc_now - 
 # files only once they have ended, not after a sleep that a loaded box outruns.
 exec {pc_o}> >(tee "$WORK/PC.out" | pc_stamp >"$WORK/PC.out.t"); pc_opid=$!
 exec {pc_e}> >(pc_stamp >"$WORK/PC.err"); pc_epid=$!
-timeout 6 "${G_ENV[@]}" "$BIN" --server "$SERVER" -v forward "alpha:$COUNTER_PORT" --stdio \
+timeout 6 "${G_ENV[@]}" "$BIN" --server "$SERVER" -v nc alpha "$COUNTER_PORT" \
   </dev/null >&"$pc_o" 2>&"$pc_e"
 pc_rc=$?
 exec {pc_o}>&- {pc_e}>&-
 wait "$pc_opid" "$pc_epid" 2>/dev/null
 if grep -q "TICK-" "$WORK/PC.out"; then
-  ok "gatePC: forward --stdio streamed from the owner before the end"
+  ok "gatePC: nc streamed from the owner before the end"
 else
   pc_us
   echo "## PC: rc=$pc_rc after $(( (pc_now - pc_t0) / 1000 ))ms (budget 6000ms); stderr and stdout, stamped from launch:"
   cat "$WORK/PC.err"
   head -5 "$WORK/PC.out.t"
-  bad "gatePC: the positive forward --stdio did not stream"
+  bad "gatePC: the positive nc did not stream"
 fi
 
 # ======================================================== HELD SESSIONS ==
@@ -327,16 +327,16 @@ else
 fi
 
 # ==================================================================== GATE X5 ==
-say "X5: a new forward --stdio is refused, exit 4, saying it expired"
-timeout 60 "${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --stdio \
+say "X5: a new nc is refused, exit 4, saying it expired"
+timeout 60 "${G_ENV[@]}" "$BIN" --server "$SERVER" nc alpha "$COUNTER_PORT" \
   </dev/null >"$WORK/X5.out" 2>"$WORK/X5.err"
 rcX5=$?
-echo "## forward --stdio rc=$rcX5"; cat "$WORK/X5.err"
+echo "## nc rc=$rcX5"; cat "$WORK/X5.err"
 if [ "$rcX5" = "4" ] && ! grep -q "TICK-" "$WORK/X5.out" && grep -qiE "$ENDED_RE" "$WORK/X5.err" \
    && ! grep -q "that port is not shared" "$WORK/X5.err"; then
-  ok "gateX5: a new forward --stdio after the end exited 4, naming the expiry, and carried nothing"
+  ok "gateX5: a new nc after the end exited 4, naming the expiry, and carried nothing"
 else
-  bad "gateX5: a new forward --stdio after the end was not refused as expired (rc=$rcX5)"
+  bad "gateX5: a new nc after the end was not refused as expired (rc=$rcX5)"
 fi
 
 # ==================================================================== GATE X6 ==

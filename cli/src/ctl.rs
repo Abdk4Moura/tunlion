@@ -1,6 +1,6 @@
 // Local control socket: warm-link reuse between sibling tunlion processes.
 //
-// WHY: a one-shot `tunlion ssh`/`netcat`/`forward` normally establishes a FRESH
+// WHY: a one-shot `tunlion ssh`/`nc`/`forward` normally establishes a FRESH
 // link to the peer (signaling + presence + the direct-QUIC race, ~1s). But if a
 // local `tunlion up` daemon already holds an established link to that peer, the
 // new session can ride THAT link instead, skipping establishment. The daemon

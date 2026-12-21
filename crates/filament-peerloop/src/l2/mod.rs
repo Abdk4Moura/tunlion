@@ -39,6 +39,24 @@ pub fn no_answer_message(peer: &str) -> String {
 }
 
 
+/// The `ProxyCommand` option an ssh client runs to reach `peer`'s port
+/// through tunlion. One builder for every call site (ssh, mount, rsync).
+pub fn ssh_proxy_command(
+    exe: &std::path::Path,
+    server: &str,
+    relay: bool,
+    peer: &str,
+    rport: u16,
+) -> String {
+    let exe = exe.to_string_lossy();
+    let mut command = format!("{exe} --server {server}");
+    if relay {
+        command.push_str(" --relay");
+    }
+    command.push_str(&format!(" nc {peer} {rport}"));
+    format!("ProxyCommand={command}")
+}
+
 /// The per-peer mux table the receive driver owns. Every L2 sector (mount,
 /// forward, pty, exec, sync) receives THIS map: one SID namespace and one
 /// close/ack path per link, never a private mux.

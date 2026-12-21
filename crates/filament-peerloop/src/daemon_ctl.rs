@@ -26,7 +26,7 @@ use filament_transport::clock::Instant;
 use std::time::Duration;
 
 /// Is something listening on this host's own loopback `port` - i.e. an sshd a
-/// `tunlion shell --ssh` initiator could actually reach? A fast connect probe: a
+/// `tunlion ssh` initiator could actually reach? A fast connect probe: a
 /// successful connect means a listener (we close it at once); refused/timeout
 /// means nothing is there. Reported in the shell-bootstrap ack so the initiator
 /// fails fast with a clear message instead of ssh hanging on a dead port.
@@ -424,7 +424,7 @@ pub fn log_warm_miss(conn: &Conn, peer: &str) {
 
 /// Warm-reuse the ssh `shell-bootstrap`: fetch `peer`'s ssh host keys over the
 /// daemon's EXISTING link instead of a fresh cold establish, the
-/// big win for `tunlion shell --ssh` (pty already rode the warm link; the bootstrap was
+/// big win for `tunlion ssh` (pty already rode the warm link; the bootstrap was
 /// the last cold-establish left). Sends `shell-bootstrap` and STASHES the reply
 /// socket; the ack/deny handler completes it. A miss falls the client back to the
 /// cold `shell_bootstrap`.
@@ -687,7 +687,7 @@ fn log_warm_pick(conn: &Conn, peer: &str, chosen: &str) {
 }
 
 /// Warm-reuse: open a raw L2 stream to `peer:rport` over its existing link and
-/// bridge it to the client's unix socket (netcat/ssh/forward fast path).
+/// bridge it to the client's unix socket (nc/ssh/forward fast path).
 pub async fn handle_warm_open(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,

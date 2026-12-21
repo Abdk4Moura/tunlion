@@ -12,7 +12,7 @@
 //! appear, and no service-control command may be followed by "ssh" within a
 //! short window, even across lines. The one allowed hit is reading this
 //! machine's PUBLIC host keys (`read_dir("/etc/ssh")` in sshkeys.rs), which the
-//! `shell --ssh` bootstrap hands a peer to pin; it is a read, and it is pinned
+//! `tunlion ssh` bootstrap hands a peer to pin; it is a read, and it is pinned
 //! to that exact line.
 
 use std::path::{Path, PathBuf};

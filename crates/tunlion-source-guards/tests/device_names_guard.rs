@@ -135,7 +135,6 @@ fn a_device_address_is_a_plain_string_only_at_the_machine_boundary() {
 /// that the reach header showed until this guard.
 const ADDRESS_IN_TEXT: &[(&str, &str)] = &[
     ("cli/src/identity_state.rs", "-invite.txt"),
-    ("cli/src/l2/ssh.rs", " forward {peer}:{rport} --stdio"),
 ];
 
 const MACROS: &[&str] = &["format!(", "bail!(", "anyhow!(", "println!(", "eprintln!(", "print!(", "eprint!(", "write!(", "writeln!(", "outln!(", "ensure!("];
@@ -246,7 +245,7 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn offline_message_with("),
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn final_refusal_remedy("),
     ("cli/src/send_cmd/wording.rs", "pub(crate) fn unrecognized_message("),
-    ("cli/src/l2.rs", "pub async fn netcat_cmd("),
+    ("cli/src/l2.rs", "pub async fn nc_cmd("),
     ("cli/src/l2.rs", "pub async fn forward_cmd("),
     ("cli/src/l2.rs", "pub(crate) fn forward_denied_line("),
     ("cli/src/l2.rs", "pub(crate) fn forward_unreachable_line("),

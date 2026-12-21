@@ -201,7 +201,7 @@ Name the thing that has to happen next, in the words of the command that does
 it. "start `tunlion up`" beats "ensure a receiver is available".
 
 Never print an instruction naming a command that does not exist. Three did:
-`tunlion netcat` from six internal call sites, and `tunlion proxy` and
+`tunlion nc` from the internal ProxyCommand call sites, and `tunlion proxy` and
 `tunlion dial` from a printed hint (#202).
 
 ## Do not offer what cannot work

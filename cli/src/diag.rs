@@ -1,6 +1,6 @@
 // Establishment telemetry (the CLI sibling of frontend/src/lib/tel.js +
 // linkdiag.js). It exists to make the L2/ssh bring-up STALL visible: ssh over a
-// tunlion netcat ProxyCommand sometimes burns the whole connect budget on the
+// tunlion nc ProxyCommand sometimes burns the whole connect budget on the
 // first try and only succeeds after several retries, and until now the CLI
 // emitted NOTHING, so the stall was invisible on live devices.
 //

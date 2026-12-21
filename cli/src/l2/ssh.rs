@@ -1,4 +1,4 @@
-//! `tunlion shell --ssh`, mount and backup over ssh: host-key bootstrap,
+//! `tunlion ssh`, mount and backup over ssh: host-key bootstrap,
 //! transport proxy launch, and sshd health probes.
 //!
 //! tunlion never writes to the device's ssh setup (no authorized_keys line, no
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 /// fall through to a key-less ssh attempt (that would be a muddy auth failure
 /// instead of a clear "zero shell" denial).
 /// Result of the bootstrap (warm or cold path). `sshd` is
-/// the peer's report of whether an sshd is listening on the port `tunlion shell --ssh`
+/// the peer's report of whether an sshd is listening on the port `tunlion ssh`
 /// will dial: `Some(true)` reachable, `Some(false)` nothing there (so ssh would
 /// fail blindly - caller bails with a clear message), `None` when the peer is an
 /// older build that didn't report it (caller proceeds, status unknown).
@@ -58,7 +58,7 @@ async fn shell_bootstrap(
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion shell --ssh: can't reach '{peer}'", peer = peer.shown()),
+                &format!("tunlion ssh: can't reach '{peer}'", peer = peer.shown()),
                 &format!(
                     "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here.",
                     peer = peer.shown()
@@ -82,7 +82,7 @@ async fn shell_bootstrap(
     };
     // The bootstrap rides the bring-up transport directly (pure control JSON, no
     // mux), so the link being usable IS the end of this span. Record `up`; the
-    // ssh data link is a SEPARATE netcat span instrumented in its own right.
+    // ssh data link is a SEPARATE nc span instrumented in its own right.
     diag.up("tunnel", "datachannel-or-direct");
     let link_fps = guard.proof_fps(&t).await;
     let mut frame = json!({
@@ -97,7 +97,7 @@ async fn shell_bootstrap(
 
     // Await the verdict (bounded, a daemon without TUNLION_L2 / without the cap
     // must not hang us forever). Capture it, then ALWAYS tear this link down
-    // BEFORE returning, so the ssh data link (netcat ProxyCommand) is the only
+    // BEFORE returning, so the ssh data link (nc ProxyCommand) is the only
     // boxA peer the acceptor sees, no concurrent same-device supersede churn.
     // One identity service for this bootstrap flow: the acceptor may challenge
     // more than once, and a rebuilt service would forget what it already logged.
@@ -233,7 +233,7 @@ fn warm_bootstrap_answer(peer: &crate::device_names::DeviceAddr, v: &serde_json:
 /// `shell-bootstrap` over its already-established link (instant, no cold
 /// establish), and fall back to a fresh `shell_bootstrap` on a miss/timeout (a refusal is the answer),
 /// under `--relay`, or off-unix. This is what closes the last gap that left
-/// `tunlion shell --ssh` slow while `pty` was already warm: the bootstrap was the only
+/// `tunlion ssh` slow while `pty` was already warm: the bootstrap was the only
 /// remaining cold establish in the ssh path.
 async fn bootstrap_key(
     server: &str,
@@ -341,7 +341,7 @@ pub(crate) fn own_key_refusal(peer: &crate::device_names::DeviceAddr) -> String 
     )
 }
 
-/// Options on every ssh tunlion launches (`shell --ssh`, mount, backup): never
+/// Options on every ssh tunlion launches (`ssh`, mount, backup): never
 /// prompt for a password. A key the device does not accept fails once, with
 /// ssh's own "Permission denied", instead of asking for a password.
 pub(crate) const NO_PROMPT_SSH_OPTS: [&str; 3] = [
@@ -427,20 +427,7 @@ fn spawn_ssh_direct(
         .arg("ServerAliveInterval=15")
         .arg("-o")
         .arg("ServerAliveCountMax=4");
-    let mut split = extra.len();
-    for (i, a) in extra.iter().enumerate() {
-        if !a.starts_with('-') {
-            split = i;
-            break;
-        }
-    }
-    for a in &extra[..split] {
-        cmd.arg(a);
-    }
-    cmd.arg(&dest_token);
-    for a in &extra[split..] {
-        cmd.arg(a);
-    }
+    push_ssh_args(&mut cmd, &dest_token, extra);
     status_watching_auth(&mut cmd)
 }
 
@@ -454,12 +441,7 @@ fn spawn_ssh(
     extra: &[String],
 ) -> Result<SshOutcome> {
     let exe = std::env::current_exe()?;
-    let exe = exe.to_string_lossy();
-    let mut proxy = format!("{exe} --server {server}");
-    if relay {
-        proxy.push_str(" --relay");
-    }
-    proxy.push_str(&format!(" forward {peer}:{rport} --stdio", peer = peer.address_form()));
+    let proxy = crate::l2::ssh_proxy_command(&exe, server, relay, peer.address_form(), rport);
 
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{host}");
@@ -468,7 +450,7 @@ fn spawn_ssh(
         cmd.arg("-o").arg(opt);
     }
     cmd.arg("-o")
-        .arg(format!("ProxyCommand={proxy}"))
+        .arg(proxy)
         .arg("-o")
         .arg(format!("UserKnownHostsFile={}", kh.display()))
         .arg("-o")
@@ -476,32 +458,57 @@ fn spawn_ssh(
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
         // Bound the ssh-side connect and detect a dead session, so the data link
-        // (the tunlion netcat ProxyCommand) can't hang ssh indefinitely either.
+        // (the tunlion nc ProxyCommand) can't hang ssh indefinitely either.
         .arg("-o")
         .arg("ConnectTimeout=25")
         .arg("-o")
         .arg("ServerAliveInterval=15")
         .arg("-o")
         .arg("ServerAliveCountMax=3");
-    // Split passthrough args into ssh OPTIONS (leading flags) and the remote
-    // COMMAND (from the first non-flag token on). The destination is ALWAYS our
-    // `tunlion-<peer>` token, inserted BETWEEN options and command, or ssh would mistake
-    // the command (e.g. `hostname`) for the host.
-    let mut split = extra.len();
-    for (i, a) in extra.iter().enumerate() {
-        if !a.starts_with('-') {
-            split = i;
-            break;
+    push_ssh_args(&mut cmd, &dest_token, extra);
+    status_watching_auth(&mut cmd)
+}
+
+/// Where the destination goes among the extra ssh arguments: after the options
+/// and before the remote command. Options that take a value consume the next
+/// token when the value is not attached (`-o BatchMode=yes`). Pure.
+fn ssh_destination_index(extra: &[String]) -> usize {
+    const VALUE_OPTS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut i = 0;
+    while i < extra.len() {
+        let arg = &extra[i];
+        if arg == "--" {
+            return i + 1;
+        }
+        if !arg.starts_with('-') || arg.len() == 1 {
+            return i;
+        }
+        let mut takes_next = false;
+        for (pos, c) in arg.char_indices().skip(1) {
+            if VALUE_OPTS.contains(c) {
+                takes_next = pos + c.len_utf8() == arg.len();
+                break;
+            }
+        }
+        i += 1;
+        if takes_next {
+            i += 1;
         }
     }
-    for a in &extra[..split] {
+    i.min(extra.len())
+}
+
+/// Pass the user's ssh arguments through verbatim, with our destination placed
+/// between the options and the remote command. Pure argv.
+fn push_ssh_args(cmd: &mut std::process::Command, dest_token: &str, extra: &[String]) {
+    let at = ssh_destination_index(extra);
+    for a in &extra[..at] {
         cmd.arg(a);
     }
-    cmd.arg(&dest_token);
-    for a in &extra[split..] {
+    cmd.arg(dest_token);
+    for a in &extra[at..] {
         cmd.arg(a);
     }
-    status_watching_auth(&mut cmd)
 }
 
 /// Resolve a device's name (`<device>.<mesh>`, or the bare name while no mesh
@@ -678,14 +685,9 @@ pub(crate) fn ssh_transport_args(
         "ServerAliveCountMax=4".into(),
     ]);
     let exe = std::env::current_exe().unwrap();
-    let exe = exe.to_string_lossy();
-    let mut proxy = format!("{exe} --server {server}");
-    if relay {
-        proxy.push_str(" --relay");
-    }
-    proxy.push_str(&format!(" forward {peer}:{} --stdio", info.rport, peer = crate::device_names::address_form(&peer)));
+    let proxy = crate::l2::ssh_proxy_command(&exe, server, relay, peer, info.rport);
     args.push("-o".into());
-    args.push(format!("ProxyCommand={proxy}"));
+    args.push(proxy);
     args
 }
 
@@ -803,11 +805,11 @@ async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reporte
         return Ok(());
     }
     crate::ui::problem(
-        &format!("tunlion shell --ssh: no sshd on '{peer}'", peer = peer.shown()),
+        &format!("tunlion ssh: no sshd on '{peer}'", peer = peer.shown()),
         &format!(
             "'{peer}' is reachable, but nothing is listening on localhost:{rport} for ssh. \
              (sshd may be bound to a non-localhost address like the mesh ULA; \
-             `tunlion shell --ssh` connects to localhost:{rport} on the peer.)", peer = peer.shown()),
+             `tunlion ssh` connects to localhost:{rport} on the peer.)", peer = peer.shown()),
         &[
             format!("start an sshd on '{peer}' listening on localhost (or all interfaces)", peer = peer.shown()),
             format!(
@@ -844,6 +846,35 @@ async fn probe_sshd_warm(peer: &crate::device_names::DeviceAddr, rport: u16) -> 
 #[cfg(test)]
 mod auth_refusal_tests {
     use super::*;
+
+    #[test]
+    fn ssh_args_keep_option_values_and_place_the_destination_before_the_command() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (args, want) in [
+            (words(&["-o", "BatchMode=yes", "true"]), 2),
+            (words(&["hostname"]), 0),
+            (words(&["-p", "2222", "hostname"]), 2),
+            (words(&["-oBatchMode=yes", "hostname"]), 1),
+            (words(&["-vv", "-o", "X=Y", "true"]), 3),
+            (words(&["-o", "BatchMode=yes"]), 2),
+            (words(&["--", "-l"]), 1),
+        ] {
+            assert_eq!(ssh_destination_index(&args), want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_command_is_tunlion_nc() {
+        let exe = std::path::Path::new("/usr/bin/tunlion");
+        assert_eq!(
+            crate::l2::ssh_proxy_command(exe, "http://s", false, "boxb", 22),
+            "ProxyCommand=/usr/bin/tunlion --server http://s nc boxb 22"
+        );
+        assert_eq!(
+            crate::l2::ssh_proxy_command(exe, "http://s", true, "boxb", 2222),
+            "ProxyCommand=/usr/bin/tunlion --server http://s --relay nc boxb 2222"
+        );
+    }
 
     #[test]
     fn only_a_refused_login_reads_as_refused() {

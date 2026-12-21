@@ -26,11 +26,13 @@ COMMANDS
   Share
     send <file>            send files (mints a one-time code, or --to <device>)
     receive [code]         receive from a code or your nearby network
-    shell <device>         open a shell on a device (native PTY; --ssh for your own ssh)
+    shell <device>         open a shell on a device (native PTY)
+    ssh <device> [args]    run your own ssh client over tunlion
     exec <device> [--] cmd run a command on a device (argv crosses exactly)
     sync <dir> <device>:<dir>  update a directory on a device (one-way; only changes move)
     reach <device>         check if a device is reachable (direct/relay + rtt)
     forward <device>:<port>  tunnel to a peer's port   (--socks for a local proxy)
+    nc <device> <port>     pipe stdio to a peer's port (ssh ProxyCommand)
     expose <port>          publish a local port on your mesh address
     mount <device> <dir> [local]  mount a remote folder over the mesh
   Serve
@@ -77,8 +79,10 @@ EXAMPLES
                                     up to five boxes claim it, each runs `tunlion join ci.key`
   tunlion up --install              always-on receiver (the daemon, autostart)
   tunlion shell laptop              open a shell on a known device
+  tunlion ssh laptop                run your own ssh client over tunlion
   tunlion reach laptop              check if a device is reachable
   tunlion forward laptop:5432       tunnel to a peer's localhost port
+  tunlion nc laptop 22              pipe stdio to a peer's port (ProxyCommand)
 
   The other end never needs anything installed: https://tunlion.autumated.com
   Run `tunlion <command> --help` for details.
@@ -769,11 +773,6 @@ pub(crate) enum Cmd {
         /// Override the local listen port.
         #[arg(long)]
         lport: Option<u16>,
-        /// Pipe instead of listen: attach stdin/stdout to the peer's port (the
-        /// `netcat` shape, used as an ssh ProxyCommand). This is the transport
-        /// an external process expects on its own stdio.
-        #[arg(long)]
-        stdio: bool,
         /// Run a local SOCKS5 proxy for mesh access from any app.
         #[arg(long)]
         socks: bool,
@@ -813,13 +812,16 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "owner-equivalent")]
         mode: String,
     },
-    /// (hidden for one release) The netcat shape moved into `forward --stdio`.
-    #[command(hide = true)]
-    Netcat {
-        /// Known device (petname) whose port to reach
+    /// Pipe stdin/stdout to a port on a device (ssh ProxyCommand shape).
+    ///
+    /// Accepts `<device>` or `<device>.tl`, so an ssh config can say:
+    /// Host *.tl
+    ///   ProxyCommand tunlion nc %n %p
+    Nc {
+        /// Known device (petname), or <device>.tl
         peer: String,
-        /// Remote port on the peer's localhost
-        rport: u16,
+        /// Remote port on the device's localhost
+        port: u16,
     },
     /// Publish a local port on this device's mesh address (peers reach it at
     /// <this-device>:<port>), like a Tailscale-served port.
@@ -1035,7 +1037,7 @@ pub(crate) enum Cmd {
     /// Sync files to/from a peer via rsync over the mesh.
     ///
     /// Requires rsync on both ends. Uses your own ssh client over the tunnel, as
-    /// `tunlion shell --ssh` does, so your key must be authorized on the device.
+    /// `tunlion ssh` does, so your key must be authorized on the device.
     #[command(hide = true)]
     Backup {
         /// Known device (petname) to back up from/to
@@ -1113,15 +1115,23 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json_lines: bool,
     },
+    /// Run your own ssh client to a device over tunlion.
+    ///
+    /// Runs ssh with tunlion as its ProxyCommand, with your keys, agent and
+    /// ~/.ssh/config. tunlion installs nothing on the device (no key, no sshd
+    /// change), so your key must already be authorized there. Host keys are
+    /// fetched over tunlion and pinned in tunlion's own known_hosts.
+    Ssh {
+        /// Known device (petname) to connect to
+        peer: String,
+        /// Arguments passed through to ssh
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Open a shell on a device.
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
     /// shell there (a primary device too).
-    /// With `--ssh`: runs your own ssh client over the data channel via
-    /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
-    /// nothing on the device (no key, no sshd change), so your key must
-    /// already be authorized there. Host keys are fetched over tunlion and
-    /// pinned in tunlion's own known_hosts.
     ///
     /// Closing the terminal ends the remote shell. A dropped connection keeps
     /// it for up to 10 minutes and the client reattaches. To keep a shell
@@ -1131,9 +1141,6 @@ pub(crate) enum Cmd {
     Shell {
         /// Known device (petname) to open a shell on
         peer: Option<String>,
-        /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
-        #[arg(long, hide = true)]
-        ssh: bool,
         /// If refused, ask the device's owner for shell access and wait up to
         /// 2 minutes for the answer (a terminal offers this as a menu)
         #[arg(long)]
@@ -1142,7 +1149,7 @@ pub(crate) enum Cmd {
         /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
         #[arg(long = "for", value_name = "WINDOW", requires = "request")]
         for_: Option<String>,
-        /// Extra args passed through to ssh (only with --ssh)
+        /// Command and arguments to run instead of the default shell (trailing)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1715,5 +1722,36 @@ mod tests {
         assert!(!help.contains("__win-pty-relay"), "--help exposes the relay:\n{help}");
         // And an ordinary command still parses with the relay in the enum.
         assert!(parse(&["status"]).is_ok());
+    }
+
+    #[test]
+    fn ssh_and_nc_parse_their_arguments_exactly() {
+        for words in [
+            vec!["ssh", "laptop", "-o", "BatchMode=yes", "true"],
+            vec!["ssh", "laptop", "--", "-o", "BatchMode=yes", "true"],
+        ] {
+            match parse(&words).expect("ssh parses").cmd {
+                Some(crate::Cmd::Ssh { peer, args }) => {
+                    assert_eq!(peer, "laptop");
+                    assert_eq!(args, ["-o", "BatchMode=yes", "true"]);
+                }
+                _ => panic!("ssh did not parse as Cmd::Ssh"),
+            }
+        }
+        match parse(&["nc", "laptop.tl", "22"]).expect("nc parses").cmd {
+            Some(crate::Cmd::Nc { peer, port }) => {
+                assert_eq!(peer, "laptop.tl");
+                assert_eq!(port, 22);
+            }
+            _ => panic!("nc did not parse as Cmd::Nc"),
+        }
+        assert!(parse(&["netcat", "laptop", "22"]).is_err(), "netcat is gone");
+        assert!(parse(&["forward", "laptop:22", "--stdio"]).is_err(), "forward --stdio is gone");
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("shell").unwrap().render_help().to_string();
+        assert!(!help.contains("--ssh"), "shell still offers --ssh:\n{help}");
+        let help = cmd.find_subcommand_mut("forward").unwrap().render_help().to_string();
+        assert!(!help.contains("--stdio"), "forward still offers --stdio:\n{help}");
     }
 }

@@ -1,4 +1,4 @@
-// sshkeys: the client-side ssh material tunlion keeps for `shell --ssh`,
+// sshkeys: the client-side ssh material tunlion keeps for `tunlion ssh`,
 // `mount` and `backup`, all under the tunlion config dir: a private
 // known_hosts pinning each device's host keys (fetched over the authenticated
 // tunlion channel) and a bootstrap cache. It reads the device's own public host
@@ -80,7 +80,7 @@ pub fn pin_host_keys(dest_token: &str, hostkeys: &[String]) -> Result<()> {
 }
 
 // ---- bootstrap fast-path cache ---------------------------------------------
-// A repeat `tunlion shell --ssh <dev>` re-ran the host-key/cap bootstrap every
+// A repeat `tunlion ssh <dev>` re-ran the host-key/cap bootstrap every
 // time (a second establish before the data link). Once a device has been
 // bootstrapped its host keys are pinned, so the next ssh can skip straight to
 // the data link. The skip self-heals: if the device since rotated keys or

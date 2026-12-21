@@ -216,12 +216,12 @@ CFG
   env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" "$TUNLION" grant laptop shell 2>&1 | sed 's/\x1b\[[0-9;]*m//g'
   pause 0.5   # small settle so the grant propagates before the ssh attempt
   local AHOME="$W/Ahome"; mkdir -p "$AHOME"
-  runA "tunlion shell server --ssh -- echo OK"
+  runA "tunlion ssh server -- echo OK"
   local OUT rc tries=0
   while [ $tries -lt 3 ]; do
     OUT=$(timeout 35 env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=server \
        TUNLION_SSH_PORT="$PORT" TUNLION_SSH_USER="$USERNAME" \
-       "$TUNLION" --server "$UX_SERVER" shell server --ssh 'echo OK-OVER-TUNLION' 2>"$W/ssh.err" </dev/null)
+       "$TUNLION" --server "$UX_SERVER" ssh server 'echo OK-OVER-TUNLION' 2>"$W/ssh.err" </dev/null)
     rc=$?; echo "$OUT" | grep -q OK-OVER-TUNLION && break
     tries=$((tries+1)); sleep 2
   done
@@ -232,7 +232,7 @@ CFG
   pkill -f "sshd_config.*$W/sshd" 2>/dev/null
   echo "$OUT" | grep -q OK-OVER-TUNLION \
     && pass "shell granted; ssh ran a remote command over the tunnel" \
-    || fail "ssh over tunnel did not return remote output (rc=$rc); shell --ssh ProxyCommand calls 'tunlion netcat' which is not a verb in the 0.8.5 surface (product bug, not a rig fault)"
+    || fail "ssh over tunnel did not return remote output (rc=$rc); tunlion ssh ProxyCommand calls 'tunlion nc'"
 }
 
 # ======================================================================== 11 ==

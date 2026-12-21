@@ -476,7 +476,7 @@ jobs:
   # Also carries invite-expiry-gates: an invitation's --expires is the end of the
   # device's access on every path. It holds an exec and a forward stream open
   # across the end, then asserts they are cut and that new exec, forward,
-  # forward --stdio and send are refused with exit 4 naming the expiry. Found on
+  # nc and send are refused with exit 4 naming the expiry. Found on
   # a real two-machine run, where renewal and a proof re-drive carried a guest
   # minutes past its invitation and forward ignored the end entirely.
   #
@@ -615,7 +615,7 @@ jobs:
             # RUNNING daemon, no restart) + 4 invitation-burn (S2: a used
             # invitation stays used across forget and restart, new key or same).
             [cli/tests/revocation-live-gates.sh]=15
-            # 17 = X0 premise + 3 positives (exec, send, forward --stdio) + the
+            # 17 = X0 premise + 3 positives (exec, send, nc) + the
             # C0 alive-before-the-end control + X1..X8 after the end + X9..X11
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).

@@ -37,7 +37,7 @@ pub const SHELL_OFF_REASON: &str =
 /// The part of [`SHELL_OFF_REASON`] every build has sent.
 pub const SHELL_OFF_PREFIX: &str = "shell serving is off there";
 
-/// The L2 tunnel acceptor is OFF on the peer entirely, so `forward`, `netcat`
+/// The L2 tunnel acceptor is OFF on the peer entirely, so `forward`, `nc`
 /// and the ssh bootstrap have nothing to open against. Like SHELL_OFF_REASON
 /// this is not a capability problem and a grant does not help.
 pub const TUNNEL_OFF_REASON: &str =
@@ -130,7 +130,7 @@ pub fn expired_at_from_reason(reason: &str) -> Option<u64> {
 pub enum Code {
     /// Shell serving is off on the acceptor (no `--shell`, no grant at all).
     ShellOff,
-    /// The tunnel acceptor is off (forward/netcat/ssh have nothing to open).
+    /// The tunnel acceptor is off (forward/nc/ssh have nothing to open).
     TunnelOff,
     /// Serving is on, but this device holds no shell grant there.
     NotGranted,

@@ -536,7 +536,7 @@ pub(crate) fn with_member_labels(mut known: Vec<Known>, labels: &std::collection
 fn takes_device(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Shell { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Netcat { .. }
+        Cmd::Shell { .. } | Cmd::Ssh { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Nc { .. }
             | Cmd::Doctor { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } | Cmd::Addr { .. } | Cmd::Expose { .. }
             | Cmd::Devices { .. } | Cmd::Set { .. } | Cmd::Send { .. } | Cmd::Add { .. }
     )
@@ -887,6 +887,12 @@ fn is_add_kind(who: &str) -> bool {
     matches!(who.trim().to_ascii_lowercase().as_str(), "" | "device" | "person" | "runner")
 }
 
+/// `nc` accepts the host ssh hands it through `%n`, including a `<device>.tl`
+/// suffix. Pure.
+fn nc_device_arg(arg: &str) -> &str {
+    arg.strip_suffix(".tl").filter(|s| !s.is_empty()).unwrap_or(arg)
+}
+
 /// `account@device` on a verb that opens a shell: the account is kept for the
 /// request, the device goes on to name resolution.
 fn account_split(arg: Option<String>) -> Result<Option<String>> {
@@ -929,7 +935,7 @@ pub(crate) fn reaches_a_device(cmd: &Cmd) -> bool {
         Cmd::Reach { dev, .. } => dev.is_some(),
         Cmd::Mount { peer, .. } => peer.is_some(),
         Cmd::Send { to, .. } => to.is_some(),
-        Cmd::Forward { .. } | Cmd::Netcat { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } => true,
+        Cmd::Ssh { .. } | Cmd::Forward { .. } | Cmd::Nc { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } => true,
         _ => false,
     }
 }
@@ -959,8 +965,12 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
         *p = mount_peer_in(p, remote.is_some(), &known())?;
     }
     Ok(match cmd {
-        Cmd::Shell { peer, ssh, request, for_, args } => {
-            Cmd::Shell { peer: opt(account_split(peer)?, &mut known)?, ssh, request, for_, args }
+        Cmd::Shell { peer, request, for_, args } => {
+            Cmd::Shell { peer: opt(account_split(peer)?, &mut known)?, request, for_, args }
+        }
+        Cmd::Ssh { peer, args } => {
+            let peer = account_split(Some(peer))?.unwrap_or_else(|| unreachable!("ssh names a device"));
+            Cmd::Ssh { peer: resolve_arg_in(&peer, &known())?, args }
         }
         Cmd::Exec { peer, shell, tty, cwd, env, request, for_, argv } => {
             Cmd::Exec { peer: opt(account_split(peer)?, &mut known)?, shell, tty, cwd, env, request, for_, argv }
@@ -974,17 +984,16 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             };
             Cmd::Reach { dev, until_direct, timeout, json, socks }
         }
-        Cmd::Forward { target, lport, stdio, socks, port, bind, http_port, allow_remote } => Cmd::Forward {
+        Cmd::Forward { target, lport, socks, port, bind, http_port, allow_remote } => Cmd::Forward {
             target: resolve_prefixed(&target, &known(), true)?,
             lport,
-            stdio,
             socks,
             port,
             bind,
             http_port,
             allow_remote,
         },
-        Cmd::Netcat { peer, rport } => Cmd::Netcat { peer: resolve_arg_in(&peer, &known())?, rport },
+        Cmd::Nc { peer, port } => Cmd::Nc { peer: resolve_arg_in(nc_device_arg(&peer), &known())?, port },
         Cmd::Doctor { device, watch, repeat, timeout, json } => {
             Cmd::Doctor { device: opt(device, &mut known)?, watch, repeat, timeout, json }
         }

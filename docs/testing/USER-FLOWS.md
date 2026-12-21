@@ -35,11 +35,11 @@ Verbs the rig still calls that no longer exist:
 | `pair` | `add` mints a code, `add <code>` claims it |
 | `pair` (bounded) | `add --for <device\|person>`, other side runs `join` |
 | `recv` | `receive` |
-| `ssh` | `shell <device>`, `--ssh` for real ssh over the channel |
+| `ssh` | `ssh <device>` (your own ssh over the channel) |
 | `introduce` | **removed.** Not renamed. Delete the scenario. |
 
 `add` takes `--name`, `--word`, `--for`, `-y`. `receive` takes `--dir`, `-y`.
-`shell` takes `[PEER] [ARGS]...` and `--ssh`. Read `--help` before assuming a
+`shell` takes `[PEER] [ARGS]...`; `ssh` takes `[PEER] [ARGS]...` too. Read `--help` before assuming a
 flag; this table will rot too.
 
 ## Ownership
@@ -92,7 +92,7 @@ devices that certified [rig].
 **Share.** `send` plus `receive <code>`, sha256 verified [rig]. `send --to`
 needs no code, proves identity, sha256 verified [rig]. `send --to` an unknown
 device fails clearly [chief-ux]. `receive` with no code finds a nearby sender
-[rig]. `shell` is denied until `grant shell` [rig]. `shell --ssh` reuses real
+[rig]. `shell` is denied until `grant shell` [rig]. `ssh` reuses real
 ssh [rig]. `reach` reports direct vs relay and an rtt [rig]. `forward` carries
 traffic, and a busy local port gives a real message rather than `os error 98`,
 which is a known open gap [chief-ux]. `expose` publishes a port [rig]. `mount`

@@ -21,7 +21,7 @@ for WebRTC+relay to take over.
 Two failure modes need automatic fallback:
 
 1. **Stream fail**: direct-QUIC binds, connection (quinn Connection) is
-   established, but the L2 stream (`pty-open`, `netcat-open`, etc.) fails
+   established, but the L2 stream (`pty-open`, `l2-open`, etc.) fails
    within a bounded window. The quinn stream-level error is visible as
    `ApplicationClose` (error_code 0, clean close) or a read/write error on the
    L2 control channel.
