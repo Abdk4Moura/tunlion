@@ -115,7 +115,7 @@ impl RecvLoop<'_> {
                 Step::Proceed
             }
             #[cfg(feature = "mesh")]
-            Some("l3-announce") if self.mesh.l3.is_some() => self.on_l3_announce(pid, v).await?,
+            Some("l3-announce") if self.mesh.l3.is_some() => self.on_l3_announce(pid, v, event_source).await?,
             // The peer cannot answer our identity challenge (it holds no
             // certificate for its own key, or the challenge named its own
             // key). Identity will not resolve on this link, so the offer

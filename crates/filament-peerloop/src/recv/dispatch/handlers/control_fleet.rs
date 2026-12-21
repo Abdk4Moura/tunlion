@@ -217,23 +217,22 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        let link_fps = link_fingerprints(&conn, &pid).await;
-        let hello_t = conn.transport_of(&pid);
-        // Every binding this hello may verify against: the exporter,
-        // or our current nonce then any retired nonce still inside
-        // its TTL, each over THIS link's DTLS fingerprint pair.
-        let hello_cbs: Vec<Vec<u8>> = match hello_t.as_ref() {
-            None => Vec::new(),
-            Some(t) => match t.proof_exporter() {
-                Some(x) => vec![x],
-                None => fleet_bind::verify_candidates(
-                    bind_ours.get(&pid).map(|n| n.as_slice()),
-                    bind_retired.get(&pid),
-                    Instant::now(),
-                    |n| nonce_binding(t, link_fps.as_ref(), n),
-                ),
-            },
-        };
+        // A queued hello is verified against the transport it ARRIVED on,
+        // never the link's current transport: a replacement may have moved the
+        // link while this frame waited, and its proof is bound to the old one.
+        let arrived = arrival_binding(
+            &conn,
+            &pid,
+            event_source,
+            bind_ours.get(&pid).map(|n| n.as_slice()),
+            bind_retired.get(&pid),
+            Instant::now(),
+        )
+        .await;
+        let hello_t = arrived.as_ref().map(|a| a.transport.clone());
+        let arrival_fps = arrived.as_ref().and_then(|a| a.fingerprints.clone());
+        let hello_cbs = arrived.map(|a| a.candidates).unwrap_or_default();
+        let current_fps = link_fingerprints(&conn, &pid).await;
         let cb = hello_cbs.first().cloned();
         let owner = ports.identity.fleet_owner_pub();
         // What this hello's binding decision rested on, for the
@@ -244,7 +243,7 @@ impl RecvLoop<'_> {
             cb.is_some(),
             bind_ours.contains_key(&pid),
             bind_theirs.contains_key(&pid),
-            link_fps.as_ref(),
+            arrival_fps.as_ref(),
             bind_source.get(&pid).copied(),
             bind_resets.get(&pid).copied().unwrap_or(0),
             &v,
@@ -586,7 +585,7 @@ impl RecvLoop<'_> {
                         if fleet_standing.hello_owed(&pid, link_epoch(&conn, &pid)) {
                             if let Some(t) = conn.transport_of(&pid) {
                                 if let Some(sign_cb) =
-                                    signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref())
+                                    signing_binding(&t, &pid, &bind_theirs, current_fps.as_ref())
                                 {
                                     if let Ok(hello) = ports
                                         .identity
@@ -622,7 +621,7 @@ impl RecvLoop<'_> {
                                     &t,
                                     &pid,
                                     &bind_theirs,
-                                    link_fps.as_ref(),
+                                    current_fps.as_ref(),
                                 ) {
                                     if let Some(ann) = l3.make_announce(&sign_cb) {
                                         let _ = t.send_control(&ann.to_json()).await;
@@ -901,7 +900,7 @@ impl RecvLoop<'_> {
                         if fleet_standing.hello_owed(&pid, link_epoch(&conn, &pid)) {
                             if let Some(t) = conn.transport_of(&pid) {
                                 if let Some(sign_cb) =
-                                    signing_binding(&t, &pid, &bind_theirs, link_fps.as_ref())
+                                    signing_binding(&t, &pid, &bind_theirs, current_fps.as_ref())
                                 {
                                     if let Ok(hello) = ports
                                         .identity
@@ -965,7 +964,7 @@ impl RecvLoop<'_> {
                     "no-transport"
                 } else if cb.is_none() && !bind_ours.contains_key(&pid) {
                     "no-exporter-and-no-own-l3-nonce"
-                } else if cb.is_none() && link_fps.is_none() {
+                } else if cb.is_none() && arrival_fps.is_none() {
                     "no-exporter-and-no-dtls-fingerprints"
                 } else {
                     "no-binding"
@@ -1074,6 +1073,7 @@ impl RecvLoop<'_> {
         &mut self,
         pid: String,
         v: Value,
+        event_source: Option<net::SourceId>,
     ) -> Result<Step> {
         let RecvLoop {
             ref log,
@@ -1087,6 +1087,7 @@ impl RecvLoop<'_> {
             },
             fleet: FleetLinks {
                 ref mut bind_ours,
+                ref bind_retired,
                 ..
             },
             mesh: MeshState {
@@ -1112,13 +1113,38 @@ impl RecvLoop<'_> {
                 l3_seen.insert(pid.clone(), ann.clone());
                 // Try to process immediately if transport is available.
                 if let Some(l3) = l3.as_ref() {
-                    let link_fps = link_fingerprints(&conn, &pid).await;
-                    match conn.transport_of(&pid).and_then(|t| {
-                        in_binding(&t, &pid, &bind_ours, link_fps.as_ref())
-                            .map(|cb| (t, cb))
+                    let arrived = arrival_binding(
+                        &conn,
+                        &pid,
+                        event_source,
+                        bind_ours.get(&pid).map(|n| n.as_slice()),
+                        bind_retired.get(&pid),
+                        Instant::now(),
+                    )
+                    .await;
+                    let mut verified = None;
+                    let mut refused = None;
+                    if let Some(arrived) = arrived {
+                        for cb in arrived.candidates {
+                            match ann.verify(&cb) {
+                                Ok(ip) => {
+                                    verified = Some((cb, ip));
+                                    break;
+                                }
+                                Err(e) => refused = Some(e),
+                            }
+                        }
+                    }
+                    if let Some(e) = refused.filter(|_| verified.is_none()) {
+                        log.debug(&log.paint(
+                            Tone::Warn,
+                            &format!("  L3 announce rejected: {e}"),
+                        ));
+                    }
+                    match verified.and_then(|(cb, ip)| {
+                        conn.transport_of(&pid).map(|t| (t, cb, ip))
                     }) {
-                        Some((t, cb)) => match ann.verify(&cb) {
-                            Ok(ip) => {
+                        Some((t, cb, ip)) => {
                                 // Seq check AFTER verify, never before, so an
                                 // unauthenticated message cannot poison the
                                 // last-seen map. verify() proves address-is-key,
@@ -1256,12 +1282,7 @@ impl RecvLoop<'_> {
                                         outcome,
                                     })
                                 });
-                            }
-                            Err(e) => log.debug(&log.paint(
-                                Tone::Warn,
-                                &format!("  L3 announce rejected: {e}"),
-                            )),
-                        },
+                        }
                         // Transport not installed yet: kept in l3_seen, replayed on ChannelReady.
                         None => {}
                     }

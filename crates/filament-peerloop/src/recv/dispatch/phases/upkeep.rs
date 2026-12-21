@@ -1302,7 +1302,7 @@ impl RecvLoop<'_> {
             .collect();
         for (pid, ann) in due {
             self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
-            let _ = self.on_l3_announce(pid, ann.to_json()).await;
+            let _ = self.on_l3_announce(pid, ann.to_json(), None).await;
         }
     }
 

@@ -61,7 +61,8 @@ pub use self::direct::{
 };
 use self::direct::{is_offer_data, supersedes_held};
 pub use self::stall::{
-    CONTROL_PROBE_BUDGET, ResilienceState, Rung, StallState, UpgradeProbe, upgrade_principal,
+    CONTROL_PROBE_BUDGET, DrainingPath, ResilienceState, Rung, StallState, UpgradeProbe,
+    upgrade_principal,
 };
 
 pub use self::builds::{

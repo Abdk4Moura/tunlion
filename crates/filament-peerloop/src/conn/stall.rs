@@ -9,7 +9,7 @@ use filament_transport::clock::Instant;
 use filament_transport::direct;
 use filament_transport::net::{self, Ev, Transport};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// The longest the event loop waits on a best-effort control send to one link
@@ -40,11 +40,11 @@ pub struct ResilienceState {
     /// over relay-only WebRTC. Survives link drops (keyed by pid, not stored on the
     /// Link), so a re-establish never bounces back to the known-bad direct path.
     pub relay_committed: SimHashSet<String>,
-    /// Held relays an upgraded link is draining, by source, until released
-    /// (`finish_upgrade_switch`): what the peer sent on the relay before it
-    /// moved, its frames and the `path-promote` behind them, is still this
-    /// link's (`source_current`). The flag is set when the relay is released.
-    pub draining: SimHashMap<net::SourceId, (String, Arc<std::sync::atomic::AtomicBool>)>,
+    /// Replaced paths an upgraded link is still draining, by source, until
+    /// released: what the peer sent on the old transport before the link
+    /// moved is still this link's (`source_current`), and so is the binding
+    /// it arrived on. The flag is set when the path is released.
+    pub draining: SimHashMap<net::SourceId, DrainingPath>,
     /// Peers whose warm-send session asked to move onto a direct path this end
     /// was still adopting; answered once the adoption lands or the attempt ends.
     pub deferred_handoff: SimHashSet<String>,
@@ -232,6 +232,16 @@ pub struct UpgradeProbe {
     /// Rung (d) over QUIC: this probe races only the relay, to move a wedged
     /// direct link onto relayed QUIC (`Conn::escalate_to_quic_relay`).
     pub relay_only: bool,
+}
+
+/// A replaced path whose already-read frames the link still admits, by
+/// source: the link's old transport and WebRTC peer, held weakly because the
+/// retiring task owns them until release.
+pub struct DrainingPath {
+    pub pid: String,
+    pub released: Arc<std::sync::atomic::AtomicBool>,
+    pub transport: Option<Weak<dyn Transport>>,
+    pub peer: Option<Weak<net::Peer>>,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -899,7 +909,7 @@ impl Conn {
         self.resil
             .draining
             .get(&source)
-            .is_some_and(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
+            .is_some_and(|d| d.pid == pid && !d.released.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Whether link `pid` is still draining any replaced path.
@@ -907,7 +917,7 @@ impl Conn {
         self.resil
             .draining
             .values()
-            .any(|(p, released)| p == pid && !released.load(std::sync::atomic::Ordering::Relaxed))
+            .any(|d| d.pid == pid && !d.released.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Rung (d) for a CLI-to-CLI link (design step 3): move the wedged direct
@@ -1472,11 +1482,17 @@ pub(super) fn retire_replaced_path(
 ) {
     self.resil
         .draining
-        .retain(|_, (_, released)| !released.load(std::sync::atomic::Ordering::Relaxed));
+        .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
     let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    self.resil
-        .draining
-        .insert(retiring.source, (pid.to_string(), released.clone()));
+    self.resil.draining.insert(
+        retiring.source,
+        DrainingPath {
+            pid: pid.to_string(),
+            released: released.clone(),
+            transport: retiring.transport.as_ref().map(Arc::downgrade),
+            peer: retiring.peer.as_ref().map(Arc::downgrade),
+        },
+    );
     let (who, log) = (pid.to_string(), self.log.clone());
     tokio::spawn(async move {
         let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
@@ -1614,10 +1630,18 @@ pub(super) fn retire_replaced_path(
         // peer sent on it before it moved is still this link's: it drains
         // until released (`draining_for`).
         if let Some(r) = &retiring {
-            self.resil.draining.retain(|_, (_, released)| !released.load(std::sync::atomic::Ordering::Relaxed));
             self.resil
                 .draining
-                .insert(r.source, (pid.to_string(), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+                .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
+            self.resil.draining.insert(
+                r.source,
+                DrainingPath {
+                    pid: pid.to_string(),
+                    released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    transport: r.transport.as_ref().map(Arc::downgrade),
+                    peer: r.peer.as_ref().map(Arc::downgrade),
+                },
+            );
         }
         if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
             up.standby = None;
@@ -1807,8 +1831,13 @@ pub(super) fn retire_replaced_path(
             .resil
             .draining
             .entry(retiring.source)
-            .or_insert_with(|| (pid.to_string(), Arc::new(std::sync::atomic::AtomicBool::new(false))))
-            .1
+            .or_insert_with(|| DrainingPath {
+                pid: pid.to_string(),
+                released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                transport: retiring.transport.as_ref().map(Arc::downgrade),
+                peer: retiring.peer.as_ref().map(Arc::downgrade),
+            })
+            .released
             .clone();
         tokio::spawn(async move {
             if let Some(next) = direct_t {

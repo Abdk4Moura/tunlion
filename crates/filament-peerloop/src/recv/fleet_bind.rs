@@ -183,12 +183,12 @@ pub fn is_own_hello(device_pub: &[u8; 32], overlay: Option<[u8; 32]>, cert: Opti
     is_own_device(device_pub, overlay) || is_own_device(device_pub, cert)
 }
 
-/// The bindings a hello on the CURRENT link may verify against, in order: the
-/// current challenge, then live retired nonces. `bind` computes a binding from
-/// a nonce over the current link's inputs (exporter or DTLS fingerprint pair);
-/// a nonce it cannot bind (inputs missing) contributes nothing. No stored
-/// binding is ever reused, so a superseded nonce cannot verify a hello on a
-/// link other than the one it is presented on.
+/// The bindings a hello received on one transport may verify against, in
+/// order: the current challenge, then live retired nonces. `bind` computes a
+/// binding from a nonce over that ARRIVAL transport's inputs (exporter or DTLS
+/// fingerprint pair); a nonce it cannot bind (inputs missing) contributes
+/// nothing. No stored binding is ever reused, so a superseded nonce cannot
+/// verify a hello on a transport other than the one it arrived on.
 pub fn verify_candidates<F>(
     current: Option<&[u8]>,
     retired: Option<&Retired>,
