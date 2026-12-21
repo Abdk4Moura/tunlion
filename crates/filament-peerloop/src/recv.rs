@@ -59,11 +59,10 @@ use crate::present::{human, Progress as ProgressBar};
 /// A control write the daemon loop owns: one ordered writer per link, never
 /// awaited on the loop, so a dead or half-open peer's flow control cannot park
 /// the daemon and frames on one link keep the order the loop queued them in.
-/// The writer awaits one transport write, which is where the transport's own
-/// backpressure lives; it never re-sends a frame after an error. A write that
-/// fails because the transport is actually closed marks the link dead as an
-/// event (`Ev::DropLink`), or closes the transport when there is no link
-/// identity to name.
+/// The writer awaits one transport write (`send_control_wait`), which waits for
+/// the transport's own backpressure/capacity; it never re-sends a frame after an
+/// error. Exactly two outcomes: the frame is delivered, or the write failed and
+/// the transport is closed and the link marked dead as an event (`Ev::DropLink`).
 #[derive(Clone)]
 struct QueuedControl {
     msg: serde_json::Value,
@@ -110,20 +109,17 @@ pub(crate) fn spawn_control_send(
     tokio::spawn(async move {
         'writer: while let Some(q) = rx.recv().await {
             let Some(t) = weak.upgrade() else { break };
-            if t.send_control(&q.msg).await.is_err() && (t.is_dead() || !t.is_alive()) {
-                // The transport is actually closed: mark the link dead as an
-                // event, or close the transport when there is no link identity
-                // to name.
+            if t.send_control_wait(&q.msg).await.is_err() {
+                // One write failed: the transport cannot carry the frame, so it
+                // is dead. Close it and mark the link dead as an event (or just
+                // close it when there is no link identity to name). Never
+                // re-send: a frame is either delivered or its link is dropped.
+                t.force_close();
                 if let Some((event_tx, pid)) = q.fail {
                     let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
-                } else {
-                    t.force_close();
                 }
                 break 'writer;
             }
-            // A transport that is still alive after an error (a contended send
-            // lock, link kept) keeps its link: the frame is not re-sent and the
-            // writer moves on to the frames behind it.
         }
         let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
         if writers.get(&key).is_some_and(|w| w.tx.is_closed()) {
@@ -1983,7 +1979,7 @@ mod control_writer_tests {
     }
 
     #[tokio::test]
-    async fn an_error_on_a_live_link_keeps_the_link_and_does_not_resend() {
+    async fn a_write_error_closes_the_transport_and_does_not_resend() {
         let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
         let link = Arc::new(BusyOnce {
             done,
@@ -1994,12 +1990,14 @@ mod control_writer_tests {
         let t: Arc<dyn Transport> = link.clone();
         spawn_control_send(t.clone(), json!({"n": 1}), None);
         spawn_control_send(t.clone(), json!({"n": 2}), None);
-        let got = tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
-            .await
-            .expect("writer dropped or stalled")
-            .expect("writer ended");
-        assert_eq!(got, 2, "the failed frame was re-sent or reordered");
-        assert_eq!(link.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "an error must not be retried");
-        assert!(!link.closed.load(std::sync::atomic::Ordering::SeqCst), "a live link was closed on a write error");
+        for _ in 0..50 {
+            if link.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(order.try_recv().is_err(), "a frame after the failed write was sent");
+        assert_eq!(link.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "an error must not be retried");
+        assert!(link.closed.load(std::sync::atomic::Ordering::SeqCst), "a write error must drop the transport");
     }
 }

@@ -166,6 +166,9 @@ impl Transport for HandoffTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         self.current().send_control(msg).await
     }
+    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
+        self.current().send_control_wait(msg).await
+    }
     async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
         let _frame = self.frames.read().await;
         self.current().send_frame(sid, offset, payload).await
