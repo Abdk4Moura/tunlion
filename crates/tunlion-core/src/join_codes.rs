@@ -938,10 +938,10 @@ async fn run_redeem(
     record: &RedeemRecord,
 ) -> Result<crate::CoreJoinResult, CoreError> {
     use filament_peerloop::conn::{AdoptSource, Conn, Presence};
+    use filament_peerloop::expose::{open_expose_ack, seal_expose_ack};
     use filament_peerloop::send::ceremony::{
-        build_enrol_offer, build_identity_expose, open_enrol_offer, open_expose_ack,
-        open_identity_expose, pair_v2_caps, partner_for, seal_expose_ack, Ceremony, Inbound,
-        Partner,
+        build_enrol_offer, build_identity_expose, open_enrol_offer, open_identity_expose,
+        pair_v2_caps, partner_for, Ceremony, Inbound, Partner,
     };
     use filament_transport::net::Ev;
     use serde_json::json;
