@@ -76,8 +76,8 @@ cat > "$WORK/probe.py" <<'PY'
 import hashlib, hmac, http.server, ipaddress, json, os, shlex, subprocess, sys
 TOKEN = open(sys.argv[1], "rb").read()
 BIN, CFG2, NS, OUTDIR = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-CFG, PHRASE, URL, OWNER_KEY, MAC_NAME = sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9], sys.argv[10]
-SECRET = open(sys.argv[11], "rb").read().strip().decode()
+CFG, PHRASE, OWNER_KEY, MAC_NAME = sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9]
+SECRET = open(sys.argv[10], "rb").read().strip().decode()
 CHAOS_FIFO = "/private/tmp/tl-chaos-" + hashlib.sha256(SECRET.encode()).hexdigest()[:32] + "/fifo"
 def owner_argv(*args):
     return ["sudo", "-n", "env", f"TUNLION_CONFIG_DIR={CFG}", "TUNLION_COLOR=never",
@@ -157,7 +157,7 @@ class H(http.server.BaseHTTPRequestHandler):
                (shlex.quote(child), shlex.quote(CHAOS_FIFO), shlex.quote(leader)))
         log = open(os.path.join(OUTDIR, "chaos-exec.log"), "ab")
         try:
-            p = subprocess.Popen(owner_argv("--server", URL, "exec", MAC_NAME, "--",
+            p = subprocess.Popen(owner_argv("exec", MAC_NAME, "--",
                                             "/bin/sh", "-c", cmd),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                  start_new_session=True)
@@ -168,7 +168,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", 9766), H).serve_forever()
 PY
 mkdir -p "$WORK/outsider"
 nohup python3 "$WORK/probe.py" "$WORK/token.txt" "$BIN" "$CFG2" "$NS" "$WORK/outsider" \
-  "$CFG" "$WORK/rec.txt" "$URL" "$OWNER_KEY" "$MAC_NAME" "$INV/chaos.secret" >"$EV/http.log" 2>&1 </dev/null &
+  "$CFG" "$WORK/rec.txt" "$OWNER_KEY" "$MAC_NAME" "$INV/chaos.secret" >"$EV/http.log" 2>&1 </dev/null &
 sleep 1
 curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe server not answering"
 # `expose` binds the v6 overlay address only, so the v4 arm gets its own
