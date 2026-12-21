@@ -638,6 +638,11 @@ def _why(s, a, b, need_grant):
         return "offline"
     if need_grant and (DELEGATED in (s.d(a).hist, s.d(b).hist) or (a, b) not in s.grants):
         return "not-granted"      # a delegated device holds transfer only: no exec either way
+    # A key-joined member is explicit-only: the owner's default files grant
+    # is to Everyone (owner-enrolled devices), so it reaches no send without
+    # a grant naming it.
+    if s.d(a).hist == GROUP:
+        return "not-granted"
     return "ok"
 
 

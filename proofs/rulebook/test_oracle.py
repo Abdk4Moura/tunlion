@@ -210,6 +210,15 @@ class FleetHistories(unittest.TestCase):
         self.assertEqual(m.expect(s)["exec"]["a>c"], "not-member")
         self.assertEqual(m.expect(s)["exec"]["b>c"], "revoked", "the owner that cut it knows it is removed")
 
+    def test_a_group_member_has_no_default_files_grant_for_a_send(self):
+        # mesh-matrix fuzz (root, 1) seq 4: setup a, group_join c, send c>a.
+        # The owner's default files grant is to Everyone (owner-enrolled
+        # devices); a key-joined member is explicit-only, so it needs a grant.
+        s = m.apply(m.apply(self.fleet(["a", "c"]), "setup", {"d": "a"}), "group_join", {"d": "c"})
+        want = m.expect(s)
+        self.assertEqual(want["send"]["c>a"], "not-granted")
+        self.assertEqual(want["send"]["a>c"], "ok", "an owner-enrolled sender holds the default files grant")
+
     def test_a_reset_group_member_leaves_no_name_behind(self):
         # mesh-matrix fuzz (root, 1) step 5: setup a, group_join c, reset_device c,
         # owned_join c. The group member's earlier self never held a signed name,

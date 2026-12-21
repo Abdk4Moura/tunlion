@@ -178,6 +178,12 @@ class Classify(unittest.TestCase):
                "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
         self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
 
+    def test_a_file_offer_refused_for_want_of_a_grant_is_not_granted(self):
+        # mesh-matrix fuzz (root, 1) seq 4: a key-joined member's send reached
+        # the owner and was refused by the files gate with the engine's words.
+        out = "  probe.bin: files refused: no grant allows it\nError: probe.bin: files refused: no grant allows it\n"
+        self.assertEqual(LocalMesh._classify(None, 1, out), "not-granted")
+
 class OwnPort(unittest.TestCase):
     """fuzz (root,2) seq 8: the shrink started a backend on the port the failed
     sequence's backend was still closing, and died with "port is already
