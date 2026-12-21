@@ -53,8 +53,9 @@ HOST_DROP="$WORK/host-drop"; PEER_DROP="$WORK/peer-drop"
 HOST_LOG="$WORK/host.log"; PEER_LOG="$WORK/peer.log"
 OUT="$WORK/out.txt"; ERR="$WORK/err.txt"
 FIFO="$WORK/child.fifo"
+SIB_FIFO="$WORK/sibling.fifo"
 HOLD_FIFO="$WORK/holder.fifo"
-PIDS=(); CHILD_PID=""; HOLDER_PID=""; NS_CREATED=0; VETH_CREATED=0
+PIDS=(); CHILD_PID=""; SIBLING_PID=""; HOLDER_PID=""; NS_CREATED=0; VETH_CREATED=0
 FAILS=0
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$EV/run.log"; }
 rec() { # rec NAME PASS|FAIL detail...
@@ -69,6 +70,7 @@ source "$ROOT/cli/tests/lib/backend.sh"
 source "$ROOT/cli/tests/lib/wait_log.sh"
 
 cleanup() {
+  [ -n "${SIBLING_PID:-}" ] && kill -9 "$SIBLING_PID" 2>/dev/null || true
   [ -n "${CHILD_PID:-}" ] && kill -9 "$CHILD_PID" 2>/dev/null || true
   [ -n "${HOLDER_PID:-}" ] && kill -9 "$HOLDER_PID" 2>/dev/null || true
   local p cfg
@@ -183,22 +185,32 @@ fi
 # unfixed build it inherited the daemon's TUN fd, so after the daemon dies the
 # old tunlion0 (the second interface holding our address) stays alive across
 # the next daemon's leftover sweep.  The fixed build marks the fd close-on-exec.
+# The leader also starts a sibling with the same script without the setsid
+# flag, so it stays in the recorded process group after the leader's
+# parent-death signal kills the leader; kill_leftover_groups then finds a live
+# recorded group and must really sweep it.  Its FIFO handshake proves it is
+# alive before SIGKILL.
 cat > "$WORK/child.py" <<'PY'
 import os, signal, sys
-os.setsid()
+if sys.argv[2:3] == ["setsid"]:
+    os.setsid()
 f = os.open(sys.argv[1], os.O_WRONLY)
 os.write(f, (str(os.getpid()) + "\n").encode())
 os.close(f)
 signal.pause()
 PY
 chmod 0644 "$WORK/child.py"
-rm -f "$FIFO"; mkfifo "$FIFO"
+rm -f "$FIFO" "$SIB_FIFO"; mkfifo "$FIFO" "$SIB_FIFO"
 PY_ABS=$(readlink -f "$(command -v "$PYV")")
-REMOTE_CMD="'$PY_ABS' '$WORK/child.py' '$FIFO' </dev/null >/dev/null 2>&1 & exec '$PY_ABS' -c 'import signal; signal.pause()'"
+REMOTE_CMD="'$PY_ABS' '$WORK/child.py' '$FIFO' setsid </dev/null >/dev/null 2>&1 & '$PY_ABS' '$WORK/child.py' '$SIB_FIFO' </dev/null >/dev/null 2>&1 & exec '$PY_ABS' -c 'import signal; signal.pause()'"
 P --server "$URL" exec owner -- /bin/sh -c "$REMOTE_CMD" >"$OUT" 2>"$ERR" </dev/null &
 EXEC_CLIENT=$!
 PIDS+=("$EXEC_CLIENT")
 CHILD_PID=$(timeout 60 /bin/cat "$FIFO" 2>/dev/null | tr -d '\r\n')
+SIBLING_PID=$(timeout 60 /bin/cat "$SIB_FIFO" 2>/dev/null | tr -d '\r\n')
+case "$SIBLING_PID" in
+  ''|*[!0-9]*) rec chaos-sibling-alive FAIL "no same-group sibling pid (client out=$(cat "$OUT" 2>/dev/null) err=$(tail -3 "$ERR" 2>/dev/null))"; SIBLING_PID="";;
+esac
 case "$CHILD_PID" in
   ''|*[!0-9]*) rec chaos-remote-child FAIL "no remote exec child pid (client out=$(cat "$OUT" 2>/dev/null) err=$(tail -3 "$ERR" 2>/dev/null))"; CHILD_PID="";;
   *) if kill -0 "$CHILD_PID" 2>/dev/null; then
@@ -221,6 +233,14 @@ if [ -n "$CHILD_PID" ]; then
   fi
   DPID=$(H status --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin).get("pid") or "")')
   [ -n "$DPID" ] || die "no owner daemon pid"
+  if [ -n "$SIBLING_PID" ]; then
+    SIBLING_PGID=$(ps -o pgid= -p "$SIBLING_PID" 2>/dev/null | tr -d ' ')
+    if kill -0 "$SIBLING_PID" 2>/dev/null && [ -n "$SIBLING_PGID" ] && [ "$SIBLING_PGID" != "$SIBLING_PID" ]; then
+      rec chaos-sibling-alive PASS "same-group sibling $SIBLING_PID is alive in pgid $SIBLING_PGID before daemon SIGKILL"
+    else
+      rec chaos-sibling-alive FAIL "same-group sibling $SIBLING_PID is not alive in its inherited group before kill"
+    fi
+  fi
   T0=$(monotonic_ms)
   kill -9 "$DPID" 2>/dev/null
   wait "$HOST_PID" 2>/dev/null
@@ -232,9 +252,18 @@ if [ -n "$CHILD_PID" ]; then
   HFROM=$(( $(wc -l < "$HOST_LOG") + 1 ))
   start_host
   if wait_log "$HOST_LOG" "$HFROM" 'ended [0-9]+ remote command\(s\) a previous daemon left running' 60; then
-    rec chaos-leftover-sweep PASS "the restarted daemon swept the recorded exec leader"
+    rec chaos-leftover-sweep PASS "the restarted daemon swept the recorded exec group's surviving sibling"
   else
     rec chaos-leftover-sweep FAIL "the restarted daemon never logged the leftover sweep: $(tail -25 "$HOST_LOG")"
+  fi
+  if [ -z "$SIBLING_PID" ]; then
+    rec chaos-sibling-swept FAIL "no same-group sibling pid to verify after the restart sweep"
+  else
+    sib_state=$(ps -o stat= -p "$SIBLING_PID" 2>/dev/null | tr -d ' ')
+    case "$sib_state" in
+      ''|Z*) rec chaos-sibling-swept PASS "restart sweep killed same-group sibling $SIBLING_PID";;
+      *) rec chaos-sibling-swept FAIL "same-group sibling $SIBLING_PID survived the restart sweep (state $sib_state)";;
+    esac
   fi
   kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-sweep PASS "setsid child $CHILD_PID survived the restart sweep" || rec chaos-child-survived-sweep FAIL "the sweep killed the escaped child"
 
@@ -261,6 +290,8 @@ if [ -n "$CHILD_PID" ]; then
   kill -9 "$CHILD_PID" 2>/dev/null || true
   CHILD_PID=""
 fi
+[ -n "$SIBLING_PID" ] && kill -9 "$SIBLING_PID" 2>/dev/null || true
+SIBLING_PID=""
 
 # ---- separate second-interface owner: a foreign interface holds our address -
 # Stop the owner daemon, hold a TUN named tunlion0 with our overlay addresses
