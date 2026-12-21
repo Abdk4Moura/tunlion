@@ -724,63 +724,66 @@ impl RecvLoop<'_> {
                     crate::recv::revocation::bind_brokered_link(l, &broker);
                 }
             }
-        } else if fleet_presence_allowed(
-            ports
-                .identity
-                .is_fleet_channel(v["channel"].as_str().unwrap_or("")),
-        ) {
-            // Fleet auto-mesh: a device is present on our fleet meeting
-            // point. We hold NO pair secret for it, so this is the
-            // secretless presence path (same shape as the enrollment
-            // channel below): dial now, prove identity with the
-            // certificate once the link is up. Until `fleet-hello`
-            // verifies, the link is in `fleet_pending` and authorizes
-            // nothing.
+        } else if ports.identity.is_fleet_channel(v["channel"].as_str().unwrap_or("")) {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
-            if !pid.is_empty() && !fleet_verified.contains(&pid) {
-                fleet_pending.insert(pid.clone());
-            }
-            // Dial direct-QUIC keyed by the fleet secret. It must be
-            // direct, not the WebRTC fallback: only a direct link exposes
-            // an RFC-5705 channel binding, and fleet-hello is bound to it
-            // (net.rs channel_binding() returns None). And both ends are
-            // daemons, so without an explicit dial nobody connects at all
-            // (maybe_adopt only prepares to ACCEPT).
-            // GLARE: both ends see each other on the fleet channel, so
-            // both would dial, collide, and supersede each other forever.
-            // Measured before this guard: 1 verify, 10 drops, never
-            // settling, which reads downstream as "peer unreachable" while
-            // a link is visibly present. Pick ONE dialer deterministically;
-            // both sides run the same comparison and get opposite answers,
-            // so exactly one dials and the other accepts.
-            if conn.my_id < pid {
-                if let Some(rv) = ports.identity.fleet_rv() {
-                    // Bounded: one arm per peer per window. The roster
-                    // is re-pushed on every sync tick, and each arm
-                    // starts a direct attempt that can be retired into
-                    // the bounded retirement drain.
-                    let now = Instant::now();
-                    if fleet_arm_blocked_by_pair_link(&conn, &pid, &devices) {
-                        log.debug(&format!(
-                            "fleet: arm for {pid} skipped, it is a live pair link"
-                        ));
-                    } else if fleet_arm_allowed(
-                        fleet_arm_at.get(&pid).copied(),
-                        now,
-                        FLEET_ARM_COOLDOWN,
-                    ) {
-                        fleet_arm_at.insert(pid.clone(), now);
-                        conn.file_roster_entry(&v);
-                        conn.start_direct_fleet(&pid, &rv).await;
-                    } else {
-                        log.debug(&format!(
-                            "fleet: arm for {pid} skipped, armed recently"
-                        ));
+            if !fleet_presence_allowed(true, conn.peer_is_cut_with(&pid, Some(&v))) {
+                conn.file_roster_entry(&v);
+                log.debug(&format!(
+                    "fleet presence for {pid} ignored: frozen or removed in access store"
+                ));
+            } else {
+                // Fleet auto-mesh: a device is present on our fleet meeting
+                // point. We hold NO pair secret for it, so this is the
+                // secretless presence path (same shape as the enrollment
+                // channel below): dial now, prove identity with the
+                // certificate once the link is up. Until `fleet-hello`
+                // verifies, the link is in `fleet_pending` and authorizes
+                // nothing.
+                if !pid.is_empty() && !fleet_verified.contains(&pid) {
+                    fleet_pending.insert(pid.clone());
+                }
+                // Dial direct-QUIC keyed by the fleet secret. It must be
+                // direct, not the WebRTC fallback: only a direct link exposes
+                // an RFC-5705 channel binding, and fleet-hello is bound to it
+                // (net.rs channel_binding() returns None). And both ends are
+                // daemons, so without an explicit dial nobody connects at all
+                // (maybe_adopt only prepares to ACCEPT).
+                // GLARE: both ends see each other on the fleet channel, so
+                // both would dial, collide, and supersede each other forever.
+                // Measured before this guard: 1 verify, 10 drops, never
+                // settling, which reads downstream as "peer unreachable" while
+                // a link is visibly present. Pick ONE dialer deterministically;
+                // both sides run the same comparison and get opposite answers,
+                // so exactly one dials and the other accepts.
+                if conn.my_id < pid {
+                    if let Some(rv) = ports.identity.fleet_rv() {
+                        // Bounded: one arm per peer per window. The roster
+                        // is re-pushed on every sync tick, and each arm
+                        // starts a direct attempt that can be retired into
+                        // the bounded retirement drain.
+                        let now = Instant::now();
+                        if fleet_arm_blocked_by_pair_link(&conn, &pid, &devices) {
+                            log.debug(&format!(
+                                "fleet: arm for {pid} skipped, it is a live pair link"
+                            ));
+                        } else if fleet_arm_allowed(
+                            fleet_arm_at.get(&pid).copied(),
+                            now,
+                            FLEET_ARM_COOLDOWN,
+                        ) {
+                            fleet_arm_at.insert(pid.clone(), now);
+                            conn.file_roster_entry(&v);
+                            conn.start_direct_fleet(&pid, &rv).await;
+                        } else {
+                            log.debug(&format!(
+                                "fleet: arm for {pid} skipped, armed recently"
+                            ));
+                        }
                     }
                 }
+                let r = conn.maybe_adopt(&v, true).await;
+                peer_step(daemon, &pid, "fleet adoption", r, log.as_ref())?;
             }
-            let r = conn.maybe_adopt(&v, true).await;
-            peer_step(daemon, &pid, "fleet adoption", r, log.as_ref())?;
         } else if v["channel"].as_str().is_some_and(|ch| {
             authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch)
         }) {
@@ -948,6 +951,13 @@ impl RecvLoop<'_> {
                 }),
             ) {
                 refuse_unrecognized_dial(&sio, &from, log.as_ref()).await;
+                return Ok(Step::NextPass);
+            }
+            let peer_is_cut = conn.peer_is_cut(&from);
+            if peer_is_cut {
+                log.debug(&format!(
+                    "transport-offer from {from} ignored: frozen or removed in access store"
+                ));
                 return Ok(Step::NextPass);
             }
             // Rig hook: hold a dialer's transport-offer for the stuck ladder
@@ -1131,6 +1141,7 @@ impl RecvLoop<'_> {
                             crate::recv::fleet::shaped_link(&conn, &from, &pairings),
                             fleet_pending.contains(&from),
                             same_device_fleet_link,
+                            peer_is_cut,
                             conn.my_id.as_str(),
                             from.as_str(),
                         );

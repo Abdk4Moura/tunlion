@@ -47,3 +47,44 @@ fn every_fleet_arm_checks_the_pair_link_first() {
         "a site reads the link for the pair-link rule on its own"
     );
 }
+
+/// The fleet dial and arm decisions consult the access store's cut state:
+/// a frozen or removed device is never dialled on presence, an offer from it
+/// never arms, an owed arm is dropped, and the direct/establish gates refuse.
+#[test]
+fn every_fleet_redial_decision_consults_the_access_store_cut() {
+    let src = src();
+    let fleet = tunlion_source_scan::body_of(src, "fn linked_fleet_offer_action(", "}");
+    assert!(
+        fleet.contains(concat!("if peer", "_is_cut {")),
+        "the fleet offer decision ignores the cut state:\n{fleet}"
+    );
+    let owed = tunlion_source_scan::body_of(src, "fn owed_arm_step(", "}");
+    assert!(
+        owed.contains(concat!("if peer", "_is_cut ||")),
+        "the owed arm rule can fire for a cut device:\n{owed}"
+    );
+    let presence = tunlion_source_scan::body_of(src, "fn fleet_presence_allowed(", "}");
+    assert!(
+        presence.contains(concat!("&& !peer", "_is_cut")),
+        "the fleet presence decision ignores the cut state:\n{presence}"
+    );
+    assert!(
+        src.contains(concat!("conn.peer_is_cut_with(&pid, Some(&v))")),
+        "fleet presence does not ask the cut store before dialling"
+    );
+    assert!(
+        src.contains(concat!("let peer_is_cut = conn.peer_is_cut(&from);")),
+        "transport-offer arming does not ask the cut store"
+    );
+    let direct = tunlion_source_scan::source!("../../../conn/direct.rs");
+    assert!(
+        direct.contains(concat!("if self.peer_is_cut(pid) {")),
+        "the direct dial gate does not ask the cut store"
+    );
+    let builds = tunlion_source_scan::source!("../../../conn/builds.rs");
+    assert!(
+        builds.contains(concat!("self.peer_is_cut(pid)")),
+        "the establish gate does not ask the cut store"
+    );
+}

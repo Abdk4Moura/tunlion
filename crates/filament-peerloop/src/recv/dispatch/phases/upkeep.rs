@@ -924,6 +924,7 @@ impl RecvLoop<'_> {
                 conn.direct_pending.contains_key(&pid),
                 conn.direct.buffered_offers.contains_key(&pid),
                 link_live,
+                conn.peer_is_cut(&pid),
             ) {
                 OwedStep::Wait => {}
                 OwedStep::Drop => {

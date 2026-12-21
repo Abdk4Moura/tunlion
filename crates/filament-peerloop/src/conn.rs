@@ -1198,6 +1198,10 @@ pub struct Conn {
     /// their device, as (pid, display name). A one-shot receive reads them as
     /// refusals: its sender is gone and was told why, so nothing will come.
     pub cut_senders: Vec<(String, String)>,
+    /// Device keys peers were known by, keyed by pid and uid. Kept after the
+    /// link ends so a redial decision can still ask the access store whether
+    /// that device is frozen or removed.
+    peer_device_keys: SimHashMap<String, [u8; 32]>,
     /// Links whose identity proof is of another tunlion version, as (pid,
     /// the line saying which side to update). A one-shot receive ends with
     /// it as a refusal instead of waiting for a proof that cannot come.
@@ -1966,6 +1970,7 @@ impl Conn {
             sources: SourceRouting::default(),
             recv_done: false,
             cut_senders: Vec::new(),
+            peer_device_keys: SimHashMap::default(),
             version_refusals: Vec::new(),
             direct_pending: SimHashMap::default(),
             refused: SimHashMap::default(),
@@ -2018,6 +2023,56 @@ impl Conn {
 
     pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {
         self.access_cache.is_peer_cut(device_pub)
+    }
+
+    /// Remember the device key `pid` was known by, under its sid and uid, so
+    /// the cut check survives the link the key was proved on. A display name
+    /// is never an identity: a stranger may claim it.
+    pub fn remember_peer_key(&mut self, pid: &str, key: [u8; 32]) {
+        self.peer_device_keys.insert(format!("pid:{pid}"), key);
+        let uid = self
+            .roster
+            .get(pid)
+            .and_then(|v| v["uid"].as_str())
+            .map(str::to_string)
+            .or_else(|| self.links.get(pid).and_then(|l| l.uid.clone()));
+        if let Some(uid) = uid {
+            self.peer_device_keys.insert(format!("uid:{uid}"), key);
+        }
+    }
+
+    /// Is the peer `pid` a device the access store knows is frozen or
+    /// removed? Reads the link's keys (or another sid of the same device),
+    /// then the keys remembered for its sid and uid; the verdict is the
+    /// access store's cut snapshot. A name alone is never an identity.
+    pub fn peer_is_cut(&self, pid: &str) -> bool {
+        self.peer_is_cut_with(pid, self.roster.get(pid))
+    }
+
+    /// [`Self::peer_is_cut`] with the presence entry `entry` (a known-peer
+    /// event before it is filed in the roster).
+    pub fn peer_is_cut_with(&self, pid: &str, entry: Option<&Value>) -> bool {
+        let entry = entry.or_else(|| self.roster.get(pid));
+        let uid = self
+            .links
+            .get(pid)
+            .and_then(|l| l.uid.clone())
+            .or_else(|| entry.and_then(|v| v["uid"].as_str()).map(str::to_string));
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        for (sid, link) in &self.links {
+            if sid == pid || uid.as_deref().is_some_and(|u| link.uid.as_deref() == Some(u)) {
+                keys.extend(crate::access_gate::link_named_keys(link));
+            }
+        }
+        if let Some(k) = self.peer_device_keys.get(&format!("pid:{pid}")) {
+            keys.push(*k);
+        }
+        if let Some(uid) = &uid {
+            if let Some(k) = self.peer_device_keys.get(&format!("uid:{uid}")) {
+                keys.push(*k);
+            }
+        }
+        keys.iter().any(|k| self.access_cache.is_peer_cut(k))
     }
 
     /// Install the session's terminal presentation. The constructor leaves the
@@ -2491,6 +2546,12 @@ impl Conn {
         // first thing every new user tries).
         self.builds.departed.remove(&peer_id);
         self.roster.insert(peer_id.clone(), v.clone());
+        if self.peer_is_cut(&peer_id) {
+            self.log.debug(&format!(
+                "tunlion: ADOPT peer={peer_id} skipped: frozen or removed in access store"
+            ));
+            return Ok(false);
+        }
         self.log.debug(&format!(
             "tunlion: ADOPT peer={peer_id} source={source:?} want_active={want_active}"
         ));
@@ -3187,6 +3248,15 @@ impl Conn {
         }
         if let Some(attempt) = link_attempt {
             self.retire_direct_ownership(pid, attempt);
+        }
+        if why.starts_with("refused") || why == "Refused" {
+            if let Some(key) = self
+                .links
+                .get(pid)
+                .and_then(|l| crate::access_gate::link_named_keys(l).next())
+            {
+                self.remember_peer_key(pid, key);
+            }
         }
         let old = self.links.remove(pid);
         if old.is_some() {
