@@ -128,9 +128,7 @@ fn known_devices(dir: &Path) -> Result<Vec<String>, CoreError> {
     let mut names: Vec<String> = records
         .iter()
         .filter_map(|record| {
-            filament_peerloop::recv::store::record_label(record)
-                .map(str::to_string)
-                .or_else(|| record["name"].as_str().map(str::to_string))
+            filament_peerloop::recv::store::record_label(record).map(str::to_string)
         })
         .collect();
     names.sort();
