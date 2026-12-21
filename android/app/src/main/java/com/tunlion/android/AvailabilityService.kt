@@ -2,10 +2,15 @@ package com.tunlion.android
 
 import android.app.*
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.VpnService
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import java.net.InetAddress
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import uniffi.tunlion_core.EngineState as NativeEngineState
 
 internal enum class EnginePhase { OFF, STARTING, AVAILABLE, STOPPING, FAILED }
@@ -14,12 +19,25 @@ internal object EngineState {
     @Volatile var error: String? = null
 }
 
-/** The process owns one native session, shared by the Activity and this foreground service. */
-class AvailabilityService : Service() {
+/** Advances each time the platform VPN interface has been built and handed to the core. */
+internal object VpnLifecycle {
+    val generation = MutableStateFlow(0)
+    fun advanced() { generation.update { it + 1 } }
+}
+
+/**
+ * One foreground service owns the phone's availability, the persistent
+ * notification, and the Android VpnService interface. The core decides the
+ * VPN's addresses, routes, DNS and exit node; this service only applies that
+ * plan to VpnService.Builder and hands the established descriptor to the core.
+ */
+class AvailabilityService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var core: NativeTunlionCore
     private var receiver: Job? = null
+    private var vpnEstablished = false
     override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onCreate() {
         super.onCreate()
         core = NativeTunlionCore.get(this)
@@ -29,28 +47,42 @@ class AvailabilityService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(1001, notification("Starting Tunlion…"))
-        if (intent?.action == "stop") {
-            EngineState.phase.value = EnginePhase.STOPPING
-            scope.launch {
-                try {
-                    core.stopReceiver()
-                    receiver?.cancelAndJoin()
-                    EngineState.error = null
-                    EngineState.phase.value = EnginePhase.OFF
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                } catch (_: Exception) {
-                    EngineState.error = "The native receiver has not confirmed stopping. Try turning it off again."
-                    EngineState.phase.value = EnginePhase.FAILED
+        when (intent?.action) {
+            "stop" -> {
+                EngineState.phase.value = EnginePhase.STOPPING
+                scope.launch {
+                    try {
+                        shutdownEngine()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    } catch (_: Exception) {
+                        EngineState.error = "The native receiver has not confirmed stopping. Try turning it off again."
+                        EngineState.phase.value = EnginePhase.FAILED
+                    }
                 }
+                return START_NOT_STICKY
             }
-            return START_NOT_STICKY
+            "reconfigure" -> {
+                if (receiver?.isActive == true) {
+                    scope.launch {
+                        try {
+                            establishVpn(replace = true)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) {
+                            EngineState.error = "The VPN could not apply the new route plan. Turn availability off and on again."
+                            getSystemService(NotificationManager::class.java).notify(1001, notification("VPN route change failed. Open Tunlion."))
+                        }
+                    }
+                }
+                return START_STICKY
+            }
         }
-        if (receiver?.isActive == true) return START_NOT_STICKY
+        if (receiver?.isActive == true) return START_STICKY
         receiver = scope.launch {
             try {
                 EngineState.phase.value = EnginePhase.STARTING
                 EngineState.error = null
+                establishVpn(replace = false)
                 core.startReceiver()
                 EngineState.phase.value = EnginePhase.AVAILABLE
                 getSystemService(NotificationManager::class.java).notify(1001, notification("Available for inbox transfers"))
@@ -66,24 +98,88 @@ class AvailabilityService : Service() {
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
-                EngineState.error = "The native receiver stopped or could not start. Turn it off to join it before retrying."
+                if (EngineState.error == null) EngineState.error = "The native receiver stopped or could not start. Turn it off to join it before retrying."
                 EngineState.phase.value = EnginePhase.FAILED
-                getSystemService(NotificationManager::class.java).notify(1001, notification("Receiver needs attention. Open Tunlion."))
+                getSystemService(NotificationManager::class.java).notify(1001, notification("Tunlion needs attention. Open the app."))
             } finally {
                 withContext(NonCancellable) {
                     try {
-                        core.stopReceiver()
+                        shutdownEngine()
                         if (EngineState.phase.value == EnginePhase.AVAILABLE || EngineState.phase.value == EnginePhase.STARTING)
                             EngineState.phase.value = EnginePhase.OFF
                     }
                     catch (_: Exception) {
                         EngineState.phase.value = EnginePhase.FAILED
-                        EngineState.error = "The native receiver has not confirmed stopping. Turn availability off again."
+                        if (EngineState.error == null)
+                            EngineState.error = "The native receiver has not confirmed stopping. Turn availability off again."
                     }
                 }
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    /** Build the VpnService interface from the core's plan and hand its fd to the core. */
+    private fun establishVpn(replace: Boolean) {
+        val plan = core.vpnPlanNative()
+        val builder = Builder()
+            .setSession("Tunlion")
+            .setMtu(1280)
+            .setBlocking(false)
+            .setConfigureIntent(
+                PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            )
+        for (p in plan.addresses) builder.addAddress(InetAddress.getByName(p.address), p.prefix.toInt())
+        for (r in plan.routes) builder.addRoute(InetAddress.getByName(r.address), r.prefix.toInt())
+        builder.addDnsServer(InetAddress.getByName(plan.dnsServer))
+        for (d in plan.searchDomains) builder.addSearchDomain(d)
+        // tunlion's own sockets (links and upstream DNS forwarding) never loop
+        // through the tunnel it carries for every other app.
+        builder.addDisallowedApplication(packageName)
+        val pfd = builder.establish()
+            ?: throw IllegalStateException("Android refused to establish the VPN interface (consent missing?)")
+        val fd = pfd.detachFd()
+        try {
+            if (replace) {
+                core.replaceVpnTun(fd)
+            } else {
+                if (vpnEstablished) core.replaceVpnTun(fd) else core.installVpnTun(fd, upstreamDns())
+            }
+            vpnEstablished = true
+            VpnLifecycle.advanced()
+        } catch (error: Exception) {
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            throw error
+        }
+    }
+
+    /** The phone's current underlying DNS resolvers (platform fact, not policy). */
+    private fun upstreamDns(): List<String> {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val network = cm.activeNetwork ?: return emptyList()
+        return cm.getLinkProperties(network)?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList()
+    }
+
+    private fun shutdownEngine() {
+        core.stopReceiver()
+        core.clearVpnTun()
+        vpnEstablished = false
+    }
+
+    override fun onRevoke() {
+        // The system tore our VPN down (another VPN took over, or the person
+        // revoked it in settings). Join the engine and stop, never leave a
+        // receiver claiming a VPN that is gone.
+        EngineState.phase.value = EnginePhase.STOPPING
+        AvailabilityChoice.set(this, false)
+        scope.launch {
+            try { shutdownEngine() } catch (_: Exception) { EngineState.error = "The native receiver has not confirmed stopping." }
+            EngineState.phase.value = EnginePhase.OFF
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onRevoke()
     }
 
     private fun notification(message: String): Notification {

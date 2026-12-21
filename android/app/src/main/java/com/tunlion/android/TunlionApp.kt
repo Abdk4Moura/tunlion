@@ -215,6 +215,21 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
     }
 
+    // Android's one-time VPN consent. Platform plumbing only: the core's plan
+    // still decides what the interface carries once the system grants it.
+    val vpnConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            perform({ core.start() })
+        } else {
+            notice = "VPN permission is required to make this phone available."
+        }
+    }
+    fun startAvailable() {
+        requestNotifications()
+        val consent = android.net.VpnService.prepare(context)
+        if (consent != null) vpnConsent.launch(consent) else perform({ core.start() })
+    }
+
     // The main menu's entries this phone can do, in its order and words
     // (cli/src/first_screen.rs `first_screen_actions`).
     fun homeActions(): List<HomeAction> {
@@ -377,10 +392,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 WelcomeScreen(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
                             } else {
                             StatusHero(status, enginePhase, busy, onChange = { turnOn ->
-                                if (turnOn) requestNotifications()
-                                perform({ if (turnOn) core.start() else core.stop() })
+                                if (turnOn) startAvailable() else perform({ core.stop() })
                             })
                             status.engineError?.let { SecondaryText(it) }
+                            if (status.vpnExitNodes.isNotEmpty() || status.vpnExitNode != null) {
+                                ExitNodeRow(status.vpnExitNode, status.vpnExitNodes, busy) { name ->
+                                    perform({ core.setExitNode(name) })
+                                }
+                            }
                             if (enginePhase == EnginePhase.FAILED) {
                                 SecondaryButton("Confirm receiver is off", enabled = !busy) { perform({ core.stop() }) }
                             }

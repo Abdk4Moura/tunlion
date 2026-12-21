@@ -184,6 +184,11 @@ mod tests {
 
 }
 
+// Adopt an already-open TUN descriptor (Android VpnService, and testable on
+// any Unix host). Platform-independent bare-IP framing on top of AsyncFd.
+#[cfg(unix)]
+mod fd;
+
 // Userspace (zero-privilege) overlay backend. Platform-independent (pure smoltcp,
 // no OS device). Selected by l3.rs when there is no kernel TUN.
 mod netstack;
@@ -244,7 +249,7 @@ pub async fn add_addr_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
-pub use android::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
+pub use android::{add_addr, add_route, clear_vpn_fd, del_route, ensure_net_admin_for_l3, install_vpn_fd, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 
 #[cfg(target_os = "windows")]
 mod windows;

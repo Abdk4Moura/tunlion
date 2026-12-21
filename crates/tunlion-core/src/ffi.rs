@@ -433,6 +433,37 @@ impl CoreSession {
         self.inner.device_name()
     }
 
+    /// The VPN interface plan: overlay addresses, routes (mesh only until an
+    /// exit node is chosen), the tunlion resolver on the overlay and the
+    /// bare-name search domains. Rendering only; the core decides.
+    pub fn vpn_plan(&self) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_plan()
+    }
+
+    /// Choose an exit node by device name, or clear it with `None`. Returns
+    /// the new plan; selecting one adds `0.0.0.0/0` and `::/0`, clearing
+    /// removes them.
+    pub fn vpn_set_exit_node(&self, name: Option<String>) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_set_exit_node(name)
+    }
+
+    /// Hand the core the descriptor a `VpnService` established plus the
+    /// phone's current upstream DNS servers. Returns the interface plan.
+    pub fn vpn_install_tun(&self, fd: i32, upstream_dns: Vec<String>) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_install_tun(fd, upstream_dns)
+    }
+
+    /// Swap the live endpoint to a newly established descriptor after the
+    /// platform rebuilt the interface (exit node on or off).
+    pub fn vpn_replace_tun(&self, fd: i32) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_replace_tun(fd)
+    }
+
+    /// Release the VPN descriptor and the live overlay reference.
+    pub fn vpn_clear_tun(&self) {
+        self.inner.vpn_clear_tun()
+    }
+
     /// A servable name to start from, derived from the platform's word for this device. Editable.
     pub fn suggest_device_name(&self, hint: String) -> String {
         self.inner.suggest_device_name(hint)

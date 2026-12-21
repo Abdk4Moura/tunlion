@@ -15,14 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ANDROID_TARGETS = ("aarch64-linux-android", "x86_64-linux-android")
 TOOLING_PACKAGES = {"cargo_metadata", "uniffi_bindgen", "clap"}
 TOOLING_FEATURES = {"bindgen", "cli", "cargo-metadata"}
-# The shipped Core is a receive/transfer/shell-client engine. Desktop server
-# sectors and mesh/fleet route state must not be selected by this library root,
-# even when another workspace member or a host tooling build enables them.
-# `fleet` admits a fleet sibling's link, which an own device needs to adopt its
-# owner's mesh; the L3/overlay sector (`mesh`) stays forbidden.
-REDUCED_PEERLOOP_FEATURES = {"dispatch", "fleet"}
+# The shipped Core is a receive/transfer/shell-client engine plus the Android
+# VPN's L3 overlay. Desktop server sectors must not be selected by this library
+# root, even when another workspace member or a host tooling build enables them.
+# The overlay (mesh) and its platform TUN (l3) ARE the VPN; the userspace
+# netstack backend (smoltcp) and fd/kernel TUN are part of that profile.
+REDUCED_PEERLOOP_FEATURES = {"dispatch", "fleet", "mesh", "l3"}
 FORBIDDEN_PEERLOOP_FEATURES = {
-    "mesh",
     "mount-server",
     "mount-daemon",
     "forward-server",
@@ -41,10 +40,12 @@ INERT_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet"}
 OVERLAY_ALLOWED_DEPS = {"anyhow", "ring", "sha2", "base64", "serde_json"}
 # tunlion-fleet (the fleet hello and rendezvous) likewise: exactly these.
 FLEET_ALLOWED_DEPS = {"anyhow", "serde_json", "filament-id", "tunlion-overlay"}
-# Data-plane crates that must never appear in the shipped Core's graph.
+# Data-plane crates that must never appear in the shipped Core's graph. The
+# VPN's userspace fallback is the in-tree smoltcp backend (allowed); external
+# TUN/netlink crates are not part of the shipped profile.
 DATA_PLANE_PACKAGES = {
     "tun", "tun-rs", "tun2", "tokio-tun", "tun-tap", "wintun",
-    "rtnetlink", "netlink-sys", "netlink-packet-route", "pnet", "smoltcp",
+    "rtnetlink", "netlink-sys", "netlink-packet-route", "pnet",
 }
 
 

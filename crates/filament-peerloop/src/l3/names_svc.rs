@@ -428,6 +428,10 @@ pub(crate) struct NameService {
     pub(crate) log: Arc<dyn LogSink>,
     /// Where settled verdicts persist (`None`: memory only).
     cache: Option<PathBuf>,
+    /// The phone's upstream resolvers, supplied by the host (Android has no
+    /// resolv.conf to read). Used for bare-name shadow checks and kept in the
+    /// shape the checks expect.
+    upstream: Vec<IpAddr>,
     zone: RwLock<Zone>,
     state: Mutex<State>,
     running: AtomicBool,
@@ -453,12 +457,20 @@ impl NameService {
             access,
             log,
             cache,
+            upstream: Vec::new(),
             zone: RwLock::new(Zone::default()),
             state: Mutex::new(State { checked, known, ..State::default() }),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             done: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Use these upstream resolvers instead of reading `/etc/resolv.conf` for
+    /// the bare-name shadow checks. An empty list leaves the host path alone.
+    pub(crate) fn with_upstream(mut self, upstream: Vec<IpAddr>) -> NameService {
+        self.upstream = upstream;
+        self
     }
 
     fn dev(&self) -> Option<String> {
@@ -703,8 +715,13 @@ impl NameService {
             })
             .unwrap_or_default();
         let hosts = read_hosts_names();
-        // Read once per rebuild (on Windows it costs a PowerShell run).
-        let (servers, search) = read_resolv_conf();
+        // Read once per rebuild (on Windows it costs a PowerShell run). A host
+        // that injected its upstream resolvers (Android) uses those directly.
+        let (servers, search) = if self.upstream.is_empty() {
+            read_resolv_conf()
+        } else {
+            (self.upstream.clone(), Vec::new())
+        };
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
@@ -1104,7 +1121,12 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
         }
         Ok(windows_registration_matches(&String::from_utf8_lossy(&out.stdout), want))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (dev, want);
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
     {
         let _ = (dev, want);
         Ok(false)
@@ -1404,7 +1426,15 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(target_os = "android")]
+async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+    // The VpnService.Builder owns DNS server and search-domain registration on
+    // Android; the zone is served through that interface and the plan exposes
+    // the same responder and bare-name domain.
+    Ok(Applied::all(domains))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
 async fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
 }

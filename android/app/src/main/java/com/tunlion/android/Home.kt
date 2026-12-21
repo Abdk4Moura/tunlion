@@ -93,6 +93,36 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
     }
 }
 
+/** The exit node choice. The core lists the devices and decides the default routes. */
+@Composable
+internal fun ExitNodeRow(current: String?, choices: List<String>, busy: Boolean, onChoose: (String?) -> Unit) {
+    val tl = LocalTl.current
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
+        SettingRow("Exit node", current ?: "Off", detail = "Send internet traffic through a device", onClick = if (busy) null else ({ open = true }))
+    }
+    if (open) TlSheet(onDismiss = { open = false }) {
+        Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
+            Row(Modifier.fillMaxWidth().padding(start = Sp.s24, end = Sp.s8, top = Sp.s8),
+                verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("Exit node", Modifier.weight(1f))
+                BarButton(Icons.Outlined.Close, "Close exit node choices") { open = false }
+            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val options: List<Pair<String?, String>> = listOf(null to "Off") + choices.map { name -> name to name }
+                options.forEach { (value, label) ->
+                    Row(Modifier.fillMaxWidth().clickable { open = false; onChoose(value) }
+                        .padding(horizontal = Sp.s24, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
+                        Text(label, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f))
+                        if (value == current) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * One device, one line: its kind as an icon with the state dot as a badge,
  * the name, and a quiet second line only when something is off. A small

@@ -61,9 +61,11 @@ impl OverlayPlatform {
         }
     }
 
-    /// These platforms have a kernel TUN backend a right can unlock.
+    /// These platforms have a kernel TUN backend. Linux, macOS and Windows open
+    /// one through the OS; Android's is the descriptor a `VpnService` hands the
+    /// app, available only while that VPN is up.
     pub const fn has_kernel_backend(self) -> bool {
-        matches!(self, Self::Linux | Self::Macos | Self::Windows)
+        matches!(self, Self::Linux | Self::Macos | Self::Windows | Self::Android)
     }
 }
 
@@ -74,7 +76,7 @@ pub enum KernelRights {
     Present,
     /// The platform can grant the right with one privilege step; it is not in place.
     Missing,
-    /// No grant can give this process a kernel TUN (Android, blocked host, unknown OS).
+    /// No kernel TUN can be opened now (Android before the VPN is up, a blocked host, unknown OS).
     Unavailable,
 }
 
@@ -566,15 +568,13 @@ mod overlay_mode_tests {
         use OverlayPreference::{Auto, RequireKernel, Userspace as PrefUserspace};
         use KernelRights::*;
         use OverlayPlatform::*;
-        for platform in [Linux, Macos, Windows] {
+        for platform in [Linux, Macos, Windows, Android] {
             assert_eq!(overlay_mode(platform, Present, Auto), Kernel, "{platform:?}");
             assert_eq!(overlay_mode(platform, Missing, Auto), Userspace, "{platform:?}");
             assert_eq!(overlay_mode(platform, Unavailable, Auto), Userspace, "{platform:?}");
         }
-        for platform in [Android, Other] {
-            for rights in [Present, Missing, Unavailable] {
-                assert_eq!(overlay_mode(platform, rights, Auto), Userspace, "{platform:?} {rights:?}");
-            }
+        for rights in [Present, Missing, Unavailable] {
+            assert_eq!(overlay_mode(Other, rights, Auto), Userspace, "Other {rights:?}");
         }
         for platform in [Linux, Macos, Windows, Android, Other] {
             for rights in [Present, Missing, Unavailable] {

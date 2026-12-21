@@ -724,10 +724,10 @@ fn udp6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, udp: &[u8]) -> u16 {
     }
 }
 
-/// If `pkt` is an IPv6 UDP datagram to the responder's port 53, the IPv6
-/// packet that answers it. `None` for anything else, extension headers and
-/// malformed UDP included: a stub resolver sends neither.
-pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+/// A DNS datagram addressed to the responder: its client, source port and
+/// query bytes. `None` for anything that is not an IPv6 UDP/53 packet to the
+/// responder with a well-formed UDP header.
+fn parse_udp6_query(pkt: &[u8]) -> Option<(Ipv6Addr, u16, &[u8])> {
     if pkt.len() < 48 || pkt[0] >> 4 != 6 || pkt[6] != 17 {
         return None;
     }
@@ -749,14 +749,18 @@ pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
     if dport != DNS_PORT || ulen < 8 || ulen > payload_len {
         return None;
     }
-    let dns = respond(&udp[8..ulen], zone)?;
+    Some((client, sport, &udp[8..ulen]))
+}
+
+/// Wrap one DNS reply in an IPv6 UDP packet from the responder to `client`.
+pub fn wrap_udp6_response(client: Ipv6Addr, sport: u16, dns: &[u8]) -> Vec<u8> {
     let ulen_out = 8 + dns.len();
     let mut out_udp = Vec::with_capacity(ulen_out);
     out_udp.extend_from_slice(&DNS_PORT.to_be_bytes());
     out_udp.extend_from_slice(&sport.to_be_bytes());
     out_udp.extend_from_slice(&(ulen_out as u16).to_be_bytes());
     out_udp.extend_from_slice(&[0, 0]);
-    out_udp.extend_from_slice(&dns);
+    out_udp.extend_from_slice(dns);
     let ck = udp6_checksum(&RESPONDER_V6, &client, &out_udp);
     out_udp[6..8].copy_from_slice(&ck.to_be_bytes());
 
@@ -768,7 +772,40 @@ pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
     out.extend_from_slice(&RESPONDER_V6.octets());
     out.extend_from_slice(&client.octets());
     out.extend_from_slice(&out_udp);
-    Some(out)
+    out
+}
+
+/// What the responder does with a query on the VPN path. Android has no split
+/// DNS: the VPN server sees every lookup. Names the zone refuses (anything not
+/// ours, and a bare name the host may resolve itself) are forwarded to the
+/// phone's own upstream DNS so normal DNS keeps working; authoritative answers
+/// (including NXDOMAIN under a mesh apex) are answered locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VpnQuery {
+    Reply(Vec<u8>),
+    Forward { client: Ipv6Addr, sport: u16, query: Vec<u8> },
+}
+
+/// Decide one VPN DNS packet. `None` when the packet is not a query the
+/// responder should handle.
+pub fn vpn_query(pkt: &[u8], zone: &Zone) -> Option<VpnQuery> {
+    let (client, sport, query) = parse_udp6_query(pkt)?;
+    let reply = respond(query, zone)?;
+    let rcode = reply.get(3).copied().unwrap_or(0) as u16 & 0x0F;
+    if rcode == REFUSED as u16 {
+        Some(VpnQuery::Forward { client, sport, query: query.to_vec() })
+    } else {
+        Some(VpnQuery::Reply(wrap_udp6_response(client, sport, &reply)))
+    }
+}
+
+/// If `pkt` is an IPv6 UDP datagram to the responder's port 53, the IPv6
+/// packet that answers it. `None` for anything else, extension headers and
+/// malformed UDP included: a stub resolver sends neither.
+pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+    let (client, sport, query) = parse_udp6_query(pkt)?;
+    let dns = respond(query, zone)?;
+    Some(wrap_udp6_response(client, sport, &dns))
 }
 
 // --------------------------------------------------------- upstream checks --
@@ -889,6 +926,66 @@ mod tests {
         assert_eq!(vpn_dns(None), VpnDns { server: RESPONDER_V6, search: vec![] });
         for bad in ["local", "a.b", "~.", "123"] {
             assert_eq!(vpn_dns(Some(bad)).search, Vec::<String>::new(), "{bad}");
+        }
+    }
+
+    fn vpn_query_pkt(client: Ipv6Addr, sport: u16, dns: &[u8]) -> Vec<u8> {
+        let ulen = 8 + dns.len();
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&sport.to_be_bytes());
+        udp.extend_from_slice(&DNS_PORT.to_be_bytes());
+        udp.extend_from_slice(&(ulen as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(dns);
+        let ck = udp6_checksum(&client, &RESPONDER_V6, &udp);
+        udp[6..8].copy_from_slice(&ck.to_be_bytes());
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+        pkt.extend_from_slice(&(ulen as u16).to_be_bytes());
+        pkt.push(17);
+        pkt.push(64);
+        pkt.extend_from_slice(&client.octets());
+        pkt.extend_from_slice(&RESPONDER_V6.octets());
+        pkt.extend_from_slice(&udp);
+        pkt
+    }
+
+    /// On the VPN path, mesh names are answered locally and everything else is
+    /// forwarded to the phone's upstream DNS instead of being refused.
+    #[test]
+    fn the_vpn_responder_answers_mesh_names_and_forwards_the_rest() {
+        let z = zone(Some("homelab"), &[("dvps", 1)], &["printer"]);
+        let client: Ipv6Addr = "fdf1:1af7:c30d:1::99".parse().unwrap();
+        let local = build_query(9, "dvps.homelab", TYPE_AAAA).unwrap();
+        match vpn_query(&vpn_query_pkt(client, 40000, &local), &z).unwrap() {
+            VpnQuery::Reply(pkt) => {
+                assert_eq!(&pkt[8..24], &RESPONDER_V6.octets(), "reply comes from the responder");
+                assert_eq!(&pkt[24..40], &client.octets(), "reply goes to the client");
+                let ulen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                let dns = &pkt[48..40 + ulen];
+                let r = parse_response(dns).unwrap();
+                assert_eq!(r.rcode, NOERROR);
+                assert!(r.answers.contains(&Rdata::Aaaa(v6(1))));
+            }
+            VpnQuery::Forward { .. } => panic!("a mesh name must not leave the phone"),
+        }
+        let outside = build_query(10, "example.com", TYPE_A).unwrap();
+        assert_eq!(
+            vpn_query(&vpn_query_pkt(client, 40001, &outside), &z),
+            Some(VpnQuery::Forward { client, sport: 40001, query: outside })
+        );
+        let shadowed = build_query(11, "printer", TYPE_A).unwrap();
+        assert!(matches!(
+            vpn_query(&vpn_query_pkt(client, 40002, &shadowed), &z),
+            Some(VpnQuery::Forward { .. })
+        ));
+        let unknown_mesh = build_query(12, "nope.homelab", TYPE_A).unwrap();
+        match vpn_query(&vpn_query_pkt(client, 40003, &unknown_mesh), &z).unwrap() {
+            VpnQuery::Reply(pkt) => {
+                let ulen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                assert_eq!(parse_response(&pkt[48..40 + ulen]).unwrap().rcode, NXDOMAIN);
+            }
+            VpnQuery::Forward { .. } => panic!("an unknown name under the mesh apex is ours to deny"),
         }
     }
 

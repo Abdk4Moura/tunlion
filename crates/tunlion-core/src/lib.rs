@@ -27,6 +27,7 @@ mod owner_join;
 mod join_input;
 mod lifecycle;
 mod recovery;
+mod vpn;
 mod link;
 mod owner_ask;
 pub mod owner_key;
@@ -60,6 +61,7 @@ pub use owner_join::{OwnerJoinQuestion, OwnerJoinRequest, OwnerJoinState, OwnerJ
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
 pub use join_input::{classify_join_text, format_join_text, JoinTextKind, JoinTextView};
 pub use link::{DeviceFacts, LinkProbe};
+pub use vpn::{VpnPlan, VpnPrefix};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,
     RemovalMode, RemovalReceipt, SessionsSummary,
@@ -523,6 +525,8 @@ pub struct Core {
     owner_joins: owner_join::OwnerJoins,
     /// The running daemon engine's in-process control channel (`probe`).
     control: ControlSlot,
+    /// The Android VPN plan, exit-node choice and live L3 endpoint.
+    vpn: Arc<vpn::VpnState>,
 }
 
 /// The live completion handle for one `create_code` call.
@@ -805,6 +809,7 @@ impl Core {
             redeems: join_codes::Redeems::default(),
             owner_joins: owner_join::OwnerJoins::default(),
             control: ControlSlot::default(),
+            vpn: Arc::new(vpn::VpnState::default()),
         })
     }
 
@@ -1341,7 +1346,7 @@ impl Core {
             store.clone(),
             settings.clone(),
             overlay.clone(),
-        ));
+        ).with_vpn(self.vpn.clone()));
         let identity = Arc::new(IdentityService::new(
             store.clone(),
             overlay,
@@ -1417,7 +1422,8 @@ impl Core {
         // a one-shot receive never serves one.
         let host = Arc::new(
             CoreHost::new(self.dir.clone(), store.clone(), settings.clone(), overlay.clone())
-                .with_control(self.control.clone()),
+                .with_control(self.control.clone())
+                .with_vpn(self.vpn.clone()),
         );
         let env = core_recv_env(
             display_name.clone(),
