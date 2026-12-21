@@ -74,7 +74,7 @@ export class LinkHeartbeat {
     heartbeatSupported(): void;
     constructor(now_ms: bigint);
     probeDue(now_ms: bigint): boolean;
-    rttMs(): bigint | undefined;
+    rttMs(now_ms: bigint): bigint | undefined;
     /**
      * Gathering completed on this generation: ready again, must re-prove.
      */
@@ -86,7 +86,11 @@ export class LinkHeartbeat {
      */
     transportRestarting(): void;
     tryProbe(nonce: bigint, now_ms: bigint): boolean;
-    verdict(): string;
+    /**
+     * The verdict at the browser's monotonic clock time `now_ms` (from
+     * `performance.now()`), the same pure decision as the native manager.
+     */
+    verdictAt(now_ms: bigint): string;
 }
 
 /**
@@ -207,8 +211,8 @@ export interface InitOutput {
     readonly linkheartbeat_transportRestarting: (a: number) => void;
     readonly linkheartbeat_transportReady: (a: number, b: bigint) => void;
     readonly linkheartbeat_advance: (a: number, b: number, c: bigint) => number;
-    readonly linkheartbeat_verdict: (a: number) => [number, number];
-    readonly linkheartbeat_rttMs: (a: number) => [number, bigint];
+    readonly linkheartbeat_verdictAt: (a: number, b: bigint) => [number, number];
+    readonly linkheartbeat_rttMs: (a: number, b: bigint) => [number, bigint];
     readonly __wbg_pakesession_free: (a: number, b: number) => void;
     readonly pakesession_new: (a: number, b: number, c: number, d: number) => number;
     readonly pakesession_fromSeed: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

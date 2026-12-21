@@ -439,7 +439,7 @@ mod imp {
             // the hold runs out, and not bounced to a cold path.
             let now = filament_transport::clock::Instant::now();
             let held_out = hold_until.is_some_and(|until| now >= until);
-            if !held_out && crate::conn::proof_in_flight(conn, now) {
+            if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
                 conn.log.debug(&format!("warm-send: '{peer}' held, its link is still in flight"));
                 conn.hold_request(req);
             } else {

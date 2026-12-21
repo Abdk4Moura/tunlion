@@ -506,6 +506,30 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
     assert!(conn.has_link_to("studio"));
 }
 
+/// A transport that closed flows through the link verdict: the loop's pass
+/// records it Down as an event, and placement reads that verdict instead of
+/// probing the transport itself.
+#[tokio::test]
+async fn a_closed_transport_flows_through_the_verdict_and_is_not_placed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FakeQuic::live();
+    let mut l = direct_link("sid-daemon", "studio", "someone@studio", t.clone());
+    l.peer_daemon = true;
+    conn.links.insert("sid-daemon".into(), l);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(
+        warm_link_for(&conn, "studio").map(|(pid, _)| pid).as_deref(),
+        Some("sid-daemon")
+    );
+    t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    assert!(
+        warm_link_for(&conn, "studio").is_none(),
+        "the closed transport's Down verdict is not placed"
+    );
+}
+
 /// A reach probe is placed by a device's KEY NAME (the CLI resolves a signed
 /// name to the key) and the link that proved the device by name answers it:
 /// the pong must wake the probe by the rule that placed it. Matching the
@@ -827,6 +851,169 @@ async fn the_daemon_holds_a_warm_exec_for_a_link_in_flight_and_answers_when_the_
     crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec(sock, past)).await;
     assert_eq!(conn.held_count(), 0, "a request whose hold ended is answered, not held again");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// V1 run 5's shape: the old link is gone and the replacement link is still
+/// connecting (fresh, alive, neither its key nor its daemon caps landed yet).
+/// An exec and a shell (PTY) request for that device must wait for the
+/// replacement's up event, not fail at once with "no link".
+#[tokio::test]
+async fn exec_and_shell_wait_for_a_connecting_replacement_link() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let now = Instant::now();
+    let mut old = direct_link("old", "studio", "someone@studio", FakeQuic::live());
+    old.established_at = Some(now - Duration::from_secs(60));
+    conn.links.insert("old".into(), old);
+    conn.drop_link("old", DropReason::VerdictDown);
+    assert!(crate::conn::replacement_connecting(&conn, "studio", now), "a just-dropped old link still expects its replacement");
+
+    let pid = "replacement";
+    let mut link = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    assert!(
+        crate::conn::replacement_connecting(&conn, "studio", now),
+        "a fresh connecting link for the peer is a replacement in flight"
+    );
+
+    let dir = std::env::temp_dir().join(format!("hv-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let _c1 = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock1 = listener.accept().await.unwrap();
+    let _c2 = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock2 = listener.accept().await.unwrap();
+    let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
+    let mut muxes = crate::l2::MuxMap::default();
+    let ptys = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let exec = Req {
+        kind: ReqKind::Exec { peer: "studio".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock: sock1,
+    };
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec).await;
+    let pty = Req {
+        kind: ReqKind::Pty {
+            peer: "studio".into(),
+            session: "s1".into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            cmd: String::new(),
+            ask: None,
+            keep: false,
+            account: None,
+            resume_from: None,
+            hold_until: None,
+        },
+        sock: sock2,
+    };
+    crate::daemon_ctl::handle_warm_pty(&conn, &mut muxes, &ptys, &tx, pty).await;
+    assert_eq!(conn.held_count(), 2, "exec and shell both wait for the replacement");
+    assert!(conn.take_ready_held(now).is_empty(), "the replacement is still connecting");
+
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    conn.links.get_mut(pid).unwrap().verified_name = Some("studio".into());
+    conn.links.get_mut(pid).unwrap().trusted = true;
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(warm_link_for(&conn, "studio").is_some(), "the replacement is up");
+    let ready = conn.take_ready_held(now);
+    assert_eq!(ready.len(), 2, "both waiters are served on the replacement's up event");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A warm open whose link died under verification re-holds through the shared
+/// queue handle (dirty), waits for the replacement, and is served on its up.
+#[tokio::test]
+async fn a_reheld_warm_request_waits_for_the_replacement_up_event() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let now = Instant::now();
+    let old_t = FakeQuic::flowing();
+    let mut old = direct_link("old", "studio", "someone@studio", old_t.clone());
+    old.peer_daemon = true;
+    conn.links.insert("old".into(), old);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(warm_link_for(&conn, "studio").is_some(), "premise: old link warm");
+    old_t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    conn.drop_link("old", DropReason::VerdictDown);
+
+    let pid = "replacement";
+    let mut link = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+
+    let dir = std::env::temp_dir().join(format!("hr-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let _client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Pty {
+            peer: "studio".into(),
+            session: "s1".into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            cmd: String::new(),
+            ask: None,
+            keep: false,
+            account: None,
+            resume_from: None,
+            hold_until: None,
+        },
+        sock,
+    };
+    let rehold = conn.rehold_handle();
+    rehold(req);
+    assert_eq!(conn.held_count(), 1);
+    assert!(conn.take_ready_held(now).is_empty(), "reheld request waits for the replacement");
+
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    conn.links.get_mut(pid).unwrap().verified_name = Some("studio".into());
+    conn.links.get_mut(pid).unwrap().trusted = true;
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(warm_link_for(&conn, "studio").is_some());
+    assert_eq!(conn.take_ready_held(now).len(), 1, "served on the replacement up event");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A dropped link keeps its peer name/key as "replacement expected" only for
+/// the proof-in-flight bound; after that a request fails as before.
+#[tokio::test]
+async fn a_recent_drop_waits_only_until_the_replacement_bound() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let now = Instant::now();
+    let mut old = direct_link("old", "studio", "someone@studio", FakeQuic::live());
+    old.established_at = Some(now - Duration::from_secs(60));
+    conn.links.insert("old".into(), old);
+    conn.drop_link("old", DropReason::VerdictDown);
+    assert!(crate::conn::replacement_connecting(&conn, "studio", now));
+    assert!(
+        !crate::conn::replacement_connecting(&conn, "studio", now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1)),
+        "past the replacement bound, no link is waited for"
+    );
 }
 
 /// The same decision for a send: the daemon, handed a `send-link` while its link to the peer is in flight

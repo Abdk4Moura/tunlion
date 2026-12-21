@@ -6,6 +6,37 @@ use super::{LinkLiveness, Liveness, Transition};
 
 type Generation = (u64, Option<SourceId>);
 
+/// One link's liveness state and the clock pair at its last observation: the
+/// logical time the loop observed it at, and the real clock then. A query at
+/// real time `now` evaluates the pure verdict at the same elapsed offset, so a
+/// process frozen past the ACK windows reads stale without waiting for the next
+/// observation pass, while tests that drive synthetic times keep working.
+struct Entry {
+    generation: Generation,
+    state: LinkLiveness,
+    logical_now: u64,
+    real_now: u64,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            generation: (0, None),
+            state: LinkLiveness::default(),
+            logical_now: 0,
+            real_now: filament_transport::clock::now_ms(),
+        }
+    }
+}
+
+impl Entry {
+    fn effective_now(&self) -> u64 {
+        self.logical_now.saturating_add(
+            filament_transport::clock::now_ms().saturating_sub(self.real_now),
+        )
+    }
+}
+
 /// A recovery request is scoped to the transport generation that lost ACKs.
 /// Check it again before starting delayed work, including any fallback.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,17 +53,14 @@ impl RedialIntent {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    links: BTreeMap<String, (Generation, LinkLiveness)>,
+    links: BTreeMap<String, Entry>,
     /// The verdict last said aloud for each link, so a change is said once.
     told: BTreeMap<String, (Generation, &'static str)>,
 }
 
 impl Registry {
-    pub(crate) fn retain(
-        &mut self,
-        keep: impl FnMut(&String, &mut (Generation, LinkLiveness)) -> bool,
-    ) {
-        self.links.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&String, &mut Generation, &mut LinkLiveness) -> bool) {
+        self.links.retain(|pid, entry| keep(pid, &mut entry.generation, &mut entry.state));
         let links = &self.links;
         self.told.retain(|pid, _| links.contains_key(pid));
     }
@@ -40,7 +68,7 @@ impl Registry {
     /// Record that `pid`'s verdict is now `kind`; the kind it was last said
     /// to be, when that differs (None the first time too, as `Proving`).
     pub(crate) fn tell(&mut self, pid: &str, generation_of: Option<Generation>, kind: &'static str) -> Option<&'static str> {
-        let generation = generation_of.or_else(|| self.links.get(pid).map(|(g, _)| *g))?;
+        let generation = generation_of.or_else(|| self.links.get(pid).map(|e| e.generation))?;
         let prev = self.told.insert(pid.to_owned(), (generation, kind));
         match prev {
             Some((g, k)) if g == generation && k == kind => None,
@@ -58,11 +86,14 @@ impl Registry {
         now_ms: u64,
     ) -> Option<RedialIntent> {
         let current = (transport_id, transport.source_id());
-        let (generation, state) = self.links.entry(pid.to_owned()).or_default();
-        if *generation != current {
-            *generation = current;
-            *state = LinkLiveness::default();
+        let entry = self.links.entry(pid.to_owned()).or_default();
+        if entry.generation != current {
+            entry.generation = current;
+            entry.state = LinkLiveness::default();
         }
+        entry.logical_now = now_ms;
+        entry.real_now = filament_transport::clock::now_ms();
+        let state = &mut entry.state;
         if transport.is_dead() || !transport.is_alive() {
             state.transport_closed();
             return None;
@@ -115,9 +146,12 @@ impl Registry {
             && self
                 .links
                 .get(intent.pid())
-                .is_some_and(|(generation, state)| {
-                    *generation == intent.generation
-                        && matches!(state.verdict(), Liveness::Suspect | Liveness::Down)
+                .is_some_and(|entry| {
+                    entry.generation == intent.generation
+                        && matches!(
+                            entry.state.verdict_at(entry.effective_now()),
+                            Liveness::Suspect | Liveness::Down
+                        )
                 })
     }
 
@@ -140,8 +174,10 @@ impl Registry {
     ) -> Liveness {
         self.links
             .get(pid)
-            .filter(|(generation, _)| *generation == (transport_id, transport.source_id()))
-            .map_or(Liveness::Proving, |(_, state)| state.verdict())
+            .filter(|entry| entry.generation == (transport_id, transport.source_id()))
+            .map_or(Liveness::Proving, |entry| {
+                entry.state.verdict_at(entry.effective_now())
+            })
     }
 }
 
@@ -216,6 +252,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frozen_ack_reads_down_at_query_time() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Up { rtt_ms: 20 });
+        // Simulate 35s of freeze after the last observation: the stored state
+        // is still Up, but a query 35s later must read Down.
+        let entry = registry.links.get_mut("p").unwrap();
+        entry.logical_now = entry.logical_now.saturating_add(35_000);
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Down);
+    }
+
+    #[test]
     fn queued_redial_cannot_target_a_replacement_or_retired_generation() {
         let carrier = Carrier {
             sent: Mutex::new(None),
@@ -234,7 +292,7 @@ mod tests {
             .expect("first miss edge");
         assert!(registry.redial_is_current(&intent, 1, &carrier));
         assert!(!registry.redial_is_current(&intent, 2, &carrier));
-        registry.retain(|_, _| false);
+        registry.retain(|_, _, _| false);
         assert!(!registry.redial_is_current(&intent, 1, &carrier));
     }
 

@@ -630,6 +630,17 @@ impl DirectTransport {
     /// output for a reattach. A slow reader that keeps draining is NOT a stall:
     /// every write that moves bytes restarts the clock (`write_progressing`).
     async fn write_framed(&self, kind: u8, payload: &[u8]) -> Result<()> {
+        self.write_framed_inner(kind, payload, false).await
+    }
+
+    /// A control write that waits for the shared send lock instead of failing
+    /// with "busy, link kept": the lock holder is itself progress-bounded, so
+    /// this waits for capacity and then writes, or reports the transport dead.
+    async fn write_control_waiting(&self, payload: &[u8]) -> Result<()> {
+        self.write_framed_inner(KIND_CONTROL, payload, true).await
+    }
+
+    async fn write_framed_inner(&self, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
@@ -640,7 +651,11 @@ impl DirectTransport {
         // --- TRACE ---
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let mut s = self.lock_send(kind).await?;
+        let mut s = if wait_lock {
+            self.send.lock().await
+        } else {
+            self.lock_send(kind).await?
+        };
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -768,6 +783,11 @@ impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
         self.write_framed(KIND_CONTROL, text.as_bytes()).await
+    }
+
+    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
+        let text = msg.to_string();
+        self.write_control_waiting(text.as_bytes()).await
     }
 
     async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
@@ -1018,6 +1038,7 @@ impl Transport for DirectTransport {
         Some(self.conn.clone())
     }
     fn force_close(&self) {
+        self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
         self.conn.close(0u32.into(), b"dropped");
     }
 

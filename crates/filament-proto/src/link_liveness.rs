@@ -94,8 +94,23 @@ impl Default for LinkLiveness {
 }
 
 impl LinkLiveness {
-    pub fn verdict(&self) -> Liveness {
-        self.verdict
+    /// The verdict at `now_ms`: a pure function of the last ACK age and the
+    /// transport/identity state. Callers never read the stored verdict, which
+    /// is only the last value `advance` published for transition edges; a
+    /// process frozen past the windows would otherwise keep serving a stale Up.
+    pub fn verdict_at(&self, now_ms: u64) -> Liveness {
+        match (&self.transport, self.verified, self.last_ack) {
+            (TransportStage::Closed, _, _) => Liveness::Down,
+            (TransportStage::Dialing, _, _) => Liveness::Dialing,
+            (TransportStage::Ready, true, Some((sent, rtt_ms))) => {
+                match now_ms.saturating_sub(sent) {
+                    DOWN_MS.. => Liveness::Down,
+                    SUSPECT_MS.. => Liveness::Suspect,
+                    _ => Liveness::Up { rtt_ms },
+                }
+            }
+            _ => Liveness::Proving,
+        }
     }
 
     pub fn transport_ready(&mut self, now_ms: u64) {
@@ -202,18 +217,7 @@ impl LinkLiveness {
     /// This state machine itself never closes a transport.
     pub fn advance(&mut self, now_ms: u64) -> Transition {
         let before = self.verdict;
-        self.verdict = match (&self.transport, self.verified, self.last_ack) {
-            (TransportStage::Closed, _, _) => Liveness::Down,
-            (TransportStage::Dialing, _, _) => Liveness::Dialing,
-            (TransportStage::Ready, true, Some((sent, rtt_ms))) => {
-                match now_ms.saturating_sub(sent) {
-                    DOWN_MS.. => Liveness::Down,
-                    SUSPECT_MS.. => Liveness::Suspect,
-                    _ => Liveness::Up { rtt_ms },
-                }
-            }
-            _ => Liveness::Proving,
-        };
+        self.verdict = self.verdict_at(now_ms);
         let entered_suspect = matches!(before, Liveness::Up { .. })
             && matches!(self.verdict, Liveness::Suspect | Liveness::Down);
         let entered_down = before == Liveness::Suspect && self.verdict == Liveness::Down;
@@ -248,21 +252,21 @@ mod tests {
     #[test]
     fn neither_transport_nor_heartbeat_can_supply_identity() {
         let mut link = LinkLiveness::default();
-        assert_eq!(link.verdict(), Liveness::Dialing);
+        assert_eq!(link.verdict_at(0), Liveness::Dialing);
         link.transport_ready(0);
-        assert_eq!(link.verdict(), Liveness::Proving);
+        assert_eq!(link.verdict_at(0), Liveness::Proving);
         assert!(!link.try_probe(1, 0), "no probes to a legacy peer");
         link.heartbeat_supported();
         assert!(link.try_probe(2, 0));
         link.acknowledge(2, 12, 12);
-        assert_eq!(link.verdict(), Liveness::Proving);
+        assert_eq!(link.verdict_at(12), Liveness::Proving);
         link.identity_changed(true, 13);
-        assert_eq!(link.verdict(), Liveness::Up { rtt_ms: 12 });
+        assert_eq!(link.verdict_at(13), Liveness::Up { rtt_ms: 12 });
         link.identity_changed(false, 14);
-        assert_eq!(link.verdict(), Liveness::Proving);
+        assert_eq!(link.verdict_at(14), Liveness::Proving);
         link.transport_closed();
         link.transport_ready(15);
-        assert_eq!(link.verdict(), Liveness::Down);
+        assert_eq!(link.verdict_at(15), Liveness::Down);
         assert!(!link.try_probe(3, 2_000));
     }
 
@@ -270,7 +274,7 @@ mod tests {
     fn idle_link_stays_up_for_a_minute_on_heartbeats_alone() {
         let mut link = ready();
         link.identity_changed(true, 0);
-        assert_eq!(link.verdict(), Liveness::Proving);
+        assert_eq!(link.verdict_at(0), Liveness::Proving);
         for now in 0..=60_000 {
             if now % BEAT_MS == 0 {
                 assert!(link.try_probe(now, now));
@@ -281,7 +285,7 @@ mod tests {
             }
             assert_eq!(link.advance(now), Transition::None);
             if now >= 50 {
-                assert_eq!(link.verdict(), Liveness::Up { rtt_ms: 50 });
+                assert_eq!(link.verdict_at(now), Liveness::Up { rtt_ms: 50 });
             }
         }
     }
@@ -302,15 +306,15 @@ mod tests {
             };
             assert_eq!(link.advance(now), want);
         }
-        assert_eq!(link.verdict(), Liveness::Suspect);
+        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
         assert_eq!(link.advance(DOWN_MS), Transition::Redial);
-        assert_eq!(link.verdict(), Liveness::Down);
+        assert_eq!(link.verdict_at(DOWN_MS), Liveness::Down);
         assert!(
             link.try_probe(6, 10_000),
             "deadline did not close the transport"
         );
         link.acknowledge(6, 10_024, 10_024);
-        assert_eq!(link.verdict(), Liveness::Up { rtt_ms: 24 });
+        assert_eq!(link.verdict_at(10_024), Liveness::Up { rtt_ms: 24 });
     }
 
     #[test]
@@ -319,14 +323,27 @@ mod tests {
         link.identity_changed(true, 0);
         assert!(link.try_probe(1, 0));
         link.acknowledge(99, 40, 40);
-        assert_eq!(link.verdict(), Liveness::Proving);
+        assert_eq!(link.verdict_at(40), Liveness::Proving);
         link.acknowledge(1, 80, 80);
         link.acknowledge(1, 100, 100);
-        assert_eq!(link.verdict(), Liveness::Up { rtt_ms: 80 });
+        assert_eq!(link.verdict_at(100), Liveness::Up { rtt_ms: 80 });
         assert!(link.try_probe(2, 2_000));
         link.acknowledge(2, 4_001, 4_001);
         assert_eq!(link.advance(SUSPECT_MS), Transition::Redial);
-        assert_eq!(link.verdict(), Liveness::Suspect);
+        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
+    }
+
+    #[test]
+    fn a_stale_ack_after_a_freeze_reads_down_at_query_time() {
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        assert!(link.try_probe(1, 0));
+        link.acknowledge(1, 80, 80);
+        assert_eq!(link.verdict_at(80), Liveness::Up { rtt_ms: 80 });
+        // The process was frozen past the ack windows: no observe/advance ran,
+        // so a stored verdict would still say Up. Query time must see Down.
+        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
+        assert_eq!(link.verdict_at(35_000), Liveness::Down);
     }
 
     #[test]
@@ -335,11 +352,11 @@ mod tests {
         link.identity_changed(true, 0);
         assert!(link.try_probe(1, 0));
         link.acknowledge(1, 80, 100);
-        assert_eq!(link.verdict(), Liveness::Up { rtt_ms: 80 });
+        assert_eq!(link.verdict_at(100), Liveness::Up { rtt_ms: 80 });
         assert!(link.try_probe(2, 2_000));
         link.advance(DOWN_MS);
-        assert_eq!(link.verdict(), Liveness::Down);
+        assert_eq!(link.verdict_at(DOWN_MS), Liveness::Down);
         link.acknowledge(2, 2_500, DOWN_MS + 2_000);
-        assert_eq!(link.verdict(), Liveness::Down);
+        assert_eq!(link.verdict_at(DOWN_MS + 2_000), Liveness::Down);
     }
 }

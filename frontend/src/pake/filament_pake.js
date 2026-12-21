@@ -281,10 +281,11 @@ export class LinkHeartbeat {
         return ret !== 0;
     }
     /**
+     * @param {bigint} now_ms
      * @returns {bigint | undefined}
      */
-    rttMs() {
-        const ret = wasm.linkheartbeat_rttMs(this.__wbg_ptr);
+    rttMs(now_ms) {
+        const ret = wasm.linkheartbeat_rttMs(this.__wbg_ptr, now_ms);
         return ret[0] === 0 ? undefined : BigInt.asUintN(64, ret[1]);
     }
     /**
@@ -312,13 +313,16 @@ export class LinkHeartbeat {
         return ret !== 0;
     }
     /**
+     * The verdict at the browser's monotonic clock time `now_ms` (from
+     * `performance.now()`), the same pure decision as the native manager.
+     * @param {bigint} now_ms
      * @returns {string}
      */
-    verdict() {
+    verdictAt(now_ms) {
         let deferred1_0;
         let deferred1_1;
         try {
-            const ret = wasm.linkheartbeat_verdict(this.__wbg_ptr);
+            const ret = wasm.linkheartbeat_verdictAt(this.__wbg_ptr, now_ms);
             deferred1_0 = ret[0];
             deferred1_1 = ret[1];
             return getStringFromWasm0(ret[0], ret[1]);

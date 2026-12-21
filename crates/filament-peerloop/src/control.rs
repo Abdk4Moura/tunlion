@@ -42,7 +42,22 @@ pub enum ReqKind {
     /// DETACHES the remote session instead of ending it (#927).
     /// `resume_from`: a reattach of `session` by a client that already showed
     /// that many bytes of it (resume-only, the replay starts there).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool, account: Option<String>, resume_from: Option<u64> },
+    Pty {
+        peer: String,
+        session: String,
+        cols: u16,
+        rows: u16,
+        term: String,
+        cmd: String,
+        ask: Option<crate::consent::Ask>,
+        keep: bool,
+        account: Option<String>,
+        resume_from: Option<u64>,
+        /// When the daemon stops holding this request for a replacement link
+        /// still connecting (set by the daemon the first time it holds it; a
+        /// client never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.
@@ -203,7 +218,9 @@ impl ReqKind {
     /// every verb that rides a warm link and has sent nothing yet.
     pub fn holdable(&mut self) -> Option<(&str, &mut Option<filament_transport::clock::Instant>)> {
         match self {
-            ReqKind::Exec { peer, hold_until, .. } | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
+            ReqKind::Pty { peer, hold_until, .. }
+            | ReqKind::Exec { peer, hold_until, .. }
+            | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
             _ => None,
         }
     }

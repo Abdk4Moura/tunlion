@@ -72,3 +72,25 @@ fn no_blocking_helper_or_store_io_in_async_loop() {
         hits.join("\n")
     );
 }
+
+/// A control send awaited on the daemon loop can park forever on a dead or
+/// half-open transport's flow control. The channel-ready path (including its
+/// identity challenge) must queue the send on the per-link ordered writer.
+#[test]
+fn channel_ready_sends_control_through_the_writer() {
+    let files = [
+        "crates/filament-peerloop/src/recv/dispatch/handlers/channel_ready.rs",
+        "crates/filament-peerloop/src/recv/identity.rs",
+    ];
+    let mut hits = Vec::new();
+    for file in files {
+        let text = tunlion_source_scan::workspace_read(file);
+        for (i, line) in tunlion_source_scan::production(&text).lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains(".send_control") {
+                hits.push(format!("{file}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "control sends must go through spawn_control_send, never awaited on the daemon loop:\n{}", hits.join("\n"));
+}

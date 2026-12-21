@@ -51,8 +51,11 @@ impl LinkHeartbeat {
         self.0.identity_changed(verified, now_ms) == Transition::Redial
     }
 
-    pub fn verdict(&self) -> String {
-        match self.0.verdict() {
+    /// The verdict at the browser's monotonic clock time `now_ms` (from
+    /// `performance.now()`), the same pure decision as the native manager.
+    #[wasm_bindgen(js_name = verdictAt)]
+    pub fn verdict_at(&self, now_ms: u64) -> String {
+        match self.0.verdict_at(now_ms) {
             Liveness::Dialing => "dialing",
             Liveness::Proving => "proving",
             Liveness::Up { .. } => "up",
@@ -63,7 +66,7 @@ impl LinkHeartbeat {
     }
 
     #[wasm_bindgen(js_name = rttMs)]
-    pub fn rtt_ms(&self) -> Option<u64> {
-        self.0.verdict().rtt_ms()
+    pub fn rtt_ms(&self, now_ms: u64) -> Option<u64> {
+        self.0.verdict_at(now_ms).rtt_ms()
     }
 }

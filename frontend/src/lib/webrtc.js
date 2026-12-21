@@ -870,10 +870,10 @@ export class PeerLink {
           }
         }
         const redial = state.advance(!!this._verified, now)
-        const verdict = state.verdict()
+        const verdict = state.verdictAt(now)
         // Read everything the state holds before any callback runs: a status
         // callback may close this link, and close() releases the state.
-        const rtt = state.rttMs()
+        const rtt = state.rttMs(now)
         if (verdict !== this._linkLiveness) {
           rlog.debug('heartbeat state', this.id.slice(-6), verdict)
           // The verdict is the status: up is ready, suspect is away

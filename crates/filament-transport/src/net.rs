@@ -701,6 +701,14 @@ pub struct PathLife {
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn send_control(&self, msg: &Value) -> Result<()>;
+    /// Send one control frame, waiting for the transport's own write capacity
+    /// (backpressure or a shared send lock) instead of returning a "busy, link
+    /// kept" error. The daemon's ordered control writer uses this so a frame is
+    /// either delivered or the transport reports it cannot carry it. Transports
+    /// whose `send_control` already awaits capacity keep the default.
+    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
+        self.send_control(msg).await
+    }
     /// Frame and send one chunk: [u32 BE sid][u64 BE abs_offset][payload].
     /// Applies backpressure.  `offset` is the byte position in the file (0 for
     /// non-file streams such as L2 pty/ssh transport).

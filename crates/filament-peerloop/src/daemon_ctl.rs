@@ -870,25 +870,25 @@ pub async fn handle_warm_pty(
         keep,
         account,
         resume_from,
-    } = &req.kind
+        hold_until,
+    } = req.kind.clone()
     else {
         return;
     };
-    let resume_from = *resume_from;
-    let (peer, session, cols, rows, term, cmd, ask, keep, account) = (
-        peer.clone(),
-        session.clone(),
-        *cols,
-        *rows,
-        term.clone(),
-        cmd.clone(),
-        *ask,
-        *keep,
-        account.clone(),
-    );
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        // A replacement link for the peer is still connecting (its key, caps
+        // or heartbeat still landing): hold the shell open until it is Up or
+        // the hold runs out, the same decision as a warm exec. Nothing was
+        // sent to the peer yet, so holding is safe.
+        let now = filament_transport::clock::Instant::now();
+        let held_out = hold_until.is_some_and(|until| now >= until);
+        if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
+            conn.log.debug(&format!("warm-pty: '{peer}' held, its link is still connecting"));
+            conn.hold_request(req);
+        } else {
+            req.reject("no warm link to that peer").await;
+        }
         return;
     };
     let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
@@ -896,6 +896,7 @@ pub async fn handle_warm_pty(
     let tx = tx.clone();
     let log = conn.log.clone();
     let verify = crate::l2::warm_verify_window();
+    let rehold = conn.rehold_handle();
     // SELF-HEALING warm pty, same shape as handle_warm_open: VERIFY the held link
     // delivers (the acceptor's pty-open-ack, or output if it comes first)
     // BEFORE recording the session and accepting the terminal. On a zombie
@@ -1051,11 +1052,26 @@ pub async fn handle_warm_pty(
                 req.reject(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmPtyVerdict::LinkDead => {
-                log.debug(&format!(
-                    "tunlion: warm pty link to '{peer}' died; dropping + establishing fresh"
-                ));
-                req.reject("warm link unresponsive; establishing fresh")
-                    .await;
+                // The link died under the open (or never answered). A
+                // replacement may be connecting: put the request back in the
+                // held queue instead of bouncing the client to a cold path
+                // that a member cannot take. It is served on the replacement's
+                // up event or rejected when the hold runs out.
+                let now = filament_transport::clock::Instant::now();
+                let held_out = hold_until.is_some_and(|u| now >= u);
+                if !held_out {
+                    log.debug(&format!(
+                        "tunlion: warm pty link to '{peer}' died; holding for its replacement"
+                    ));
+                    rehold(req);
+                    let _ = tx.send(filament_transport::net::Ev::BuildWake);
+                } else {
+                    log.debug(&format!(
+                        "tunlion: warm pty link to '{peer}' died; hold ran out, establishing fresh"
+                    ));
+                    req.reject("warm link unresponsive; establishing fresh")
+                        .await;
+                }
             }
             crate::l2::WarmPtyVerdict::Silent => {
                 // Clean end, no output: accept and drop at once so the

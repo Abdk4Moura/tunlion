@@ -436,7 +436,7 @@ mod imp {
                         let keep = v["keep"].as_bool().unwrap_or(false);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
                         let resume_from = v["resume_from"].as_u64();
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account, resume_from }
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account, resume_from, hold_until: None }
                     }
                     Some("stream") => {
                         let Some(peer) = v["peer"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_string) else { return };
