@@ -793,6 +793,18 @@ fn polite_role_is_antisymmetric_for_all_distinct_tuples() {
     );
 }
 
+/// The native CLI is the polite answerer against a browser peer whatever
+/// the lexical order of their unrelated uid namespaces: a browser tab uid
+/// (often d/e/f...) sorted above `cli-s-...` made the CLI offer and ICE
+/// controller, which settled on the relay-to-relay pair.
+#[test]
+fn polite_role_keeps_the_cli_polite_against_a_browser_in_either_order() {
+    assert!(polite_role("cli-s-1", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "sid-a", "sid-z").unwrap());
+    assert!(!polite_role("f47ac10b-58cc-4372-a567-0e02b2c3d479", "cli-s-1", "sid-z", "sid-a").unwrap());
+    assert!(polite_role("cli-s-1", "0a1b2c3d-0000-4000-8000-000000000000", "sid-z", "sid-a").unwrap());
+    assert!(!polite_role("0a1b2c3d-0000-4000-8000-000000000000", "cli-s-1", "sid-a", "sid-z").unwrap());
+}
+
 #[test]
 fn polite_role_rejects_equal_identity_tuple() {
     assert!(polite_role("same", "same", "sid", "sid").is_err());

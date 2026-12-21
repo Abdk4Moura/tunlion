@@ -24,6 +24,15 @@ test('politeRole breaks ties for devices sharing a user UID', () => {
   )
 })
 
+test('the browser is impolite and the native CLI polite in either uid order', () => {
+  const browser = 'f47ac10b-58cc-4372-a567-0e02b2c3d479'
+  const low = '0a1b2c3d-0000-4000-8000-000000000000'
+  assert.equal(politeRole({ myUid: browser, peerUid: 'cli-s-1', myId: 'sid-z', peerId: 'sid-a' }), false)
+  assert.equal(politeRole({ myUid: 'cli-s-1', peerUid: browser, myId: 'sid-a', peerId: 'sid-z' }), true)
+  assert.equal(politeRole({ myUid: low, peerUid: 'cli-s-1', myId: 'sid-a', peerId: 'sid-z' }), false)
+  assert.equal(politeRole({ myUid: 'cli-s-1', peerUid: low, myId: 'sid-z', peerId: 'sid-a' }), true)
+})
+
 test('politeRole rejects an identical identity tuple', () => {
   assert.throws(() => politeRole({
     myUid: 'same-user', peerUid: 'same-user', myId: 'same-sid', peerId: 'same-sid',
