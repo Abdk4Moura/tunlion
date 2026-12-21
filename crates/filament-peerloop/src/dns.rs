@@ -14,6 +14,9 @@
 //!   - A / AAAA for a device name, bare or under the mesh name;
 //!   - a served name with no record of the asked type: NOERROR, no answer;
 //!   - any other name under the mesh name: NXDOMAIN with the zone's SOA;
+//!   - a withheld bare name (shadowed or not yet served): REFUSED with no SOA
+//!     in both `label` and `label.b.<mesh>` forms, so resolvers never
+//!     negative-cache it before the device name is served;
 //!   - everything else: REFUSED. It never recurses and never forwards.
 //!
 //! NAMES NEVER WIN BY ORDER. A name two devices answer to resolves to nothing
@@ -505,11 +508,19 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
             }
             if out.is_empty() { Answer::negative(NOERROR, apex) } else { Answer::found(out) }
         }
-        // A bare name we do not serve is not ours to deny: the host's other
-        // resolvers may know it. Under the mesh name we are the authority.
-        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown if !qname.contains('.') => Answer::refused(),
-        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown => Answer::negative(NXDOMAIN, apex),
+        // A withheld bare name is not ours to deny: the host's other
+        // resolvers may know it, and refusing without a SOA keeps the
+        // resolver from negative-caching a name we may serve moments later.
+        Lookup::Shadowed => Answer::refused(),
+        Lookup::Ambiguous | Lookup::Unknown if is_bare_form(&qname, apex) => Answer::refused(),
+        Lookup::Ambiguous | Lookup::Unknown => Answer::negative(NXDOMAIN, apex),
     }
+}
+
+/// Is `qname` in a bare-name form: a single label, or `<label>.b.<mesh>`?
+/// Those are the forms a withheld device name must refuse, never deny. Pure.
+fn is_bare_form(qname: &str, apex: Option<&str>) -> bool {
+    !qname.contains('.') || apex.is_some_and(|a| qname.ends_with(&format!(".{}", bare_domain(a))))
 }
 
 fn header_only(id: u16, rd: u16, rcode: u8) -> Vec<u8> {
@@ -914,7 +925,7 @@ mod tests {
         assert_eq!(z.lookup("printer.b.homelab"), Lookup::Shadowed);
         assert_eq!(z.resolve("printer.homelab").map(|e| e.v6), Some(v6(1)));
         let r = ask(&z, "printer.b.homelab", TYPE_A);
-        assert_eq!((r.rcode, r.answers.len()), (NXDOMAIN, 0), "the host's printer wins: we never answer it");
+        assert_eq!((r.rcode, r.answers.len(), r.soa.as_deref()), (REFUSED, 0, None), "the host's printer wins: we never cache a refusal");
         assert_eq!(ask(&z, "dvps.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
         assert_eq!(ask(&z, "b.homelab", TYPE_A).rcode, NOERROR);
         assert_eq!(z.lookup("b.homelab"), Lookup::Unknown, "no device is named b");
@@ -924,6 +935,26 @@ mod tests {
         assert_eq!(ask(&z, "x.c.homelab", TYPE_A).rcode, NXDOMAIN);
         assert_eq!(ask(&z, "x.y.b.homelab", TYPE_A).rcode, NXDOMAIN);
         assert_eq!(shadow_queries("printer", &["lan".into(), "homelab".into(), "b.homelab".into()], Some("homelab")), vec!["printer", "printer.lan"]);
+    }
+
+    /// A withheld bare name (shadowed by the host or not checked/served yet)
+    /// is refused in both its bare and search-expanded forms with no SOA, so
+    /// the resolver never negative-caches it before the device name is served.
+    #[test]
+    fn a_withheld_bare_name_is_refused_without_negative_cache() {
+        let shadowed = zone(Some("homelab"), &[("printer", 1)], &["printer"]);
+        let pending = zone(Some("homelab"), &[], &[]);
+        for (z, names) in [(&shadowed, ["printer", "printer.b.homelab"]), (&pending, ["peer", "peer.b.homelab"])] {
+            for name in names {
+                let r = ask(z, name, TYPE_AAAA);
+                assert_eq!(r.rcode, REFUSED, "{name}");
+                assert_eq!(r.soa, None, "{name} must carry no SOA");
+                assert!(!r.authoritative && r.answers.is_empty(), "{name}");
+            }
+        }
+        // Once the name is served, the next lookup succeeds at once.
+        let served = zone(Some("homelab"), &[("printer", 1)], &[]);
+        assert_eq!(ask(&served, "printer.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
     }
 
     #[test]
