@@ -506,6 +506,29 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
     assert!(conn.has_link_to("studio"));
 }
 
+/// A transport that has actually closed is never placed for warm reuse, even
+/// while the heartbeat registry still holds the link Up (the window between
+/// the transport closing and the loop's next heartbeat pass).
+#[tokio::test]
+async fn a_closed_transport_is_never_placed_for_warm_reuse() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FakeQuic::live();
+    let mut l = direct_link("sid-daemon", "studio", "someone@studio", t.clone());
+    l.peer_daemon = true;
+    conn.links.insert("sid-daemon".into(), l);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert_eq!(
+        warm_link_for(&conn, "studio").map(|(pid, _)| pid).as_deref(),
+        Some("sid-daemon")
+    );
+    t.alive.store(false, Ordering::Relaxed);
+    assert!(
+        warm_link_for(&conn, "studio").is_none(),
+        "a closed transport must not be placed before the next heartbeat pass"
+    );
+}
+
 /// A reach probe is placed by a device's KEY NAME (the CLI resolves a signed
 /// name to the key) and the link that proved the device by name answers it:
 /// the pong must wake the probe by the rule that placed it. Matching the
