@@ -10389,6 +10389,8 @@ struct AtAddr {
     alive: bool,
     binding: Vec<u8>,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    source: Option<net::SourceId>,
+    attempt: Option<net::AttemptId>,
 }
 impl AtAddr {
     fn new(addr: std::net::SocketAddr, alive: bool) -> Self {
@@ -10397,7 +10399,15 @@ impl AtAddr {
             alive,
             binding: vec![0xaa; 32],
             beat_nonce: std::sync::Mutex::new(None),
+            source: None,
+            attempt: None,
         }
+    }
+    fn adopting(mut self, binding: u8, attempt: net::AttemptId) -> Self {
+        self.binding = vec![binding; 32];
+        self.source = Some(net::SourceId::next());
+        self.attempt = Some(attempt);
+        self
     }
 }
 #[async_trait::async_trait]
@@ -10440,6 +10450,12 @@ impl Transport for AtAddr {
     fn force_close(&self) {}
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         Some(self.addr)
+    }
+    fn source_id(&self) -> Option<net::SourceId> {
+        self.source
+    }
+    fn attempt_id(&self) -> Option<net::AttemptId> {
+        self.attempt
     }
     fn channel_binding(&self) -> Option<Vec<u8>> {
         Some(self.binding.clone())
@@ -10874,6 +10890,110 @@ async fn a_devices_arbiter_counts_only_proven_links() {
         warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
         Some("lan-p"),
         "placement rode a proof-only non-daemon link"
+    );
+}
+
+/// Registered links stay unkept while Proving; the Up verdict edge refreshes
+/// them so the arbiter then keeps the lower binding.
+#[tokio::test]
+async fn verdict_up_edge_refreshes_the_registered_arbiter() {
+    use crate::link_manager::liveness::Liveness;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    conn.links.insert("lan-a".into(), sibling_lan("lan-a", "192.168.1.7", 1, sib));
+    conn.links.insert("lan-b".into(), sibling_lan("lan-b", "192.168.1.9", 2, sib));
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-b"] {
+        assert_eq!(conn.link_liveness(pid), Liveness::Proving, "premise: {pid} is Proving");
+    }
+    assert!(conn.arbiter_link_ready("lan-a", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-b", &ours).is_empty());
+    assert_eq!(conn.arbiter_primary(&sib), None, "a Proving link was kept");
+    conn.observe_heartbeats();
+    for pid in ["lan-a", "lan-b"] {
+        assert!(
+            matches!(conn.link_liveness(pid), Liveness::Up { .. }),
+            "premise: {pid} reached Up"
+        );
+    }
+    assert_eq!(
+        conn.arbiter_primary(&sib).as_deref(),
+        Some("lan-a"),
+        "the Up edge did not refresh the registered arbiter"
+    );
+}
+
+/// The arbiter ranks paths as placement does: direct QUIC outranks relayed
+/// QUIC even when the relayed link has the lower channel binding.
+#[tokio::test]
+async fn direct_path_outranks_relay_in_the_arbiter() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    let mut relay = sibling_lan("lan-relay", "192.168.1.7", 1, sib);
+    relay.direct_route = "relay via tunlion".into();
+    conn.links.insert("lan-relay".into(), relay);
+    conn.links.insert("lan-direct".into(), sibling_lan("lan-direct", "192.168.1.9", 2, sib));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready("lan-relay", &ours).is_empty());
+    assert!(conn.arbiter_link_ready("lan-direct", &ours).is_empty());
+    assert_eq!(
+        conn.arbiter_primary(&sib).as_deref(),
+        Some("lan-direct"),
+        "the arbiter kept the relayed link over the direct path"
+    );
+    assert_eq!(
+        warm_link_for(&conn, "sib").map(|(pid, _)| pid).as_deref(),
+        Some("lan-direct")
+    );
+}
+
+/// A real direct adoption replaces the transport under a link registered
+/// with its old binding: the stale binding leaves the arbiter at adoption,
+/// and the new binding joins only after the adopted link re-proves identity.
+#[tokio::test]
+async fn real_direct_adoption_removes_the_stale_arbiter_binding() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (sib, ours) = ([9u8; 32], [0u8; 32]);
+    let pid = "sid-cold-binding";
+    let mut old_link = sibling_lan(pid, "192.168.1.7", 1, sib);
+    old_link.direct = false;
+    old_link.direct_route = "relay".into();
+    conn.links.insert(pid.into(), old_link);
+    conn.observe_heartbeats();
+    assert!(conn.arbiter_link_ready(pid, &ours).is_empty());
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![1u8; 32]]
+    );
+    let attempt = net::AttemptId::next();
+    let new: Arc<dyn Transport> = Arc::new(
+        AtAddr::new("192.168.1.7:4000".parse().unwrap(), true).adopting(2, attempt),
+    );
+    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(matches!(
+        conn.adopt_direct(pid, new, "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    assert_eq!(
+        conn.arbiters[&sib].held().count(),
+        0,
+        "the old binding stayed after the adoption"
+    );
+    let link = conn.links.get_mut(pid).unwrap();
+    link.identity_device_pub = Some(sib);
+    link.identity_user_pub = Some(sib);
+    link.identity_binding = BindingStrength::Proven;
+    link.identity_state = IdentityState::Resolved;
+    link.identity_proven_fps = None;
+    assert!(conn.arbiter_link_ready(pid, &ours).is_empty());
+    assert_eq!(
+        conn.arbiters[&sib].held().cloned().collect::<Vec<_>>(),
+        vec![vec![2u8; 32]],
+        "the adopted link registered its new binding"
     );
 }
 
