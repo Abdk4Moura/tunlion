@@ -194,10 +194,16 @@ desktop-window-design.md with the owner's settled answers.
   locked down says so in one line, with Turn lockdown off: the CLI asks
   for Touch ID itself, naming the device (`set lockdown off --device NAME
   --json`, #1112); without Touch ID the window opens a terminal running the
-  same command. This Mac's page has Lockdown on or off, with Turn on (`set
-  lockdown on`) and Turn off (the same approval). A `⋯`
+  same command. A device of yours has Lost or stolen… (`tunlion freeze NAME
+  --json`) and Remove… (`tunlion remove NAME --json`) on its card and in the
+  `⋯` menu: the CLI performs the confirmation itself (the owner's phone
+  first when one can answer, then Touch ID or the OS password), and without
+  the owner unlock it refuses and the window says so. This Mac's page has
+  Lockdown on or off, with Turn on (`set lockdown on`) and Turn off (the
+  same approval). A `⋯`
   menu copies the CLI command for each verb, and has Rename (`devices
-  rename`, this device's name for it) and Copy details.
+  rename`, this device's name for it), Copy details, Lost or stolen… and
+  Remove….
 - **Connect a device or share access…** (This Mac) starts with the intent,
   in the main menu's words: Add one of my devices, Share with someone (both
   Make a code), Make a join key (only where the owner key is), and I have a
@@ -499,11 +505,6 @@ signing.
 - **"Extend 7 days" and "Let it end":** the Ending soon submenu opens the
   device's screen, because the CLI has no extend verb the tray can call.
 - **Requests this device sent** have no store, as noted above.
-- **Lost or stolen, and Remove** (`tunlion freeze`, `tunlion remove`) need
-  owner proof the window cannot give yet. They are hidden from the device
-  menu as an interim gap, and are a **launch item**: they come back at
-  launch as one-touch actions on the device's card, once Touch ID (#1037)
-  and the requests work land. Until then, run them in a terminal.
 - **Make a code, cancelled or its window gone:** the command ends and the
   code is dead, but the server holds its nameplate until its timeout
   (SIGTERM and a closed pipe alike release nothing server-side).

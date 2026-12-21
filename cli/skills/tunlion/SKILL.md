@@ -135,8 +135,8 @@ tunlion grant group:laptops shell --on group:servers --json   # owner proof: que
 tunlion grants --json                           # names for revoke
 tunlion revoke <name> --json
 tunlion never studio shell                      # this device: local switch; another: owner proof, on only
-tunlion freeze <device> --json                  # queued; a person confirms
-tunlion remove <device> --json                  # lists what it added, with keep defaults
+tunlion freeze <device> --json --yes            # queued; a person confirms
+tunlion remove <device> --json --yes            # queued; lists what it added, with keep defaults
 tunlion history <device> --json                 # verified against its hash chain
 ```
 
@@ -144,6 +144,9 @@ A change on this device (a grant on it, a revoke of one, its own never) is
 signed by the device at once. Anything else needs owner proof: with `--json`,
 `--yes` or no terminal it is only queued, and you must tell the user to run
 `tunlion pending confirm`. Never pass a phrase or assertion to get around that.
+`freeze` and `remove` with `--json` and no `--yes` are the desktop app's form:
+they ask the owner to unlock (the owner's phone, then Touch ID or the OS
+password) and refuse without one instead of queueing; use `--yes` to queue.
 `freeze`, `unfreeze` and `remove` without a terminal take a device's full key
 or a name the user gave it, not a key prefix.
 Do not add grants to bypass a denial; tell the user. A never switch wins over

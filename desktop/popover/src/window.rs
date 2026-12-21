@@ -189,6 +189,8 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
+    /// Freeze or remove a lost device: the CLI's own verb and argv.
+    Cut { action: &'static str, argv: Vec<String>, name: String },
 }
 
 impl ProofFor {
@@ -196,6 +198,7 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
+            ProofFor::Cut { name, .. } => format!("cut:{name}"),
         }
     }
 }
@@ -709,6 +712,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
     ui.set_device_lock(d.lockdown == Some(true));
     ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
+    ui.set_cut_busy(s.proof.as_ref().is_some_and(|p| matches!(&p.what, ProofFor::Cut { name, .. } if name == &d.name)));
     let their_device = s.preview_str(&format!("/people/{}", d.name));
     ui.set_device_sub(
         if person {
@@ -1709,6 +1713,21 @@ fn lockdown_off(c: &Ctx, device: Option<String>) {
     start_proof(c, ProofFor::Lock(device), false);
 }
 
+/// Freeze or remove a lost device: the CLI's own `freeze` / `remove` verb
+/// with `--json`, where the CLI performs the owner unlock (Touch ID or the OS
+/// password on this device, or the owner's phone) and refuses without one.
+/// The window only waits and reports what the CLI said.
+fn cut_device(c: &Ctx, action: &'static str, name: String) {
+    if c.st.borrow().proof.is_some() {
+        return;
+    }
+    if !c.st.borrow().device(&name).is_some_and(wm::is_mine) {
+        return;
+    }
+    let argv = bridge::cut::argv(action, &name);
+    start_proof(c, ProofFor::Cut { action, argv, name }, false);
+}
+
 /// The asking row: the ask the running action itself announced, in the
 /// core's words (10.5). Nothing shows before that announcement, and no
 /// number at all while another ask from this device is open (any process
@@ -1756,6 +1775,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } => argv.clone(),
+        ProofFor::Cut { argv, .. } => argv.clone(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1859,6 +1879,19 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
+        ProofFor::Cut { action, name, .. } => {
+            use bridge::cut::Outcome;
+            match bridge::cut::outcome(action, &name, Some((code.unwrap_or(-1), said))) {
+                Outcome::Frozen(line) | Outcome::Removed(line) => {
+                    c.say(1, line);
+                    c.load(false, false, false);
+                }
+                Outcome::Cancelled if !asked => c.say(3, if action == "freeze" { format!("Not approved. {name} was not frozen.") } else { format!("Not approved. {name} was not removed.") }),
+                Outcome::Refused(why) if !asked => c.say(2, why),
+                Outcome::Unknown if !asked => c.say(2, if action == "freeze" { format!("Couldn't confirm whether {name} is frozen; check tunlion devices.") } else { format!("Couldn't confirm whether {name} was removed; check tunlion devices.") }),
+                _ => {}
+            }
+        }
         ProofFor::Key { group, many, .. } => {
             let parsed = bridge::join_key::parse(&said);
             // SAFETY: zero bytes are valid UTF-8. The key's only other copy
@@ -1897,6 +1930,22 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
+        ProofFor::Cut { action, name, .. } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let chosen = common::prefs().terminal;
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if spawn_first(&cmds) {
+                let marked = c.st.borrow().device(name).is_none_or(|d| d.mark.is_some());
+                let line = if marked {
+                    "Approve in the terminal that opened.".to_string()
+                } else {
+                    format!("Approve in the terminal that opened (tunlion {action} {})", wm::sh_quote(name))
+                };
+                c.say(3, line);
+            } else {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
         ProofFor::Key { argv, group, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
@@ -2168,6 +2217,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
+                Some(w @ ProofFor::Cut { .. }) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2269,6 +2319,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_freeze_device(move |name| cut_device(&c, "freeze", name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_remove_device(move |name| cut_device(&c, "remove", name.to_string()));
+    }
+    {
+        let c = c.clone();
         ui.on_lockdown_on(move || {
             if c.st.borrow().lock_on_busy {
                 return;
@@ -2341,6 +2399,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             "Rename…" => {
                 let name = c.st.borrow().sel.clone();
                 open_sheet(&c, "rename", &name);
+            }
+            "Lost or stolen…" | "Remove…" => {
+                let name = c.st.borrow().sel.clone();
+                cut_device(&c, if item == "Lost or stolen…" { "freeze" } else { "remove" }, name);
             }
             _ => {}
         });

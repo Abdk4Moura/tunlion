@@ -1255,6 +1255,8 @@ export component AppWindow inherits Window {
     // The device says it is locked down; turning it off waits for approval.
     in property <bool> device-lock;
     in property <bool> lock-busy;
+    // Freeze or remove a lost device is waiting for the CLI's owner unlock.
+    in property <bool> cut-busy;
     in-out property <bool> details-open;
     // An ask pinned on top of its asker's page (Details from an ask).
     in property <bool> pinned;
@@ -1387,6 +1389,9 @@ export component AppWindow inherits Window {
     // Turn lockdown off on a device of yours ("" for this one), or on here.
     callback lockdown-off(string);
     callback lockdown-on();
+    // Freeze or remove a lost device, by its exact name: the CLI's own verbs.
+    callback freeze-device(string);
+    callback remove-device(string);
     callback phone-cancel();
     callback phone-again();
     callback phone-other(string);
@@ -2286,6 +2291,28 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                                if root.phone-for == "cut:" + root.device.key: VerticalLayout {
+                                    padding-top: Space.s12;
+                                    PhoneWait {
+                                        state: root.phone-state;
+                                        reason: root.phone-reason;
+                                        phone: root.phone-name;
+                                        number: root.phone-number;
+                                        line: root.phone-line;
+                                        second: root.phone-second;
+                                        ways: root.phone-ways;
+                                        running: root.phone-running;
+                                        cancel => {
+                                            root.phone-cancel();
+                                        }
+                                        ask-again => {
+                                            root.phone-again();
+                                        }
+                                        other-way(w) => {
+                                            root.phone-other(w);
+                                        }
+                                    }
+                                }
                                 // The verbs first. None is primary: the one
                                 // primary per screen is Accept or Show code.
                                 HorizontalLayout {
@@ -2725,6 +2752,53 @@ export component AppWindow inherits Window {
                                         for f in root.device-facts: FactLine {
                                             fact: f;
                                             mono: f.label == "Address";
+                                        }
+                                    }
+                                }
+                                // Lost device: freeze now, or remove it for good.
+                                // Both run the CLI's own verb; the CLI asks for
+                                // the owner unlock (Touch ID or the OS password,
+                                // or the owner's phone) and refuses without one.
+                                if !root.device.person: VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    HorizontalLayout {
+                                        padding-top: Space.s12;
+                                        spacing: Space.s8;
+                                        Button {
+                                            text: "Lost or stolen…";
+                                            enabled: !root.cut-busy;
+                                            spoken: "Freeze " + root.device.name + " because it is lost or stolen";
+                                            clicked => {
+                                                root.freeze-device(root.device.key);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Remove…";
+                                            enabled: !root.cut-busy;
+                                            spoken: "Remove " + root.device.name + " from your mesh for good";
+                                            clicked => {
+                                                root.remove-device(root.device.key);
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.cut-busy && root.phone-for == "": HorizontalLayout {
+                                        padding-top: Space.s8;
+                                        spacing: Space.s8;
+                                        Mark {
+                                            size: 16px;
+                                            pulse: true;
+                                        }
+                                        Text {
+                                            text: "Waiting for " + root.proof + "… Cancel at its prompt to keep " + root.device.name + ".";
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
@@ -3225,7 +3299,7 @@ export component AppWindow inherits Window {
                                 y: 4px;
                             }
                         }
-                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details"]): Row {
+                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details", "Lost or stolen…", "Remove…"]): Row {
                             min-height: Control.item-height;
                             spoken: m;
                             clicked => {
@@ -3238,12 +3312,6 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
-                        // TODO(requests/#1037): "Lost or stolen…" (`tunlion freeze`)
-                        // and "Remove…" (`tunlion remove`) need owner proof, which
-                        // this window cannot give yet. They come back as one-touch
-                        // actions on the device's card once Touch ID (#1037) and the
-                        // requests lane land; until then they are hidden, and
-                        // menu-item has no case for them.
                     }
                 }
                 // A toast: Undo after a narrowing, the first-close note, a
