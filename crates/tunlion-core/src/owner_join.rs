@@ -323,7 +323,7 @@ impl EnrolSigner for CoreHostEnv {
         };
         ps.reload_incremental().map_err(|e| anyhow::anyhow!("{e}"))?;
         ps.insert_signed(&signed)?;
-        let _ = tunlion_client::tell_daemon_access_changed(&self.dir);
+        let _ = tunlion_client::tell_daemon_access_changed(&self.dir, tunlion_client::Confirm::DoNotWait);
         Ok(())
     }
 }
