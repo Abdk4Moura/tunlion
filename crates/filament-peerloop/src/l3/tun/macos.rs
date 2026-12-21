@@ -18,7 +18,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
 
 use super::utun_helper;
@@ -39,8 +39,9 @@ pub(crate) fn create_utun() -> Result<(OwnedFd, String)> {
     if raw < 0 {
         bail!("open utun control socket: {}", std::io::Error::last_os_error());
     }
-    // OwnedFd from here on, so any early return closes the fd.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    // OwnedFd from here on, so any early return closes the fd. Close-on-exec,
+    // so a command or shell child never keeps the utun alive after us.
+    let owned = super::utun_helper::owned_fd_cloexec(raw).context("set FD_CLOEXEC on utun")?;
 
     // Resolve the utun kernel-control id by name.
     let mut info: libc::ctl_info = unsafe { std::mem::zeroed() };
@@ -96,6 +97,24 @@ pub(crate) fn configure(name: &str, cidr: &str, mtu: u32) -> Result<()> {
         .with_context(|| format!("ifconfig {name} {fam} {addr_str}"))?;
     // MTU is best-effort: a utun default (1500/2000) is fine if this fails.
     let _ = ifconfig(&[name, "mtu", &mtu.to_string()]);
+    Ok(())
+}
+
+/// Remove `name` (and every route on it). Needs root. An interface that is
+/// already gone is success: teardown is idempotent.
+pub(crate) fn destroy_utun(name: &str) -> Result<()> {
+    let out = crate::l3::command("/sbin/ifconfig")
+        .args([name, "destroy"])
+        .output()
+        .context("exec ifconfig")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let benign = err.contains("does not exist") || err.contains("No such file") || err.contains("No such process");
+    if !benign {
+        bail!("ifconfig {name} destroy: {}", err.trim());
+    }
     Ok(())
 }
 

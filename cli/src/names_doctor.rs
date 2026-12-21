@@ -58,6 +58,8 @@ pub(crate) struct Facts {
     /// this device is in a mesh.
     pub names: Vec<String>,
     pub resolver: crate::platform::names_facts::Resolver,
+    /// Why the overlay that registers the names is not live, when it is not.
+    pub why_unregistered: Option<String>,
 }
 
 /// The doctor row: tone, word, detail, and what to do; no row before this
@@ -86,7 +88,11 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
         ));
     }
     if !r.registered {
-        return Some((Tone::Warn, "NOT REGISTERED", format!("{TOOLS}: {}", registers_how(os)), None));
+        let detail = match &f.why_unregistered {
+            Some(why) => format!("not registered: {why}; {TOOLS}: {}", registers_how(os)),
+            None => format!("{TOOLS}: {}", registers_how(os)),
+        };
+        return Some((Tone::Warn, "NOT REGISTERED", detail, None));
     }
     Some((Tone::Ok, SYSTEM_WIDE, format!("local names <device> and <device>.{m}"), None))
 }
@@ -95,12 +101,20 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
 /// mesh (before that there is nothing to register).
 pub(crate) async fn facts() -> Facts {
     let names = crate::l3::mesh_names();
-    let resolver = if names.is_empty() {
-        Default::default()
+    let (resolver, why_unregistered) = if names.is_empty() {
+        (Default::default(), None)
     } else {
-        crate::platform::names_facts::resolver().await
+        let resolver = crate::platform::names_facts::resolver().await;
+        let why = if resolver.registered {
+            None
+        } else {
+            let l3 = crate::l3_state::current().await;
+            (!crate::l3_state::is_ready(&l3))
+                .then(|| l3["reason"].as_str().unwrap_or("no live overlay endpoint").to_string())
+        };
+        (resolver, why)
     };
-    Facts { names, resolver }
+    Facts { names, resolver, why_unregistered }
 }
 
 #[cfg(test)]
@@ -111,6 +125,7 @@ mod tests {
         Facts {
             names: vec!["lion".into()],
             resolver: crate::platform::names_facts::Resolver { resolved: true, in_path: true, registered: true },
+            why_unregistered: None,
         }
     }
 
@@ -155,12 +170,16 @@ mod tests {
                 }
             }
         }
-        // The sentence names what registers names on THIS system.
+        // The sentence names what registers names on THIS system, and why
+        // they are not registered when the overlay is refused.
         let unregistered = |os| status_names_line(os, &with(|r| r.registered = false));
         for (os, how, not) in [("linux", "--install", "running as root"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
             let tools = unregistered(os);
             assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
         }
+        let refused = Facts { why_unregistered: Some("the network helper refused: utun6 holds the address".into()), ..with(|r| r.registered = false) };
+        let line = status_names_line("macos", &refused);
+        assert!(line.contains("not registered: the network helper refused: utun6 holds the address"), "{line}");
     }
 
     #[test]

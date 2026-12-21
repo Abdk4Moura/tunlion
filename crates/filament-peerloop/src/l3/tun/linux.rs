@@ -190,7 +190,7 @@ impl KernelTun {
         let raw = unsafe {
             libc::open(
                 b"/dev/net/tun\0".as_ptr() as *const libc::c_char,
-                libc::O_RDWR | libc::O_NONBLOCK,
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if raw < 0 {

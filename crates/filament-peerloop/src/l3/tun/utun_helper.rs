@@ -55,10 +55,12 @@ pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.pl
 /// tunlion of another build with the same protocol needs no reinstall.
 /// 1: `dns set <label>`. 2: `dns set <label> [<local name>]`, the DNS keys
 /// removed on SIGTERM, and a long line refused without ending the session.
-/// An older helper refuses what it does not know (its parser is strict), so a
-/// newer request fails closed there; the daemon then registers the label
-/// alone.
-pub const PROTOCOL: u32 = 2;
+/// 3: the helper owns each utun for its connection's life: it removes the
+/// interface and its routes when the connection ends, and every descriptor it
+/// creates or hands over is close-on-exec. An older helper refuses what it
+/// does not know (its parser is strict), so a newer request fails closed
+/// there; the daemon then registers the label alone.
+pub const PROTOCOL: u32 = 3;
 
 /// The helper's reply reason for a request form it does not know. Every
 /// protocol so far has sent exactly this, so a newer request to an older
@@ -547,6 +549,138 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// One utun the helper created for one connection: its name, the addresses
+/// put on it and the routes pointed at it. The helper owns this lease; it
+/// lives exactly as long as the connection that opened it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub conn: u64,
+    pub name: String,
+    pub addrs: Vec<IpAddr>,
+    pub routes: Vec<Prefix>,
+}
+
+/// The helper's single owner of every utun it creates. A lease belongs to the
+/// connection that opened it. When that connection ends the lease is retired
+/// and must be torn down before another interface is admitted.
+#[derive(Debug, Default)]
+pub struct Ownership {
+    next_conn: u64,
+    live: Option<Lease>,
+    retired: Vec<Lease>,
+}
+
+impl Ownership {
+    pub const fn new() -> Self {
+        Ownership { next_conn: 1, live: None, retired: Vec::new() }
+    }
+
+    /// A fresh connection id.
+    pub fn connect(&mut self) -> u64 {
+        let c = self.next_conn;
+        self.next_conn += 1;
+        c
+    }
+
+    pub fn live(&self) -> Option<&Lease> {
+        self.live.as_ref()
+    }
+
+    pub fn live_for(&self, conn: u64) -> Option<&Lease> {
+        self.live.as_ref().filter(|l| l.conn == conn)
+    }
+
+    /// Leases whose connection ended and whose interface is still to remove.
+    pub fn retired(&self) -> Vec<Lease> {
+        self.retired.clone()
+    }
+
+    pub fn open(&mut self, conn: u64, name: &str, addr: IpAddr) -> Result<(), String> {
+        if let Some(l) = &self.live {
+            return Err(if l.conn == conn { "already open".into() } else { "another connection owns the utun".into() });
+        }
+        if let Some(old) = self.retired.iter().find(|l| l.addrs.contains(&addr)) {
+            return Err(format!("the previous utun {} holding {addr} was not removed", old.name));
+        }
+        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new() });
+        Ok(())
+    }
+
+    fn owner(&mut self, conn: u64) -> Result<&mut Lease, String> {
+        match self.live.as_mut() {
+            Some(l) if l.conn == conn => Ok(l),
+            Some(_) => Err("this connection does not own the utun".into()),
+            None => Err("open first".into()),
+        }
+    }
+
+    pub fn add_addr(&mut self, conn: u64, addr: IpAddr) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        if !l.addrs.contains(&addr) {
+            l.addrs.push(addr);
+        }
+        Ok(())
+    }
+
+    pub fn add_route(&mut self, conn: u64, net: Prefix) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        if !l.routes.contains(&net) {
+            l.routes.push(net);
+        }
+        Ok(())
+    }
+
+    pub fn del_route(&mut self, conn: u64, net: Prefix) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        let before = l.routes.len();
+        l.routes.retain(|r| *r != net);
+        if l.routes.len() == before {
+            return Err(format!("{net} was not added by this connection"));
+        }
+        Ok(())
+    }
+
+    /// The connection ended: its lease stops being live and is returned for
+    /// teardown, so its interface and routes are removed before anything else
+    /// can claim them.
+    pub fn retire(&mut self, conn: u64) -> Option<Lease> {
+        if !self.live.as_ref().is_some_and(|l| l.conn == conn) {
+            return None;
+        }
+        let lease = self.live.take().expect("checked live");
+        self.retired.push(lease.clone());
+        Some(lease)
+    }
+
+    /// Every lease the helper still owns, for teardown at process exit.
+    pub fn retire_all(&mut self) -> Vec<Lease> {
+        let mut all: Vec<Lease> = self.retired.drain(..).collect();
+        if let Some(live) = self.live.take() {
+            all.push(live);
+        }
+        all
+    }
+
+    /// The interface and routes of `name` are gone.
+    pub fn retired_done(&mut self, name: &str) {
+        self.retired.retain(|l| l.name != name);
+    }
+}
+
+/// Wrap a descriptor the daemon or helper just received or opened, with
+/// FD_CLOEXEC set on it: no exec child (a shell, a command, an adb server)
+/// may inherit it and keep the utun alive after the daemon is gone.
+#[cfg(unix)]
+pub(crate) fn owned_fd_cloexec(raw: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
 /// Is the helper installed here?
 pub fn installed() -> bool {
     std::path::Path::new(PLIST).exists()
@@ -671,9 +805,8 @@ pub use shell::{apply_dns, client, client_open, client_open_async, client_reques
 mod shell {
     use super::*;
     use anyhow::{anyhow, bail, Context, Result};
-    use std::collections::HashSet;
     use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{Mutex, OnceLock};
@@ -704,6 +837,12 @@ mod shell {
                 let mut sig = 0;
                 libc::sigwait(&set, &mut sig);
                 let _ = scutil(&dns_script(None));
+                let leases = ownership().retire_all();
+                for lease in &leases {
+                    if let Err(e) = remove_lease(lease) {
+                        eprintln!("could not remove {} on helper exit: {e}", lease.name);
+                    }
+                }
                 let _ = std::fs::remove_file(SOCKET);
                 std::process::exit(0);
             });
@@ -733,18 +872,69 @@ mod shell {
         (unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
     }
 
-    /// What one connection owns: its utun and the addresses it assigned.
+    /// One connection to the helper. The utun it created lives in `OWNERSHIP`
+    /// (the helper's one record of who owns what); this holds only its copy
+    /// of the descriptor until the connection ends.
     struct Session {
-        utun: Option<(OwnedFd, String)>,
-        own: Vec<IpAddr>,
-        routes: HashSet<Prefix>,
+        conn: u64,
+        fd: Option<OwnedFd>,
         allow: &'static [Prefix],
     }
 
+    impl Drop for Session {
+        /// The connection ended (EOF, daemon stop, crash): its utun and DNS
+        /// keys go with it, even on an unwind.
+        fn drop(&mut self) {
+            let lease = ownership().retire(self.conn);
+            if let Some(ref lease) = lease {
+                if let Err(e) = scutil(&dns_script(None)) {
+                    eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
+                }
+                match remove_lease(lease) {
+                    Ok(()) => ownership().retired_done(&lease.name),
+                    Err(e) => eprintln!("could not remove {} after its connection ended: {e}", lease.name),
+                }
+            }
+            // Dropping the helper's copy closes the descriptor; the interface
+            // is already gone when removal succeeded.
+            drop(self.fd.take());
+        }
+    }
+
     static SLOT: Slot = Slot::new();
+    static OWNERSHIP: Mutex<Ownership> = Mutex::new(Ownership::new());
     /// How long a connection may sit idle before `open`. After `open` the
     /// session is the daemon's and idles for as long as the overlay is up.
     const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn ownership() -> std::sync::MutexGuard<'static, Ownership> {
+        OWNERSHIP.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Remove a retired lease's routes and interface. The helper's own copy
+    /// of the descriptor is closed separately; the interface is destroyed
+    /// explicitly, never left to fd lifetime (a child of the daemon may once
+    /// have inherited it).
+    fn remove_lease(lease: &Lease) -> Result<(), String> {
+        for net in &lease.routes {
+            if let Err(e) = super::super::macos::route(false, &net.to_string(), &lease.name) {
+                eprintln!("could not remove route {net} on {}: {e:#}", lease.name);
+            }
+        }
+        super::super::macos::destroy_utun(&lease.name).map_err(|e| format!("{e:#}"))
+    }
+
+    /// Retry removing utuns whose owner connection ended; a new open waits
+    /// for the old one to be gone first, never refusing its addresses.
+    fn remove_retired() -> Result<(), String> {
+        let retired = ownership().retired();
+        for lease in retired {
+            remove_lease(&lease)
+                .map_err(|e| format!("the previous utun {} holding its addresses could not be removed: {e}", lease.name))?;
+            ownership().retired_done(&lease.name);
+        }
+        Ok(())
+    }
 
     fn session(mut s: UnixStream, owner: u32, allow: &'static [Prefix]) {
         let uid = peer_uid(&s);
@@ -759,7 +949,7 @@ mod shell {
             return;
         };
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
-        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
+        let mut st = Session { conn: ownership().connect(), fd: None, allow };
         while let Some(line) = read_line(&mut s) {
             let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
@@ -777,15 +967,10 @@ mod shell {
                 break;
             }
         }
-        // The mesh domains go with the connection, whatever it set: a `dns
-        // set` that half-failed may have written one key. Removing is
-        // idempotent ("No such key" is not an error).
-        if st.utun.is_some() {
-            if let Err(e) = scutil(&dns_script(None)) {
-                eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
-            }
-        }
-        // Dropping `st` closes the helper's copy of the utun.
+        // The connection ended: dropping `st` retires its lease and tears down
+        // the utun, its routes and the mesh domains, whatever the connection
+        // set (a `dns set` that half-failed may have written one key;
+        // removing an absent key is not an error).
     }
 
     /// A root daemon (no helper) registers the mesh name itself.
@@ -828,6 +1013,11 @@ mod shell {
     /// descriptor goes back with the reply.
     fn handle(st: &mut Session, line: &str) -> Result<Option<(RawFd, String)>, String> {
         let req = parse(line)?;
+        if matches!(req, Request::Open { .. }) {
+            // A utun whose connection ended is removed before a new one is
+            // considered: its addresses are not "another interface".
+            remove_retired()?;
+        }
         let (addrs, subnets) = crate::l3::gate::interface_addrs();
         let routes = match req {
             Request::Route { .. } => routing_table().map_err(|e| format!("{e:#}"))?,
@@ -846,48 +1036,61 @@ mod shell {
             }
             _ => (Vec::new(), [unknown; 2]),
         };
+        let (own, own_if, opened) = {
+            let o = ownership();
+            let lease = o.live();
+            (
+                lease.map(|l| l.addrs.clone()).unwrap_or_default(),
+                lease.map(|l| l.name.clone()),
+                o.live_for(st.conn).is_some(),
+            )
+        };
         let host = Host {
             addrs: &addrs,
             subnets: &subnets,
             routes: &routes,
-            own: &st.own,
-            own_if: st.utun.as_ref().map(|(_, n)| n.as_str()),
+            own: &own,
+            own_if: own_if.as_deref(),
             allow: st.allow,
             resolver_domains: &resolver_domains,
             upstream,
         };
-        validate(&req, st.utun.is_some(), &host)?;
+        validate(&req, opened, &host)?;
         let e = |e: anyhow::Error| format!("{e:#}");
         match req {
             Request::Open { addr, mtu } => {
                 let (fd, name) = super::super::macos::create_utun().map_err(e)?;
                 super::super::macos::configure(&name, &format!("{addr}/128"), mtu).map_err(e)?;
-                st.own.push(IpAddr::V6(addr));
                 let raw = fd.as_raw_fd();
-                st.utun = Some((fd, name.clone()));
+                ownership().open(st.conn, &name, IpAddr::V6(addr))?;
+                st.fd = Some(fd);
                 Ok(Some((raw, name)))
             }
             Request::Addr(a) => {
-                let name = &st.utun.as_ref().expect("validated").1;
-                super::super::macos::alias(&format!("{a}/32"), name).map_err(e)?;
-                st.own.push(IpAddr::V4(a));
+                let name = ownership().live_for(st.conn).expect("validated").name.clone();
+                super::super::macos::alias(&format!("{a}/32"), &name).map_err(e)?;
+                ownership().add_addr(st.conn, IpAddr::V4(a))?;
                 Ok(None)
             }
             Request::Route { add, net } => {
-                if !add && !st.routes.contains(&net) {
-                    return Err(format!("{net} was not added by this connection"));
-                }
-                let name = &st.utun.as_ref().expect("validated").1;
-                super::super::macos::route(add, &net.to_string(), name).map_err(e)?;
+                let name = {
+                    let o = ownership();
+                    let lease = o.live_for(st.conn).expect("validated");
+                    if !add && !lease.routes.contains(&net) {
+                        return Err(format!("{net} was not added by this connection"));
+                    }
+                    lease.name.clone()
+                };
+                super::super::macos::route(add, &net.to_string(), &name).map_err(e)?;
                 // `route add` reports success for a route that already exists
                 // ("File exists"). Own it only if the kernel now sends it here.
-                if add && !routes_here(net, name) {
+                if add && !routes_here(net, &name) {
                     return Err(format!("{net} is not routed to {name} after `route add` (another route holds it, or {name} has no address of that family)"));
                 }
                 if add {
-                    st.routes.insert(net);
+                    ownership().add_route(st.conn, net)?;
                 } else {
-                    st.routes.remove(&net);
+                    ownership().del_route(st.conn, net)?;
                 }
                 Ok(None)
             }
@@ -1043,7 +1246,7 @@ mod shell {
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = space as _;
-        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, 0) };
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
         if n <= 0 {
             bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
         }
@@ -1052,7 +1255,9 @@ mod shell {
             let c = libc::CMSG_FIRSTHDR(&msg);
             if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd);
-                fd = Some(OwnedFd::from_raw_fd(raw));
+                // Also set here, where the daemon takes the descriptor: the
+                // daemon's children must never inherit the utun.
+                fd = Some(owned_fd_cloexec(raw)?);
             }
         }
         let text = String::from_utf8_lossy(&data[..n as usize]);
@@ -1486,5 +1691,76 @@ ff00::/8                                ::1                                     
         assert!(!peer_allowed(Some(0), 501), "root does not need the helper");
         assert!(!peer_allowed(None, 501), "unknown peer");
         assert!(!peer_allowed(Some(0), 0), "never installed for root");
+    }
+
+    /// The utun lives exactly as long as the connection that asked for it:
+    /// ending the connection hands the lease back for teardown, and the next
+    /// connection asking for the same identity addresses gets them.
+    #[test]
+    fn the_helper_tears_down_a_utun_when_its_connection_ends() {
+        let mut own = Ownership::new();
+        let c1 = own.connect();
+        assert!(own.open(c1, "utun6", a(ME6)).is_ok(), "first connection opens");
+        own.add_addr(c1, a(ME4)).unwrap();
+        own.add_route(c1, p("fdf1:1af7:c30d::/48")).unwrap();
+        let ended = own.retire(c1).expect("ending the connection returns its lease to tear down");
+        assert_eq!(ended.name, "utun6");
+        assert_eq!(ended.addrs, vec![a(ME6), a(ME4)], "its addresses are removed with it");
+        assert_eq!(ended.routes, vec![p("fdf1:1af7:c30d::/48")], "and its routes");
+        assert!(own.live().is_none());
+        assert_eq!(own.retired(), vec![ended.clone()], "the old utun is torn down first");
+        own.retired_done(&ended.name);
+        assert!(own.retired().is_empty());
+        // The new daemon asks for the same identity addresses while the old
+        // owner is gone: it gets them, never a refusal.
+        let c2 = own.connect();
+        assert_eq!(own.open(c2, "utun7", a(ME6)), Ok(()));
+        assert_eq!(own.live().unwrap().conn, c2);
+    }
+
+    /// One owner: only the connection holding the lease may change its
+    /// addresses or routes, and only that connection ending retires it.
+    #[test]
+    fn only_the_owning_connection_changes_or_retires_the_lease() {
+        let mut own = Ownership::new();
+        let c1 = own.connect();
+        let c2 = own.connect();
+        assert!(own.open(c1, "utun6", a(ME6)).is_ok());
+        assert!(own.add_addr(c2, a(ME4)).is_err());
+        assert!(own.add_route(c2, p("10.66.0.0/24")).is_err());
+        assert!(own.del_route(c2, p("10.66.0.0/24")).is_err());
+        assert!(own.retire(c2).is_none(), "another connection cannot retire it");
+        assert!(own.live().is_some(), "the owner keeps it");
+        assert!(own.open(c2, "utun7", a(ME6)).is_err(), "still owned by c1");
+        assert!(own.add_route(c1, p("10.66.0.0/24")).is_ok());
+        assert!(own.del_route(c1, p("10.66.0.0/24")).is_ok());
+        assert!(own.retire(c1).is_some());
+        assert!(own.live().is_none());
+    }
+
+    /// A descriptor the daemon receives is close-on-exec: a child it spawns
+    /// (a shell, a command, an adb server) must not inherit the utun fd and
+    /// keep the interface alive after the daemon exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_received_utun_fd_is_close_on_exec_for_children() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let owned = owned_fd_cloexec(a.into_raw_fd()).expect("wrap received fd");
+        let fd = owned.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "utun fd must be close-on-exec");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("if [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi"))
+            .output()
+            .expect("spawn child");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "closed",
+            "a child must not hold the utun fd"
+        );
+        drop(owned);
+        drop(b);
     }
 }
