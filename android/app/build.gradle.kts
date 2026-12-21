@@ -13,6 +13,15 @@ android {
         keyAlias = "androiddebugkey"
         keyPassword = "android"
     }
+    val releaseKeystore = System.getenv("ANDROID_KEYSTORE_PATH")
+    if (releaseKeystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(releaseKeystore)
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
     defaultConfig.ndk.abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
     packaging.jniLibs.useLegacyPackaging = true
 
@@ -44,7 +53,10 @@ android {
         manifestPlaceholders["appLabel"] = "Tunlion proof"
         matchingFallbacks += "debug"
     }
-    buildTypes.getByName("release") { resValue("string", "build_sha", "release") }
+    buildTypes.getByName("release") {
+        resValue("string", "build_sha", "release")
+        if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
+    }
 
     buildFeatures {
         compose = true
