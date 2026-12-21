@@ -150,15 +150,6 @@ fn revoke_note(keys: &[String]) -> String {
     if keys.is_empty() { String::new() } else { format!(", join keys revoked: {}", keys.join(", ")) }
 }
 
-/// The enrol screen for a device that joined just now as the owner's own
-/// (`add --for device`, by code or invitation), which already proved its key:
-/// what owner proof signs, by name and a fingerprint long enough to compare
-/// with the one `tunlion join` shows.
-pub(crate) fn enrol_screen(name: &str, dev: &DeviceKey) {
-    ui::say(&format!("Enrol this device into your mesh?\n  {name}  ({})", crate::pending_view::fingerprint_long(dev)));
-    ui::say("  It joined just now. Your owner proof makes it a member of your mesh.");
-}
-
 pub(crate) use filament_peerloop::owner_plan::rename_object;
 
 /// Whether `name` is a device of the owner's mesh (enrolled, or named by an

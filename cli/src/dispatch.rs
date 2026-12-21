@@ -1433,6 +1433,10 @@ pub(crate) async fn async_main() -> Result<()> {
                     Some(other) => crate::bail_usage!("--via takes `code` or `file`, not '{other}'"),
                     // --out names a file, so it answers HOW by itself.
                     None if out.is_some() => Some("file".to_string()),
+                    // Another device I own joins only with a code: the code
+                    // ceremony is where the owner's yes signs its `Enrol`
+                    // (`add_for::own_device_file_refusal`).
+                    None if crate::add_for::own_device_file_refusal(&kind, named.as_deref()).is_some() => Some("code".to_string()),
                     // An unattended runner is never present to hear a code read
                     // out, so the question does not arise: it is always a file.
                     None if kind == "runner" => Some("file".to_string()),
@@ -1501,6 +1505,17 @@ pub(crate) async fn async_main() -> Result<()> {
                     // be dropped here, so `add --for device --name b` made a
                     // device named after the joiner's hostname.
                     return add_for_cmd(&ui_caps, Some(kind), invitee, allow, expires, reuse, Some(path)).await;
+                }
+                // A name a member already goes by is not given to a new device
+                // on the code path either (the file path asks the same, in
+                // `add_for_cmd`): one name, one device.
+                if kind == "device" {
+                    if let Some(who) = name.as_deref().or(named.as_deref()) {
+                        let warm = crate::ctl::try_list_warm().await;
+                        if let Some(why) = crate::device_names::member_named_refusal(who, warm.as_ref()) {
+                            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
+                        }
+                    }
                 }
                 let internal = kind == "device";
                 if internal {

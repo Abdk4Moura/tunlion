@@ -3314,18 +3314,6 @@ pub(crate) fn pending_lines_here(
     pending_lines(items, queuers, notes, self_dev, &names, now_utc_secs(), &crate::pending_view::local_tz())
 }
 
-/// What `pending` says when nothing is queued here: the own devices not yet
-/// enrolled, where their enrolment waits, and how to enrol them with the
-/// owner key. Empty when every own device is enrolled.
-fn nothing_queued_here(config_dir: &Path) -> Vec<String> {
-    let unenrolled = crate::own_device::unenrolled_own_here(config_dir);
-    if unenrolled.is_empty() {
-        return Vec::new();
-    }
-    let key = filament_peerloop::owner_authority::owner_authority(config_dir);
-    crate::own_device::nothing_queued_lines(&unenrolled, &key)
-}
-
 /// Queue one owner-proof object for `tunlion pending confirm` to sign.
 pub(crate) fn queue_pending(config_dir: &Path, obj: &Object, json_output: bool) -> Result<()> {
     let qb = crate::overlay::overlay_pubkey_bytes()?;
@@ -3426,19 +3414,6 @@ pub(crate) async fn pending_cmd(
     yes: bool,
 ) -> Result<()> {
     let config_dir = crate::settings::config_dir();
-    // Your own devices added without owner proof wait here, offered once,
-    // and only to a person at the prompt: a script's `--json` or `--yes`
-    // confirm signs what it queued, never an Enrol it did not ask for.
-    let offer = crate::own_device::backfill_runs(json_output, yes, interactive_allowed());
-    match if offer { crate::own_device::backfill(&config_dir) } else { Ok(Vec::new()) } {
-        Ok(names) if !names.is_empty() => ui::say(&format!(
-            "Your own {} not enrolled in your mesh yet; {} queued below.",
-            if names.len() == 1 { format!("device {} is", names[0]) } else { format!("devices {} are", names.join(", ")) },
-            if names.len() == 1 { "its enrolment is" } else { "their enrolments are" },
-        )),
-        Ok(_) => {}
-        Err(e) => ui::debug(&format!("own devices: {e:#}")),
-    }
     // A queued enrolment already applied, by whichever route (this device's
     // confirm, `tunlion enrol` on the device holding the owner key, a phone's
     // approval), leaves the queue.
@@ -3491,13 +3466,7 @@ pub(crate) async fn pending_cmd(
                     "items": item_rows,
                 }));
             } else if items.is_empty() {
-                let lines = nothing_queued_here(&config_dir);
-                if lines.is_empty() {
-                    ui::say("No pending changes.");
-                }
-                for line in lines {
-                    ui::say(&line);
-                }
+                ui::say("No pending changes.");
             } else {
                 ui::say(&format!("Pending changes ({}):", items.len()));
                 let queuers: Vec<Option<String>> = items.iter().map(|(_, n)| n.clone()).collect();
@@ -3514,11 +3483,6 @@ pub(crate) async fn pending_cmd(
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
-                if !json_output {
-                    for line in nothing_queued_here(&config_dir) {
-                        ui::say(&line);
-                    }
-                }
                 bail_usage!("no pending changes to confirm");
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;

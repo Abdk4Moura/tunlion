@@ -59,7 +59,7 @@ curl -fsS --max-time 5 "http://$V4:8766/token.txt" >/dev/null || die "local HTTP
 curl -fsS --max-time 5 -g "http://[$V6]:8766/token.txt" >/dev/null || die "local HTTP on $V6 not answering"
 
 # One claim, two hours: the Windows box is the only intended holder.
-T add --for device --name "$WIN_NAME" --expires 2h --out "$INV/win.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
+T add --for "$WIN_NAME" --expires 2h --out "$INV/win.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
 printf '%s\n' "$PEER_NAME" > "$INV/peer-name.txt"
 sha256sum "$WWW/token.txt" | cut -d' ' -f1 > "$INV/token.sha256"

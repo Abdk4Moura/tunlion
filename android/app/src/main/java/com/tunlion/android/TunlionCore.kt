@@ -69,6 +69,8 @@ interface TunlionCore {
     suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
     /** Take the current code back so it can never be claimed (Stop sharing). Who joined keeps their access. */
     suspend fun endInvite() = Unit
+    /** The person's answer to [CoreInviteEnd.Asking]: yes signs the device in with the owner key, no adds nothing. */
+    suspend fun answerInvite(yes: Boolean) = Unit
     /** Where this phone's security chip stands as an owner key. The core decides; local read only. */
     suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.UNAVAILABLE
     /**
@@ -133,6 +135,10 @@ sealed interface CoreInviteResult {
 sealed interface CoreInviteEnd {
     data class Joined(val device: CoreDevice) : CoreInviteEnd
     data object Expired : CoreInviteEnd
+    /** A device took the code and asks to be one of yours: the core's question lines (its name and full key). */
+    data class Asking(val name: String, val lines: List<String>) : CoreInviteEnd
+    /** It ended without a device joining; the core's words for why. */
+    data class Ended(val message: String) : CoreInviteEnd
 }
 
 /** Mirror of the core's `OwnerAskState` (frozen API v1). */

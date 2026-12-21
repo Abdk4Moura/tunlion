@@ -476,6 +476,37 @@ impl CoreSession {
         self.inner.end_join_code(&id)
     }
 
+    /// Begin hosting one of your own devices joining by code (the owner side
+    /// of `tunlion add --for device`). Follow it with `wait_owner_join`: the
+    /// code to show arrives first, then the question to answer with
+    /// `owner_join_answer`. Needs the owner key on this phone; a chip key
+    /// signs through the signer set with `set_owner_signer`.
+    pub fn owner_join_begin(&self, request: crate::OwnerJoinRequest) -> Result<String, CoreError> {
+        let signer = self.owner_signer.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        self.inner.owner_join_begin(request, signer)
+    }
+
+    /// Where a hosted join stands. Reads only.
+    pub fn owner_join_status(&self, id: String) -> Result<crate::OwnerJoinStatus, CoreError> {
+        self.inner.owner_join_status(&id)
+    }
+
+    /// Block until the join changes or  passes. Off the UI thread.
+    pub fn wait_owner_join(&self, id: String, timeout_secs: u64) -> Result<crate::OwnerJoinStatus, CoreError> {
+        self.inner.wait_owner_join(&id, timeout_secs)
+    }
+
+    /// The persons answer to the joins question: yes signs it in as one of
+    /// your devices, no adds nothing.
+    pub fn owner_join_answer(&self, id: String, yes: bool) -> Result<crate::OwnerJoinStatus, CoreError> {
+        self.inner.owner_join_answer(&id, yes)
+    }
+
+    /// Stop a hosted join; its code can no longer be used.
+    pub fn end_owner_join(&self, id: String) -> Result<crate::OwnerJoinStatus, CoreError> {
+        self.inner.end_owner_join(&id)
+    }
+
     /// Begin redeeming a spoken or linked join code. `name` is the name
     /// the person chose for this device at join time: it is the proposed
     /// name the inviter files this device under. Returns the redeem id

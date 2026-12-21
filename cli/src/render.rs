@@ -272,10 +272,6 @@ mod wording {
         )
     }
 
-    pub(super) fn own_device_enrolled(name: &str) -> String {
-        format!("{} {name} is enrolled", crate::ui::paint(crate::ui::Tone::Ok, "ok"))
-    }
-
     pub(super) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option<&str>) -> String {
         match suffix {
             Some(s) => format!(
@@ -842,10 +838,6 @@ pub(crate) fn own_device_done(name: &str) {
 /// The one line a device prints when it joins as an owner's own device.
 pub(crate) fn own_device_joining(line: &str) {
     ui::say(&format!("  {line}"));
-}
-
-pub(crate) fn own_device_enrolled(name: &str) {
-    ui::say(&wording::own_device_enrolled(name));
 }
 
 pub(crate) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option<&str>) {
