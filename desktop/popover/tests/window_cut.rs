@@ -11,6 +11,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::ComponentHandle;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use tunlion_popover as pop;
 
 const FAKE: &str = r#"#!/bin/sh
@@ -46,16 +47,11 @@ fn btn(ui: &pop::AppWindow, label: &str) -> ElementHandle {
         .unwrap_or_else(|| panic!("no button {label:?}"))
 }
 
-/// Let timers and the worker threads run until `f` holds.
-fn until(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..600 {
-        if f() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
-    }
-    panic!("timed out waiting for {what}");
+/// Wait for the CLI result, then advance Slint's mock clock to the window's
+/// result timer.
+fn wait_result(rx: &Receiver<()>) {
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the CLI result");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1000));
 }
 
 fn argv(d: &Path) -> Vec<String> {
@@ -112,33 +108,41 @@ fn studio_page() -> pop::AppWindow {
 fn freeze_and_remove_run_the_cli_and_refuse_without_the_owner_unlock() {
     i_slint_backend_testing::init_no_event_loop();
     let fake = Fake::new();
+    let (tx, rx) = mpsc::channel();
+    pop::bridge::owner_ask::watch_results(tx);
 
     // No owner unlock: the CLI refuses, and the window says what it said.
     fake.arm("refused");
     let ui = studio_page();
     btn(&ui, "Freeze studio because it is lost or stolen").invoke_accessible_default_action();
-    until("the refusal", || ui.get_status() == 2 && ui.get_status_text().contains("Touch ID"));
+    wait_result(&rx);
+    assert_eq!(ui.get_status(), 2);
+    assert!(ui.get_status_text().contains("Touch ID"), "{}", ui.get_status_text());
     assert_eq!(argv(&fake.dir), ["freeze --json -- studio"]);
     assert!(ui.get_status_text().contains("through an owner key this device does not hold"), "{}", ui.get_status_text());
 
     fake.arm("refused");
     let ui = studio_page();
     btn(&ui, "Remove studio from your mesh for good").invoke_accessible_default_action();
-    until("the refusal", || ui.get_status() == 2 && ui.get_status_text().contains("Touch ID"));
+    wait_result(&rx);
+    assert_eq!(ui.get_status(), 2);
+    assert!(ui.get_status_text().contains("Touch ID"), "{}", ui.get_status_text());
     assert_eq!(argv(&fake.dir), ["remove --json -- studio"]);
 
     // Approved by the CLI: the window claims only what the result line says.
     fake.arm("signed");
     let ui = studio_page();
     btn(&ui, "Freeze studio because it is lost or stolen").invoke_accessible_default_action();
-    until("the freeze", || ui.get_status() == 1);
+    wait_result(&rx);
+    assert_eq!(ui.get_status(), 1);
     assert_eq!(ui.get_status_text().as_str(), "studio is frozen.");
     assert_eq!(argv(&fake.dir), ["freeze --json -- studio"]);
 
     fake.arm("signed");
     let ui = studio_page();
     btn(&ui, "Remove studio from your mesh for good").invoke_accessible_default_action();
-    until("the removal", || ui.get_status() == 1);
+    wait_result(&rx);
+    assert_eq!(ui.get_status(), 1);
     assert_eq!(ui.get_status_text().as_str(), "studio is removed.");
     assert_eq!(argv(&fake.dir), ["remove --json -- studio"]);
 
@@ -146,6 +150,8 @@ fn freeze_and_remove_run_the_cli_and_refuse_without_the_owner_unlock() {
     fake.arm("refused");
     let ui = studio_page();
     ui.invoke_menu_item("Lost or stolen…".into());
-    until("the menu's freeze", || ui.get_status() == 2 && ui.get_status_text().contains("Touch ID"));
+    wait_result(&rx);
+    assert_eq!(ui.get_status(), 2);
+    assert!(ui.get_status_text().contains("Touch ID"), "{}", ui.get_status_text());
     assert_eq!(argv(&fake.dir), ["freeze --json -- studio"]);
 }

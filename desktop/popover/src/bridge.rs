@@ -368,6 +368,24 @@ pub mod owner_ask {
         report["phone_available"].as_bool() == Some(true)
     }
 
+    /// The integration tests' signal: `ProofRun` reports each result as it
+    /// hands it to the window, so the test can advance Slint's mock clock to
+    /// the window's result timer instead of waiting in real time.
+    #[cfg(feature = "renders")]
+    static RESULT_SIGNAL: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+
+    #[cfg(feature = "renders")]
+    pub fn watch_results(tx: std::sync::mpsc::Sender<()>) {
+        *RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    #[cfg(feature = "renders")]
+    fn signal_result() {
+        if let Some(tx) = RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            let _ = tx.send(());
+        }
+    }
+
     /// An owner action that may wait on the phone: running, cancellable.
     /// Cancel closes the CLI's stdin first (on every OS the CLI then
     /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
@@ -438,6 +456,8 @@ pub mod owner_ask {
                     std::thread::sleep(Duration::from_millis(50));
                 };
                 let _ = tx.send((code, said));
+                #[cfg(feature = "renders")]
+                signal_result();
             });
             Ok(ProofRun { child: slot, stdin, asked, rx })
         }
