@@ -56,29 +56,68 @@ use sha2::{Digest, Sha256};
 use crate::host::StorageFailure;
 use crate::present::{human, Progress as ProgressBar};
 
-/// A control write the daemon loop owns: it goes out on a task, never awaited
-/// on the loop, so a dead or half-open peer's flow control cannot park the
-/// daemon. A failed write marks the link dead as an event (`Ev::DropLink`);
-/// with no link identity to name, the transport itself is closed.
+/// A control write the daemon loop owns: one ordered writer per link, never
+/// awaited on the loop, so a dead or half-open peer's flow control cannot park
+/// the daemon and frames on one link keep the order the loop queued them in.
+/// A failed write marks the link dead as an event (`Ev::DropLink`); with no
+/// link identity to name, the transport itself is closed.
 pub(crate) const CONTROL_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct QueuedControl {
+    msg: serde_json::Value,
+    fail: Option<(tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>, String)>,
+}
+
+type ControlWriter = tokio::sync::mpsc::UnboundedSender<QueuedControl>;
+
+static CONTROL_WRITERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, ControlWriter>>> =
+    std::sync::OnceLock::new();
+
+fn control_writers() -> &'static std::sync::Mutex<std::collections::HashMap<usize, ControlWriter>> {
+    CONTROL_WRITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 pub(crate) fn spawn_control_send(
     t: Arc<dyn filament_transport::net::Transport>,
     msg: serde_json::Value,
     fail: Option<(&crate::conn::Conn, &str)>,
 ) {
-    let fail = fail.map(|(conn, pid)| (conn.tx.clone(), pid.to_string()));
+    let key = Arc::as_ptr(&t) as *const () as usize;
+    let queued = QueuedControl {
+        msg,
+        fail: fail.map(|(conn, pid)| (conn.tx.clone(), pid.to_string())),
+    };
+    let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = writers.get(&key) {
+        if tx.send(queued.clone()).is_ok() {
+            return;
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    if tx.send(queued).is_err() {
+        return;
+    }
+    writers.insert(key, tx);
+    drop(writers);
     tokio::spawn(async move {
-        let failed = !matches!(
-            tokio::time::timeout(CONTROL_SEND_BOUND, t.send_control(&msg)).await,
-            Ok(Ok(()))
-        );
-        if failed {
-            if let Some((tx, pid)) = fail {
-                let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
-            } else {
-                t.force_close();
+        while let Some(q) = rx.recv().await {
+            let failed = !matches!(
+                tokio::time::timeout(CONTROL_SEND_BOUND, t.send_control(&q.msg)).await,
+                Ok(Ok(()))
+            );
+            if failed {
+                if let Some((event_tx, pid)) = q.fail {
+                    let _ = event_tx.send(filament_transport::net::Ev::DropLink(pid));
+                } else {
+                    t.force_close();
+                }
+                break;
             }
+        }
+        let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
+        if writers.get(&key).is_some_and(|tx| tx.is_closed()) {
+            writers.remove(&key);
         }
     });
 }
@@ -1851,5 +1890,60 @@ mod reduced_part_tests {
             Err(_) => panic!("safe_resume_part blocked on a FIFO for 5 s: O_NONBLOCK missing"),
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod control_writer_tests {
+    use super::spawn_control_send;
+    use filament_transport::net::Transport;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    struct Ordered {
+        release: Arc<tokio::sync::Notify>,
+        done: tokio::sync::mpsc::UnboundedSender<u64>,
+        seen: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Ordered {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            let n = msg["n"].as_u64().unwrap();
+            if n == 1 {
+                self.release.notified().await;
+            }
+            self.seen.lock().unwrap().push(n);
+            let _ = self.done.send(n);
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        async fn flush(&self) -> anyhow::Result<()> { Ok(()) }
+        fn max_payload(&self) -> usize { 1024 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    #[tokio::test]
+    async fn control_sends_on_one_link_keep_their_order() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
+        let link = Arc::new(Ordered { release: release.clone(), done, seen: Mutex::new(Vec::new()) });
+        let t: Arc<dyn Transport> = link.clone();
+        for n in 1..=3 {
+            spawn_control_send(t.clone(), json!({"n": n}), None);
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(link.seen.lock().unwrap().is_empty(), "a later frame overtook the first on the link");
+        release.notify_one();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
+                .await
+                .expect("writer stalled")
+                .expect("writer ended"));
+        }
+        assert_eq!(got, vec![1, 2, 3], "frames were reordered on one link");
     }
 }
