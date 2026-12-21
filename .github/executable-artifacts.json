@@ -298,6 +298,17 @@
       ]
     },
     {
+      "path": "cli/tests/overlay-chaos-gates.sh",
+      "disposition": "required",
+      "entrypoint": "sudo env TUNLION_TEST_VENV=python3 bash cli/tests/overlay-chaos-gates.sh target/debug/tunlion backend overlay-chaos-evidence",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "linux-netns"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/identity-relink-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/identity-relink-gates.sh",
@@ -718,6 +729,14 @@
       ]
     },
     {
+      "path": "cli/tests/lib/wait_log.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/overlay-chaos-gates.sh",
+        "scripts/macos-utun-helper-acceptance.sh"
+      ]
+    },
+    {
       "path": "cli/tests/lib/backend.sh",
       "disposition": "support",
       "invoked_by": [
@@ -737,6 +756,7 @@
         "cli/tests/live-pairing-gate.sh",
         "cli/tests/live-wire-check.sh",
         "cli/tests/mount-gates.sh",
+        "cli/tests/overlay-chaos-gates.sh",
         "cli/tests/scripting-contract-gates.sh",
         "cli/tests/shell-gates.sh",
         "cli/tests/signaling-freeze-gates.sh",
