@@ -19,6 +19,7 @@
 //! (`ui::*` became a log sink, `overlay::*` became `self.overlay`, store reads
 //! became `self.store`, and `fleet_renewal` became the library module).
 
+use crate::recv::SendControlBounded;
 use crate::conn::Conn;
 use crate::host::{LogSink, Tone};
 use crate::identity::{principal_after_proof, ProofFacts};
@@ -138,7 +139,7 @@ impl IdentityService {
                     "receiver_device_pub": hex::encode(own_dpub),
                     "binding_type": 0x03,
                 });
-                if let Err(e) = t.send_control(&challenge).await {
+                if let Err(e) = t.send_control_bounded(&challenge).await {
                     self.log.say(&format!(
                         "l2: identity challenge to {pid} could NOT be sent ({e})"
                     ));
@@ -192,7 +193,7 @@ impl IdentityService {
             "receiver_device_pub": hex::encode(recv_dpub),
             "binding_type": 0x03,
         });
-        if let Err(e) = t.send_control(&challenge).await {
+        if let Err(e) = t.send_control_bounded(&challenge).await {
             self.log.say(&format!(
                 "l2: identity challenge to {pid} could NOT be sent ({e}); the peer cannot prove until this link carries frames"
             ));
@@ -273,7 +274,7 @@ impl IdentityService {
 
     async fn say_identity_unavailable(t: &Arc<dyn Transport>, nonce_hex: &str) {
         let _ = t
-            .send_control(&json!({ "type": "identity-unavailable", "nonce": nonce_hex }))
+            .send_control_bounded(&json!({ "type": "identity-unavailable", "nonce": nonce_hex }))
             .await;
     }
 
@@ -351,7 +352,7 @@ impl IdentityService {
         let msg = link_possession_message(&nonce_arr, &ours, &theirs, &local_cert, &recv_dpub_arr);
         if let Ok(sig) = self.overlay.sign(&msg) {
             let payload = expose_answer(&nonce_arr, &local_cert, &sig);
-            match t.send_control(&payload).await {
+            match t.send_control_bounded(&payload).await {
                 Ok(()) => self
                     .log
                     .debug("identity challenge answered (identity-expose sent)"),
@@ -392,7 +393,7 @@ impl IdentityService {
         };
         let mut payload = expose_answer(nonce, &cert, &sig);
         payload["binding_type"] = json!(0x03);
-        match t.send_control(&payload).await {
+        match t.send_control_bounded(&payload).await {
             Ok(()) => self.log.debug("identity challenge answered with this device's self-certificate"),
             Err(e) => self.log.say(&format!(
                 "l2: identity-expose could NOT be sent ({e}); the challenger will see no proof"
@@ -414,7 +415,7 @@ impl IdentityService {
         }
         if let Some(t) = conn.transport_of(pid) {
             let _ = t
-                .send_control(&json!({"type": "identity-cert-renew-request"}))
+                .send_control_bounded(&json!({"type": "identity-cert-renew-request"}))
                 .await;
         }
     }

@@ -72,3 +72,25 @@ fn no_blocking_helper_or_store_io_in_async_loop() {
         hits.join("\n")
     );
 }
+
+/// A control send awaited on the daemon loop can park forever on a dead or
+/// half-open transport's flow control. The channel-ready path (including its
+/// identity challenge) must use the bounded send.
+#[test]
+fn channel_ready_sends_control_through_the_bounded_helper() {
+    let files = [
+        "crates/filament-peerloop/src/recv/dispatch/handlers/channel_ready.rs",
+        "crates/filament-peerloop/src/recv/identity.rs",
+    ];
+    let mut hits = Vec::new();
+    for file in files {
+        let text = tunlion_source_scan::workspace_read(file);
+        for (i, line) in tunlion_source_scan::production(&text).lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains(".send_control(") && !code.contains("send_control_bounded(") {
+                hits.push(format!("{file}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "unbounded send_control on the daemon loop:\n{}", hits.join("\n"));
+}
