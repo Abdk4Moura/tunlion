@@ -67,6 +67,14 @@
     "darwin.installed_mb": "42.2 -> 42.4: +0.2 measured (42.2 -> 42.4; CLI +0.19 MB), same cause",
     "darwin.installer_mb": ".dmg 20.45 -> 20.53: +0.08 measured (20.45 -> 20.53), same cause"
   },
+  "_raised_2026_12_22_e10219aaa": {
+    "_how": "Raised 2026-12-22, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50857496718 on fresh-mesh c2c8a1f98, the measurement the block above was set from; measured: run 50928990724 on fresh-mesh e10219aaa. Only the bundled CLI grew: Linux 32.48 -> 32.55 MB, Windows 41.72 -> 41.82 MB, macOS 25.31 -> 25.37 MB; desktop, tray and popover are unchanged to 0.01 MB on all three, and the macOS .dmg fits (20.53 measured 20.52). Linux release CLI built on build-1 at both commits, stripped 34,075,712 -> 34,148,848 bytes (+73,136; .text +62,400, .eh_frame +5,020, .gcc_except_table +4,416, .rela.dyn +1,488, .data.rel.ro +880): symbol sum +61,925; by crate filament_peerloop +36,341 (recv +13,581: the ordered per-link control writer, spawned control sends off the loop and the recv loop store lane; conn +10,320: link liveness cut decisions, replacement connecting and the warm re-hold; l3 +11,547: the L3 reader spawn and overlay health, the VPN DNS responder), tokio +12,999 (runtime tasks for those async paths), tunlion +5,480 (owner add enrols the local primary device under its new key), core +5,130 (drop glue and adapters), hashbrown +1,302 (the control writer map), tunlion_core +784 (CoreHost VPN state and host hooks, VpnState drop glue), std +396, filament_transport +222, alloc -732. Cargo.lock gains only the tunlion-overlay edge in tunlion-core (already in the tree), no crate version changed, nothing test-only is linked (no warm_identity_tests, dst_link_fuzz, link_trace, test_hooks or sim symbols), and the 25 non-merge product commits since the c2c8a1f98 budget raise are product code, so nothing to trim.",
+    "linux.installed_mb": "58.2 -> 58.3: +0.1 measured (58.2 -> 58.3), the CLI growth above; .AppImage 98.81 -> 98.85 fits 100",
+    "linux.installer_mb": ".deb 26.53 -> 26.57 and .rpm 26.54 -> 26.58: +0.04 and +0.04 measured (26.53 -> 26.57 and 26.54 -> 26.58), same cause",
+    "windows.installed_mb": "59.5 -> 59.6: +0.1 measured (59.5 -> 59.6; CLI +0.10 MB), same cause",
+    "windows.installer_mb": "-setup.exe 16.84 -> 16.89: +0.05 measured (16.84 -> 16.89), same cause",
+    "darwin.installed_mb": "42.4 -> 42.5: +0.1 measured (42.4 -> 42.5; CLI +0.06 MB), same cause"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -75,10 +83,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 58.2,
+    "installed_mb": 58.3,
     "installer_mb": {
-      ".deb": 26.53,
-      ".rpm": 26.54,
+      ".deb": 26.57,
+      ".rpm": 26.58,
       ".AppImage": 100
     }
   },
@@ -89,9 +97,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 59.5,
+    "installed_mb": 59.6,
     "installer_mb": {
-      "-setup.exe": 16.84
+      "-setup.exe": 16.89
     }
   },
   "darwin": {
@@ -101,7 +109,7 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.4,
+    "installed_mb": 42.5,
     "installer_mb": {
       ".dmg": 20.53
     }
