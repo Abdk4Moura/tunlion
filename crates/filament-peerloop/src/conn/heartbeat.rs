@@ -54,6 +54,11 @@ impl VerdictBoard {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(pid.to_string(), v);
     }
 
+    /// The round trip the link's last answered heartbeat measured, while Up.
+    pub fn rtt_ms(&self, pid: &str) -> Option<u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(pid).and_then(|v| v.rtt_ms())
+    }
+
     /// Has the registry given `pid` up (Down), or has the link gone from the
     /// loop's set since it was noted? Suspect and Proving keep the session:
     /// the peer's repair swaps a transport under it.

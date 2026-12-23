@@ -65,6 +65,24 @@ mod peer_sid_tests;
 
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
+/// How long to wait for a peer's answer on a link whose measured round trip
+/// is `rtt_ms`: `floor`, what a fast link keeps for the peer's own work, plus
+/// three round trips, the probe timeout QUIC starts a path with (RFC 9002:
+/// smoothed RTT plus four times its variation, the variation half the first
+/// sample). A slow path is slow, not failed: every request/answer wait on a
+/// link is this one function (exec open, exec tail; cold and warm).
+pub fn answer_wait(floor: std::time::Duration, rtt_ms: Option<u64>) -> std::time::Duration {
+    floor + std::time::Duration::from_millis(rtt_ms.unwrap_or(0).saturating_mul(3))
+}
+
+#[cfg(test)]
+#[test]
+fn an_answer_wait_grows_with_the_links_round_trip() {
+    use std::time::Duration;
+    assert_eq!(answer_wait(Duration::from_secs(10), None), Duration::from_secs(10));
+    assert_eq!(answer_wait(Duration::from_secs(10), Some(8_600)), Duration::from_millis(35_800));
+}
+
 /// The mux a verb opens a stream on over `t`, the link `warm_link_for` chose
 /// for `pid`. The map's mux is that link's only while it rides THAT transport:
 /// a link replaced under the same peer id (a new generation, a direct path

@@ -432,7 +432,7 @@ async fn exec_once(
     // RECEIVER's reason (dropping it here reported every refusal as a
     // confusing transport error); anything else names what actually happened.
     let mut refused_frame: Option<Value> = None;
-    let ack_wait = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let ack_wait = tokio::time::timeout(filament_peerloop::l2::answer_wait(std::time::Duration::from_secs(10), t.rtt_ms()), async {
         loop {
             let ev = match crate::l2::recv_selected_event(&mut rx, t.source_id()).await {
                 Some(ev) => ev,
@@ -713,7 +713,8 @@ async fn exec_once(
             // The 3 s bound is on the LINK going quiet, not on the local
             // reader: it restarts whenever output arrives, so a slow reader
             // draining a full window is never cut short with a clean status.
-            let mut drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            let quiet = filament_peerloop::l2::answer_wait(std::time::Duration::from_secs(3), t.rtt_ms());
+            let mut drain_end = tokio::time::Instant::now() + quiet;
             loop {
                 let met = match (want_out, want_err) {
                     (Some(o), Some(e)) => out_recv >= o && err_recv >= e,
@@ -738,7 +739,7 @@ async fn exec_once(
                         local_closed = true;
                         return local_output_failed(e);
                     }
-                    drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    drain_end = tokio::time::Instant::now() + quiet;
                 }
                 while let Ok(Some(bytes)) = err_pipe.try_recv() {
                     err_recv += bytes.len() as u64;
@@ -747,7 +748,7 @@ async fn exec_once(
                         local_closed = true;
                         return local_output_failed(e);
                     }
-                    drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    drain_end = tokio::time::Instant::now() + quiet;
                 }
                 if let Err(e) = stdout.flush().await {
                     local_closed = true;
