@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
 
-use filament_peerloop::l3::tun::utun_helper::{installed, BINARY, LABEL, PLIST, SOCKET};
+use filament_peerloop::l3::tun::utun_helper::{installed, launchd_sockets, BINARY, LABEL, PLIST, SOCKET};
 use tunlion_access::Prefix;
 
 /// The helper's stderr, written by launchd.
@@ -134,10 +134,11 @@ pub(crate) fn plist(owner: u32, protocol: u32, allow: &[Prefix]) -> String {
   <array>{args}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>{LOG}</string>
+{sockets}  <key>StandardErrorPath</key><string>{LOG}</string>
 </dict>
 </plist>
-"#
+"#,
+        sockets = launchd_sockets(owner)
     )
 }
 

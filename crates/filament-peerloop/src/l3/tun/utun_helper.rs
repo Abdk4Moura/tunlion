@@ -50,6 +50,12 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
+/// The launchd `Sockets` entry of the helper's plist: the socket the helper
+/// listens on and who may connect to it. Pure.
+pub fn launchd_sockets(_owner: u32) -> String {
+    String::new()
+}
+
 /// The helper's protocol and behaviour version, recorded in its plist at
 /// install. Bump it ONLY when what the helper accepts or does changes; a
 /// tunlion of another build with the same protocol needs no reinstall.
