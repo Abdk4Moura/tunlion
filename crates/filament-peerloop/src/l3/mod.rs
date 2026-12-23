@@ -441,10 +441,12 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(tun: Arc<dyn TunDevice>) -> Endpoint {
-        let name = tun.name().to_string();
+    /// `None`: no device yet (a kernel open the macOS helper refused);
+    /// overlay health opens it.
+    fn new(tun: Option<Arc<dyn TunDevice>>) -> Endpoint {
+        let name = tun.as_ref().map(|t| t.name().to_string()).unwrap_or_default();
         Endpoint {
-            tun: tokio::sync::RwLock::new(Some(tun)),
+            tun: tokio::sync::RwLock::new(tun),
             name: std::sync::RwLock::new(name),
         }
     }
@@ -703,11 +705,20 @@ impl L3 {
             )?);
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
-        let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+        let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
+            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
+                Ok(t) => (Some(t), None),
+                Err(e) if kernel_open_failure_is_final() => return Err(e),
+                Err(e) => {
+                    log.critical(&format!(
+                        "  ! no kernel overlay yet: {e:#}. It opens as soon as the network helper can serve it."
+                    ));
+                    (None, None)
+                }
+            },
             L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
-                Ok(t) => (t, None),
+                Ok(t) => (Some(t), None),
                 Err(e) => {
                     log.say(&format!(
                         "  {} no kernel TUN: {}",
@@ -719,13 +730,13 @@ impl L3 {
                          no host firewall, and WireGuard cannot be used",
                         log.paint(Tone::Dim, "·")
                     ));
-                    open_netstack()?
+                    open_netstack().map(|(t, ns)| (Some(t), ns))?
                 }
             },
         };
         let userspace = netstack.is_some();
+        let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
-        let endpoint_alive = Arc::new(AtomicBool::new(true));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
@@ -796,6 +807,21 @@ impl L3 {
         // The single health owner lives only as long as the endpoint (weak
         // backend); the startup check runs after the endpoint is built.
         let _ = health_owner.spawn(Arc::downgrade(&l3));
+        #[cfg(target_os = "macos")]
+        if !userspace {
+            let weak = Arc::downgrade(&l3);
+            let helper_dir = std::path::Path::new(tun::utun_helper::SOCKET).parent().expect("absolute path");
+            let watched = tun::utun_helper::watch_overlay_environment(helper_dir, move || {
+                let Some(l3) = weak.upgrade() else { return false };
+                if !l3.l3_live() {
+                    l3.health.request();
+                }
+                true
+            });
+            if let Err(e) = watched {
+                l3.log.critical(&format!("  ! the overlay cannot watch for the network helper: {e:#}"));
+            }
+        }
         l3.health.request();
         Ok(l3)
     }
@@ -1850,6 +1876,17 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
+/// Is a refused kernel open final for this daemon's life? Where the daemon
+/// creates the device itself (Linux, Windows) its own rights decide, and they
+/// do not change while it runs. On macOS the utun comes from the network
+/// helper, a separate process that launchd restarts and installs replace:
+/// what it refused (it was not running, an old utun was still detaching) is
+/// never final, and overlay health opens the endpoint once the helper can
+/// serve it. Pure.
+fn kernel_open_failure_is_final() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 async fn open_kernel(
     cidr: &str,
     mtu: u32,
@@ -2393,6 +2430,22 @@ mod route_reconcile_tests {
 mod tests {
     use filament_proto::link_liveness::Liveness;
 
+    /// On macOS the utun comes from the network helper, a separate process
+    /// launchd restarts and installs replace: a kernel open it refused is
+    /// never final. The overlay starts without an endpoint and overlay health
+    /// opens it when the helper can serve it, from the desired state, with no
+    /// daemon restart. Elsewhere the daemon's own rights decide, and those do
+    /// not change while it runs.
+    #[test]
+    fn a_refused_kernel_open_is_final_only_where_the_daemon_owns_the_device() {
+        assert_eq!(super::kernel_open_failure_is_final(), !cfg!(target_os = "macos"));
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("mod.rs"));
+        let start = src.find("pub async fn start_with(").expect("start_with");
+        let body = &src[start..start + src[start..].find("\n    }\n").expect("end of start_with")];
+        assert!(body.contains("kernel_open_failure_is_final()"), "start_with decides a kernel open failure through the one decision");
+        assert!(body.contains("Endpoint::new(tun)"), "the endpoint may start empty");
+    }
+
     /// A routing command gets the original open-file limit back, like every
     /// other child (fd_limit): it goes through the crate's spawn helper.
     #[cfg(unix)]
@@ -2798,7 +2851,7 @@ mod tests {
         use super::*;
         let (health, _owner) = health::channel(std::sync::Arc::new(crate::host::NoLog));
         std::sync::Arc::new(L3 {
-            endpoint: std::sync::Arc::new(Endpoint::new(tun)),
+            endpoint: std::sync::Arc::new(Endpoint::new(Some(tun))),
             reader: tokio::sync::Mutex::new(None),
             cidr: "fdf1:1af7:c30d::1/128".into(),
             mtu: 1280,

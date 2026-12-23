@@ -833,6 +833,23 @@ impl Drop for HelperSession {
     }
 }
 
+/// Bind the helper's socket at `path` so that it appears there only once it
+/// listens and only `owner` may connect (mode 0600): bound under a staging
+/// name, then renamed into place, replacing a socket a killed helper left.
+/// The socket appearing is therefore the helper being ready to serve, the
+/// one event a daemon waiting on a restarted or replaced helper waits for.
+#[cfg(unix)]
+pub fn publish_socket(path: &std::path::Path, owner: u32) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let staging = path.with_extension("new");
+    let _ = std::fs::remove_file(&staging);
+    let listener = std::os::unix::net::UnixListener::bind(&staging)?;
+    std::os::unix::fs::chown(&staging, Some(owner), None)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&staging, path)?;
+    Ok(listener)
+}
+
 /// Woken when the helper ends this process's session: the macOS utun reader
 /// takes it as the endpoint's loss, which wakes overlay health to reopen it.
 /// One per process, as the helper client is.
@@ -960,7 +977,7 @@ fn refuse_on_runtime_worker(what: &str, instead: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve, watch_overlay_environment};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -968,8 +985,7 @@ mod shell {
     use anyhow::{anyhow, bail, Context, Result};
     use std::io::Write;
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::sync::{Mutex, OnceLock};
 
     // ---- the helper (root) ----------------------------------------------
@@ -1008,13 +1024,8 @@ mod shell {
                 std::process::exit(0);
             });
         }
-        let _ = std::fs::remove_file(SOCKET);
-        let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
-        let c = std::ffi::CString::new(SOCKET).expect("no NUL");
-        if unsafe { libc::chown(c.as_ptr(), owner, 0) } != 0 {
-            bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
-        }
-        std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
+        let listener =
+            super::publish_socket(std::path::Path::new(SOCKET), owner).with_context(|| format!("publish {SOCKET}"))?;
         eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
@@ -1322,6 +1333,71 @@ mod shell {
 
     // ---- the daemon (user) ----------------------------------------------
 
+    /// Call `changed` on each change that can let a refused kernel open now
+    /// succeed: an entry of `dir` changing (the helper's socket published by
+    /// a restarted or replaced helper, see [`super::publish_socket`]) and any
+    /// interface, address or route change (an old utun finishing its
+    /// detach). Events only, no timer. Watches from a thread of its own until
+    /// `changed` returns false.
+    pub fn watch_overlay_environment(dir: &std::path::Path, mut changed: impl FnMut() -> bool + Send + 'static) -> Result<()> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).context("directory path")?;
+        let watched = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) };
+        if watched < 0 {
+            bail!("open {}: {}", dir.display(), std::io::Error::last_os_error());
+        }
+        let watched = unsafe { OwnedFd::from_raw_fd(watched) };
+        let routing = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+        if routing < 0 {
+            bail!("routing socket: {}", std::io::Error::last_os_error());
+        }
+        let routing = unsafe { OwnedFd::from_raw_fd(routing) };
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            bail!("kqueue: {}", std::io::Error::last_os_error());
+        }
+        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+        let event = |ident: RawFd, filter: i16, fflags: u32| libc::kevent {
+            ident: ident as libc::uintptr_t,
+            filter,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let changes = [
+            event(watched.as_raw_fd(), libc::EVFILT_VNODE, libc::NOTE_WRITE),
+            event(routing.as_raw_fd(), libc::EVFILT_READ, 0),
+        ];
+        let n = unsafe { libc::kevent(kq.as_raw_fd(), changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if n < 0 {
+            bail!("kevent: {}", std::io::Error::last_os_error());
+        }
+        std::thread::Builder::new().name("overlay-environment".into()).spawn(move || {
+            let _watched = watched;
+            let mut buf = [0u8; 2048];
+            loop {
+                let mut got: libc::kevent = unsafe { std::mem::zeroed() };
+                let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut got, 1, std::ptr::null()) };
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if n < 0 {
+                    eprintln!("overlay environment watch ended: kevent: {}", std::io::Error::last_os_error());
+                    return;
+                }
+                if got.ident == routing.as_raw_fd() as libc::uintptr_t {
+                    // Drain the messages; their content is re-read as live state.
+                    while unsafe { libc::recv(routing.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+                }
+                if !changed() {
+                    return;
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     /// The ONE helper client for this process: its worker thread owns the
     /// [`super::HelperSession`] and serves all `open` / `addr` / `route` / `dns`
     /// requests sequentially, returning via `oneshot`.
@@ -1500,6 +1576,39 @@ mod tests {
             .await
             .expect("the helper closing the connection wakes lost");
         assert!(session.request("dns clear").is_err(), "an ended session refuses requests");
+    }
+
+    /// A helper restarted or replaced (a new process after SIGTERM, SIGKILL or
+    /// an install) publishes its socket only once it listens and only the
+    /// owner may connect, replacing a socket a killed helper left behind:
+    /// the socket appearing is the helper being ready, so a daemon waiting
+    /// for it connects on that event and never races the start.
+    #[cfg(unix)]
+    #[test]
+    fn a_restarted_helper_publishes_its_socket_only_when_it_serves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("the killed helper's socket"));
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_err(), "a dead helper's socket refuses");
+        let listener = publish_socket(&path, unsafe { libc::getuid() }).expect("publish");
+        let mode = std::fs::metadata(&path).expect("socket").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "only the owner may connect");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1, "nothing but the socket is left");
+        let _client = std::os::unix::net::UnixStream::connect(&path).expect("the published socket listens");
+        listener.accept().expect("the helper accepts");
+    }
+
+    /// The daemon waiting on a restarted or replaced helper is woken by the
+    /// helper publishing its socket, not by a timer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn publishing_the_helper_socket_wakes_the_overlay_watch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, rx) = std::sync::mpsc::channel();
+        watch_overlay_environment(dir.path(), move || tx.send(()).is_ok()).expect("watch");
+        let _listener = publish_socket(&dir.path().join("helper.sock"), unsafe { libc::getuid() }).expect("publish");
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the socket appearing wakes the watch");
     }
 
     /// Ending the connection ourselves (a reopen replacing the session) is
