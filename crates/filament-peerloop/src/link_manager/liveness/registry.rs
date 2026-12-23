@@ -287,8 +287,9 @@ mod tests {
             received_ms: 20,
         });
         assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        // Suspect 6 s after the answer received at 20 ms.
         let intent = registry
-            .observe("p", 1, &carrier, true, 6000)
+            .observe("p", 1, &carrier, true, 6020)
             .expect("first miss edge");
         assert!(registry.redial_is_current(&intent, 1, &carrier));
         assert!(!registry.redial_is_current(&intent, 2, &carrier));

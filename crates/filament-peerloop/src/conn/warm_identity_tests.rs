@@ -12264,6 +12264,32 @@ async fn an_old_link_survives_a_reconnect_only_while_the_registry_says_up() {
     assert!(!conn.old_link_survives_reconnect("sid-mac"), "a Suspect link is replaced by the reconnect");
 }
 
+/// Down does not retire a link whose transport is open: a peer that stopped
+/// answering on an open transport may be behind a slow path, and retiring
+/// the link there dropped every session it carried for a rebuild over the
+/// same path (the owner's Mac, 2026-12-22: 325 rebuilds in 19 h). The link
+/// stays and a replacement is built beside it; an ended transport is retired.
+#[tokio::test]
+async fn down_retires_a_link_only_when_its_transport_ended() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    conn.links.insert("sid-mac".into(), direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone()));
+    let tid = conn.links["sid-mac"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(conn.link_answers("sid-mac"), "premise: Up");
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
+    assert!(!conn.down_retires_link("sid-mac"), "an open transport is retired at Down");
+    conn.redial_pid("sid-mac").await;
+    assert!(conn.links.contains_key("sid-mac"), "the silent link with an open transport was retired");
+    assert!(t.is_alive() && !t.is_dead(), "its transport was closed");
+    t.alive.store(false, Ordering::Relaxed);
+    assert!(conn.down_retires_link("sid-mac"), "an ended transport is kept at Down");
+}
+
 /// "Is the peer answering" and "has the transport ended" are read from the
 /// link's verdict, never from a probe of the link's own: a link whose peer's
 /// loop wedged is connected and would accept a control ping, yet it is not

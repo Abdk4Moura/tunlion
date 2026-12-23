@@ -144,11 +144,15 @@ pub const fn initial_mtu() -> u16 {
     L3_MTU + DATAGRAM_OVERHEAD
 }
 
+/// How long a direct link hears nothing from its peer before QUIC closes it
+/// (the keepalive above is under a third of it).
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
+
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.initial_mtu(initial_mtu());
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
-    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(21)) {
+    if let Ok(idle) = quinn::IdleTimeout::try_from(IDLE_TIMEOUT) {
         tc.max_idle_timeout(Some(idle));
     }
     // 2 Gbps × 1 ms RTT = ~250 KB BDP. Raise all windows well above that so

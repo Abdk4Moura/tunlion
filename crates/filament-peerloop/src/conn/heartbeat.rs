@@ -217,10 +217,15 @@ impl Conn {
                     .find(|(n, _)| n.eq_ignore_ascii_case(&name))
             });
         match verdict {
-            Liveness::Suspect => {
+            // A link that stops answering keeps its transport: a candidate is
+            // built beside it, at Suspect and again at Down while the
+            // transport is open (`down_retires_link`).
+            Liveness::Suspect | Liveness::Down
+                if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
+            {
                 if let Some((name, secret)) = binding {
                     self.log.debug(&format!(
-                        "heartbeat: link {pid} suspect; building a direct candidate alongside"
+                        "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
                     ));
                     self.start_upgrade_probe(pid, &secret).await;
                 }
@@ -246,6 +251,16 @@ impl Conn {
             }
             _ => {}
         }
+    }
+
+    /// Does a Down verdict retire `pid`'s link? Only when its transport has
+    /// ended: nothing can cross it again. A peer that stopped answering on an
+    /// open transport may be behind a slow path, and retiring the link there
+    /// drops every session it carries for a rebuild over that same path; its
+    /// replacement is built beside it, and a proven replacement or the
+    /// transport ending removes it.
+    pub(crate) fn down_retires_link(&self, pid: &str) -> bool {
+        self.link_ended(pid)
     }
 
     pub fn link_liveness(&self, pid: &str) -> Liveness {

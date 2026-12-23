@@ -1674,10 +1674,16 @@ impl Transport for SimTransport {
     }
 
     fn is_alive(&self) -> bool {
-        !self.dead.load(Ordering::Acquire)
+        !self.is_dead()
     }
 
+    /// Closed, or silent past the real transport's idle timeout: QUIC ends a
+    /// connection that heard nothing for `IDLE_TIMEOUT` for good, so a
+    /// simulated one must too, or a link kept across a Down verdict never ends.
     fn is_dead(&self) -> bool {
+        if self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64) {
+            self.dead.store(true, Ordering::Release);
+        }
         self.dead.load(Ordering::Acquire)
     }
 

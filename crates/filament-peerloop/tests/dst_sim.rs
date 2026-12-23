@@ -379,6 +379,42 @@ fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
     );
 }
 
+/// A partition shorter than the transport's idle timeout loses no link: the
+/// verdict goes Down, the transport stays open, and the same link answers
+/// again once the partition heals (no rebuild, so nothing riding it ends).
+#[test]
+fn test_a_short_partition_keeps_the_link_and_it_answers_after_the_heal() {
+    let heal_ms = 22_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + 3_000)];
+    let out = SimWorld::run(cfg);
+    let up_pid = |i: usize| -> Option<String> {
+        out.list_warm_results[i].response["links"]
+            .as_array()?
+            .iter()
+            .find(|l| l["name"] == "bravo" && l["state"] == "up")
+            .and_then(|l| l["pid"].as_str().map(str::to_string))
+    };
+    let before = up_pid(0).expect("bravo must be Up before the partition");
+    assert_eq!(up_pid(1).as_deref(), Some(before.as_str()), "the link did not come back after the heal: {:?}", out.list_warm_results[1]);
+    let closed: Vec<String> = out
+        .events
+        .iter()
+        .filter(|e| e.at_ms < 40_000 && e.message.contains("link closed") && (e.message.contains("name=\"bravo\"") || e.message.contains("name=\"alpha\"")))
+        .map(|e| format!("{} {} {}", e.at_ms, e.node, e.message))
+        .collect();
+    assert!(closed.is_empty(), "a link was closed across a short partition: {closed:#?}");
+}
+
 /// A slow disk makes a durable write ON the loop visible to the loop-budget
 /// oracle, and leaves an off-loop write alone: on clean main every periodic
 /// store write runs on a blocking thread, so a slow disk alone trips nothing
