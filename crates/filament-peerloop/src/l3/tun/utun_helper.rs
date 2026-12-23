@@ -1123,9 +1123,14 @@ mod shell {
         let unknown = crate::l3::dns::Upstream::Unknown;
         let (resolver_domains, upstream) = match req {
             Request::Dns(Some(d)) => {
+                let labels = d.labels();
+                let fresh: Vec<_> = labels.iter().map(|l| (l.as_str(), crate::l3::public_domain_check(l.as_str()))).collect();
+                let record = crate::l3::tun::label_record::DIR;
+                let settled = crate::l3::tun::label_record::settle(std::path::Path::new(record), &fresh, crate::access_store::now_utc_secs())
+                    .map_err(|e| format!("the settled-label record in {record}: {e}"))?;
                 let mut up = [unknown; 2];
-                for (slot, l) in up.iter_mut().zip(d.labels()) {
-                    *slot = crate::l3::public_domain_check(l.as_str());
+                for (slot, verdict) in up.iter_mut().zip(settled) {
+                    *slot = verdict;
                 }
                 (resolver_domains().map_err(|e| format!("{e:#}"))?, up)
             }
