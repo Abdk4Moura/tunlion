@@ -807,6 +807,14 @@ impl L3 {
         // The single health owner lives only as long as the endpoint (weak
         // backend); the startup check runs after the endpoint is built.
         let _ = health_owner.spawn(Arc::downgrade(&l3));
+        #[cfg(target_os = "macos")]
+        if !userspace && tun::device_from_helper() {
+            let weak = Arc::downgrade(&l3);
+            let watched = tun::utun_helper::watch_serving(move || weak.upgrade().map(|l3| l3.helper_serving()).is_some());
+            if let Err(e) = watched {
+                l3.log.critical(&format!("  ! the overlay cannot watch for the network helper: {e:#}"));
+            }
+        }
         l3.health.request();
         Ok(l3)
     }
@@ -977,8 +985,13 @@ impl L3 {
             && self.netstack.as_ref().map_or(true, |ns| ns.poll_task_running())
     }
 
-    /// The network helper is serving (its socket appeared).
-    pub fn helper_serving(&self) {}
+    /// The network helper is serving (its socket appeared): an overlay
+    /// without a live endpoint asks health to open it.
+    pub fn helper_serving(&self) {
+        if !self.l3_live() {
+            self.health.request();
+        }
+    }
 
     /// Queue the single overlay health owner to re-check owned OS state.
     /// Non-blocking: the event worker and signal paths only wake the owner.
@@ -1864,9 +1877,13 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
-/// Is a refused kernel open final for this daemon's life?
-fn kernel_open_failure_is_final(_device_from_helper: bool) -> bool {
-    true
+/// Is a refused kernel open final for this daemon's life? Where the daemon
+/// creates the device itself, its own rights decide, and they do not change
+/// while it runs. Where the macOS network helper hands it over, what the
+/// helper refused (it was not loaded, being replaced, still detaching an old
+/// utun) clears when the helper serves again. Pure.
+fn kernel_open_failure_is_final(device_from_helper: bool) -> bool {
+    !device_from_helper
 }
 
 async fn open_kernel(

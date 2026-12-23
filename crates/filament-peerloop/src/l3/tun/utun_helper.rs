@@ -1071,7 +1071,7 @@ fn refuse_on_runtime_worker(what: &str, instead: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve, watch_serving};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -1422,6 +1422,57 @@ mod shell {
     }
 
     // ---- the daemon (user) ----------------------------------------------
+
+    /// Call `serving` each time the helper's socket directory changes while
+    /// the socket is there (launchd loaded the job, so the helper serves),
+    /// until it returns false. Blocks on a kqueue on one thread of its own:
+    /// no polling.
+    pub fn watch_serving(mut serving: impl FnMut() -> bool + Send + 'static) -> Result<()> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::path::Path::new(SOCKET).parent().expect("absolute path");
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        let raw = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) };
+        if raw < 0 {
+            bail!("open {}: {}", dir.display(), std::io::Error::last_os_error());
+        }
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            bail!("kqueue: {}", std::io::Error::last_os_error());
+        }
+        let kq = unsafe { OwnedFd::from_raw_fd(raw) };
+        let change = libc::kevent {
+            ident: dir_fd.as_raw_fd() as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+            bail!("watch {}: {}", dir.display(), std::io::Error::last_os_error());
+        }
+        std::thread::Builder::new().name("utun-helper-watch".into()).spawn(move || {
+            let _dir = dir_fd;
+            loop {
+                let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eprintln!("the overlay stopped watching for the network helper: {e}");
+                    return;
+                }
+                if n > 0 && std::path::Path::new(SOCKET).exists() && !serving() {
+                    return;
+                }
+            }
+        })?;
+        Ok(())
+    }
 
     /// The ONE helper client for this process: its worker thread owns the
     /// [`super::HelperSession`] and serves all `open` / `addr` / `route` /
