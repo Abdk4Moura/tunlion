@@ -812,11 +812,16 @@ impl SessionEnd {
     }
 }
 
-/// The daemon's side of one helper session, from `open` on.
+/// The daemon's side of one helper session, from `open` on. One thread
+/// reads the connection for the session's whole life, so its end is seen the
+/// moment it happens, idle or not: each reply line goes to the request
+/// waiting for it, and the end of the connection, whoever ended it, ends the
+/// thread and with it the session's [`SessionEnd`].
 #[cfg(unix)]
 pub struct HelperSession {
     stream: std::os::unix::net::UnixStream,
-    _end: tokio::sync::watch::Sender<()>,
+    replies: std::sync::mpsc::Receiver<Result<String, String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -833,19 +838,43 @@ impl HelperSession {
             .to_string();
         let fd = fd.ok_or_else(|| anyhow::anyhow!("the network helper sent no descriptor"))?;
         let (end, session_end) = tokio::sync::watch::channel(());
-        Ok((Opened { fd, name, session_end: SessionEnd(session_end) }, HelperSession { stream, _end: end }))
+        let (tx, replies) = std::sync::mpsc::channel();
+        let mut incoming = stream.try_clone()?;
+        let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
+            let _end = end;
+            while let Some(line) = read_line(&mut incoming) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok((Opened { fd, name, session_end: SessionEnd(session_end) }, HelperSession { stream, replies, reader: Some(reader) }))
     }
 
     /// One `addr` / `route` / `dns` request and the helper's answer to it.
     pub fn request(&mut self, req: &str) -> anyhow::Result<()> {
         use std::io::Write;
         self.stream.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(&mut self.stream)
-            .ok_or_else(|| anyhow::anyhow!("the network helper closed the connection"))?
+        let reply = self
+            .replies
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the network helper closed the connection"))?
             .map_err(|e| anyhow::anyhow!("the network helper's reply: {e}"))?;
         match reply.as_str() {
             "ok" => Ok(()),
             r => Err(Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
+        }
+    }
+}
+
+/// Ending the session from our side (a reopen replacing it) ends the
+/// connection, which ends the reader.
+#[cfg(unix)]
+impl Drop for HelperSession {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
         }
     }
 }
