@@ -2070,6 +2070,15 @@ mod durability_tests {
         assert!(!registration_verdict(false, None));
     }
 
+    /// A network outage fails every live lookup while the OS still holds the
+    /// registration: what the OS applied decides, so an outage is not a lost
+    /// registration.
+    #[test]
+    fn an_outage_does_not_make_an_applied_registration_not_intact() {
+        let lookup_failed_in_outage = Some(false);
+        assert!(registration_verdict(true, lookup_failed_in_outage));
+    }
+
     /// A live miss can ask the serialized owner to apply again, but never
     /// bypasses an active failure backoff.
     #[test]
