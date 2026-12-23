@@ -2855,6 +2855,32 @@ mod tests {
         })
     }
 
+    /// A kernel open refused at start is final only where the daemon creates
+    /// the device with rights that do not change while it runs. Where the
+    /// macOS network helper hands it over, the helper restarting, being
+    /// replaced or still detaching an old utun clears the cause: the overlay
+    /// starts without an endpoint instead of being disabled for the daemon's
+    /// life.
+    #[test]
+    fn a_refused_kernel_open_is_final_only_where_the_daemon_owns_the_device() {
+        assert!(super::kernel_open_failure_is_final(false));
+        assert!(!super::kernel_open_failure_is_final(true));
+    }
+
+    /// The helper starting to serve is the event that clears a refusal: an
+    /// overlay without a live endpoint asks overlay health to open it, and a
+    /// live one is left alone.
+    #[tokio::test]
+    async fn the_helper_serving_wakes_health_only_for_a_missing_endpoint() {
+        let l3 = test_l3_with_tun(std::sync::Arc::new(DeadTun), None);
+        let before = l3.health.requests();
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before, "a live endpoint is not reopened");
+        l3.endpoint_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before + 1, "the missing endpoint was not opened when the helper came up");
+    }
+
     struct DeadTun;
     #[async_trait::async_trait]
     impl TunDevice for DeadTun {
