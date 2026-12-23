@@ -288,6 +288,20 @@ struct SimHost {
     meshes: Option<crate::sim::mesh::SimMeshes>,
 }
 
+impl SimHost {
+    /// The device key this node's pairing with `label` holds: the key that
+    /// device proves, which is its fleet certificate's in a fleet world. One
+    /// device, one key, whichever way it is reached; a pairing under any
+    /// other key is a record that disagrees with the device it names.
+    fn peer_device_key(&self, label: &str) -> [u8; 32] {
+        self.fleet
+            .as_ref()
+            .and_then(|f| f.member(label))
+            .map(|m| m.device_pub())
+            .unwrap_or_else(|| sim_device_key(label))
+    }
+}
+
 /// The device key a sim node pairs under for the peer called `name`: a fixed
 /// function of the name, so a run replays and two nodes agree on it.
 pub fn sim_device_key(name: &str) -> [u8; 32] {
@@ -351,7 +365,7 @@ impl HostServices for SimHost {
     fn pairings(&self) -> Vec<crate::host::Pairing> {
         self.peers
             .iter()
-            .map(|(label, secret)| crate::host::Pairing::bind(sim_device_key(label), secret.clone(), label.clone()))
+            .map(|(label, secret)| crate::host::Pairing::bind(self.peer_device_key(label), secret.clone(), label.clone()))
             .collect()
     }
 
