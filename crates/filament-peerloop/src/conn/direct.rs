@@ -2467,7 +2467,21 @@ impl Conn {
                     existing.transport = Some(t.clone());
                 }
                 Some(old) => existing.transport = Some(old),
-                None => existing.transport = Some(t.clone()),
+                None => {
+                    existing.transport = Some(t.clone());
+                    // A WebRTC attempt that never connected lost the race to
+                    // this direct connection, which both ends adopt alike: it
+                    // is closed here, by each end's own adoption, instead of
+                    // connecting late and running a link key exchange that no
+                    // link uses (both ends waited it out and each recorded a
+                    // refusal for it).
+                    if let Some(loser) = existing.peer.take() {
+                        tokio::spawn(async move {
+                            loser.mark_closed();
+                            loser.close().await;
+                        });
+                    }
+                }
             }
             existing.direct = true;
             existing.direct_route = route.to_string();
