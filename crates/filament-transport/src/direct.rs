@@ -599,7 +599,7 @@ impl Drop for DirectTransport {
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-use crate::lane::{frame_lane, Lane};
+use crate::lane::{control_lane, frame_lane, Lane};
 
 /// The data lane's priority (quinn: higher is sent first; streams default to 0).
 const BULK_PRIORITY: i32 = -1;
@@ -638,17 +638,17 @@ impl DirectTransport {
     /// output for a reattach. A slow reader that keeps draining is NOT a stall:
     /// every write that moves bytes restarts the clock (`write_progressing`).
     async fn write_framed(&self, kind: u8, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(kind, payload, false).await
+        self.write_framed_inner(frame_lane(kind == KIND_DATA, self.primary), kind, payload, false).await
     }
 
     /// A control write that waits for the shared send lock instead of failing
     /// with "busy, link kept": the lock holder is itself progress-bounded, so
     /// this waits for capacity and then writes, or reports the transport dead.
     async fn write_control_waiting(&self, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(KIND_CONTROL, payload, true).await
+        self.write_framed_inner(Lane::Control, KIND_CONTROL, payload, true).await
     }
 
-    async fn write_framed_inner(&self, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
+    async fn write_framed_inner(&self, lane: Lane, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
@@ -662,7 +662,7 @@ impl DirectTransport {
         let mut s = if wait_lock {
             self.send.lock().await
         } else {
-            self.lock_send(kind).await?
+            self.lock_send(lane, kind).await?
         };
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
@@ -693,9 +693,9 @@ impl DirectTransport {
     /// therefore means writers ahead of us are MOVING bytes (a slow link with
     /// large frames queued): contention, not a dead peer. Only this caller's
     /// write is refused; the link and the writes ahead of it are kept.
-    async fn lock_send(&self, kind: u8) -> Result<tokio::sync::MutexGuard<'_, SendStream>> {
+    async fn lock_send(&self, lane: Lane, kind: u8) -> Result<tokio::sync::MutexGuard<'_, SendStream>> {
         let budget = send_lock_budget(kind);
-        let lane = match frame_lane(kind == KIND_DATA, self.primary) {
+        let lane = match lane {
             Lane::Control => &*self.send,
             Lane::Bulk => self.bulk_lane().await?,
         };
@@ -767,7 +767,7 @@ impl DirectTransport {
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_total_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let mut s = self.lock_send(KIND_DATA).await?;
+        let mut s = self.lock_send(frame_lane(true, self.primary), KIND_DATA).await?;
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -805,7 +805,8 @@ impl DirectTransport {
 impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
-        self.write_framed(KIND_CONTROL, text.as_bytes()).await
+        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.primary);
+        self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
     }
 
     async fn send_control_wait(&self, msg: &Value) -> Result<()> {

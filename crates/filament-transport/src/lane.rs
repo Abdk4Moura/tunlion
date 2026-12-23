@@ -26,6 +26,19 @@ pub fn frame_lane(data: bool, primary: bool) -> Lane {
     }
 }
 
+/// The lane of a control message: one that ends a stream (its close, an
+/// exec's exit, a file's end) follows that stream's data on the bulk lane,
+/// because the peer drops a closed stream's pipe and data arriving after its
+/// close is lost; every other control message rides the control lane.
+pub fn control_lane(msg_type: &str, primary: bool) -> Lane {
+    frame_lane(ends_a_stream(msg_type), primary)
+}
+
+/// Does a control message of `msg_type` end a stream whose data it follows?
+fn ends_a_stream(msg_type: &str) -> bool {
+    matches!(msg_type, "l2-close" | "exec-close" | "pty-close" | "file-end")
+}
+
 /// The share of a WebRTC association's send queue bulk data may hold: half of
 /// webrtc-sctp's 128 KiB pending queue. A bulk write that does not fit waits
 /// for acknowledgements instead of blocking inside the association's queue,
@@ -48,4 +61,8 @@ fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
     assert!(bulk_has_room(0, BULK_QUEUE_SHARE));
     assert!(!bulk_has_room(1, BULK_QUEUE_SHARE));
     assert!(!bulk_has_room(BULK_QUEUE_SHARE, 1));
+    assert_eq!(control_lane("l2-close", true), Lane::Bulk, "a close follows its data");
+    assert_eq!(control_lane("exec-close", true), Lane::Bulk);
+    assert_eq!(control_lane("exec-open", true), Lane::Control);
+    assert_eq!(control_lane("l2-close", false), Lane::Control);
 }
