@@ -195,8 +195,7 @@ mod tests {
                 if path.is_dir() {
                     stack.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = std::fs::read_to_string(&path).expect("read");
-                    let body = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                    let body = tunlion_source_scan::production(&tunlion_source_scan::read(&path));
                     for _ in body.matches(needle).chain(body.matches(load)) {
                         sites.push(path.strip_prefix(&src).expect("under src").display().to_string());
                     }

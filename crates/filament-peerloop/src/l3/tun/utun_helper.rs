@@ -1654,8 +1654,7 @@ mod tests {
     /// launchd holds.
     #[test]
     fn the_helper_serves_the_socket_launchd_holds() {
-        let src = include_str!("utun_helper.rs");
-        let code = src.split(concat!("#[cfg(test)]\nmod ", "tests {")).next().expect("code");
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
         assert!(!code.contains(concat!("UnixListener::", "bind(")), "the helper binds its own socket");
         assert!(code.contains(concat!("launch_activate_", "socket(")), "the helper does not take launchd's socket");
     }
@@ -1667,8 +1666,7 @@ mod tests {
     /// it holds launchd's listening socket, and the daemon wakes on that.
     #[test]
     fn the_daemon_wakes_on_the_helper_saying_it_serves() {
-        let src = include_str!("utun_helper.rs");
-        let code = src.split(concat!("#[cfg(test)]\nmod ", "tests {")).next().expect("code");
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
         let serve = &code[code.find("pub fn serve(").expect("serve")..];
         let listener = serve.find("launchd_listener()?").expect("serve takes launchd's socket");
         let said = serve.find("notify_post(").expect("the helper never says it serves");

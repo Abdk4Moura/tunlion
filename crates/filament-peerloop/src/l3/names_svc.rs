@@ -1962,8 +1962,7 @@ mod durability_tests {
     /// is not a lost registration.
     #[test]
     fn an_outage_does_not_make_an_applied_registration_not_intact() {
-        let src = include_str!("names_svc.rs");
-        let src = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("names_svc.rs"));
         let start = src.find("async fn registration_intact").expect("the check");
         let body = &src[start..start + src[start..].find("\n    }\n").expect("its end")];
         assert_eq!(body.matches(".await").count(), 3, "{body}");

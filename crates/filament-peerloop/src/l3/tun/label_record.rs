@@ -301,15 +301,13 @@ mod tests {
     /// `Host::upstream`.
     #[test]
     fn the_helper_dns_path_goes_through_the_one_verdict() {
-        let src = include_str!("utun_helper.rs");
-        let shell = &src[..src.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let shell = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
         assert_eq!(shell.matches("public_domain_check(").count(), 1, "one fresh check");
         assert_eq!(shell.matches("label_record::settle(").count(), 1, "one verdict");
         let check = shell.find("public_domain_check(").unwrap();
         let verdict = shell.find("label_record::settle(").unwrap();
         assert!(check < verdict && !shell[check..verdict].contains("upstream"), "the check feeds the verdict directly");
-        let this = include_str!("label_record.rs");
-        let this = &this[..this.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let this = tunlion_source_scan::production(&tunlion_source_scan::source!("label_record.rs"));
         assert_eq!(this.matches("label_verdict(").count(), 2, "settle decides through label_verdict alone");
     }
 }
