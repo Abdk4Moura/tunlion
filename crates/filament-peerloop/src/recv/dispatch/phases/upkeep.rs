@@ -1503,6 +1503,24 @@ pub(in crate::recv::dispatch) fn links_due_hello(
 mod l3_status_tests {
     use super::*;
 
+    /// An overlay that started without a live endpoint (the macOS helper
+    /// refused the kernel open) is not ready: its status reads the same
+    /// liveness overlay health acts on, and turns ready through the one
+    /// decision once the endpoint opens. A live one is ready at once.
+    #[test]
+    fn a_started_overlay_without_an_endpoint_is_not_ready() {
+        let ready = L3Status::ready("kernel");
+        let mut last_ready = None;
+        let started = l3_started_status(ready.clone(), false, &mut last_ready);
+        assert!(!started.is_ready(), "no endpoint published ready: {started:?}");
+        let mut status = started;
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready, "the opened endpoint is ready");
+        let mut none = None;
+        assert_eq!(l3_started_status(ready.clone(), true, &mut none), ready);
+        assert_eq!(none, None);
+    }
+
     /// `l3_tick` changes the endpoint status through the one decision, not an
     /// ad hoc downgrade that cannot be reversed when the endpoint recovers.
     #[test]
