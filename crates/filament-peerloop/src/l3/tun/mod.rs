@@ -206,6 +206,8 @@ mod macos;
 // The macOS network helper's protocol and policy. Pure parts compile (and are
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
+#[cfg(unix)]
+pub mod label_record;
 #[cfg(target_os = "macos")]
 pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, set_mesh_dns, set_mesh_dns_async, KernelTun};
 
@@ -255,6 +257,18 @@ pub use android::{add_addr, add_route, clear_vpn_fd, del_route, ensure_net_admin
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
+
+/// Does a separate process (the macOS network helper) hand this daemon its
+/// kernel device, rather than the daemon creating it with its own rights?
+#[cfg(target_os = "macos")]
+pub fn device_from_helper() -> bool {
+    !macos::is_root()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn device_from_helper() -> bool {
+    false
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", target_os = "windows")))]
 pub fn kernel_rights() -> KernelRights {

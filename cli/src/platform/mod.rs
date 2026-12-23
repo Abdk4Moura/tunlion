@@ -13,6 +13,7 @@ pub(crate) mod names_facts;
 mod locks;
 pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
+pub(crate) mod launchd;
 mod service;
 mod install_service;
 pub(crate) use install_service::install_system_service;

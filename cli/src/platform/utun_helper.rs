@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
 
-use filament_peerloop::l3::tun::utun_helper::{installed, BINARY, LABEL, PLIST, SOCKET};
+use filament_peerloop::l3::tun::utun_helper::{installed, launchd_sockets, BINARY, LABEL, PLIST, SOCKET};
 use tunlion_access::Prefix;
 
 /// The helper's stderr, written by launchd.
@@ -134,10 +134,11 @@ pub(crate) fn plist(owner: u32, protocol: u32, allow: &[Prefix]) -> String {
   <array>{args}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>{LOG}</string>
+{sockets}  <key>StandardErrorPath</key><string>{LOG}</string>
 </dict>
 </plist>
-"#
+"#,
+        sockets = launchd_sockets(owner)
     )
 }
 
@@ -215,24 +216,22 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
-    // A socket left by the previous helper must not count as the new one up.
+    // A socket a protocol 3 helper bound itself must not stand where launchd
+    // binds the new one.
     let _ = std::fs::remove_file(SOCKET);
-    run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
-    for _ in 0..50 {
-        if Path::new(SOCKET).exists() {
-            crate::render::utun_helper_installed(BINARY, owner, SOCKET);
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    crate::platform::launchd::replace("system", LABEL, PLIST).map_err(anyhow::Error::msg)?;
+    // launchd creates the socket when it loads the job.
+    if !Path::new(SOCKET).exists() {
+        bail!("loaded {PLIST}, but launchd holds no {SOCKET}; see {LOG}");
     }
-    bail!("loaded {PLIST}, but {SOCKET} did not appear; see {LOG}")
+    crate::render::utun_helper_installed(BINARY, owner, SOCKET);
+    Ok(())
 }
 
 /// Root: unload and delete everything `install` created.
 fn uninstall() -> Result<()> {
     require_root()?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    crate::platform::launchd::unload(&format!("system/{LABEL}")).map_err(anyhow::Error::msg)?;
     // The helper removes its DNS keys on SIGTERM; remove them here as well
     // (removing an absent key is not an error), so none outlives it.
     if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {

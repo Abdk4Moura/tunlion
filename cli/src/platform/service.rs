@@ -249,10 +249,7 @@ impl ServiceHost {
             }
             #[cfg(target_os = "macos")]
             ServiceHost::Launchd => {
-                let _ = crate::platform::command("launchctl")
-                    .arg("bootout")
-                    .arg(format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }))
-                    .status();
+                let _ = crate::platform::launchd::unload(&format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }));
                 if let Some(home) = std::env::var_os("HOME") {
                     let plist = PathBuf::from(home).join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"));
                     let _ = std::fs::remove_file(plist);
@@ -806,18 +803,11 @@ fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
 }
 
 /// Load a plist into a launchd domain, replacing any copy already loaded
-/// (bootstrap refuses a label that is already there, which is every re-run of
-/// `up --install`). The bootout is allowed to fail: nothing loaded is fine.
+/// (every re-run of `up --install`).
 #[cfg(target_os = "macos")]
 fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let _ = crate::platform::command("launchctl")
-        .arg("bootout")
-        .arg(format!("{domain}/{LAUNCHD_LABEL}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
     let path = plist.display().to_string();
-    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
+    crate::platform::launchd::replace(domain, LAUNCHD_LABEL, &path).map_err(|e| {
         anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
     })
 }
