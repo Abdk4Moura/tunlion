@@ -75,6 +75,10 @@
     "windows.installer_mb": "-setup.exe 16.84 -> 16.89: +0.05 measured (16.84 -> 16.89), same cause",
     "darwin.installed_mb": "42.4 -> 42.5: +0.1 measured (42.4 -> 42.5; CLI +0.06 MB), same cause"
   },
+  "_raised_2026_12_23_75ade9fa9": {
+    "_how": "Raised 2026-12-23, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50941874302 on fresh-mesh b4718ab75 (.dmg 21,518,773 bytes, 20.52 MiB); measured: run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB, +77,498). No product code changed between the two: the diff is the 0.9.6 version strings (CLI 0.9.5 -> 0.9.6, desktop workspace 0.1.0 -> 0.9.6), CHANGELOG.md, lockfiles and one workflow line. Unpacked app compared file by file from both runs artifacts: tunlion CLI 26,600,416 -> 26,616,848 (+16,432, one 16 KiB arm64 page plus 48 bytes: the version string moving a segment), tunlion-popover +16, tunlion-desktop -16, tray, touchid, icons, plists and code signatures identical. The compressed image moved about 4.7 times its uncompressed content; the budget had 0.01 MiB headroom.",
+    "darwin.installer_mb": ".dmg 20.53 -> 20.60: +0.07 measured (20.52 -> 20.60), the version bump above"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -111,7 +115,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 42.5,
     "installer_mb": {
-      ".dmg": 20.53
+      ".dmg": 20.6
     }
   }
 }
