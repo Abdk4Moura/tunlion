@@ -67,21 +67,46 @@ fn format(record: &BTreeMap<String, u64>) -> String {
     record.iter().map(|(label, at)| format!("{label} {at}\n")).collect()
 }
 
+/// Is a file or directory `owner`'s alone: its owner, and no access for
+/// group or others (`want` is the whole mode)? Only such a record vouches:
+/// anyone else who could write it could make a public label registrable.
+/// Pure.
+fn private_to(owner: u32, uid: u32, mode: u32, want: u32) -> bool {
+    uid == owner && mode & 0o7777 == want
+}
+
 /// Decide each `(label, fresh check)` against the record in `dir` and write
 /// the changed record back atomically (a temp file renamed over it). The
 /// verdicts come back in order. Callers in one process take turns, so a
 /// clear is never lost to a concurrent write. `owner`: the uid the record
-/// and its directory must belong to (root in the helper).
+/// and its directory must belong to (root in the helper); a record or
+/// directory not private to it ([`private_to`]), or a symlink in place of
+/// the record, is no record, and a directory not private to it is never
+/// written.
 #[cfg(unix)]
-pub fn settle(dir: &std::path::Path, _owner: u32, fresh: &[(&str, Upstream)], now: u64) -> std::io::Result<Vec<Upstream>> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+pub fn settle(dir: &std::path::Path, owner: u32, fresh: &[(&str, Upstream)], now: u64) -> std::io::Result<Vec<Upstream>> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir_ours = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m.is_dir() && private_to(owner, m.uid(), m.mode(), 0o700),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
     let path = dir.join(RECORD);
-    let before = match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path);
+    let before = match opened {
+        Ok(mut f) if dir_ours => {
+            let m = f.metadata()?;
+            let mut text = String::new();
+            if m.is_file() && private_to(owner, m.uid(), m.mode(), 0o600) {
+                f.read_to_string(&mut text)?;
+            }
+            parse(&text)
+        }
+        Ok(_) => BTreeMap::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => BTreeMap::new(),
         Err(e) => return Err(e),
     };
     let mut record = before.clone();
@@ -99,7 +124,7 @@ pub fn settle(dir: &std::path::Path, _owner: u32, fresh: &[(&str, Upstream)], no
         }
         verdicts.push(verdict);
     }
-    if record != before {
+    if dir_ours && record != before {
         match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -135,6 +160,14 @@ mod tests {
     /// The record owner in tests: the uid running them (root in the helper).
     fn me() -> u32 {
         unsafe { libc::getuid() }
+    }
+
+    /// A state directory as the helper makes it: owner-only.
+    fn state_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
     }
 
     /// A record as the helper writes it: owner-only.
@@ -173,7 +206,7 @@ mod tests {
     /// file, not from the process that wrote it.
     #[test]
     fn a_restarted_helper_registers_a_recently_settled_label_during_an_outage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         assert_eq!(settle(dir.path(), me(), &[("lion", Upstream::Absent)], T0).unwrap(), vec![Upstream::Absent]);
         let after_restart = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + 5 * HOUR).unwrap();
         assert_eq!(register("dns set lion", &after_restart), Ok(()));
@@ -184,7 +217,7 @@ mod tests {
     /// back) vouches for nothing.
     #[test]
     fn without_a_fresh_record_an_unchecked_label_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let none = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0).unwrap();
         assert!(register("dns set lion", &none).unwrap_err().contains("could not check that lion"));
         write_record(dir.path(), &format!("lab {T0}\n"));
@@ -203,7 +236,7 @@ mod tests {
     /// and its record is gone, so the next outage cannot vouch for it.
     #[test]
     fn a_resolving_label_is_refused_and_its_record_cleared() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         write_record(dir.path(), &format!("lab {T0}\nlion {T0}\n"));
         let resolves = settle(dir.path(), me(), &[("lion", Upstream::Resolves)], T0 + HOUR).unwrap();
         assert!(register("dns set lion", &resolves).unwrap_err().contains("lion is a public domain"));
@@ -216,7 +249,7 @@ mod tests {
     /// fresh Absent refreshes the settle time.
     #[test]
     fn each_label_is_decided_and_recorded_on_its_own() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         write_record(dir.path(), &format!("lab {T0}\n"));
         let both = settle(dir.path(), me(), &[("lab", Upstream::Unknown), ("lion", Upstream::Absent)], T0 + HOUR).unwrap();
         assert_eq!(register("dns set lab lion", &both), Ok(()));
@@ -235,7 +268,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
         let outage = |dir: &std::path::Path, owner: u32| settle(dir, owner, &[("lion", Upstream::Unknown)], T0 + HOUR).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let file = dir.path().join(RECORD);
         write_record(dir.path(), &format!("lion {T0}\n"));
         assert_eq!(register("dns set lion", &outage(dir.path(), me())), Ok(()), "the owner-only record vouches");
@@ -245,8 +278,8 @@ mod tests {
         assert!(register("dns set lion", &outage(dir.path(), me() + 1)).is_err(), "a record of another owner");
         mode(dir.path(), 0o770);
         assert!(register("dns set lion", &outage(dir.path(), me())).is_err(), "a record in a shared directory");
-        let linked = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
+        let linked = state_dir();
+        let elsewhere = state_dir();
         write_record(elsewhere.path(), &format!("lion {T0}\n"));
         std::os::unix::fs::symlink(elsewhere.path().join(RECORD), linked.path().join(RECORD)).unwrap();
         assert!(register("dns set lion", &outage(linked.path(), me())).is_err(), "a symlinked record");
