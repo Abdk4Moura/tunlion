@@ -347,11 +347,12 @@ fn test_fleet_daemons_verify_each_others_hello() {
 /// A mesh member whose link drops is redialled, within a bound, once it can
 /// be reached again: "which peers this device keeps linked" includes its
 /// fleet members, whatever dial holds them. alpha and bravo are partitioned
-/// for a stretch long enough to retire their link, then healed; a fresh
-/// admission between them must follow the heal.
+/// for a stretch long enough to retire their link (30 s: past the transport's
+/// 21 s idle timeout, since a Down verdict alone keeps an open transport),
+/// then healed; a fresh admission between them must follow the heal.
 #[test]
 fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
-    let heal_ms = 22_000u64;
+    let heal_ms = 40_000u64;
     let bound_ms = 15_000u64;
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
@@ -379,11 +380,14 @@ fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
     );
 }
 
-/// A partition shorter than the transport's idle timeout loses no link: the
-/// verdict goes Down, the transport stays open, and the same link answers
-/// again once the partition heals (no rebuild, so nothing riding it ends).
+/// A mesh member partitioned for less than the transport's idle timeout
+/// keeps its link: the verdict goes Down, the transport stays open, and the
+/// same link answers again within the bound of the heal, with no rebuild, so
+/// nothing riding it ends. (Restated 2026-12-23 for the approved rule "a
+/// Down verdict retires a link only when its transport ended": it asserted a
+/// fresh admission after this partition, which the rule removes.)
 #[test]
-fn test_a_short_partition_keeps_the_link_and_it_answers_after_the_heal() {
+fn test_a_mesh_members_partitioned_link_survives_and_answers_within_the_bound() {
     let heal_ms = 22_000u64;
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 40_000;
@@ -395,7 +399,8 @@ fn test_a_short_partition_keeps_the_link_and_it_answers_after_the_heal() {
         at_ms: heal_ms,
         fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
     });
-    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + 3_000)];
+    let bound_ms = 15_000u64;
+    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + bound_ms)];
     let out = SimWorld::run(cfg);
     let up_pid = |i: usize| -> Option<String> {
         out.list_warm_results[i].response["links"]
