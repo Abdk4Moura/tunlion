@@ -104,3 +104,135 @@ pub fn settle(dir: &std::path::Path, fresh: &[(&str, Upstream)], now: u64) -> st
     }
     Ok(verdicts)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l3::tun::utun_helper::{parse, validate, Host};
+
+    const T0: u64 = 1_800_000_000;
+    const HOUR: u64 = 3600;
+
+    /// What the helper's `validate` says to `dns set <label>` on an opened
+    /// connection with these upstream verdicts.
+    fn register(line: &str, verdicts: &[Upstream]) -> Result<(), String> {
+        let mut upstream = [Upstream::Unknown; 2];
+        for (slot, v) in upstream.iter_mut().zip(verdicts) {
+            *slot = *v;
+        }
+        let host = Host { addrs: &[], subnets: &[], routes: &[], own: &[], own_if: Some("utun4"), allow: &[], resolver_domains: &[], upstream };
+        validate(&parse(line).expect("parses"), true, &host)
+    }
+
+    fn write_record(dir: &std::path::Path, text: &str) {
+        std::fs::write(dir.join(RECORD), text).unwrap();
+    }
+
+    fn read_record(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(RECORD)).unwrap_or_default()
+    }
+
+    /// A fresh answer decides and updates the record; no answer falls back to
+    /// a record settled less than [`SETTLED_FOR_SECS`] ago.
+    #[test]
+    fn a_fresh_answer_decides_and_no_answer_falls_back_to_a_fresh_record() {
+        use RecordChange::*;
+        use Upstream::*;
+        let young = Some(T0 - HOUR);
+        let old = Some(T0 - SETTLED_FOR_SECS);
+        assert_eq!(label_verdict(Absent, None, T0), (Absent, Settle));
+        assert_eq!(label_verdict(Absent, old, T0), (Absent, Settle));
+        assert_eq!(label_verdict(Resolves, young, T0), (Resolves, Clear));
+        assert_eq!(label_verdict(Resolves, None, T0), (Resolves, Clear));
+        assert_eq!(label_verdict(Unknown, young, T0), (Absent, Keep));
+        assert_eq!(label_verdict(Unknown, Some(T0 - SETTLED_FOR_SECS + 1), T0), (Absent, Keep));
+        assert_eq!(label_verdict(Unknown, old, T0), (Unknown, Keep));
+        assert_eq!(label_verdict(Unknown, None, T0), (Unknown, Keep));
+        assert_eq!(label_verdict(Unknown, Some(T0 + 1), T0), (Unknown, Keep), "a record from the future");
+    }
+
+    /// A label settled absent before a helper restart registers after it
+    /// while the upstream DNS cannot be asked: the record comes from the
+    /// file, not from the process that wrote it.
+    #[test]
+    fn a_restarted_helper_registers_a_recently_settled_label_during_an_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(settle(dir.path(), &[("lion", Upstream::Absent)], T0).unwrap(), vec![Upstream::Absent]);
+        let after_restart = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + 5 * HOUR).unwrap();
+        assert_eq!(register("dns set lion", &after_restart), Ok(()));
+    }
+
+    /// The record names the label it vouches for, and only within
+    /// [`SETTLED_FOR_SECS`]; a record dated in the future (the clock went
+    /// back) vouches for nothing.
+    #[test]
+    fn without_a_fresh_record_an_unchecked_label_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = settle(dir.path(), &[("lion", Upstream::Unknown)], T0).unwrap();
+        assert!(register("dns set lion", &none).unwrap_err().contains("could not check that lion"));
+        write_record(dir.path(), &format!("lab {T0}\n"));
+        let other = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + HOUR).unwrap();
+        assert!(register("dns set lion", &other).is_err(), "another label's record");
+        write_record(dir.path(), &format!("lion {T0}\n"));
+        let expired = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS).unwrap();
+        assert!(register("dns set lion", &expired).is_err(), "expired record");
+        let future = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 - HOUR).unwrap();
+        assert!(register("dns set lion", &future).is_err(), "record from the future");
+        let fresh = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS - 1).unwrap();
+        assert_eq!(register("dns set lion", &fresh), Ok(()));
+    }
+
+    /// A label the upstream DNS resolves is refused whatever the record says,
+    /// and its record is gone, so the next outage cannot vouch for it.
+    #[test]
+    fn a_resolving_label_is_refused_and_its_record_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), &format!("lab {T0}\nlion {T0}\n"));
+        let resolves = settle(dir.path(), &[("lion", Upstream::Resolves)], T0 + HOUR).unwrap();
+        assert!(register("dns set lion", &resolves).unwrap_err().contains("lion is a public domain"));
+        assert_eq!(read_record(dir.path()), format!("lab {T0}\n"), "only lion's record is cleared");
+        let outage = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + 2 * HOUR).unwrap();
+        assert!(register("dns set lion", &outage).is_err());
+    }
+
+    /// Both labels of one request are decided and recorded independently; a
+    /// fresh Absent refreshes the settle time.
+    #[test]
+    fn each_label_is_decided_and_recorded_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), &format!("lab {T0}\n"));
+        let both = settle(dir.path(), &[("lab", Upstream::Unknown), ("lion", Upstream::Absent)], T0 + HOUR).unwrap();
+        assert_eq!(register("dns set lab lion", &both), Ok(()));
+        assert_eq!(read_record(dir.path()), format!("lab {T0}\nlion {}\n", T0 + HOUR));
+        settle(dir.path(), &[("lab", Upstream::Absent)], T0 + 2 * HOUR).unwrap();
+        assert_eq!(read_record(dir.path()), format!("lab {}\nlion {}\n", T0 + 2 * HOUR, T0 + HOUR));
+    }
+
+    /// The record is root's alone: directory 0700, file 0600.
+    #[test]
+    fn the_record_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("state");
+        settle(&dir, &[("lion", Upstream::Absent)], T0).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(dir.join(RECORD)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The helper's `dns set` takes its upstream verdicts only from
+    /// [`settle`]: the one fresh check feeds it and nothing else reaches
+    /// `Host::upstream`.
+    #[test]
+    fn the_helper_dns_path_goes_through_the_one_verdict() {
+        let src = include_str!("utun_helper.rs");
+        let shell = &src[..src.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        assert_eq!(shell.matches("public_domain_check(").count(), 1, "one fresh check");
+        assert_eq!(shell.matches("label_record::settle(").count(), 1, "one verdict");
+        let check = shell.find("public_domain_check(").unwrap();
+        let verdict = shell.find("label_record::settle(").unwrap();
+        assert!(check < verdict && !shell[check..verdict].contains("upstream"), "the check feeds the verdict directly");
+        let this = include_str!("label_record.rs");
+        let this = &this[..this.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        assert_eq!(this.matches("label_verdict(").count(), 2, "settle decides through label_verdict alone");
+    }
+}
