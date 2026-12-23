@@ -301,7 +301,17 @@ pub(crate) async fn exec_cmd(server: &str, peer: &crate::device_names::DeviceAdd
     // so it is not the path the user asked for. Take the cold establish instead.
     if !relay {
         match crate::exec_warm::try_exec(peer, &opts, &mut interrupted).await {
-            crate::exec_warm::WarmExec::NoPath => {}
+            // A member has no cold path: what the daemon said is the answer.
+            crate::exec_warm::WarmExec::NoPath(said)
+                if !crate::l2::dials_cold(
+                    crate::device_names::pairing_of(peer.address_form()).is_some(),
+                    crate::device_names::is_key_member_only(peer.address_form()),
+                ) =>
+            {
+                let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
+                return Err(crate::exit_codes::err(kind, text));
+            }
+            crate::exec_warm::WarmExec::NoPath(_) => {}
             crate::exec_warm::WarmExec::Done(result) => return result,
         }
     }

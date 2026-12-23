@@ -582,8 +582,14 @@ pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Opti
 /// same answer the open would have given; no daemon or no link is
 /// unreachable (6).
 pub(crate) async fn key_member_error_now(peer: &crate::device_names::DeviceAddr) -> (crate::exit_codes::ExitKind, String) {
+    key_member_error(peer, None).await
+}
+
+/// [`key_member_error_now`] with what the daemon said when it declined the
+/// request (`daemon_said`), which is the cause when there is one.
+pub(crate) async fn key_member_error(peer: &crate::device_names::DeviceAddr, daemon_said: Option<&str>) -> (crate::exit_codes::ExitKind, String) {
     let warm = crate::ctl::try_list_warm().await;
-    let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
+    let cause = member_unreachable_cause(warm.is_some(), daemon_said);
     let refused = crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default();
     (key_member_error_kind(&refused), key_member_unreachable(peer, &refused, &cause))
 }
@@ -595,6 +601,18 @@ pub(crate) fn key_member_error_kind(refused: &[(String, String, u64)]) -> crate:
         crate::exit_codes::ExitKind::Unreachable
     } else {
         crate::exit_codes::ExitKind::Denied
+    }
+}
+
+/// Why a member could not be reached: in the daemon's own words when it
+/// declined the request, else what its presence says. A daemon that declined
+/// a warm exec because the link's stream slots were taken was reported as
+/// holding no link while that link carried data (slow-link gate, 2026-12-23).
+pub(crate) fn member_unreachable_cause(daemon_answers: bool, daemon_said: Option<&str>) -> String {
+    match daemon_said {
+        Some(said) => member_cause(said),
+        None if daemon_answers => member_cause("no warm link to that peer"),
+        None => member_cause("no daemon answers here"),
     }
 }
 
@@ -3110,7 +3128,7 @@ mod cold_dial_tests {
 
 #[cfg(test)]
 mod key_member_unreachable_tests {
-    use super::{key_member_error_kind, key_member_unreachable, member_cause};
+    use super::{key_member_error_kind, key_member_unreachable, member_cause, member_unreachable_cause};
 
     /// A removed device used to be told "check that `tunlion up` runs" for a
     /// link that was refused on purpose. The daemon holds the refusal; the
@@ -3139,6 +3157,14 @@ mod key_member_unreachable_tests {
         assert_eq!(member_cause("no daemon answers here"), "no daemon is running here");
         assert_eq!(member_cause("no warm link to that peer"), "the daemon holds no link to it");
         assert!(!key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[], &member_cause("no daemon answers here")).contains("holds none now"));
+    }
+
+    #[test]
+    fn a_member_is_unreachable_for_the_reason_the_daemon_gave() {
+        let said = member_unreachable_cause(true, Some("too many streams on that link"));
+        assert_eq!(said, "too many streams on that link");
+        assert_eq!(member_unreachable_cause(true, None), "the daemon holds no link to it");
+        assert_eq!(member_unreachable_cause(false, None), "no daemon is running here");
     }
 }
 
