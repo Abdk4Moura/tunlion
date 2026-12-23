@@ -3143,14 +3143,14 @@ mod tests {
         let helper = super::tun::utun_helper::HelperClient::spawn_with(|op| {
             if let super::tun::utun_helper::HelperOp::Open { reply, .. } = op {
                 let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+                let _ = reply.send(Ok(super::tun::utun_helper::Opened::unended(sock.into(), "utun99")));
             }
         });
-        let (_fd, name) = helper
+        let opened = helper
             .open("fd00::1/128", 1280)
             .await
             .expect("helper open inside tokio runtime");
-        assert_eq!(name, "utun99");
+        assert_eq!(opened.name, "utun99");
     }
 
     #[cfg(unix)]

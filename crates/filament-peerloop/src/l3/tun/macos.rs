@@ -162,6 +162,8 @@ pub(crate) fn interface_addrs(name: &str) -> Result<Option<Vec<IpAddr>>, String>
 pub struct KernelTun {
     fd: AsyncFd<OwnedFd>,
     name: String,
+    /// The helper session that owns this utun; `None` for a root daemon's own.
+    session_end: Option<utun_helper::SessionEnd>,
 }
 
 impl KernelTun {
@@ -174,47 +176,57 @@ impl KernelTun {
     /// As root this happens here; otherwise the network helper does it and
     /// hands over the descriptor.
     pub fn open(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
-        let (owned, name) = if is_root() {
+        if is_root() {
             let (owned, name) = create_utun()?;
             configure(&name, cidr, mtu)?;
-            (owned, name)
-        } else {
-            utun_helper::client_open(cidr, mtu)?
-        };
-        Self::finish_open(owned, name)
+            return Self::finish_open(owned, name, None);
+        }
+        let opened = utun_helper::client_open(cidr, mtu)?;
+        Self::finish_open(opened.fd, opened.name, Some(opened.session_end))
     }
 
     /// Async counterpart of [`KernelTun::open`] for callers inside a Tokio runtime.
     pub async fn open_async(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
-        let (owned, name) = if is_root() {
+        if is_root() {
             let cidr = cidr.to_string();
-            tokio::task::spawn_blocking(move || {
+            let (owned, name) = tokio::task::spawn_blocking(move || {
                 let (owned, name) = create_utun()?;
                 configure(&name, &cidr, mtu)?;
                 Ok::<_, anyhow::Error>((owned, name))
             })
             .await
-            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??
-        } else {
-            utun_helper::client_open_async(cidr, mtu).await?
-        };
-        Self::finish_open(owned, name)
+            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??;
+            return Self::finish_open(owned, name, None);
+        }
+        let opened = utun_helper::client_open_async(cidr, mtu).await?;
+        Self::finish_open(opened.fd, opened.name, Some(opened.session_end))
     }
 
-    fn finish_open(owned: OwnedFd, name: String) -> Result<KernelTun> {
+    fn finish_open(owned: OwnedFd, name: String, session_end: Option<utun_helper::SessionEnd>) -> Result<KernelTun> {
         // Non-blocking so AsyncFd drives readiness instead of blocking reads.
         unsafe {
             let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL, 0);
             libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         let fd = AsyncFd::new(owned).context("register utun fd with the reactor")?;
-        Ok(KernelTun { fd, name })
+        Ok(KernelTun { fd, name, session_end })
     }
 
     /// Read one IP packet. utun prepends a 4-byte address-family word; readv lands
     /// the AF in a scratch and the IP packet directly in `buf`, so the caller sees
     /// a bare packet. Returns the packet length (excluding the 4-byte header).
+    /// An error once the helper session that owns this utun has ended: the
+    /// endpoint is gone (its addresses, routes and names went with the
+    /// session) though the descriptor still reads.
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        let Some(end) = &self.session_end else { return self.read_packet(buf).await };
+        tokio::select! {
+            read = self.read_packet(buf) => read,
+            () = end.ended() => Err(anyhow::anyhow!("the network helper session that owned {} ended", self.name)),
+        }
+    }
+
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| {
