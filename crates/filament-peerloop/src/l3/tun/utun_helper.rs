@@ -1661,6 +1661,25 @@ mod tests {
         assert!(code.contains(concat!("launch_activate_", "socket(")), "the helper does not take launchd's socket");
     }
 
+    /// The race on a fresh load: launchd binds the socket file before it
+    /// sets its owner and mode and listens on it, so the file appearing is
+    /// not the helper serving, and a daemon woken by it could be refused
+    /// with nothing to wake it again. The helper itself says it serves, once
+    /// it holds launchd's listening socket, and the daemon wakes on that.
+    #[test]
+    fn the_daemon_wakes_on_the_helper_saying_it_serves() {
+        let src = include_str!("utun_helper.rs");
+        let code = src.split(concat!("#[cfg(test)]\nmod ", "tests {")).next().expect("code");
+        let serve = &code[code.find("pub fn serve(").expect("serve")..];
+        let listener = serve.find("launchd_listener()?").expect("serve takes launchd's socket");
+        let said = serve.find("notify_post(").expect("the helper never says it serves");
+        assert!(listener < said, "the helper says it serves before it holds the listening socket");
+        let watch = &code[code.find("pub fn watch_serving(").expect("watch_serving")..];
+        let watch = &watch[..watch.find("\n    }\n").expect("end of watch_serving")];
+        assert!(watch.contains("notify_register_file_descriptor("), "the daemon does not wake on the helper's word");
+        assert!(!watch.contains("EVFILT_VNODE"), "the daemon wakes on the socket file appearing");
+    }
+
     use super::*;
 
     fn p(s: &str) -> Prefix {
