@@ -1730,10 +1730,13 @@ impl Conn {
         let cancel_emitter = Arc::new(AtomicBool::new(false));
         let attempt = net::AttemptId::next();
         self.next_gen += 1;
+        // The auth domain follows the binding being dialled: a probe of a
+        // fleet sibling is a fleet dial, as its link was made.
+        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && name == FLEET_LINK_NAME);
         let auth = match intent {
-            DirectIntent::Fleet => DirectAuth::fleet(self.next_gen),
             DirectIntent::Promote => DirectAuth::ephemeral(self.next_gen),
-            DirectIntent::Normal | DirectIntent::Probe => {
+            _ if fleet => DirectAuth::fleet(self.next_gen),
+            DirectIntent::Normal | DirectIntent::Probe | DirectIntent::Fleet => {
                 DirectAuth::device(self.next_gen, name, secret)
             }
         };
@@ -1750,7 +1753,7 @@ impl Conn {
                 attempt,
                 auth,
                 race_task: None,
-                fleet: intent == DirectIntent::Fleet,
+                fleet,
                 lan: false,
                 ephemeral: intent == DirectIntent::Promote,
                 secret: (name.to_string(), secret.to_string()),
@@ -1883,6 +1886,7 @@ impl Conn {
             }
             return;
         }
+        let probe_standby = self.probe_winner_is_standby(pid);
         let Some(p) = self.direct_pending.get_mut(pid) else {
             return;
         };
@@ -1927,7 +1931,8 @@ impl Conn {
         // A post-PAKE promotion's winner must not clobber the serving WebRTC
         // link either: it is a standby for the make-before-break handoff, and
         // every loop that promotes routes this event to the same stash.
-        let standby = is_probe || (p.ephemeral && self.promote.entries.contains_key(pid));
+        let standby = (is_probe && probe_standby)
+            || (p.ephemeral && self.promote.entries.contains_key(pid));
         // rung-2: hand the punch socket + peer's srflx to the chained ladder.
         let punch_sock = p.punch_sock.take();
         // The relay leg: our allocation and the peer's relayed address.
