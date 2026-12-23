@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# A link between two members survives a slow, bufferbloated path: the owner's
+# Mac on battery Wi-Fi (2026-12-22) had a base RTT of about 220 ms, and its
+# overlay RTT reached 4.2 s while 400 KB of exec output went up the link.
+#
+#   sudo TUNLION_BIN=/path/to/tunlion TUNLION_TEST_VENV=/path/to/python RATE=256kbit ./slow-link-gates.sh
+#   (the `--features test-hooks` binary; run it at RATE=64kbit, 256kbit and 1mbit)
+#
+# Topology, in a network namespace of the gate's own: the backend and the
+# owner's device in the gate's namespace (the hub, address 10.77.0.1), member
+# m1 (and later m3) in namespace m1 (10.77.1.2), member m2 in namespace m2
+# (10.77.2.2), each joined to the hub by a veth pair, the hub forwarding
+# between them. Only forwarded packets, the member-to-member path, are shaped:
+# the hub marks them and each veth's egress sends the mark through netem
+# (100 ms +- 30 ms each way, so RTT 200 ms) and then tbf at RATE with an 8 s
+# queue. Signaling and the owner's links are not shaped. RTT is measured by
+# ping over the shaped path, not assumed.
+#
+# Gates:
+#   S1 bulk     while a warm `exec m2 -- sh -c 'head -c N /dev/urandom | base64'`
+#               from m1 streams (N = 400 KB, then 2 MB), a warm `exec m1 --
+#               true` from m2 starts every second. Neither daemon logs "link
+#               closed" or a verdict "-> Down" for the other, neither logs more
+#               than one "link opened (built)" for the other, every probe
+#               succeeds and the bulk output decodes to N bytes
+#   S2 rebind   the same with N = 2 MB, while m2's address and source port
+#               change under it (10.77.2.2 -> 10.77.2.3, the new address
+#               SNATed to ports 20000-29999 at the hub: a NAT rebind), and a
+#               warm `shell m2 cat` from m1 opened before the rebind echoes a
+#               line typed after it
+#   S3 kx       reports, does not fail: m3's daemon (in m1's namespace, so its
+#               path to m2 shares the full queue) starts during a 2 MB bulk;
+#               the time from its peer connection to m2 connecting to
+#               "CHANNEL-KEYED" or "CHANNEL-KX-REFUSED", to "link opened", the
+#               ping RTT over that interval, and a warm exec m3 -> m2
+#
+# Needs root (network namespaces, veth, iptables, netem and tbf, a tmpfs over
+# /etc/ssh and /run/netns in the gate's own mount namespace). Never touches
+# the host's network, its daemon or its config: every config dir is under
+# $WORK. Exit 0 all passed, 1 a gate failed, 3 refused (the member pair did
+# not cross the shaped path, or the rebind was not exercised).
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI_DIR="$(dirname "$HERE")"
+
+if [ -z "${SLOW_LINK_INSIDE:-}" ]; then
+  if [ "$(id -u)" != 0 ]; then echo "SKIP: the gate needs root (network namespaces, netem and tbf)"; exit 0; fi
+  for t in tc ip iptables unshare ping; do
+    command -v "$t" >/dev/null || { echo "SKIP: needs $t"; exit 0; }
+  done
+  exec env SLOW_LINK_INSIDE=1 unshare --net --mount --propagation private "$0" "$@"
+fi
+
+# Inside: our own network and mount namespaces.
+mount -t tmpfs none /etc/ssh 2>/dev/null || { echo "setup: could not cover /etc/ssh"; exit 2; }
+mkdir -p /run/netns
+mount -t tmpfs none /run/netns || { echo "setup: could not cover /run/netns"; exit 2; }
+modprobe -a dummy veth sch_netem sch_tbf sch_prio cls_fw 2>/dev/null
+
+BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
+case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
+PORT=8197
+SERVER="http://10.77.0.1:$PORT"
+PYV="${TUNLION_TEST_VENV:-python3}"
+WORK="$(mktemp -d "${TMPDIR:-/var/tmp}/wt-slow-link.XXXXXX")"
+export HOME="$WORK/home"; mkdir -p "$HOME"
+RATE=${RATE:-256kbit}
+DA="$WORK/owner"
+
+# shellcheck source=cli/tests/lib/fixture.sh
+source "$HERE/lib/fixture.sh"
+trap fixture_cleanup EXIT
+# Returns when REGEX is in FILE, by blocking on the file's own writes.
+wait_line() { grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null); }
+# A measurement interval, not a readiness wait.
+interval() { timeout "$1" tail -f /dev/null; return 0; }
+# A precondition did not hold: no result is reported.
+refuse() { echo "REFUSED: $1"; exit 3; }
+
+case "$RATE" in
+  *mbit) RATE_BPS=$(( ${RATE%mbit} * 1000000 )) ;;
+  *kbit) RATE_BPS=$(( ${RATE%kbit} * 1000 )) ;;
+  *) echo "setup: RATE is <n>kbit or <n>mbit, got '$RATE'"; exit 2 ;;
+esac
+
+# ------------------------------------------------------------- the network --
+# Anything not for 10.77.0.0/16 is refused as it is sent, so nothing waits on
+# a STUN server that is not there (the template's routeless namespace fails
+# the same way, at once); the default routes exist only so each device's
+# default-route source address is a candidate.
+ip link set lo up
+ip link add d0 type dummy
+ip addr add 10.77.0.1/32 dev d0
+ip link set d0 up
+ip route add default dev d0
+iptables -A OUTPUT -o d0 ! -d 10.77.0.0/16 -j REJECT
+sysctl -qw net.ipv4.ip_forward=1
+for n in 1 2; do
+  ip netns add "m$n"
+  ip link add "h$n" type veth peer name "n$n" netns "m$n"
+  ip addr add "10.77.$n.1/24" dev "h$n"
+  ip link set "h$n" up
+  ip -n "m$n" link set lo up
+  ip -n "m$n" addr add "10.77.$n.2/24" dev "n$n"
+  ip -n "m$n" link set "n$n" up
+  ip -n "m$n" route add default via "10.77.$n.1"
+  ip netns exec "m$n" iptables -A OUTPUT -o "n$n" ! -d 10.77.0.0/16 -j REJECT
+done
+# S2's rebind removes m2's first address: the second must stay.
+ip netns exec m2 sysctl -qw net.ipv4.conf.n2.promote_secondaries=1
+# S2's new address leaves the hub from a new port range: a NAT rebind.
+iptables -t nat -A POSTROUTING -s 10.77.2.3 -p udp -j SNAT --to-source 10.77.2.3:20000-29999
+# The member-to-member path is exactly what the hub forwards.
+iptables -t mangle -A FORWARD -j MARK --set-mark 1
+
+M1=(ip netns exec m1 env TUNLION_CONFIG_DIR="$WORK/m1" "$BIN" --server "$SERVER")
+M2=(ip netns exec m2 env TUNLION_CONFIG_DIR="$WORK/m2" "$BIN" --server "$SERVER")
+M3=(ip netns exec m1 env TUNLION_CONFIG_DIR="$WORK/m3" "$BIN" --server "$SERVER")
+
+# Every member log line carries its arrival time in ms (the daemon's own stamp
+# is to the second; S3 times a key exchange).
+cat >"$WORK/stamp.py" <<'PY'
+import sys, time
+r, w = sys.stdin.buffer, sys.stdout.buffer
+for line in iter(r.readline, b""):
+    w.write(b"%d " % (time.time() * 1000) + line)
+    w.flush()
+PY
+up_member() {  # $1 name, $2 namespace, $3 log level
+  mkdir -p "$WORK/$1-drop"
+  ip netns exec "$2" env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG="$3" "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+    > >(python3 -u "$WORK/stamp.py" >"$WORK/up-$1.log") 2>&1 &
+  FIX_PIDS+=($!)
+}
+
+# ------------------------------------------------------------------ the fleet --
+start_backend
+init_owner "$DA"
+start_acceptor "$DA"
+enroll_delegate m1
+enroll_delegate m2
+enroll_delegate m3
+up_member m1 m1 debug
+up_member m2 m2 debug
+for pair in m1:m2 m2:m1 m3:m2; do
+  access_grant "$DA" "$WORK/${pair%%:*}" "$WORK/${pair##*:}" shell >>"$WORK/grant.log" 2>&1 \
+    || fixture_die "setup: the shell grant $pair failed: $(tail -3 "$WORK/grant.log")"
+done
+for m in m1 m2; do
+  access_store_reached "$DA" "$WORK/$m" 120 "$WORK/up-$m.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
+done
+"${M1[@]}" reach "$(access_key "$WORK/m2")" --until-direct --timeout 45 >/dev/null 2>&1 \
+  || fixture_die "setup: m1 has no direct link to m2"
+"${M1[@]}" exec m2 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
+  || fixture_die "setup: the first exec m1 -> m2 failed: $(cat "$WORK/first.err")"
+"${M2[@]}" exec m1 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
+  || fixture_die "setup: the first exec m2 -> m1 failed: $(cat "$WORK/first.err")"
+echo "## m1 -> m2 link: $(grep -F 'link opened' "$WORK/up-m1.log" | grep -F '"m2"' | tail -1)"
+
+# --------------------------------------------------------------- the shaping --
+for dev in h1 h2; do
+  tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 \
+    && tc qdisc add dev "$dev" parent 1:3 handle 30: netem limit 100000 delay 100ms 30ms \
+    && tc qdisc add dev "$dev" parent 30:1 handle 31: tbf rate "$RATE" burst 4kb latency 8s \
+    && tc filter add dev "$dev" parent 1: protocol ip prio 1 handle 1 fw flowid 1:3 \
+    || { echo "SKIP: netem, tbf or the fw filter is not available"; exit 0; }
+done
+rtt=$(ip netns exec m2 ping -c 10 -i 0.2 -q 10.77.1.2 | awk -F/ '/rtt|round-trip/ {print $5}')
+rtt_owner=$(ip netns exec m2 ping -c 5 -i 0.2 -q 10.77.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
+echo "## shaped path m2 <-> m1 at rest: ping RTT ${rtt} ms (asked 200 +- 30), rate $RATE, queue 8 s"
+echo "## unshaped path m2 <-> owner: ping RTT ${rtt_owner} ms"
+
+# Bytes the tbf on $1 has sent (h1 carries m2 -> m1, the bulk's direction).
+tbf_sent() { tc -s qdisc show dev "$1" | awk '$1 == "qdisc" {q = $2 " " $3} q == "tbf 31:" && $1 == "Sent" {print $2; exit}'; }
+# A link of the daemon logging $1 to member $3 lost (closed, or Down) since
+# byte $2 of the log.
+pair_losses() { tail -c +"$(($2 + 1))" "$1" | grep -E 'link closed|link verdict [A-Za-z]+ -> Down' | grep -F "\"$3\""; }
+pair_builds() { tail -c +"$(($2 + 1))" "$1" | grep -F 'link opened (built)' | grep -cF "\"$3\""; }
+# Seconds the bulk may take: three times its encoded size at RATE, plus 2 min.
+bulk_bound() { echo $(( $1 * 4 * 8 * 3 / 3 / RATE_BPS + 120 )); }
+probe() {  # $1 tag, $2 n
+  local s rc
+  s=$(date +%s%N)
+  timeout 120 "${M2[@]}" exec m1 -- true </dev/null >/dev/null 2>"$WORK/$1.probe.$2.err"; rc=$?
+  echo "$2 $rc $(( ($(date +%s%N) - s) / 1000000 ))" >>"$WORK/$1.probes"
+}
+probe_loop() {  # $1 tag, $2 the bulk's pid
+  local i=0
+  while kill -0 "$2" 2>/dev/null; do
+    i=$((i + 1)); probe "$1" "$i" &
+    interval 1
+  done
+  wait
+}
+
+# One bulk exec m1 -> m2 of $2 random bytes, probed from m2 every second; $3,
+# when given, runs once the output flows. Sets WHY to what failed (empty: the
+# window was clean), BULK_PID while it runs.
+bulk_window() {
+  local tag=$1 bytes=$2 mid=${3:-} o1 o2 sent0 ping_pid loop_pid s rc secs got sent losses b1 b2 n failed slowest rtt_max
+  WHY=""
+  o1=$(stat -c %s "$WORK/up-m1.log"); o2=$(stat -c %s "$WORK/up-m2.log")
+  sent0=$(tbf_sent h1)
+  : >"$WORK/$tag.probes"
+  ip netns exec m2 ping -D -i 0.5 10.77.1.2 >"$WORK/$tag.ping" 2>&1 &
+  ping_pid=$!
+  s=$(date +%s%N)
+  timeout "$(bulk_bound "$bytes")" "${M1[@]}" exec m2 -- sh -c "head -c $bytes /dev/urandom | base64" \
+    </dev/null >"$WORK/$tag.out" 2>"$WORK/$tag.err" &
+  BULK_PID=$!
+  probe_loop "$tag" "$BULK_PID" &
+  loop_pid=$!
+  wait_line "$WORK/$tag.out" . 120 || WHY="$WHY; no bulk output within 120 s"
+  [ -n "$mid" ] && "$mid"
+  wait "$BULK_PID"; rc=$?
+  secs=$(( ($(date +%s%N) - s) / 1000000000 ))
+  wait "$loop_pid"
+  kill "$ping_pid" 2>/dev/null; wait "$ping_pid" 2>/dev/null
+  got=$(base64 -d <"$WORK/$tag.out" 2>/dev/null | wc -c)
+  sent=$(( $(tbf_sent h1) - sent0 ))
+  [ "$sent" -ge "$(stat -c %s "$WORK/$tag.out")" ] \
+    || refuse "$tag: the shaped path carried $sent bytes of a $(stat -c %s "$WORK/$tag.out") byte bulk: the member pair did not cross it"
+  losses=$(pair_losses "$WORK/up-m1.log" "$o1" m2; pair_losses "$WORK/up-m2.log" "$o2" m1)
+  b1=$(pair_builds "$WORK/up-m1.log" "$o1" m2); b2=$(pair_builds "$WORK/up-m2.log" "$o2" m1)
+  n=$(wc -l <"$WORK/$tag.probes")
+  failed=$(awk '$2 != 0' "$WORK/$tag.probes" | wc -l)
+  slowest=$(sort -k3 -n "$WORK/$tag.probes" | tail -1 | cut -d' ' -f3)
+  rtt_max=$(grep -oE 'time=[0-9.]+' "$WORK/$tag.ping" | cut -d= -f2 | sort -n | tail -1)
+  echo "## $tag: bulk exit $rc in ${secs}s, $got of $bytes bytes, shaped bytes $sent; $n probes, $failed failed, slowest ${slowest:-none} ms; ping RTT max ${rtt_max:-none} ms; builds m1=$b1 m2=$b2"
+  [ -n "$losses" ] && echo "$losses" | sed "s/^/## $tag link lost: /" | head -10
+  [ "$rc" = 0 ] || WHY="$WHY; bulk exit $rc: $(tail -2 "$WORK/$tag.err" | tr '\n' ' ')"
+  [ "$got" = "$bytes" ] || WHY="$WHY; $got of $bytes bytes"
+  [ -z "$losses" ] || WHY="$WHY; link lost ($(echo "$losses" | wc -l) lines)"
+  [ "$b1" -le 1 ] && [ "$b2" -le 1 ] || WHY="$WHY; builds m1=$b1 m2=$b2"
+  [ "$n" -gt 0 ] && [ "$failed" = 0 ] || WHY="$WHY; $failed of $n probes failed"
+  WHY=${WHY#; }
+}
+
+# ----------------------------------------------------------------------- S1 --
+for bytes in 400000 2000000; do
+  bulk_window "s1-$bytes" "$bytes"
+  if [ -z "$WHY" ]; then
+    ok "S1 bulk $bytes B at $RATE: the m1 <-> m2 link held, every probe answered, the output whole"
+  else
+    bad "S1 bulk $bytes B at $RATE: $WHY"
+  fi
+done
+
+# ----------------------------------------------------------------------- S2 --
+# Echoes a line typed before $1 (a fifo) is written and one typed after.
+cat >"$WORK/holdshell.py" <<'PY'
+import os, pty, select, sys, time, json, fcntl, termios, struct
+go, argv = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    os.execvp(argv[0], argv)
+buf = b""
+def until(want, secs):
+    global buf
+    end = time.monotonic() + secs
+    while want not in buf:
+        left = end - time.monotonic()
+        if left <= 0: return False
+        r, _, _ = select.select([fd], [], [], left)
+        if r:
+            try: c = os.read(fd, 65536)
+            except OSError: return False
+            if not c: return False
+            buf += c
+    return True
+def done(ok, stage, ms=None):
+    print(json.dumps({"ok": ok, "stage": stage, "ms": ms, "seen": buf[-200:].decode(errors="replace")}), flush=True)
+    sys.exit(0)
+os.write(fd, b"before\r")
+if not until(b"before\r\nbefore", 60): done(False, "before")
+print("ready", flush=True)
+open(go).read()
+t = time.monotonic()
+os.write(fd, b"after\r")
+ok = until(b"after\r\nafter", 120)
+done(ok, "after", round((time.monotonic() - t) * 1000))
+PY
+mkfifo "$WORK/s2.go"
+rebind() {
+  python3 "$WORK/holdshell.py" "$WORK/s2.go" "${M1[@]}" shell m2 cat >"$WORK/s2.shell" 2>"$WORK/s2.shell.err" &
+  SHELL_PID=$!
+  wait_line "$WORK/s2.shell" '^ready|"ok"' 120
+  kill -0 "$BULK_PID" 2>/dev/null || WHY="$WHY; the bulk ended before the rebind"
+  ip -n m2 addr add 10.77.2.3/24 dev n2
+  ip -n m2 addr del 10.77.2.2/24 dev n2
+  ip -n m2 route replace default via 10.77.2.1
+  echo "## s2: m2 rebound to 10.77.2.3 (SNAT 20000-29999) during the bulk"
+  timeout 30 sh -c 'echo go >"$1"' _ "$WORK/s2.go"
+}
+bulk_window s2 2000000 rebind
+wait "$SHELL_PID"
+shell_out=$(tail -1 "$WORK/s2.shell")
+snat=$(iptables -t nat -L POSTROUTING -v -n -x | awk '/SNAT/ && /10\.77\.2\.3/ {print $1; exit}')
+echo "## s2: shell across the rebind: $shell_out; SNAT rule matched ${snat:-0} packets"
+[ "${snat:-0}" -gt 0 ] || refuse "s2: no packet of m2 left from its new address: the rebind was not exercised"
+python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$shell_out" 2>/dev/null \
+  || WHY="${WHY:+$WHY; }the shell did not echo after the rebind"
+if [ -z "$WHY" ]; then
+  ok "S2 rebind at $RATE: m2's address and port changed during a 2 MB bulk; the link held and the shell echoed after"
+else
+  bad "S2 rebind at $RATE: $WHY"
+fi
+
+# ----------------------------------------------------------------------- S3 --
+fresh_link() {
+  M3_START=$(date +%s%3N)
+  up_member m3 m1 trace
+  wait_line "$WORK/up-m3.log" 'link opened \([a-z-]+\): .*"m2"|CHANNEL-KX-REFUSED' 120
+  local s
+  s=$(date +%s%N)
+  timeout 120 "${M3[@]}" exec m2 -- true </dev/null >/dev/null 2>"$WORK/s3-exec.err"
+  M3_EXEC="exit $? in $(( ($(date +%s%N) - s) / 1000000 )) ms"
+}
+bulk_window s3 2000000 fresh_link
+echo "## s3: the m1 <-> m2 window: ${WHY:-clean}; warm exec m3 -> m2: $M3_EXEC $(tail -1 "$WORK/s3-exec.err")"
+# m3's sid for m2 is the pid its "link opened" line names; every key-exchange
+# line is shown with its peer, in ms from m3's start.
+python3 - "$WORK/up-m3.log" "$M3_START" "$WORK/s3.ping" <<'PY'
+import re, sys
+log, start, ping = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+names, events = {}, []
+for line in open(log, errors="replace"):
+    stamp, _, text = line.partition(" ")
+    if not stamp.isdigit():
+        continue
+    t = int(stamp) - start
+    m = re.search(r'link opened \(([a-z-]+)\): pid=(\S+) name="?([^" ]+)"?', text)
+    if m:
+        names[m.group(2)] = m.group(3)
+        events.append((t, m.group(2), "link opened (" + m.group(1) + ") " + text.split("): ", 1)[1].strip()))
+    m = re.search(r"\[pc-state\] (\S+) -> (\S+)", text)
+    if m:
+        events.append((t, m.group(1), "pc " + m.group(2)))
+    m = re.search(r"CHANNEL-(KEYED|KX-REFUSED) \((\S+): (.*)\)", text)
+    if m:
+        events.append((t, m.group(2), "CHANNEL-" + m.group(1) + " " + m.group(3)))
+for t, pid, what in events:
+    print(f"## s3 +{t} ms {names.get(pid, pid)}: {what}")
+m2 = [p for p, n in names.items() if n == "m2"]
+mine = [(t, w) for t, p, w in events if p in m2]
+connected = next((t for t, w in mine if w == "pc connected"), None)
+keyed = next((t for t, w in mine if w.startswith("CHANNEL-")), None)
+opened = next((t for t, w in mine if w.startswith("link opened")), None)
+until = next((t for t in (keyed, opened) if t is not None), None)
+rtts = []
+for line in open(ping, errors="replace"):
+    m = re.match(r"\[([0-9.]+)\].*time=([0-9.]+)", line)
+    if m and until is not None and 0 <= float(m.group(1)) * 1000 - start <= until:
+        rtts.append(float(m.group(2)))
+rtts.sort()
+rtt = f"min {rtts[0]:.0f} median {rtts[len(rtts) // 2]:.0f} max {rtts[-1]:.0f} ms over {len(rtts)} pings" if rtts else "no ping in the interval"
+kx = f"{keyed - connected} ms" if None not in (keyed, connected) else "not seen (no WebRTC key exchange with m2)"
+at = lambda t: "not seen" if t is None else f"+{t} ms"
+print(f"REPORT: S3 kx: m3 -> m2 fresh link: pc connected {at(connected)}, connected -> key exchange end {kx}, "
+      f"link opened {at(opened)}; ping RTT {rtt}")
+PY
+
+echo
+echo "slow-link gates at $RATE (path RTT ${rtt} ms at rest): $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
+[ "$FAIL" = 0 ]
