@@ -290,6 +290,35 @@ mod tests {
         }
     }
 
+    /// A slow path is not a silent one. Every probe is answered: 200 ms after
+    /// it was sent for the first 10 s, then 4.2 s after it (the overlay round
+    /// trip measured to a Mac on battery Wi-Fi while it uploaded 400 KB over
+    /// its link). The peer never stops answering, so the link reads Up
+    /// throughout and asks for no redial.
+    #[test]
+    fn a_slow_path_that_answers_every_probe_stays_up() {
+        let rtt = |sent: u64| if sent < 10_000 { 200 } else { 4_200 };
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        let mut sent = Vec::new();
+        for now in (0..=60_000).step_by(50) {
+            if link.try_probe(now, now) {
+                sent.push(now);
+            }
+            for &s in sent.iter().filter(|&&s| s + rtt(s) == now) {
+                link.record_ack(s, now, now);
+            }
+            assert_eq!(link.advance(now), Transition::None, "redial requested at {now} ms");
+            if now >= 200 {
+                assert!(
+                    link.verdict_at(now).answering(),
+                    "at {now} ms the link reads {:?} while every probe is answered",
+                    link.verdict_at(now)
+                );
+            }
+        }
+    }
+
     #[test]
     fn silence_requests_one_redial_then_goes_down_without_severing() {
         let mut link = ready();
