@@ -532,8 +532,8 @@ pub struct DirectTransport {
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
-    /// The data lane of a primary link (`frame_lane`): its own stream, opened
-    /// with the first data frame.
+    /// The data lane of a primary link (`crate::lane::frame_lane`): its own
+    /// stream, opened with the first data frame.
     bulk: tokio::sync::OnceCell<Mutex<SendStream>>,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
@@ -599,28 +599,7 @@ impl Drop for DirectTransport {
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-/// The stream a frame rides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lane {
-    /// The link's first stream: control frames, and every frame of a worker.
-    Control,
-    /// A primary link's data stream, below the control stream in priority.
-    Bulk,
-}
-
-/// Which lane a frame of `kind` rides. On a primary link data has a stream of
-/// its own at a lower priority than control, and quinn sends a stream's bytes
-/// only when no higher-priority stream has any, so an open, an ack, a hello
-/// or a key exchange never waits behind bulk output: on one shared stream it
-/// waited for every byte queued before it (2 MB of exec output at 1 Mbit/s
-/// is 16 s). A worker carries data only, on its own stream.
-fn frame_lane(kind: u8, primary: bool) -> Lane {
-    if primary && kind == KIND_DATA {
-        Lane::Bulk
-    } else {
-        Lane::Control
-    }
-}
+use crate::lane::{frame_lane, Lane};
 
 /// The data lane's priority (quinn: higher is sent first; streams default to 0).
 const BULK_PRIORITY: i32 = -1;
@@ -716,7 +695,7 @@ impl DirectTransport {
     /// write is refused; the link and the writes ahead of it are kept.
     async fn lock_send(&self, kind: u8) -> Result<tokio::sync::MutexGuard<'_, SendStream>> {
         let budget = send_lock_budget(kind);
-        let lane = match frame_lane(kind, self.primary) {
+        let lane = match frame_lane(kind == KIND_DATA, self.primary) {
             Lane::Control => &*self.send,
             Lane::Bulk => self.bulk_lane().await?,
         };
@@ -728,7 +707,7 @@ impl DirectTransport {
         }
     }
 
-    /// The primary link's data stream, opened on first use.
+    /// The primary link's data stream (`frame_lane`), opened on first use.
     async fn bulk_lane(&self) -> Result<&Mutex<SendStream>> {
         self.bulk
             .get_or_try_init(|| async {

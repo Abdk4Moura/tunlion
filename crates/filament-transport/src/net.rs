@@ -57,8 +57,9 @@ use webrtc::peer_connection::RTCPeerConnection;
 
 /// SCTP default max message size is 65535; keep payload + 4-byte header under it.
 pub const MAX_DC_PAYLOAD: usize = 60 * 1024;
-const HIGH_WATER: usize = 4 * 1024 * 1024;
-const LOW_WATER: usize = 1024 * 1024;
+/// Where a parked bulk writer is woken: a channel's unacknowledged bytes
+/// falling under this leave room for a whole frame (`lane::bulk_has_room`).
+const BULK_LOW_WATER: usize = crate::lane::BULK_QUEUE_SHARE - MAX_DC_PAYLOAD - 64;
 pub const WATCHDOG_SECS: u64 = 15;
 /// How long `DataChannelTransport::flush` waits with bytes still buffered and
 /// NOT ONE of them acknowledged before it declares the peer gone. Progress, not
@@ -1262,7 +1263,11 @@ impl Transport for DataChannelTransport {
         // never drains the buffer and never notifies, and an unbounded park
         // here is a sender that never learns its receiver is gone.
         let t_bp = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let waited = self.raw.buffered_amount() > HIGH_WATER;
+        // A data frame is bulk (`lane::frame_lane`): it waits here, outside
+        // the write gate, until it fits in its share of the association's
+        // send queue, so control never waits behind it.
+        let room = |t: &Self| crate::lane::bulk_has_room(t.raw.buffered_amount(), framed.len());
+        let waited = !room(self);
         let _ = &waited; // read only by the trace line below
         if waited {
             self.bounded("backpressure", async {
@@ -1270,11 +1275,11 @@ impl Transport for DataChannelTransport {
                     if self.is_dead() {
                         return Err::<(), anyhow::Error>(anyhow!("channel closed"));
                     }
-                    if self.raw.buffered_amount() <= HIGH_WATER {
+                    if room(self) {
                         return Ok(());
                     }
                     let notified = self.drained.notified();
-                    if self.raw.buffered_amount() <= HIGH_WATER {
+                    if room(self) {
                         return Ok(());
                     }
                     notified.await;
@@ -3438,7 +3443,7 @@ async fn open_keyed(
 
             // C8a: one persistent buffered-amount-low subscription wakes all
             // parked senders.
-            raw.set_buffered_amount_low_threshold(LOW_WATER);
+            raw.set_buffered_amount_low_threshold(BULK_LOW_WATER);
             {
                 let drained = drained.clone();
                 raw.on_buffered_amount_low(Box::new(move || {
@@ -3669,6 +3674,11 @@ async fn open_keyed(
                             // Deliberately NO backpressure park here: an IP packet
                             // that cannot go now is dropped by the queue bound, and
                             // parking would let the tunnel stall file transfer.
+                            // It is bulk too (`lane::frame_lane`): one that does
+                            // not fit in the bulk share of the queue is dropped.
+                            if !crate::lane::bulk_has_room(raw_d.buffered_amount(), framed.len()) {
+                                continue;
+                            }
                             if !matches!(
                                 write_within(&gate_d, DC_WRITE_STALL, Kind::Frame, &framed, |m| write_raw(&raw_d, m)).await,
                                 Some(Ok(_))

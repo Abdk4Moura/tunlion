@@ -878,6 +878,43 @@ async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio:
     )
 }
 
+/// Control always gets into a link's send queue: bulk data never fills the
+/// SCTP association's shared send queue, so a control frame written while a
+/// flood waits on a receiver that stopped reading goes out at once, instead
+/// of waiting behind the flood's write (the slow-link gate's exec opens and
+/// acks, and the heartbeat lane, which shares the association's queue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_write_is_not_held_behind_a_bulk_flood() {
+    let (o_raw, _a_raw, ticker) = raw_channel_pair().await;
+    let (t, _, _) = dc_transport(o_raw, sealed_pair().0);
+    let flood = {
+        let t = t.clone();
+        tokio::spawn(async move {
+            let chunk = vec![7u8; 60 * 1024];
+            for i in 0..1000u64 {
+                if t.send_frame(0x8000_0001, i, &chunk).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    // The far end never reads: its receive window fills, then the flood waits.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t0 = std::time::Instant::now();
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        t.send_control(&serde_json::json!({"type": "exec-open"})),
+    )
+    .await;
+    let took = t0.elapsed();
+    flood.abort();
+    ticker.abort();
+    assert!(
+        matches!(sent, Ok(Ok(()))) && took < Duration::from_millis(500),
+        "a control write waited {took:?} behind the bulk flood ({sent:?})"
+    );
+}
+
 /// The channel carries the key exchange first, and after it only sealed
 /// binary messages: a control and a data frame sent through the production
 /// transport arrive as ciphertext that opens under the link key, and their
