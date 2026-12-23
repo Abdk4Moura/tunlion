@@ -194,7 +194,7 @@ jobs:
           # scripts/release-channel.sh owns the prerelease rule. A
           # prerelease goes to the 'beta' dist-tag (npm i tunlion@beta) and
           # never moves 'latest'.
-          case "$(bash scripts/release-channel.sh "$TAG")" in
+          case "$(bash "$GITHUB_WORKSPACE/scripts/release-channel.sh" "$TAG")" in
             prerelease) dist_tag=beta ;;
             stable)   dist_tag=latest ;;
           esac
