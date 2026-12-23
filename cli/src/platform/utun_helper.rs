@@ -215,10 +215,9 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
-    crate::platform::launchd::unload(&format!("system/{LABEL}")).map_err(anyhow::Error::msg)?;
     // A socket left by the previous helper must not count as the new one up.
     let _ = std::fs::remove_file(SOCKET);
-    run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
+    crate::platform::launchd::replace("system", LABEL, PLIST).map_err(anyhow::Error::msg)?;
     for _ in 0..50 {
         if Path::new(SOCKET).exists() {
             crate::render::utun_helper_installed(BINARY, owner, SOCKET);

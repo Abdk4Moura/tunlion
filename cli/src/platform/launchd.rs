@@ -2,8 +2,8 @@
 //! still tearing the job down: a second bootout then answers 36 (in
 //! progress), and a `bootstrap` of the same label answers 5 (Input/output
 //! error). Every unload goes through [`unload`], which returns only once
-//! launchd no longer has the job, so the `bootstrap` after it finds the label
-//! free.
+//! launchd no longer has the job, and every load through [`replace`], which
+//! unloads first, so a `bootstrap` always finds the label free.
 
 use std::time::Duration;
 
@@ -52,6 +52,29 @@ pub(crate) fn unload(target: &str) -> Result<(), String> {
     unload_with(target, &mut run_launchctl, &mut || std::thread::sleep(PROBE_EVERY))
 }
 
+/// Load `plist` into `domain` (`system` or `gui/<uid>`) as `label`, replacing
+/// any copy already loaded: bootstrap refuses a label that is still there.
+#[cfg(target_os = "macos")]
+pub(crate) fn replace(domain: &str, label: &str, plist: &str) -> Result<(), String> {
+    replace_with(domain, label, plist, &mut run_launchctl, &mut || std::thread::sleep(PROBE_EVERY))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn replace_with(
+    domain: &str,
+    label: &str,
+    plist: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Ran,
+    pause: &mut dyn FnMut(),
+) -> Result<(), String> {
+    unload_with(&format!("{domain}/{label}"), launchctl, pause)?;
+    let loaded = launchctl(&["bootstrap", domain, plist]);
+    match loaded.code {
+        Some(0) => Ok(()),
+        code => Err(format!("`launchctl bootstrap {domain} {plist}` failed ({code:?}): {}", loaded.stderr)),
+    }
+}
+
 fn unload_with(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Ran, pause: &mut dyn FnMut()) -> Result<(), String> {
     let bootout = launchctl(&["bootout", target]);
     let probes = GONE_WITHIN.as_millis() / PROBE_EVERY.as_millis();
@@ -95,6 +118,8 @@ mod tests {
                     Ran { code: Some(0), stderr: String::new() }
                 }
                 "print" => Ran { code: Some(NOT_FOUND), stderr: "Could not find service".into() },
+                "bootstrap" if self.loaded_probes > 0 => Ran { code: Some(5), stderr: "Input/output error".into() },
+                "bootstrap" => ok(),
                 other => panic!("unexpected launchctl {other}"),
             }
         }
@@ -142,11 +167,25 @@ mod tests {
         assert!(err.contains("still has system/x.y"), "{err}");
     }
 
-    /// Guard: every launchd unload in the CLI is this one. A `bootout` run
-    /// anywhere else is the old race back.
+    /// A load replaces the loaded copy only after launchd let go of it: the
+    /// bootstrap runs once `print` stops finding the old job.
+    #[test]
+    fn replace_bootstraps_only_after_the_old_job_is_gone() {
+        let mut l = Launchd { bootout: ok(), loaded_probes: 2, runs: Vec::new() };
+        assert_eq!(replace_with("system", "x.y", "/L/x.y.plist", &mut |a| l.run(a), &mut || {}), Ok(()));
+        let shown: Vec<String> = l.runs.iter().map(|r| r.join(" ")).collect();
+        assert_eq!(
+            shown,
+            ["bootout system/x.y", "print system/x.y", "print system/x.y", "print system/x.y", "bootstrap system /L/x.y.plist"]
+        );
+    }
+
+    /// Guard: every launchd unload and load in the CLI is these two. A
+    /// `bootout` or `bootstrap` run anywhere else is the old race back.
     #[test]
     fn every_bootout_goes_through_unload() {
         let needle = concat!("\"boot", "out\"");
+        let load = concat!("[\"boot", "strap\"");
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src.clone()];
         let mut sites = Vec::new();
@@ -158,12 +197,17 @@ mod tests {
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).expect("read");
                     let body = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
-                    for _ in body.matches(needle) {
+                    for _ in body.matches(needle).chain(body.matches(load)) {
                         sites.push(path.strip_prefix(&src).expect("under src").display().to_string());
                     }
                 }
             }
         }
-        assert_eq!(sites, ["platform/launchd.rs"], "launchctl bootout outside platform::launchd::unload");
+        sites.sort();
+        assert_eq!(
+            sites,
+            ["platform/launchd.rs", "platform/launchd.rs"],
+            "launchctl bootout or bootstrap outside platform::launchd::{{unload, replace}}"
+        );
     }
 }

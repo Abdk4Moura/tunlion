@@ -803,13 +803,11 @@ fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
 }
 
 /// Load a plist into a launchd domain, replacing any copy already loaded
-/// (bootstrap refuses a label that is already there, which is every re-run of
-/// `up --install`).
+/// (every re-run of `up --install`).
 #[cfg(target_os = "macos")]
 fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    crate::platform::launchd::unload(&format!("{domain}/{LAUNCHD_LABEL}")).map_err(anyhow::Error::msg)?;
     let path = plist.display().to_string();
-    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
+    crate::platform::launchd::replace(domain, LAUNCHD_LABEL, &path).map_err(|e| {
         anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
     })
 }
