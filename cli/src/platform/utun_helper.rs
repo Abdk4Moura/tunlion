@@ -216,17 +216,16 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
-    // A socket left by the previous helper must not count as the new one up.
+    // A socket a protocol 3 helper bound itself must not stand where launchd
+    // binds the new one.
     let _ = std::fs::remove_file(SOCKET);
     crate::platform::launchd::replace("system", LABEL, PLIST).map_err(anyhow::Error::msg)?;
-    for _ in 0..50 {
-        if Path::new(SOCKET).exists() {
-            crate::render::utun_helper_installed(BINARY, owner, SOCKET);
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // launchd creates the socket when it loads the job.
+    if !Path::new(SOCKET).exists() {
+        bail!("loaded {PLIST}, but launchd holds no {SOCKET}; see {LOG}");
     }
-    bail!("loaded {PLIST}, but {SOCKET} did not appear; see {LOG}")
+    crate::render::utun_helper_installed(BINARY, owner, SOCKET);
+    Ok(())
 }
 
 /// Root: unload and delete everything `install` created.

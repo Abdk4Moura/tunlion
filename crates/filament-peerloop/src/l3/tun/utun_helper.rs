@@ -55,8 +55,13 @@ pub const LISTENER: &str = "Listener";
 
 /// The launchd `Sockets` entry of the helper's plist: the socket the helper
 /// listens on and who may connect to it. Pure.
-pub fn launchd_sockets(_owner: u32) -> String {
-    String::new()
+pub fn launchd_sockets(owner: u32) -> String {
+    format!(
+        "  <key>Sockets</key>\n  <dict>\n    <key>{LISTENER}</key>\n    <dict>\n      \
+         <key>SockPathName</key><string>{SOCKET}</string>\n      \
+         <key>SockPathOwner</key><integer>{owner}</integer>\n      \
+         <key>SockPathMode</key><integer>384</integer>\n    </dict>\n  </dict>\n"
+    )
 }
 
 /// The helper's protocol and behaviour version, recorded in its plist at
@@ -68,8 +73,10 @@ pub fn launchd_sockets(_owner: u32) -> String {
 /// interface and its routes when the connection ends, and every descriptor it
 /// creates or hands over is close-on-exec. An older helper refuses what it
 /// does not know (its parser is strict), so a newer request fails closed
-/// there; the daemon then registers the label alone.
-pub const PROTOCOL: u32 = 3;
+/// there; the daemon then registers the label alone. 4: launchd holds the
+/// socket (the plist's `Sockets`), so it exists and listens whenever the job
+/// is loaded and a client never races the helper's start.
+pub const PROTOCOL: u32 = 4;
 
 /// The helper's reply reason for a request form it does not know. Every
 /// protocol so far has sent exactly this, so a newer request to an older
@@ -1072,7 +1079,6 @@ mod shell {
     use anyhow::{anyhow, bail, Context, Result};
     use std::io::Write;
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{Mutex, OnceLock};
 
@@ -1108,17 +1114,10 @@ mod shell {
                         eprintln!("could not remove {} on helper exit: {e}", lease.name);
                     }
                 }
-                let _ = std::fs::remove_file(SOCKET);
                 std::process::exit(0);
             });
         }
-        let _ = std::fs::remove_file(SOCKET);
-        let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
-        let c = std::ffi::CString::new(SOCKET).expect("no NUL");
-        if unsafe { libc::chown(c.as_ptr(), owner, 0) } != 0 {
-            bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
-        }
-        std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
+        let listener = launchd_listener()?;
         eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
@@ -1130,6 +1129,27 @@ mod shell {
             }
         }
         Ok(())
+    }
+
+    unsafe extern "C" {
+        fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
+    }
+
+    /// The socket launchd holds for this job ([`launchd_sockets`]): created,
+    /// owned by the allowed uid and listening from the moment the job is
+    /// loaded, across every restart of the helper.
+    fn launchd_listener() -> Result<UnixListener> {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(LISTENER).expect("no NUL");
+        let (mut fds, mut cnt): (*mut libc::c_int, libc::size_t) = (std::ptr::null_mut(), 0);
+        let rc = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut cnt) };
+        if rc != 0 {
+            bail!("launchd holds no {LISTENER} socket for this job: {}", std::io::Error::from_raw_os_error(rc));
+        }
+        let all = unsafe { std::slice::from_raw_parts(fds, cnt) }.to_vec();
+        unsafe { libc::free(fds.cast()) };
+        let [fd] = all[..] else { bail!("launchd holds {} {LISTENER} sockets for this job, not one", all.len()) };
+        Ok(unsafe { UnixListener::from_raw_fd(fd) })
     }
 
     fn peer_uid(s: &UnixStream) -> Option<u32> {
