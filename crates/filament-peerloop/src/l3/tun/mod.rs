@@ -256,6 +256,18 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 
+/// Does a separate process (the macOS network helper) hand this daemon its
+/// kernel device, rather than the daemon creating it with its own rights?
+#[cfg(target_os = "macos")]
+pub fn device_from_helper() -> bool {
+    !macos::is_root()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn device_from_helper() -> bool {
+    false
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", target_os = "windows")))]
 pub fn kernel_rights() -> KernelRights {
     KernelRights::Unavailable

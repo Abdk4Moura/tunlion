@@ -29,7 +29,7 @@ const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
 /// getsockopt option (level SYSPROTO_CONTROL) to read back the assigned ifname.
 const UTUN_OPT_IFNAME: libc::c_int = 2;
 
-fn is_root() -> bool {
+pub(super) fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 

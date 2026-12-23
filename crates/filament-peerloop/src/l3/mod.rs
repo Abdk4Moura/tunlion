@@ -441,10 +441,12 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(tun: Arc<dyn TunDevice>) -> Endpoint {
-        let name = tun.name().to_string();
+    /// `None`: no device yet (a kernel open the device's owner refused);
+    /// overlay health opens it.
+    fn new(tun: Option<Arc<dyn TunDevice>>) -> Endpoint {
+        let name = tun.as_ref().map(|t| t.name().to_string()).unwrap_or_default();
         Endpoint {
-            tun: tokio::sync::RwLock::new(Some(tun)),
+            tun: tokio::sync::RwLock::new(tun),
             name: std::sync::RwLock::new(name),
         }
     }
@@ -703,11 +705,20 @@ impl L3 {
             )?);
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
-        let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+        let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
+            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
+                Ok(t) => (Some(t), None),
+                Err(e) if kernel_open_failure_is_final(tun::device_from_helper()) => return Err(e),
+                Err(e) => {
+                    log.critical(&format!(
+                        "  ! no kernel overlay yet: {e:#}. It opens when the network helper serves it."
+                    ));
+                    (None, None)
+                }
+            },
             L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
-                Ok(t) => (t, None),
+                Ok(t) => (Some(t), None),
                 Err(e) => {
                     log.say(&format!(
                         "  {} no kernel TUN: {}",
@@ -719,13 +730,13 @@ impl L3 {
                          no host firewall, and WireGuard cannot be used",
                         log.paint(Tone::Dim, "·")
                     ));
-                    open_netstack()?
+                    open_netstack().map(|(t, ns)| (Some(t), ns))?
                 }
             },
         };
         let userspace = netstack.is_some();
+        let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
-        let endpoint_alive = Arc::new(AtomicBool::new(true));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
@@ -965,6 +976,9 @@ impl L3 {
         self.endpoint_alive.load(Ordering::Relaxed)
             && self.netstack.as_ref().map_or(true, |ns| ns.poll_task_running())
     }
+
+    /// The network helper is serving (its socket appeared).
+    pub fn helper_serving(&self) {}
 
     /// Queue the single overlay health owner to re-check owned OS state.
     /// Non-blocking: the event worker and signal paths only wake the owner.
@@ -1850,6 +1864,11 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
+/// Is a refused kernel open final for this daemon's life?
+fn kernel_open_failure_is_final(_device_from_helper: bool) -> bool {
+    true
+}
+
 async fn open_kernel(
     cidr: &str,
     mtu: u32,
@@ -2798,7 +2817,7 @@ mod tests {
         use super::*;
         let (health, _owner) = health::channel(std::sync::Arc::new(crate::host::NoLog));
         std::sync::Arc::new(L3 {
-            endpoint: std::sync::Arc::new(Endpoint::new(tun)),
+            endpoint: std::sync::Arc::new(Endpoint::new(Some(tun))),
             reader: tokio::sync::Mutex::new(None),
             cidr: "fdf1:1af7:c30d::1/128".into(),
             mtu: 1280,
