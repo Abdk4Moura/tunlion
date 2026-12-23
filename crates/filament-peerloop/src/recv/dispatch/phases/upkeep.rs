@@ -1453,6 +1453,16 @@ fn reconcile_l3_status(
     }
 }
 
+/// The status an overlay publishes once it has started.
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn l3_started_status(
+    ready: L3Status,
+    _live: bool,
+    _last_ready: &mut Option<L3Status>,
+) -> L3Status {
+    ready
+}
+
 /// What the loop knows of one link when it decides whether to sync it.
 pub(in crate::recv::dispatch) struct LinkSeen {
     pub pid: String,

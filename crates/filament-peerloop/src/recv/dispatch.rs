@@ -884,6 +884,8 @@ async fn recv_run(
     // of `l3_start`, i.e. only when there is a real endpoint to bind/dial.
     #[cfg(feature = "mesh")]
     let mut l3_status = L3Status::down("none", "L3 has not started");
+    #[cfg(feature = "mesh")]
+    let mut l3_last_ready: Option<L3Status> = None;
     #[cfg(not(feature = "mesh"))]
     let l3: Option<std::sync::Arc<dyn MeshTunnel>> = None;
     #[cfg(feature = "mesh")]
@@ -923,8 +925,11 @@ async fn recv_run(
                     };
                     match host.l3_start(&cidr, u32::from(filament_transport::direct::L3_MTU), identity, mode).await {
                         Ok(m) => {
-                            l3_status = L3Status::ready(l3_mode_word(m.is_userspace()))
-                                .with_v4_problem(m.native_v4_problem());
+                            l3_status = phases::l3_started_status(
+                                L3Status::ready(l3_mode_word(m.is_userspace())).with_v4_problem(m.native_v4_problem()),
+                                m.l3_live(),
+                                &mut l3_last_ready,
+                            );
                             if let Ok(text) = serde_json::to_string(&l3_status) {
                                 host.l3_state_report(&text);
                             }
@@ -1750,7 +1755,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]
-            l3_last_ready: None,
+            l3_last_ready,
             l3_status_json,
             #[cfg(feature = "mesh")]
             last_l3_tick,
