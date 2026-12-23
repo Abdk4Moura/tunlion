@@ -206,6 +206,8 @@ mod macos;
 // The macOS network helper's protocol and policy. Pure parts compile (and are
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
+#[cfg(unix)]
+pub mod label_record;
 #[cfg(target_os = "macos")]
 pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, set_mesh_dns, set_mesh_dns_async, KernelTun};
 
