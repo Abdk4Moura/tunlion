@@ -70,9 +70,10 @@ fn format(record: &BTreeMap<String, u64>) -> String {
 /// Decide each `(label, fresh check)` against the record in `dir` and write
 /// the changed record back atomically (a temp file renamed over it). The
 /// verdicts come back in order. Callers in one process take turns, so a
-/// clear is never lost to a concurrent write.
+/// clear is never lost to a concurrent write. `owner`: the uid the record
+/// and its directory must belong to (root in the helper).
 #[cfg(unix)]
-pub fn settle(dir: &std::path::Path, fresh: &[(&str, Upstream)], now: u64) -> std::io::Result<Vec<Upstream>> {
+pub fn settle(dir: &std::path::Path, _owner: u32, fresh: &[(&str, Upstream)], now: u64) -> std::io::Result<Vec<Upstream>> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -131,8 +132,17 @@ mod tests {
         validate(&parse(line).expect("parses"), true, &host)
     }
 
+    /// The record owner in tests: the uid running them (root in the helper).
+    fn me() -> u32 {
+        unsafe { libc::getuid() }
+    }
+
+    /// A record as the helper writes it: owner-only.
     fn write_record(dir: &std::path::Path, text: &str) {
-        std::fs::write(dir.join(RECORD), text).unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dir.join(RECORD)).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
     }
 
     fn read_record(dir: &std::path::Path) -> String {
@@ -164,8 +174,8 @@ mod tests {
     #[test]
     fn a_restarted_helper_registers_a_recently_settled_label_during_an_outage() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(settle(dir.path(), &[("lion", Upstream::Absent)], T0).unwrap(), vec![Upstream::Absent]);
-        let after_restart = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + 5 * HOUR).unwrap();
+        assert_eq!(settle(dir.path(), me(), &[("lion", Upstream::Absent)], T0).unwrap(), vec![Upstream::Absent]);
+        let after_restart = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + 5 * HOUR).unwrap();
         assert_eq!(register("dns set lion", &after_restart), Ok(()));
     }
 
@@ -175,17 +185,17 @@ mod tests {
     #[test]
     fn without_a_fresh_record_an_unchecked_label_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let none = settle(dir.path(), &[("lion", Upstream::Unknown)], T0).unwrap();
+        let none = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0).unwrap();
         assert!(register("dns set lion", &none).unwrap_err().contains("could not check that lion"));
         write_record(dir.path(), &format!("lab {T0}\n"));
-        let other = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + HOUR).unwrap();
+        let other = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + HOUR).unwrap();
         assert!(register("dns set lion", &other).is_err(), "another label's record");
         write_record(dir.path(), &format!("lion {T0}\n"));
-        let expired = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS).unwrap();
+        let expired = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS).unwrap();
         assert!(register("dns set lion", &expired).is_err(), "expired record");
-        let future = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 - HOUR).unwrap();
+        let future = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 - HOUR).unwrap();
         assert!(register("dns set lion", &future).is_err(), "record from the future");
-        let fresh = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS - 1).unwrap();
+        let fresh = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + SETTLED_FOR_SECS - 1).unwrap();
         assert_eq!(register("dns set lion", &fresh), Ok(()));
     }
 
@@ -195,10 +205,10 @@ mod tests {
     fn a_resolving_label_is_refused_and_its_record_cleared() {
         let dir = tempfile::tempdir().unwrap();
         write_record(dir.path(), &format!("lab {T0}\nlion {T0}\n"));
-        let resolves = settle(dir.path(), &[("lion", Upstream::Resolves)], T0 + HOUR).unwrap();
+        let resolves = settle(dir.path(), me(), &[("lion", Upstream::Resolves)], T0 + HOUR).unwrap();
         assert!(register("dns set lion", &resolves).unwrap_err().contains("lion is a public domain"));
         assert_eq!(read_record(dir.path()), format!("lab {T0}\n"), "only lion's record is cleared");
-        let outage = settle(dir.path(), &[("lion", Upstream::Unknown)], T0 + 2 * HOUR).unwrap();
+        let outage = settle(dir.path(), me(), &[("lion", Upstream::Unknown)], T0 + 2 * HOUR).unwrap();
         assert!(register("dns set lion", &outage).is_err());
     }
 
@@ -208,10 +218,10 @@ mod tests {
     fn each_label_is_decided_and_recorded_on_its_own() {
         let dir = tempfile::tempdir().unwrap();
         write_record(dir.path(), &format!("lab {T0}\n"));
-        let both = settle(dir.path(), &[("lab", Upstream::Unknown), ("lion", Upstream::Absent)], T0 + HOUR).unwrap();
+        let both = settle(dir.path(), me(), &[("lab", Upstream::Unknown), ("lion", Upstream::Absent)], T0 + HOUR).unwrap();
         assert_eq!(register("dns set lab lion", &both), Ok(()));
         assert_eq!(read_record(dir.path()), format!("lab {T0}\nlion {}\n", T0 + HOUR));
-        settle(dir.path(), &[("lab", Upstream::Absent)], T0 + 2 * HOUR).unwrap();
+        settle(dir.path(), me(), &[("lab", Upstream::Absent)], T0 + 2 * HOUR).unwrap();
         assert_eq!(read_record(dir.path()), format!("lab {}\nlion {}\n", T0 + 2 * HOUR, T0 + HOUR));
     }
 
@@ -221,7 +231,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let parent = tempfile::tempdir().unwrap();
         let dir = parent.path().join("state");
-        settle(&dir, &[("lion", Upstream::Absent)], T0).unwrap();
+        settle(&dir, me(), &[("lion", Upstream::Absent)], T0).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(dir.join(RECORD)).unwrap().permissions().mode() & 0o777, 0o600);
     }
