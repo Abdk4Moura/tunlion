@@ -40,8 +40,15 @@ pub enum RecordChange {
 
 /// The upstream verdict `dns set` acts on for one label, from the fresh
 /// check and the time the label was last settled absent. Pure.
-pub fn label_verdict(fresh: Upstream, _settled_at: Option<u64>, _now: u64) -> (Upstream, RecordChange) {
-    (fresh, RecordChange::Keep)
+pub fn label_verdict(fresh: Upstream, settled_at: Option<u64>, now: u64) -> (Upstream, RecordChange) {
+    match fresh {
+        Upstream::Absent => (Upstream::Absent, RecordChange::Settle),
+        Upstream::Resolves => (Upstream::Resolves, RecordChange::Clear),
+        Upstream::Unknown => {
+            let vouched = settled_at.and_then(|at| now.checked_sub(at)).is_some_and(|age| age < SETTLED_FOR_SECS);
+            (if vouched { Upstream::Absent } else { Upstream::Unknown }, RecordChange::Keep)
+        }
+    }
 }
 
 /// The record file's labels and their settle times. A line that does not
