@@ -338,24 +338,21 @@ before.
 
 ## 8. Owner's decisions
 
-1. **Session timeout.** How long a peer may be silent on every path before
-   `Expired`. Options: 180 s (WireGuard's `RejectAfterTime`), 10 min, or never
-   while both daemons run (the session ends only by `Closed`, `OwnerCut` or
-   `Superseded`). Longer keeps shells alive across a laptop lid; shorter frees
-   relay allocations.
-2. **What a paused shell shows** while the peer is `Unreachable`: a status line
-   in the terminal, or nothing until it resumes.
-3. **Relay kept warm for every active session.** One TURN allocation per active
-   device pair, refreshed. Cost on Cloudflare TURN versus coturn only.
-4. **Rekeying.** quinn's key updates rotate traffic keys inside the session but
-   do not repeat the hybrid exchange. Is that enough, or should a session be
-   replaced make-before-break every N hours for fresh ML-KEM keys?
-5. **Receive from an unvalidated source** (section 6.2). It is what makes a NAT
-   rebind invisible; quinn's packet authentication is the protection. Accept, or
-   require a probe before any receive.
-6. **The race.** Keep racing QUIC handshakes per candidate, or move to Tailscale's
-   order (probe candidates, then one handshake on the best path). The second is
-   simpler but is a rewrite of #1349 to #1351.
-7. **Order against QUIC over TURN steps 5 and 6.** This design reverses that
-   document's section 4.3 ("a relayed path is a new link"). Ship step 6 first
-   (the deletions it lists still apply), or fold it into step 6 here.
+Decided by the owner on 2026-12-23.
+
+1. **Session timeout: never while both daemons run.** A session ends only by
+   `Closed`, `OwnerCut` or `Superseded`. A session that is idle may release its
+   relay allocation; the session itself stays.
+2. **A paused shell shows a status line** (as mosh does) while the peer is
+   unreachable, and clears it when the session resumes.
+3. **The relay is kept warm for every active session**: one refreshed TURN
+   allocation per active device pair.
+4. **Fresh ML-KEM keys periodically**, by replacing the session make-before-break
+   (for example every 24 h). The replacement is invisible to shells and
+   transfers; quinn's key updates alone are not enough.
+5. **Packets from a new address are accepted at once**, and the path is
+   validated before bulk data is sent there (RFC 9000 connection migration).
+6. **Tailscale's order**: probes on all candidates, then one handshake on the
+   best path. This replaces the handshake racing of #1349 to #1351.
+7. **QUIC over TURN is folded into this design as the warm relay path.**
+   "A relayed path is a new link" is never built.
