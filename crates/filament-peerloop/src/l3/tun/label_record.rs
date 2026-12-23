@@ -225,6 +225,33 @@ mod tests {
         assert_eq!(read_record(dir.path()), format!("lab {}\nlion {}\n", T0 + 2 * HOUR, T0 + HOUR));
     }
 
+    /// A record anyone but its owner could have written vouches for
+    /// nothing: it would let them make a public label registrable. Group or
+    /// other access to the file or its directory, another owner, or a
+    /// symlink in place of the file: the label is refused without a fresh
+    /// answer, as if there were no record.
+    #[test]
+    fn a_record_not_private_to_its_owner_vouches_for_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let outage = |dir: &std::path::Path, owner: u32| settle(dir, owner, &[("lion", Upstream::Unknown)], T0 + HOUR).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(RECORD);
+        write_record(dir.path(), &format!("lion {T0}\n"));
+        assert_eq!(register("dns set lion", &outage(dir.path(), me())), Ok(()), "the owner-only record vouches");
+        mode(&file, 0o620);
+        assert!(register("dns set lion", &outage(dir.path(), me())).is_err(), "a group-writable record");
+        mode(&file, 0o600);
+        assert!(register("dns set lion", &outage(dir.path(), me() + 1)).is_err(), "a record of another owner");
+        mode(dir.path(), 0o770);
+        assert!(register("dns set lion", &outage(dir.path(), me())).is_err(), "a record in a shared directory");
+        let linked = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write_record(elsewhere.path(), &format!("lion {T0}\n"));
+        std::os::unix::fs::symlink(elsewhere.path().join(RECORD), linked.path().join(RECORD)).unwrap();
+        assert!(register("dns set lion", &outage(linked.path(), me())).is_err(), "a symlinked record");
+    }
+
     /// The record is root's alone: directory 0700, file 0600.
     #[test]
     fn the_record_is_private_to_its_owner() {
