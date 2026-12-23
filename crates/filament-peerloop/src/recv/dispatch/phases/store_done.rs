@@ -442,18 +442,15 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
                         ));
-                    } else if let Some(why) =
-                        crate::recv::identity::proves_another_device(&conn, &pid, &cert)
-                    {
+                    } else if let Err(why) = crate::recv::identity::apply_identity_proof(
+                        &mut *conn,
+                        &pid,
+                        &cert,
+                        &record,
+                        log.as_ref(),
+                    ) {
                         log.say(&format!("l2: identity-expose dropped for {pid}: {why}"));
                     } else {
-                        crate::recv::identity::apply_identity_proof(
-                            &mut *conn,
-                            &pid,
-                            &cert,
-                            &record,
-                            log.as_ref(),
-                        );
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }

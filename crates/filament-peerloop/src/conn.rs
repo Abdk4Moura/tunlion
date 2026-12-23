@@ -1797,6 +1797,9 @@ impl Conn {
     /// A key the access store counts a member proved on `pid` by a hello: the
     /// link's identity is that key (`Link::bind_mesh_member_key`).
     pub fn bind_mesh_member(&mut self, pid: &str, key: [u8; 32]) {
+        if crate::recv::identity::binds_another_device(self, pid, &key).is_some() {
+            return;
+        }
         if let Some(l) = self.links.get_mut(pid) {
             l.bind_mesh_member_key(key);
         }
@@ -1817,6 +1820,9 @@ impl Conn {
     /// channel: when the link has proved no key yet, that is its key. A key the
     /// link already proved is never replaced.
     pub fn prove_key_from_announce(&mut self, pid: &str, key: [u8; 32]) {
+        if crate::recv::identity::binds_another_device(self, pid, &key).is_some() {
+            return;
+        }
         if let Some(l) = self.links.get_mut(pid) {
             if l.identity_device_pub.is_none() {
                 l.bind_mesh_member_key(key);

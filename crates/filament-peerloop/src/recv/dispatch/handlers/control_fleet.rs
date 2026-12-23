@@ -485,7 +485,7 @@ impl RecvLoop<'_> {
                         // Admission carries no capability: what the
                         // sibling may do here is the access engine's
                         // decision, keyed by the proven device key.
-                        let (fresh, retired) = admit_verified_fleet_hello(
+                        let admitted = admit_verified_fleet_hello(
                             &mut *conn,
                             &mut *fleet_standing,
                             &mut *fleet_verified,
@@ -495,6 +495,27 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
+                        let (fresh, retired) = match admitted {
+                            Ok(admitted) => admitted,
+                            // The link is another device than this hello's:
+                            // nothing is admitted or recorded.
+                            Err(why) => {
+                                log.say(&format!("refused fleet-hello from {pid}: {why}"));
+                                refuse_hello(
+                                    log.as_ref(),
+                                    daemon,
+                                    fleet_trace.as_deref(),
+                                    &conn,
+                                    &pid,
+                                    &fhello_ctx,
+                                    "another-device",
+                                    &ok.device_pub,
+                                    hello_cb,
+                                );
+                                fleet_pending.remove(&pid);
+                                return;
+                            }
+                        };
                         for old in retired {
                             forget_dropped_fleet_link(
                                 &old,

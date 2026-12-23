@@ -3669,7 +3669,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     let old = link_epoch(&conn, pid).expect("installed");
     assert!(admit_verified_fleet_hello(
         &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
-    ).0);
+    ).expect("the sibling is admitted").0);
     standing.greeted(pid, old);
     assert!(conn.link(pid).unwrap().is_sibling_link(), "the hello did not admit a sibling");
 
@@ -3704,7 +3704,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // does not drop it.
     assert!(admit_verified_fleet_hello(
         &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
-    ).0);
+    ).expect("the sibling is admitted").0);
     let l = conn.link(pid).unwrap();
     assert!(matches!(l.principal_kind, PrincipalKind::FleetSibling));
     assert!(l.is_sibling_link(), "the link did not become a sibling again");
@@ -3747,7 +3747,8 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
         [1u8; 32],
         key,
         u64::MAX,
-    );
+    )
+    .expect("the replacement is admitted");
     assert_eq!(retired, ["sid-old"], "the retired daemon link was not reported for cleanup");
     assert!(conn.links.contains_key(pid), "the verified replacement link was dropped");
     assert!(
@@ -11383,6 +11384,41 @@ async fn warm_exec_rides_a_verified_daemon_webrtc_link_and_refuses_other_links()
         warm_link_for(&conn, "mac").is_none(),
         "a name without a proven identity placed a warm exec"
     );
+}
+
+/// A link is the device of the record it proved, whichever proof binds its
+/// key: a fleet hello on a paired link that names another device key leaves
+/// the link the record's device, and the record's own device key is admitted.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_fleet_hello_binds_a_paired_link_only_to_its_records_device() {
+    use crate::recv::dispatch::admit_verified_fleet_hello;
+    use crate::recv::fleet_bind::Standing;
+    let owner_key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
+    let cert = filament_id::DeviceCert::certify_with(&owner_key, [0x41; 32], filament_id::now_secs(), 3600).unwrap();
+    let host = Arc::new(TestHost {
+        devices: vec![("mac".to_string(), "s3cret".to_string())],
+        certs: vec![("mac".to_string(), cert.clone())],
+        ..Default::default()
+    });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let pid = "sid-mac";
+    let mut link = direct_link(pid, "mac", "mac", FakeQuic::flowing());
+    link.host = conn.host.clone();
+    conn.links.insert(pid.to_string(), link);
+    let (owner, record_key, other) = (cert.user_pub, cert.device_pub, [0x5a; 32]);
+    assert_ne!(record_key, other, "fixture: two devices");
+    let mut standing = Standing::default();
+    let mut verified = std::collections::HashSet::new();
+    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, other, u64::MAX);
+    assert_ne!(
+        crate::access_gate::peer_device_key(&conn.links[pid]),
+        Some(other),
+        "the paired link was bound to another device's key"
+    );
+    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, record_key, u64::MAX)
+        .expect("the record's own device is admitted");
+    assert_eq!(crate::access_gate::peer_device_key(&conn.links[pid]), Some(record_key));
 }
 
 /// The proof belongs to the transport it was made on: when a verified fleet
