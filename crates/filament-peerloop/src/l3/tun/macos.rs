@@ -214,7 +214,20 @@ impl KernelTun {
     /// Read one IP packet. utun prepends a 4-byte address-family word; readv lands
     /// the AF in a scratch and the IP packet directly in `buf`, so the caller sees
     /// a bare packet. Returns the packet length (excluding the 4-byte header).
+    /// An error once the network helper ended the session this utun came from:
+    /// the endpoint is gone (the helper released its addresses, routes and
+    /// names) even though the descriptor still reads. A root daemon has no
+    /// session, so that never fires for its own utun.
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        tokio::select! {
+            read = self.read_packet(buf) => read,
+            () = utun_helper::session_lost().notified() => {
+                Err(anyhow::anyhow!("the network helper ended the session that created {}", self.name))
+            }
+        }
+    }
+
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| {

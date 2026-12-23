@@ -756,6 +756,92 @@ pub(crate) fn owned_fd_cloexec(raw: std::os::fd::RawFd) -> std::io::Result<std::
     Ok(owned)
 }
 
+/// Read one protocol line, byte by byte (lines are tiny): `None` when the
+/// connection ends, `Some(Err)` for a line that is too long or not UTF-8
+/// (read to its end and refused, so the session and its overlay carry on).
+#[cfg(unix)]
+fn read_line(s: &mut impl std::io::Read) -> Option<Result<String, String>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut b = [0u8; 1];
+    loop {
+        match s.read(&mut b) {
+            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+            Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
+            Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+            Ok(1) => too_long = true,
+            _ => return None,
+        }
+    }
+}
+
+/// The daemon's connection to the helper after `open`. The utun that
+/// connection created belongs to it: when the helper ends it (restarted by
+/// launchd, replaced by an install, crashed), the helper releases or loses that
+/// utun's addresses, routes and DNS keys, and the endpoint must be reopened
+/// against the helper now serving. One thread reads the connection, so its end
+/// is seen the moment it happens, idle or not: replies go to the requester,
+/// and the end wakes `lost`. Dropping the session (a reopen replacing it) ends
+/// it without waking `lost`.
+#[cfg(unix)]
+pub struct HelperSession {
+    stream: std::os::unix::net::UnixStream,
+    replies: std::sync::mpsc::Receiver<Result<String, String>>,
+    ending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl HelperSession {
+    pub fn start(stream: std::os::unix::net::UnixStream, lost: std::sync::Arc<tokio::sync::Notify>) -> std::io::Result<Self> {
+        let mut incoming = stream.try_clone()?;
+        let ending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ours = ending.clone();
+        let (tx, replies) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
+            while let Some(line) = read_line(&mut incoming) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+            if !ours.load(std::sync::atomic::Ordering::Acquire) {
+                lost.notify_one();
+            }
+        })?;
+        Ok(HelperSession { stream, replies, ending, reader: Some(reader) })
+    }
+
+    /// Send one request line and return the helper's reply line.
+    pub fn request(&mut self, req: &str) -> anyhow::Result<String> {
+        use std::io::Write;
+        self.stream.write_all(format!("{req}\n").as_bytes())?;
+        self.replies
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the network helper closed the connection"))?
+            .map_err(|e| anyhow::anyhow!("the network helper's reply: {e}"))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HelperSession {
+    fn drop(&mut self) {
+        self.ending.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Woken when the helper ends this process's session: the macOS utun reader
+/// takes it as the endpoint's loss, which wakes overlay health to reopen it.
+/// One per process, as the helper client is.
+#[cfg(unix)]
+pub fn session_lost() -> &'static std::sync::Arc<tokio::sync::Notify> {
+    static LOST: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+    LOST.get_or_init(Default::default)
+}
+
 /// Is the helper installed here?
 pub fn installed() -> bool {
     std::path::Path::new(PLIST).exists()
@@ -880,7 +966,7 @@ pub use shell::{apply_dns, client, client_open, client_open_async, client_reques
 mod shell {
     use super::*;
     use anyhow::{anyhow, bail, Context, Result};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -1211,26 +1297,6 @@ mod shell {
         routing_table().is_ok_and(|t| t.iter().any(|(r, d)| *r == net && d == dev))
     }
 
-    /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
-    /// on an error, or for a line longer than the protocol allows.
-    /// One request line: `None` when the connection ends, `Some(Err)` for a
-    /// line that is too long or not UTF-8 (read to its end and refused, so the
-    /// session and its overlay carry on).
-    fn read_line(s: &mut UnixStream) -> Option<Result<String, String>> {
-        let mut line = Vec::new();
-        let mut too_long = false;
-        let mut b = [0u8; 1];
-        loop {
-            match s.read(&mut b) {
-                Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
-                Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
-                Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
-                Ok(1) => too_long = true,
-                _ => return None,
-            }
-        }
-    }
-
     /// One `sendmsg` carrying `data` and `fd` as SCM_RIGHTS.
     fn send_with_fd(s: &UnixStream, data: &[u8], fd: RawFd) -> std::io::Result<()> {
         let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
@@ -1257,12 +1323,12 @@ mod shell {
     // ---- the daemon (user) ----------------------------------------------
 
     /// The ONE helper client for this process: its worker thread owns the
-    /// `UnixStream` session and serves all `open` / `addr` / `route` / `dns`
+    /// [`super::HelperSession`] and serves all `open` / `addr` / `route` / `dns`
     /// requests sequentially, returning via `oneshot`.
     pub fn client() -> &'static super::HelperClient {
         static CLIENT: std::sync::OnceLock<super::HelperClient> = std::sync::OnceLock::new();
         CLIENT.get_or_init(|| {
-            let mut session: Option<UnixStream> = None;
+            let mut session: Option<super::HelperSession> = None;
             super::HelperClient::spawn_with(move |op| match op {
                 super::HelperOp::Open { cidr, mtu, reply } => {
                     let _ = reply.send(open_on_worker(&mut session, &cidr, mtu));
@@ -1274,7 +1340,7 @@ mod shell {
         })
     }
 
-    fn open_on_worker(session: &mut Option<UnixStream>, cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    fn open_on_worker(session: &mut Option<super::HelperSession>, cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
         // The helper serves one session: end ours before asking for another.
         drop(session.take());
         let mut s = match UnixStream::connect(SOCKET) {
@@ -1292,18 +1358,15 @@ mod shell {
             .ok_or_else(|| anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
             .to_string();
         let fd = fd.ok_or_else(|| anyhow!("the network helper sent no descriptor"))?;
-        *session = Some(s);
+        *session = Some(super::HelperSession::start(s, super::session_lost().clone())?);
         Ok((fd, name))
     }
 
-    fn request_on_worker(session: &mut Option<UnixStream>, req: &str) -> Result<()> {
+    fn request_on_worker(session: &mut Option<super::HelperSession>, req: &str) -> Result<()> {
         let s = session
             .as_mut()
             .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
-        s.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(s)
-            .ok_or_else(|| anyhow!("the network helper closed the connection"))?
-            .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
+        let reply = s.request(req)?;
         match reply.as_str() {
             "ok" => Ok(()),
             r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
@@ -1409,6 +1472,48 @@ mod tests {
             }
         });
         let _ = client.request_blocking("dns clear");
+    }
+
+    /// The helper ending the daemon's connection (restarted by launchd,
+    /// replaced by an install, crashed) wakes `lost`, so the endpoint that
+    /// connection created is reported gone and reopened against the helper
+    /// now serving. Replies still reach the requester while it lasts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_session_the_helper_ends_wakes_lost() {
+        use std::io::{BufRead, Write};
+        let lost = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (ours, helper) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let mut session = HelperSession::start(ours, lost.clone()).expect("start");
+        let answer = std::thread::spawn(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(&helper).read_line(&mut line).expect("request");
+            (&helper).write_all(b"ok\n").expect("reply");
+            line
+        });
+        let (reply, mut session) = tokio::task::spawn_blocking(move || (session.request("dns clear").map_err(|e| e.to_string()), session))
+            .await
+            .expect("request task");
+        assert_eq!(reply, Ok("ok".to_string()));
+        assert_eq!(answer.join().expect("helper"), "dns clear\n");
+        tokio::time::timeout(std::time::Duration::from_secs(5), lost.notified())
+            .await
+            .expect("the helper closing the connection wakes lost");
+        assert!(session.request("dns clear").is_err(), "an ended session refuses requests");
+    }
+
+    /// Ending the connection ourselves (a reopen replacing the session) is
+    /// not a loss: it must not wake the endpoint it is being replaced for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_session_we_end_does_not_wake_lost() {
+        let lost = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (ours, _helper) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        drop(HelperSession::start(ours, lost.clone()).expect("start"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, lost.notified()).await.is_err(),
+            "our own end of the session woke lost"
+        );
     }
 
     use super::*;
