@@ -574,7 +574,10 @@ async fn run_warm_exec(
     let terminal = match terminal {
         Some(v) => Out::Close(v),
         None => match status {
-            Some(code) => Out::Exit(code),
+            Some(code) => match crate::shell::exec::exec_end(code, (want_out, want_err), (out_count, err_count)) {
+                Ok(code) => Out::Exit(code),
+                Err(why) => Out::Close(warm_error(&why)),
+            },
             None => Out::Close(warm_error(
                 "the peer closed the exec stream without an exit status",
             )),

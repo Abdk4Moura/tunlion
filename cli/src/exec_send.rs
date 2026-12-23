@@ -764,7 +764,8 @@ async fn exec_once(
         // No exit-status payload means the process did not exit cleanly: never
         // render that as success (contract). A clean remote 0 falls through to Ok.
         match exit_status {
-            Some(code) => Ok::<i32, anyhow::Error>(code),
+            Some(code) => filament_peerloop::shell::exec::exec_end(code, (want_out, want_err), (out_recv, err_recv))
+                .map_err(|why| anyhow::anyhow!("exec on '{peer}': {why}", peer = peer.shown())),
             None => bail!("'{peer}' closed the exec stream without an exit status", peer = peer.shown()),
         }
     };
