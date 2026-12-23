@@ -1475,6 +1475,58 @@ mod tests {
         let _ = client.request_blocking("dns clear");
     }
 
+    /// A fake helper on the other end of `ours`: answers `open` with a
+    /// descriptor and `utun9`, then each request with `ok`, until it is told
+    /// to end the session.
+    #[cfg(unix)]
+    fn fake_helper(theirs: std::os::unix::net::UnixStream, end: std::sync::mpsc::Receiver<()>) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::Write;
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut s = theirs;
+            let open = read_line(&mut s).expect("open line").expect("utf-8");
+            let (utun, _keep) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            send_with_fd(&s, b"ok utun9\n", std::os::fd::AsRawFd::as_raw_fd(&utun)).expect("send fd");
+            seen.push(open);
+            let req = read_line(&mut s).expect("request line").expect("utf-8");
+            s.write_all(b"ok\n").expect("reply");
+            seen.push(req);
+            let _ = end.recv();
+            seen
+        })
+    }
+
+    /// The helper ending the session (restarted by launchd, replaced by an
+    /// install, crashed) is seen by the utun it owned at once, with no
+    /// request to discover it: that utun's addresses, routes and names went
+    /// with the session, so the endpoint is gone and overlay health reopens it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_helper_session_is_seen_without_a_request() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let (end_helper, end) = std::sync::mpsc::channel();
+        let helper = fake_helper(theirs, end);
+        let (opened, mut session) = tokio::task::spawn_blocking(move || HelperSession::open(ours, "fdf1::1/128", 1280))
+            .await
+            .expect("open task")
+            .expect("open");
+        assert_eq!(opened.name, "utun9");
+        let (reply, session) = tokio::task::spawn_blocking(move || (session.request("dns clear").map_err(|e| e.to_string()), session))
+            .await
+            .expect("request task");
+        assert_eq!(reply, Ok(()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, opened.session_end.ended()).await.is_err(),
+            "a live session reads as ended"
+        );
+        end_helper.send(()).expect("end the helper");
+        assert_eq!(helper.join().expect("helper"), ["open fdf1::1/128 1280", "dns clear"]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), opened.session_end.ended())
+            .await
+            .expect("the helper ended the session and the utun it owned never saw it");
+        drop(session);
+    }
+
     use super::*;
 
     fn p(s: &str) -> Prefix {
