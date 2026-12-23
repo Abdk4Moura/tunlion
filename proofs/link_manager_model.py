@@ -505,9 +505,11 @@ def must_fail(fn, *args):
 
 # Liveness is per transport generation, not per signaling SID. Time in this
 # abstraction is an integer second; scheduling overhead is budgeted separately.
+# Silence is measured from the last answer RECEIVED, however late it was: a
+# slow path is not a silent one (2026-12-23, the owner's Mac at 4.2 s RTT went
+# Down with every probe answered when answers older than 2 s were discarded).
 BEAT = 2
-ACK_WINDOW = 2
-SUSPECT_AT = 2 * BEAT + ACK_WINDOW
+SUSPECT_AT = 3 * BEAT
 DOWN_AT = 9
 CONSUMERS = ("warm-hold", "devices", "status", "list-warm", "exec", "forward",
              "android", "desktop", "web", "last-seen-refresh")
@@ -515,21 +517,25 @@ CONSUMERS = ("warm-hold", "devices", "status", "list-warm", "exec", "forward",
 
 def liveness_step(previous, now, sent, identity, open_path, supported, ack,
                   mutant=None):
-    """Return (phase, last acked probe, RTT), redial intent, physical teardown.
+    """Return (phase, last answer received, RTT, newest answered challenge),
+    redial intent, physical teardown.
 
-    Each ACK is (current generation, sent second). `sent` is the current
-    generation's schedule, with its first probe at time zero. Wire nonces and
-    bounded pending storage refine that schedule; neither an ACK from a
-    different generation nor a guessed timestamp is a valid wire ACK.
+    Each ACK is (current generation, sent second) and is received at `now`.
+    `sent` is the current generation's schedule, with its first probe at time
+    zero. An answer retires its challenge and every older one; neither an ACK
+    from a different generation nor a guessed timestamp is a valid wire ACK.
     """
-    phase, last, rtt = previous
+    phase, last, rtt, answered = previous
     if not open_path:
-        return ("down", None, None), False, True
+        return ("down", None, None, None), False, True
     if supported and ack is not None:
         current, at = ack
-        if ((current or mutant == "foreign-ack") and at in sent
-                and 0 <= now - at <= ACK_WINDOW and (last is None or at > last)):
-            last, rtt = at, now - at
+        fresh = answered is None or at > answered or mutant == "replayed-ack"
+        if (current or mutant == "foreign-ack") and at in sent and at <= now and fresh:
+            heard = at if mutant == "send-time" else now
+            if last is None or heard > last:
+                last, rtt = heard, now - at
+            answered = at if answered is None else max(answered, at)
     age = None if last is None else now - last
     if not identity or not supported or last is None:
         state = "proving"
@@ -545,23 +551,40 @@ def liveness_step(previous, now, sent, identity, open_path, supported, ack,
         (phase == "up" and state in ("suspect", "down"))
         or (phase == "suspect" and state == "down")
     ) and mutant != "no-redial"
-    return (state, last, rtt), redial, False
+    return (state, last, rtt, answered), redial, False
 
 
 def liveness_projections(state, mutant):
-    phase, _, rtt = state
+    phase, _, rtt, _ = state
     projection = {c: (phase == "up", rtt if phase == "up" else None) for c in CONSUMERS}
     if mutant == "split-view" and phase == "suspect":
         projection["warm-hold"] = (True, rtt)
     return projection
 
 
+def check_slow_path(mutant=None):
+    # L10: every challenge answered, each `delay` seconds late, for a delay
+    # longer than the Suspect window: the link stays up and asks no redial.
+    for delay in range(0, 2 * DOWN_AT):
+        state, ever = ("dialing", None, None, None), False
+        for now in range(0, 61):
+            sent = range(0, now + 1, BEAT)
+            due = now - delay
+            ack = (True, due) if due >= 0 and due in sent else None
+            state, redial, _ = liveness_step(state, now, sent, True, True, True, ack, mutant)
+            ever = ever or state[0] == "up"
+            if ever:
+                assert state[0] == "up" and not redial, ("L10 slow path stays up", delay, now, state)
+
+
 def check_liveness(mutant=None):
     # Explore all reachable states at each clock step. A crash can happen at
     # any step and is permanent. An ACK on the wire can still arrive after the
-    # crash, but only for a probe sent before the crash. ACKs need not arrive
-    # in order; old, foreign, and future challenges exercise the input gate.
-    frontier = {(("dialing", None, None), False, None, False)}
+    # crash, at any delay, but only for a probe sent before the crash. ACKs
+    # need not arrive in order; old, foreign, and future challenges exercise
+    # the input gate.
+    check_slow_path(mutant)
+    frontier = {(("dialing", None, None, None), False, None, False)}
     checked = 0
     for now in range(61):
         sent = range(0, now + 1, BEAT)
@@ -569,21 +592,24 @@ def check_liveness(mutant=None):
         for before, proved, dead_at, ever_up in frontier:
             for crash in ([dead_at] if dead_at is not None else [None, now]):
                 acks = [None, (False, sent[-1]), (True, now + 1)]
-                acks += [(True, t) for t in sent if now - t <= ACK_WINDOW
-                         and (crash is None or t < crash)]
-                if now >= 4:
-                    acks.append((True, 0))
+                acks += [(True, t) for t in sent if crash is None or t < crash]
                 for identity, ack in product((False, True) if not proved else (True,), acks):
                     state, redial, sever = liveness_step(before, now, sent, identity,
                                                           True, True, ack, mutant)
-                    phase, last, rtt = state
+                    phase, last, rtt, answered = state
                     context = (now, before, state, identity, crash, ack)
                     assert not sever, ("L1 timeout cannot sever", context)
                     assert phase != "up" or (identity and last is not None and rtt is not None), ("L2 proof + RTT", context)
-                    if ack is None or not ack[0] or ack[1] not in sent or now - ack[1] > ACK_WINDOW:
-                        assert last == before[1], ("L3 ignore invalid ACK", context)
-                    if crash is not None and now - crash >= DOWN_AT and ever_up:
-                        assert phase == "down", ("L4 dead stays down", context)
+                    if (ack is None or not ack[0] or ack[1] not in sent
+                            or (before[3] is not None and ack[1] <= before[3])):
+                        assert last == before[1], ("L3 ignore invalid or retired ACK", context)
+                    # L4: a crashed peer answers no challenge sent after the
+                    # crash and each earlier one at most once, so it reads Down
+                    # DOWN_AT after the last of those answers is received.
+                    if crash is not None and ever_up and now - last >= DOWN_AT:
+                        assert phase == "down", ("L4 dead goes down after its last answer", context)
+                    if crash is not None and answered is not None:
+                        assert answered < crash, ("L4 no answer to a challenge sent after the crash", context)
                     if (before[0] == "up" and phase in ("suspect", "down")) or (
                         before[0] == "suspect" and phase == "down"
                     ):
@@ -596,18 +622,20 @@ def check_liveness(mutant=None):
                         assert phase == "up", ("L7 healthy idle ACK cadence", context)
                     next_states.add((state, identity, crash, ever_up or phase == "up"))
                     checked += 1
-        # Absolute crash and ACK ages beyond the horizon are equivalent.
+        # Absolute crash and answer ages beyond the horizon are equivalent;
+        # RTT is reported, not decided on, so its value is folded once Up.
         def compact(s):
-            (phase, last, rtt), identity, crash, ever_up = s
+            (phase, last, rtt, answered), identity, crash, ever_up = s
             floor = now - DOWN_AT
-            return ((phase, last if last is None else max(last, floor), rtt), identity,
+            return ((phase, last if last is None else max(last, floor),
+                     rtt if rtt is None else min(rtt, 1), answered), identity,
                     crash if crash is None else max(crash, floor), ever_up)
         frontier = {compact(s) for s in next_states}
 
-    closed, _, sever = liveness_step(("up", 0, 0), 1, [0], True, False, True, None, mutant)
-    assert closed == ("down", None, None) and sever, "L8 hard closure"
-    legacy, redial, sever = liveness_step(("dialing", None, None), 60, [], True, True, False, None, mutant)
-    assert legacy == ("proving", None, None) and not redial and not sever, "L9 legacy doesn't churn"
+    closed, _, sever = liveness_step(("up", 0, 0, 0), 1, [0], True, False, True, None, mutant)
+    assert closed == ("down", None, None, None) and sever, "L8 hard closure"
+    legacy, redial, sever = liveness_step(("dialing", None, None, None), 60, [], True, True, False, None, mutant)
+    assert legacy == ("proving", None, None, None) and not redial and not sever, "L9 legacy doesn't churn"
     return checked
 
 
@@ -736,7 +764,8 @@ def main():
     w = check_warm()
     r = check_redial()
     live = check_liveness()
-    live_mutants = ("sticky-up", "idle-down", "no-redial", "split-view", "foreign-ack")
+    live_mutants = ("sticky-up", "idle-down", "no-redial", "split-view", "foreign-ack",
+                    "send-time", "replayed-ack")
     for m in live_mutants:
         must_fail(check_liveness, m)
     must_fail(check_redial, "blocks-while-building")
@@ -751,7 +780,7 @@ def main():
     print(f"  direct flap memory: {f} end sequences, C1-C6 hold (4 mutants caught)")
     print(f"  warm-hold: {w} link/roster shapes, W1-W4 hold")
     print(f"  re-dial offers: {r} link shapes and offer runs, R1-R3 hold (2 mutants caught)")
-    print(f"  ACK liveness: {live} transitions, L1-L9 hold ({len(live_mutants)} mutants caught)")
+    print(f"  ACK liveness: {live} transitions, L1-L10 hold ({len(live_mutants)} mutants caught)")
     print("  structure: S1-S7 hold")
     # The vectors the Rust test replays must be the model's current answers.
     if not os.path.exists(VECTORS) or open(VECTORS, encoding="utf-8").read() != vectors():
