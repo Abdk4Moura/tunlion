@@ -781,6 +781,13 @@ pub trait Transport: Send + Sync {
     fn heard_ms(&self) -> Option<u64> {
         None
     }
+    /// When the peer last delivered stream data to us (`clock::now_ms`), or
+    /// None when it never has or this transport does not track it. Liveness
+    /// evidence (`LinkLiveness::data_received`): a link carrying the peer's
+    /// bytes is alive, whatever its heartbeats meet on the way.
+    fn data_received_at_ms(&self) -> Option<u64> {
+        None
+    }
     /// Best-effort liveness: `false` if the underlying connection is known closed.
     /// Default `true` (untracked transports are assumed live). Warm-link reuse
     /// consults this so it never opens a stream over a dead/zombie link (and falls
@@ -1113,6 +1120,8 @@ pub struct DataChannelTransport {
     // before-first-byte establishment grace (a link awaiting its first chunk over
     // a high-RTT relay is establishing, not stalled).
     first_data: Arc<std::sync::atomic::AtomicBool>,
+    /// When the peer last delivered a data frame (`data_received_at_ms`), 0 never.
+    data_heard: Arc<std::sync::atomic::AtomicU64>,
     // Whether the peer sends the 5 s keepalive, so its silence past
     // `DC_PEER_SILENT` while it owes us an answer means the link is half-open
     // (`Transport::keepalive_silence_ms`).
@@ -1399,6 +1408,10 @@ impl Transport for DataChannelTransport {
             return Some(u64::MAX);
         }
         Some(now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    fn data_received_at_ms(&self) -> Option<u64> {
+        Some(self.data_heard.load(std::sync::atomic::Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
     fn idle_ms(&self) -> u64 {
@@ -3427,6 +3440,7 @@ async fn open_keyed(
             // Seeded at open too: a link that just came up has just heard its peer.
             let last_heard = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
             let first_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
             // Whether this peer sends the keepalive, so its silence means
             // something (see `DC_PEER_SILENT`). Known at open when its
             // description carried a `pc` tag: every CLI end tags and
@@ -3468,6 +3482,7 @@ async fn open_keyed(
                 let last_activity = last_activity.clone();
                 let last_heard = last_heard.clone();
                 let first_data = first_data.clone();
+                let data_heard = data_heard.clone();
                 let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
@@ -3571,6 +3586,7 @@ async fn open_keyed(
                                         .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                                     first_data
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    data_heard.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                                     let body = Bytes::from(body);
                                     let sid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                                     if sid == L3_DATAGRAM_SID {
@@ -3692,7 +3708,7 @@ async fn open_keyed(
                     Arc::new(DataChannelTransport {
                         binding: link_binding,
                         heartbeat: Some(heartbeat),
-                        raw, source, drained, dead, last_activity, last_heard, first_data,
+                        raw, source, drained, dead, last_activity, last_heard, first_data, data_heard,
                         peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),

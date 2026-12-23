@@ -516,7 +516,7 @@ CONSUMERS = ("warm-hold", "devices", "status", "list-warm", "exec", "forward",
 
 
 def liveness_step(previous, now, sent, identity, open_path, supported, ack,
-                  mutant=None):
+                  mutant=None, data=False):
     """Return (phase, last answer received, RTT, newest answered challenge),
     redial intent, physical teardown.
 
@@ -536,6 +536,10 @@ def liveness_step(previous, now, sent, identity, open_path, supported, ack,
             if last is None or heard > last:
                 last, rtt = heard, now - at
             answered = at if answered is None else max(answered, at)
+    # The peer's stream data received now is an answer for silence (never for
+    # the round trip), on a link that answered once.
+    if data and last is not None and mutant != "data-ignored":
+        last = max(last, now)
     age = None if last is None else now - last
     if not identity or not supported or last is None:
         state = "proving"
@@ -593,14 +597,15 @@ def check_liveness(mutant=None):
             for crash in ([dead_at] if dead_at is not None else [None, now]):
                 acks = [None, (False, sent[-1]), (True, now + 1)]
                 acks += [(True, t) for t in sent if crash is None or t < crash]
-                for identity, ack in product((False, True) if not proved else (True,), acks):
+                datas = (False, True) if crash is None else (False,)
+                for identity, ack, data in product((False, True) if not proved else (True,), acks, datas):
                     state, redial, sever = liveness_step(before, now, sent, identity,
-                                                          True, True, ack, mutant)
+                                                          True, True, ack, mutant, data)
                     phase, last, rtt, answered = state
-                    context = (now, before, state, identity, crash, ack)
+                    context = (now, before, state, identity, crash, ack, data)
                     assert not sever, ("L1 timeout cannot sever", context)
                     assert phase != "up" or (identity and last is not None and rtt is not None), ("L2 proof + RTT", context)
-                    if (ack is None or not ack[0] or ack[1] not in sent
+                    if not data and (ack is None or not ack[0] or ack[1] not in sent
                             or (before[3] is not None and ack[1] <= before[3])):
                         assert last == before[1], ("L3 ignore invalid or retired ACK", context)
                     # L4: a crashed peer answers no challenge sent after the
@@ -620,6 +625,8 @@ def check_liveness(mutant=None):
                     assert set(views.values()) == {(phase == "up", rtt if phase == "up" else None)}, ("L6 consumers agree", context)
                     if crash is None and identity and last is not None and now - last < SUSPECT_AT:
                         assert phase == "up", ("L7 healthy idle ACK cadence", context)
+                    if data and identity and before[1] is not None:
+                        assert phase == "up", ("L11 a link delivering the peer's data is up", context)
                     next_states.add((state, identity, crash, ever_up or phase == "up"))
                     checked += 1
         # Absolute crash and answer ages beyond the horizon are equivalent;
@@ -765,7 +772,7 @@ def main():
     r = check_redial()
     live = check_liveness()
     live_mutants = ("sticky-up", "idle-down", "no-redial", "split-view", "foreign-ack",
-                    "send-time", "replayed-ack")
+                    "send-time", "replayed-ack", "data-ignored")
     for m in live_mutants:
         must_fail(check_liveness, m)
     must_fail(check_redial, "blocks-while-building")
@@ -780,7 +787,7 @@ def main():
     print(f"  direct flap memory: {f} end sequences, C1-C6 hold (4 mutants caught)")
     print(f"  warm-hold: {w} link/roster shapes, W1-W4 hold")
     print(f"  re-dial offers: {r} link shapes and offer runs, R1-R3 hold (2 mutants caught)")
-    print(f"  ACK liveness: {live} transitions, L1-L10 hold ({len(live_mutants)} mutants caught)")
+    print(f"  ACK liveness: {live} transitions, L1-L11 hold ({len(live_mutants)} mutants caught)")
     print("  structure: S1-S7 hold")
     # The vectors the Rust test replays must be the model's current answers.
     if not os.path.exists(VECTORS) or open(VECTORS, encoding="utf-8").read() != vectors():

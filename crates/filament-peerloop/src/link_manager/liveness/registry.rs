@@ -120,6 +120,9 @@ impl Registry {
             };
             state.record_ack(ack.nonce, ack.received_ms, now_ms);
         }
+        if let Some(at) = transport.data_received_at_ms() {
+            state.data_received(at, now_ms);
+        }
         let edge = state.identity_changed(verified, now_ms);
         if state.probe_due(now_ms) {
             let mut nonce = [0; 8];

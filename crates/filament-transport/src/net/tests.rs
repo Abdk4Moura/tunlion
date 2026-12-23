@@ -251,6 +251,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_heard: latches.last_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_heard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peer_keepalives: latches.peer_keepalives.clone(),
         answerer: false,
         write_gate: Arc::new(WriteGate::new(sealer)),

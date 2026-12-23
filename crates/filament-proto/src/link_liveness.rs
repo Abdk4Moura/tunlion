@@ -193,6 +193,23 @@ impl LinkLiveness {
         }
     }
 
+    /// The peer delivered stream data that arrived at `at_ms`. A link carrying
+    /// the peer's bytes is alive whatever its heartbeats meet: a full
+    /// bottleneck queue tail-drops heartbeat datagrams while the streams'
+    /// retransmissions still deliver (slow-link gate, 64 kbit/s, an 8 s
+    /// queue). It counts as an answer for silence, never for the round trip,
+    /// and only on a link that answered once (Up needs a measured RTT).
+    pub fn data_received(&mut self, at_ms: u64, now_ms: u64) {
+        if at_ms > now_ms {
+            return;
+        }
+        if let Some((heard, rtt)) = self.last_ack {
+            if at_ms > heard {
+                self.last_ack = Some((at_ms, rtt));
+            }
+        }
+    }
+
     /// Record one carrier result without publishing an intermediate verdict.
     /// An owner draining multiple ACKs calls `advance` once after the batch.
     pub fn record_ack(&mut self, nonce: u64, received_ms: u64, now_ms: u64) -> bool {
@@ -318,6 +335,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Heartbeats lost, data delivered: the link stays Up while the peer's
+    /// bytes keep arriving, and goes Suspect once they stop too.
+    #[test]
+    fn data_from_the_peer_keeps_a_link_up_whose_heartbeats_are_lost() {
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        assert!(link.try_probe(1, 0));
+        link.acknowledge(1, 100, 100);
+        for now in (BEAT_MS..=30_000).step_by(500) {
+            link.try_probe(now, now);
+            link.data_received(now, now);
+            assert_eq!(link.advance(now), Transition::None, "redial at {now} ms with data flowing");
+            assert_eq!(link.verdict_at(now), Liveness::Up { rtt_ms: 100 });
+        }
+        assert_eq!(link.verdict_at(30_000 + SUSPECT_MS), Liveness::Suspect);
+        let mut fresh = ready();
+        fresh.identity_changed(true, 0);
+        fresh.data_received(10, 10);
+        assert_eq!(fresh.verdict_at(10), Liveness::Proving, "data alone never measures a round trip");
     }
 
     #[test]

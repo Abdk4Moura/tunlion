@@ -541,6 +541,8 @@ pub struct DirectTransport {
     /// Authorization identity for primary direct readiness. None for workers.
     attempt: Option<AttemptId>,
     last_activity: Arc<std::sync::atomic::AtomicU64>,
+    /// When the peer last delivered a data frame (`data_received_at_ms`), 0 never.
+    data_heard: Arc<std::sync::atomic::AtomicU64>,
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// #312: the peer cleanly ENDED its send half (FinishedEarly). Kept separate
     /// from `dead` because the two mean different things and only one of them is
@@ -1136,6 +1138,10 @@ impl Transport for DirectTransport {
         self.answerer
     }
 
+    fn data_received_at_ms(&self) -> Option<u64> {
+        Some(self.data_heard.load(std::sync::atomic::Ordering::Relaxed)).filter(|at| *at > 0)
+    }
+
     fn idle_ms(&self) -> u64 {
         if self.is_dead() {
             return u64::MAX;
@@ -1269,6 +1275,7 @@ fn reader_task(
     mut recv: RecvStream,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
     last_activity: Arc<std::sync::atomic::AtomicU64>,
+    data_heard: Arc<std::sync::atomic::AtomicU64>,
     dead: Arc<std::sync::atomic::AtomicBool>,
     answerer: bool,
     rx_ended: Arc<std::sync::atomic::AtomicBool>,
@@ -1412,6 +1419,7 @@ fn reader_task(
                     // Frame: [4B sid][8B abs_offset][payload]
                     if body.len() >= 12 {
                         last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                        data_heard.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                         let sid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                         let offset = u64::from_be_bytes([
                             body[4], body[5], body[6], body[7],
@@ -1597,6 +1605,7 @@ pub fn make_transport_unread(
     attempt: Option<AttemptId>,
 ) -> UnreadTransport {
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
+    let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rx_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1612,6 +1621,7 @@ pub fn make_transport_unread(
         recv,
         tx.clone(),
         last_activity.clone(),
+        data_heard.clone(),
         dead.clone(),
         answerer,
         rx_ended.clone(),
@@ -1623,6 +1633,7 @@ pub fn make_transport_unread(
     let bulk_reader = {
         let conn = conn.clone();
         let last_activity = last_activity.clone();
+        let data_heard = data_heard.clone();
         let lost_at_ms = lost_at_ms.clone();
         async move {
             if !primary {
@@ -1635,6 +1646,7 @@ pub fn make_transport_unread(
                 recv,
                 tx,
                 last_activity,
+                data_heard,
                 Arc::default(),
                 answerer,
                 Arc::default(),
@@ -1659,6 +1671,7 @@ pub fn make_transport_unread(
         source,
         attempt,
         last_activity,
+        data_heard,
         dead,
         rx_ended,
         primary,
