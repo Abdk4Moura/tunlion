@@ -1,4 +1,11 @@
-//! Unloading a launchd job.
+//! Unloading a launchd job. `launchctl bootout` returns while launchd is
+//! still tearing the job down: a second bootout then answers 36 (in
+//! progress), and a `bootstrap` of the same label answers 5 (Input/output
+//! error). Every unload goes through [`unload`], which returns only once
+//! launchd no longer has the job, so the `bootstrap` after it finds the label
+//! free.
+
+use std::time::Duration;
 
 /// What one `launchctl` run reported: its exit code (None when a signal
 /// ended it) and its stderr.
@@ -8,13 +15,61 @@ pub(crate) struct Ran {
     pub stderr: String,
 }
 
+/// `launchctl print`: the domain has no such service.
 const NOT_FOUND: i32 = 113;
+/// `launchctl bootout`: the job's teardown is already under way.
 const IN_PROGRESS: i32 = 36;
+/// How often launchd is asked whether the job is gone.
+const PROBE_EVERY: Duration = Duration::from_millis(50);
+/// launchd kills a job that has not exited within its exit timeout (20 s
+/// unless the plist sets less), so a job still there after this is stuck.
+const GONE_WITHIN: Duration = Duration::from_secs(30);
 
-/// The callers' behaviour today: bootout, ignore the answer, go on.
-pub(crate) fn unload_with(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Ran, _pause: &mut dyn FnMut()) -> Result<(), String> {
-    let _ = launchctl(&["bootout", target]);
-    Ok(())
+/// Where an unload stands after one `print`.
+#[derive(Debug, PartialEq, Eq)]
+enum Unload {
+    Gone,
+    TearingDown,
+    Failed(String),
+}
+
+/// Decide from the bootout's answer and a later `print` of the same target.
+/// Gone only when launchd says it has no such service; still loaded after a
+/// bootout launchd accepted (or was already doing) is the teardown under way;
+/// anything else is launchctl's refusal. Pure.
+fn unload_state(target: &str, bootout: &Ran, print: &Ran) -> Unload {
+    match (print.code, bootout.code) {
+        (Some(NOT_FOUND), _) => Unload::Gone,
+        (Some(0), Some(0) | Some(IN_PROGRESS)) => Unload::TearingDown,
+        (Some(0), code) => Unload::Failed(format!("`launchctl bootout {target}` failed ({code:?}): {}", bootout.stderr)),
+        (code, _) => Unload::Failed(format!("`launchctl print {target}` failed ({code:?}): {}", print.stderr)),
+    }
+}
+
+/// Unload `target` (`system/<label>` or `gui/<uid>/<label>`) and return once
+/// launchd no longer has it. A job that was not loaded is unloaded already.
+pub(crate) fn unload(target: &str) -> Result<(), String> {
+    unload_with(target, &mut run_launchctl, &mut || std::thread::sleep(PROBE_EVERY))
+}
+
+fn unload_with(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Ran, pause: &mut dyn FnMut()) -> Result<(), String> {
+    let bootout = launchctl(&["bootout", target]);
+    let probes = GONE_WITHIN.as_millis() / PROBE_EVERY.as_millis();
+    for _ in 0..probes {
+        match unload_state(target, &bootout, &launchctl(&["print", target])) {
+            Unload::Gone => return Ok(()),
+            Unload::TearingDown => pause(),
+            Unload::Failed(why) => return Err(why),
+        }
+    }
+    Err(format!("launchd still has {target} {}s after `launchctl bootout`", GONE_WITHIN.as_secs()))
+}
+
+fn run_launchctl(args: &[&str]) -> Ran {
+    match crate::platform::command("/bin/launchctl").args(args).output() {
+        Ok(out) => Ran { code: out.status.code(), stderr: String::from_utf8_lossy(&out.stderr).trim().to_string() },
+        Err(e) => Ran { code: None, stderr: format!("could not run launchctl: {e}") },
+    }
 }
 
 #[cfg(test)]

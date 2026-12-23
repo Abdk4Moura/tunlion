@@ -215,7 +215,7 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    crate::platform::launchd::unload(&format!("system/{LABEL}")).map_err(anyhow::Error::msg)?;
     // A socket left by the previous helper must not count as the new one up.
     let _ = std::fs::remove_file(SOCKET);
     run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
@@ -232,7 +232,7 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
 /// Root: unload and delete everything `install` created.
 fn uninstall() -> Result<()> {
     require_root()?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    crate::platform::launchd::unload(&format!("system/{LABEL}")).map_err(anyhow::Error::msg)?;
     // The helper removes its DNS keys on SIGTERM; remove them here as well
     // (removing an absent key is not an error), so none outlives it.
     if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {
