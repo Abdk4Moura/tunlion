@@ -4,9 +4,10 @@
 //! user. The helper is a LaunchDaemon that does exactly this for ONE uid (the
 //! one that installed it): create a utun, give it the overlay addresses, add or
 //! remove routes on it, and pass the utun's descriptor to the daemon over a
-//! Unix socket (SCM_RIGHTS). It holds no keys and no state beyond the open
-//! connection. Packets, the inbound gate and every access decision stay in the
-//! daemon, exactly as on Linux.
+//! Unix socket (SCM_RIGHTS). It holds no keys, and no state beyond the open
+//! connection except the labels the upstream DNS settled as absent
+//! ([`super::label_record`]). Packets, the inbound gate and every access
+//! decision stay in the daemon, exactly as on Linux.
 //!
 //! The protocol is one request per line, one reply per line:
 //!
@@ -445,7 +446,8 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
         Request::Dns(Some(domains)) => {
             for (label, upstream) in domains.labels().iter().zip(host.upstream) {
                 let l = label.as_str();
-                // Fail closed: only a name the upstream DNS says does not exist.
+                // Fail closed: only a name the upstream DNS says does not
+                // exist, now or within `label_record::SETTLED_FOR_SECS`.
                 match upstream {
                     crate::l3::dns::Upstream::Absent => {}
                     crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
