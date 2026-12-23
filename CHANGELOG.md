@@ -13,21 +13,6 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
-- The join key (was `auth key`) is one concept for any device that joins
-  your mesh with a key, your own laptop as much as a server or a CI runner.
-  The verbs are `tunlion join-key create`, `tunlion join-key revoke` and
-  `tunlion join-keys` (were `tunlion key create`, `tunlion key revoke`, `tunlion keys`).
-  `up` takes `--join-key` and `--join-key-file` (were `--auth-key`, `--auth-key-file`),
-  and the environment variable is `TUNLION_JOIN_KEY` (was `TUNLION_AUTH_KEY`).
-  The `--json` actions are `join-key-create` and `join-key-revoke`. The old
-  spellings are gone, with no aliases.
-- A join key can make one of your own devices. At a terminal, `up` with a
-  key asks "One of my devices" or "Temporary" (Enter, a pipe and `--json`
-  are Temporary). "One of my devices" joins as a temporary member and waits
-  for your approval: `tunlion requests` lists it, and `tunlion requests
-  approve <id>` takes the number the device shows, then your owner proof,
-  with your phone asked first when you have one. A decline or an hour with no answer leaves
-  it temporary. A key alone never makes one of your devices.
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once
@@ -137,6 +122,95 @@ release build failed and nothing was published under it.
   #675/#677 and is not part of 0.9.4. The browser remains pairwise-only.
 - Invitations through one shared core policy are prepared in #662 and are not
   part of 0.9.4. The existing CLI invitation policy is unchanged.
+
+## [0.9.6] - 2026-12-21
+
+### Desktop app
+- First public release of the tunlion desktop app for Linux, Windows and
+  macOS. It puts the tray icon, popover and window beside the tunlion CLI:
+  see your devices and their routes, answer requests, make pairing codes and
+  join keys, send files, and lock down or manage your own devices. It starts
+  or attaches to the tunlion daemon, includes the same tunlion CLI, and
+  updates itself with signed updates.
+- Linux packages are .deb, .rpm and AppImage. Windows has a per-user
+  installer. macOS has installers for Apple Silicon and Intel. The macOS app
+  is ad-hoc signed and the Windows app is unsigned for now; the install notes
+  explain how to open them.
+- Lost or stolen... (freeze) and Remove... are on each device's card and in
+  its menu. The app asks for owner approval through your phone, Touch ID or
+  your OS password before the action runs.
+
+### Android app
+- Every CLI release now includes a signed Android APK, tunlion-android.apk,
+  with its SHA-256 checksum, built from the same commit as the CLI archives.
+- One join field for codes, links and invitations. Join by code, invitation
+  file or join key, and an own-device join asks for your consent before it
+  takes effect.
+- The phone shows your device list and owner actions: remove, freeze and
+  unfreeze a device, and revoke a grant. Approval requests appear wherever
+  you are in the app, and the phone tells you when an approval cannot reach
+  it.
+- A device asking to be one of yours can be confirmed from the phone. The
+  invite screen takes the code expiry from the server instead of the phone's
+  clock.
+- Android can now run as a system-wide VPN. While availability is on, the
+  phone routes your mesh addresses through tunlion, and device names resolve
+  in any app. Other names keep using the phone's normal DNS.
+- Choose an exit node on the phone to send internet traffic through one of
+  your devices, and turn it off to remove that route. Android asks for VPN
+  permission the first time, shows a persistent notification while the VPN
+  is on, and works with always-on VPN. Tunlion's own links and DNS requests
+  stay outside the VPN so they never loop through the tunnel.
+
+### Browser
+- Link status in the browser now reflects whether a link is alive when you
+  look at it, instead of showing an old verdict.
+
+### CLI
+- The join key (formerly auth key) is one concept for any device that joins
+  your mesh with a key: `tunlion join-key create`, `tunlion join-key revoke`
+  and `tunlion join-keys`, with `--join-key` and `--join-key-file` on `up`,
+  and `TUNLION_JOIN_KEY`. The old names are gone.
+- A join key can add one of your own devices. At a terminal, `up` with a key
+  asks "One of my devices" or "Temporary". An own device waits for your
+  approval in `tunlion requests`; `tunlion requests approve <id>` takes the
+  number the device shows and your owner proof, asking your phone first when
+  you have one. A decline or an hour without an answer leaves it temporary.
+- New `tunlion ssh <device>` runs your own ssh client over tunlion, and
+  `tunlion nc <device> <port>` is the ProxyCommand form for ssh configs.
+  They replace `shell --ssh` and `forward --stdio`.
+- New `tunlion restart` stops and starts the running daemon in the same mode
+  and waits for the new process to serve.
+- Renamed devices keep their owner-signed name on every surface, and devices
+  joined by key show the name they chose.
+- Adding one of your own devices locally now records it under the new key
+  too, so when the device that first admitted it is removed, the remaining
+  device keeps its membership and still answers join keys.
+- Removing, revoking or freezing a device now takes effect immediately on the
+  running daemon. Removing a device also retires the owner credentials it
+  held. Frozen and removed devices are no longer redialled. A device that
+  knows it was removed lists no devices from that mesh and keeps only its own
+  pairings.
+- Direct connections try hole punching by default, so more links connect
+  directly instead of through the relay. Active sends move onto a newly
+  available direct path without being cut, and recover when a direct
+  connection is replaced.
+- The overlay uses the kernel TUN device when your platform and permissions
+  allow it, and `tunlion up` offers the one-time permission on macOS and
+  Linux. Declining or running without a terminal keeps the userspace overlay.
+  On Linux, device names are registered with systemd-resolved, and restarting
+  releases old tunnel addresses and routes before creating new ones.
+- Shell sessions reattach after a dropped connection and resume from where
+  they left off. Requests for `exec`, shell and send wait for a link that is
+  still being established instead of failing early, and duplicate links to
+  the same device are resolved to one.
+- Refusals say what to do next with the same words across the CLI, browser,
+  desktop and Android. A send whose bytes all left but whose confirmation did
+  not arrive now says delivery was not confirmed and the receiver may have
+  the file, instead of calling the receiver unreachable.
+- Device listings and owner actions respond faster on a mesh with a long
+  access history. When another tunlion process is writing the device list,
+  commands now say tunlion is busy instead of claiming the device is unknown.
 
 ## [0.9.4] - 2026-11-13
 
