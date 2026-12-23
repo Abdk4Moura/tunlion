@@ -50,6 +50,9 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
+/// The name of the helper's launchd socket, which it asks launchd for.
+pub const LISTENER: &str = "Listener";
+
 /// The launchd `Sockets` entry of the helper's plist: the socket the helper
 /// listens on and who may connect to it. Pure.
 pub fn launchd_sockets(_owner: u32) -> String {
@@ -1560,6 +1563,31 @@ mod tests {
             .await
             .expect("the helper ended the session and the utun it owned never saw it");
         drop(session);
+    }
+
+    /// The race: a daemon reopening right after launchd restarted or loaded
+    /// the helper connected before the helper was listening, and the reopen
+    /// failed. launchd owns the socket instead: it exists, listening, for as
+    /// long as the job is loaded, so a connection made while the helper
+    /// starts waits for it. Only the installing uid may connect.
+    #[test]
+    fn launchd_holds_the_helper_socket_for_the_owner_only() {
+        let sockets = launchd_sockets(501);
+        let listener = format!("<key>{LISTENER}</key>");
+        assert!(sockets.contains("<key>Sockets</key>") && sockets.contains(&listener), "{sockets}");
+        assert!(sockets.contains(&format!("<key>SockPathName</key><string>{SOCKET}</string>")), "{sockets}");
+        assert!(sockets.contains("<key>SockPathOwner</key><integer>501</integer>"), "{sockets}");
+        assert!(sockets.contains("<key>SockPathMode</key><integer>384</integer>"), "0600: {sockets}");
+    }
+
+    /// Guard: the helper never creates its own socket; it serves the one
+    /// launchd holds.
+    #[test]
+    fn the_helper_serves_the_socket_launchd_holds() {
+        let src = include_str!("utun_helper.rs");
+        let code = src.split(concat!("#[cfg(test)]\nmod ", "tests {")).next().expect("code");
+        assert!(!code.contains(concat!("UnixListener::", "bind(")), "the helper binds its own socket");
+        assert!(code.contains(concat!("launch_activate_", "socket(")), "the helper does not take launchd's socket");
     }
 
     use super::*;
