@@ -119,6 +119,19 @@ fn die_after_bytes() -> Option<u64> {
 /// both DETECTED and AUTO-RECOVERED on the re-dialled path, not merely detected.
 /// Never a product knob; only the data-path-freeze sim sets it. Compiled in ONLY
 /// under `--features test-hooks`, stripped from default/release builds.
+/// Slow-data-path hook (test-only): `TUNLION_TEST_DATA_LANE_DELAY_MS` holds
+/// each frame read off the peer's data lane for that long before it is handed
+/// on, while the control lane is read at once. It reproduces, on loopback, a
+/// path where data is still in flight when the stream's close is sent (the
+/// exec-stream gate's W3). 0 without `--features test-hooks`.
+fn data_lane_delay_ms() -> u64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("TUNLION_TEST_DATA_LANE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return ms;
+    }
+    0
+}
+
 #[cfg(feature = "test-hooks")]
 fn freeze_after_bytes() -> Option<u64> {
     std::env::var("TUNLION_TEST_FREEZE_AFTER_BYTES")
@@ -1281,6 +1294,7 @@ fn reader_task(
     rx_ended: Arc<std::sync::atomic::AtomicBool>,
     primary: bool,
     lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
+    hold_data_ms: u64,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     // The network lost the path: stamp when, once. `max(1)` keeps a loss in
     // the first millisecond of process uptime distinct from "not lost".
@@ -1418,6 +1432,9 @@ fn reader_task(
                 KIND_DATA => {
                     // Frame: [4B sid][8B abs_offset][payload]
                     if body.len() >= 12 {
+                        if hold_data_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(hold_data_ms)).await;
+                        }
                         last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                         data_heard.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                         let sid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
@@ -1627,6 +1644,7 @@ pub fn make_transport_unread(
         rx_ended.clone(),
         primary,
         lost_at_ms.clone(),
+        0,
     );
     // The peer's data lane (`frame_lane`), on a primary link only. Its end
     // says nothing of the link: the control stream's reader owns liveness.
@@ -1652,6 +1670,7 @@ pub fn make_transport_unread(
                 Arc::default(),
                 false,
                 lost_at_ms,
+                data_lane_delay_ms(),
             )
             .await;
         }

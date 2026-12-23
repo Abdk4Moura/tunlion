@@ -22,6 +22,12 @@
 #      have been taken (the instrument, not assumed).
 #   W2 warm exec, 40 MB to a reader that never reads faster than ~8 MB/s.
 #   C1 cold exec (TUNLION_NO_WARM_REUSE=1), same stalled reader as W1.
+#   W3 warm exec over a slow data path: B's daemon holds each frame of the
+#      link's data lane 50 ms (TUNLION_TEST_DATA_LANE_DELAY_MS, the
+#      `test-hooks` binary), so the output is still in flight when its close
+#      is sent. 2 MB, byte-exact and sha256, and never a clean exit over
+#      output that did not arrive. (2026-12-23: with data on its own lane the
+#      close overtook it, and exec reported exit 0 with 0 of 2 MB.)
 #
 # Topology: A = acceptor (`up` with L2), B joins with a shell grant and runs
 # exec. W1/W2 run with B's own daemon up (warm), C1 without reuse.
@@ -81,7 +87,7 @@ TOTAL=40000000
 REMOTE=(sh -c "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c $TOTAL")
 WANT=$("${REMOTE[@]}" | sha256sum | cut -d' ' -f1)
 
-# A reader that prints "<bytes> <sha256>". $1 = stall | slow.
+# A reader that prints "<bytes> <sha256>". $1 = stall | slow | plain.
 #   stall: read 4 MB, stop reading for 15 s, then read the rest.
 #   slow:  never faster than ~8 MB/s (64 KiB reads, 8 ms apart).
 reader() {
@@ -118,6 +124,16 @@ run_exec() {
   echo "## $label rc=$rc bytes=$got/$TOTAL sha=${sum:0:12} took=${took}s"
 }
 
+# B's daemon with `$@` in its environment: started, its link to A Up (read
+# off its own log as it is written), and warmed by one tiny exec.
+start_b() {
+  local log="$WORK/B-up.$#.log"
+  env "$@" TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$WORK/B-drop" >"$log" 2>&1 &
+  pids+=($!)
+  grep -qE -- '-> Up \(heartbeat\)' < <(timeout 60 tail -n +1 -F "$log" 2>/dev/null) || return 1
+  env TUNLION_CONFIG_DIR="$DB" timeout 60 "$BIN" --server "$SERVER" exec boxa -- true </dev/null >/dev/null 2>&1
+}
+
 check() {  # $1 gate label, $2 description
   if [ "$rc" = 0 ] && [ "$got" = "$TOTAL" ] && [ "$sum" = "$WANT" ]; then
     ok "$1: $2 streamed whole (rc=0, $got bytes, sha256 matches, ${took}s)"
@@ -128,12 +144,9 @@ check() {  # $1 gate label, $2 description
   fi
 }
 
-# B's own daemon: exec rides its warm link.
-env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$WORK/B-drop" >"$WORK/B-up.log" 2>&1 &
-pids+=($!)
-sleep 4
-# Warm the link with a tiny exec first, so W1 measures streaming, not setup.
-env TUNLION_CONFIG_DIR="$DB" timeout 60 "$BIN" --server "$SERVER" exec boxa -- true </dev/null >/dev/null 2>&1
+# B's own daemon: exec rides its warm link, warmed by a tiny exec first, so
+# W1 measures streaming, not setup.
+start_b || { echo "setup: B's link to A never came Up"; tail -20 "$WORK/B-up.0.log"; exit 2; }
 
 # ===================================================================== W1 ======
 say "W1: warm exec, 40 MB to a reader that stops for 15 s"
@@ -167,6 +180,27 @@ if [ "$rc" != "0" ] && [ "$got" = "0" ] && [ "$took" -lt 20 ] \
 else
   bad "C1: a member with no daemon link was not refused cleanly (rc=$rc, $got bytes, ${took}s)"
   tail -5 "$WORK/C1.err"
+fi
+
+# ===================================================================== W3 ======
+say "W3: warm exec, 2 MB over a slow data path (data still in flight at the close)"
+env TUNLION_CONFIG_DIR="$DB" timeout 20 "$BIN" down -y >/dev/null 2>&1
+if ! start_b TUNLION_TEST_DATA_LANE_DELAY_MS=50; then
+  bad "W3: B's daemon with the slow data path never brought its link to A Up"
+  tail -20 "$WORK/B-up.1.log"
+else
+  TOTAL=2000000
+  REMOTE=(sh -c "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c $TOTAL")
+  WANT=$("${REMOTE[@]}" | sha256sum | cut -d' ' -f1)
+  run_exec W3 plain
+  if [ "$rc" = 0 ] && [ "$got" != "$TOTAL" ]; then
+    bad "W3: exec exited 0 over output that did not arrive ($got/$TOTAL bytes)"
+  elif ! grep -q "riding the local daemon's warm link" "$WORK/W3.err"; then
+    bad "W3: the warm path was not taken, so nothing about it was measured"
+    tail -10 "$WORK/W3.err"
+  else
+    check W3 "warm exec over a slow data path"
+  fi
 fi
 
 echo
