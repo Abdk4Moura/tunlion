@@ -1437,7 +1437,7 @@ fn reconcile_l3_status(
         if status.is_ready() {
             *last_ready = Some(std::mem::replace(
                 status,
-                L3Status::down(mode, "the L3 endpoint stopped after it was reported ready"),
+                L3Status::down(mode, "the L3 endpoint is not open"),
             ));
             true
         } else {
@@ -1453,14 +1453,20 @@ fn reconcile_l3_status(
     }
 }
 
-/// The status an overlay publishes once it has started.
+/// The status an overlay publishes once it has started: its ready status,
+/// put through [`reconcile_l3_status`] against the endpoint liveness overlay
+/// health acts on, so an overlay that started without an endpoint reads down
+/// and turns ready once the endpoint opens.
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn l3_started_status(
     ready: L3Status,
-    _live: bool,
-    _last_ready: &mut Option<L3Status>,
+    live: bool,
+    last_ready: &mut Option<L3Status>,
 ) -> L3Status {
-    ready
+    let mode = ready.mode.clone();
+    let mut status = ready;
+    reconcile_l3_status(&mut status, last_ready, live, &mode);
+    status
 }
 
 /// What the loop knows of one link when it decides whether to sync it.
