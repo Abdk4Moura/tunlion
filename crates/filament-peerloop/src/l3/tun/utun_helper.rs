@@ -50,6 +50,12 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
+/// The Darwin notification (notify(3)) the helper posts once it holds
+/// launchd's listening socket: the event a daemon waiting for it wakes on.
+/// Anyone may post it; it only makes a daemon without an endpoint try to open
+/// one.
+pub const SERVING_NOTE: &str = "autumated.tunlion.utun-helper.serving";
+
 /// The name of the helper's launchd socket, which it asks launchd for.
 pub const LISTENER: &str = "Listener";
 
@@ -1118,6 +1124,10 @@ mod shell {
             });
         }
         let listener = launchd_listener()?;
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        if unsafe { notify_post(note.as_ptr()) } != 0 {
+            eprintln!("could not post {SERVING_NOTE}");
+        }
         eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
@@ -1132,6 +1142,13 @@ mod shell {
     }
 
     unsafe extern "C" {
+        fn notify_post(name: *const libc::c_char) -> u32;
+        fn notify_register_file_descriptor(
+            name: *const libc::c_char,
+            notify_fd: *mut libc::c_int,
+            flags: libc::c_int,
+            out_token: *mut libc::c_int,
+        ) -> u32;
         fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
     }
 
@@ -1423,53 +1440,28 @@ mod shell {
 
     // ---- the daemon (user) ----------------------------------------------
 
-    /// Call `serving` each time the helper's socket directory changes while
-    /// the socket is there (launchd loaded the job, so the helper serves),
-    /// until it returns false. Blocks on a kqueue on one thread of its own:
-    /// no polling.
+    /// Call `serving` each time the helper says it serves
+    /// ([`SERVING_NOTE`]), until it returns false. Blocks reading the
+    /// notification's descriptor on one thread of its own: no polling.
     pub fn watch_serving(mut serving: impl FnMut() -> bool + Send + 'static) -> Result<()> {
+        use std::io::Read;
         use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let dir = std::path::Path::new(SOCKET).parent().expect("absolute path");
-        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        let raw = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) };
-        if raw < 0 {
-            bail!("open {}: {}", dir.display(), std::io::Error::last_os_error());
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        let (mut fd, mut token) = (-1, 0);
+        let status = unsafe { notify_register_file_descriptor(note.as_ptr(), &mut fd, 0, &mut token) };
+        if status != 0 {
+            bail!("register for {SERVING_NOTE}: notify status {status}");
         }
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            bail!("kqueue: {}", std::io::Error::last_os_error());
-        }
-        let kq = unsafe { OwnedFd::from_raw_fd(raw) };
-        let change = libc::kevent {
-            ident: dir_fd.as_raw_fd() as libc::uintptr_t,
-            filter: libc::EVFILT_VNODE,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: libc::NOTE_WRITE,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        if unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
-            bail!("watch {}: {}", dir.display(), std::io::Error::last_os_error());
-        }
+        // Each post writes the 4-byte token to the descriptor.
+        let mut posts = unsafe { std::fs::File::from_raw_fd(fd) };
         std::thread::Builder::new().name("utun-helper-watch".into()).spawn(move || {
-            let _dir = dir_fd;
-            loop {
-                let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-                let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
-                if n < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    eprintln!("the overlay stopped watching for the network helper: {e}");
-                    return;
-                }
-                if n > 0 && std::path::Path::new(SOCKET).exists() && !serving() {
+            let mut token = [0u8; 4];
+            while posts.read_exact(&mut token).is_ok() {
+                if !serving() {
                     return;
                 }
             }
+            eprintln!("the overlay stopped waiting for the network helper");
         })?;
         Ok(())
     }
