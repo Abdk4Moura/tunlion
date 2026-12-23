@@ -12264,6 +12264,18 @@ async fn an_old_link_survives_a_reconnect_only_while_the_registry_says_up() {
     assert!(!conn.old_link_survives_reconnect("sid-mac"), "a Suspect link is replaced by the reconnect");
 }
 
+/// A link's journal line names what the link rides: a WebRTC link logged the
+/// direct route it had tried (`route=direct-quic`), so a relayed Mac link read
+/// as direct QUIC through a whole incident.
+#[tokio::test]
+async fn the_link_line_names_the_transport_the_link_rides() {
+    let (conn, _far, _rx) = test_conn().await;
+    let webrtc = relay_link("sid-r", "mac", "mac", FakeQuic::flowing());
+    let direct = direct_link("sid-d", "mac", "mac", FakeQuic::flowing());
+    assert!(conn.link_facts("sid-r", &webrtc).contains(" route=webrtc "), "{}", conn.link_facts("sid-r", &webrtc));
+    assert!(conn.link_facts("sid-d", &direct).contains(" route=direct-quic "), "{}", conn.link_facts("sid-d", &direct));
+}
+
 /// Down does not retire a link whose transport is open: a peer that stopped
 /// answering on an open transport may be behind a slow path, and retiring
 /// the link there dropped every session it carried for a rebuild over the

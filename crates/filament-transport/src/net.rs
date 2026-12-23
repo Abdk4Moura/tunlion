@@ -157,6 +157,10 @@ pub const ROUTE_RELAY: &str = "relay";
 /// time). Shown as is: never mapped to relay or to direct.
 pub const ROUTE_UNKNOWN: &str = "unknown";
 
+/// A link riding a WebRTC peer connection, named where its selected ICE pair
+/// is not read (a log line): what it rides, never the direct route it tried.
+pub const ROUTE_WEBRTC: &str = "webrtc";
+
 /// P0 (GAP-1): default no-progress threshold (ms) for the bytes-moved stall
 /// watchdog. An in-flight transfer whose link's `idle_ms()` exceeds this, while
 /// the control channel is still alive, is declared STALLED (the 0% hang). 6 s

@@ -35,6 +35,28 @@ pub(super) enum Replace {
     RelayRescue,
 }
 
+impl Replace {
+    /// What the install says of the link it replaces. An install is not a
+    /// proof: the replacement may not have answered yet, and the link it
+    /// replaces may never have been verified (a stuck rung of the ladder).
+    pub(super) fn replaced_reason(self) -> &'static str {
+        match self {
+            Replace::NeverLive => "replaced by a new build",
+            Replace::StuckAttempt => "stuck connecting, rebuilt by the retry ladder",
+            Replace::RelayRescue => "replaced by the relay rescue",
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_names_why_it_replaced_the_link_and_claims_no_proof() {
+    for r in [Replace::NeverLive, Replace::StuckAttempt, Replace::RelayRescue] {
+        assert!(!r.replaced_reason().contains("proven"), "{r:?}");
+    }
+    assert!(Replace::StuckAttempt.replaced_reason().contains("stuck"));
+}
+
 /// `ice_config` reuses a config younger than this without asking again.
 const ICE_CONFIG_FRESH: Duration = Duration::from_secs(60);
 /// Ceiling on the config GET when the cache is not fresh.
@@ -1479,7 +1501,7 @@ impl Conn {
         // cancelling any in-flight build. A drop_link here cancelled the
         // peer's other in-flight build (unlink -> cancel_build), which is how
         // a direct install starved a relay build that was still forming.
-        let (old, _events) = self.unlink_inner(&built.peer_id, false, "replaced by a proven build");
+        let (old, _events) = self.unlink_inner(&built.peer_id, false, built.replace.replaced_reason());
         if let Some(old) = old {
             if built.replace == Replace::RelayRescue && old.direct {
                 // Make before break: the relay has not connected yet, and the

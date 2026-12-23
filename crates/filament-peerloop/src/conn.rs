@@ -3145,12 +3145,11 @@ impl Conn {
         let key = crate::access_gate::peer_device_key(link)
             .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
         format!(
-            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            "pid={pid} name={:?} verified={:?} key={} route={} gen={} age={}s",
             link.name,
             link.verified_name,
             key.as_deref().unwrap_or("none"),
-            link.direct_route,
-            link.direct,
+            crate::daemon_ctl::route_label(link.direct, &link.direct_route, Some(net::ROUTE_WEBRTC.to_string())),
             link.generation,
             link.established_at.map_or(0, |t| t.elapsed().as_secs()),
         )
