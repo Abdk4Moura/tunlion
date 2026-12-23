@@ -81,3 +81,46 @@ fn every_use_of_a_claimed_key_says_why() {
     }
     assert!(bad.is_empty(), "say why the claim is needed (// claimed_key: ...):\n{}", bad.join("\n"));
 }
+
+/// Which device a link is has one decision, `recv::identity::binds_another_device`:
+/// every production site that binds a link's device key from a proof asks it
+/// in the same function. A brokered link is bound to its broker's identity,
+/// proven on the broker's own link, not to a key proved on this one.
+#[test]
+fn every_device_key_binding_asks_the_one_decision() {
+    const BINDERS: &[&str] = &[".admit_fleet(", ".admit_delegated(", ".bind_mesh_member_key(", "mark_link_proven(l,"];
+    const DECISION: &str = "binds_another_device(";
+    const BROKERED: &str = "pub fn bind_brokered_link(";
+    let mut bad = Vec::new();
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        let rel = full.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&full).to_string();
+        if rel.contains("/tests/") || rel.ends_with("tests.rs") {
+            continue;
+        }
+        // Production code only: a `#[cfg(test)] mod` block (to its closing
+        // brace at column 0) is skipped.
+        let lines: Vec<&str> = text.lines().collect();
+        let mut in_tests = false;
+        let mut test_lines = vec![false; lines.len()];
+        for (i, line) in lines.iter().enumerate() {
+            if !in_tests && line.starts_with("mod ") && i > 0 && lines[i - 1].trim() == "#[cfg(test)]" {
+                in_tests = true;
+            }
+            test_lines[i] = in_tests;
+            if in_tests && *line == "}" {
+                in_tests = false;
+            }
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if test_lines[i] || !BINDERS.iter().any(|b| line.contains(b)) || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let start = (0..=i).rev().find(|&j| lines[j].trim_start().starts_with("pub fn ") || lines[j].trim_start().starts_with("fn ") || lines[j].trim_start().starts_with("pub(crate) fn ") || lines[j].trim_start().starts_with("pub async fn ") || lines[j].trim_start().starts_with("async fn ")).unwrap_or(0);
+            let body = lines[start..=i].join("\n");
+            if !body.contains(DECISION) && !lines[start].contains(BROKERED) {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "these sites bind a link's device key without asking binds_another_device:\n{}", bad.join("\n"));
+}

@@ -447,7 +447,9 @@ impl EnrollmentService {
                         self.log.say(&format!("  could not record {stored_name} as invited for a person: {error}"));
                     }
                 }
-                if let Some(link) = conn.link_mut(&pid) {
+                if let Some(why) = crate::recv::identity::binds_another_device(conn, &pid, &device_pub) {
+                    self.log.say(&format!("  the enrolled key was not bound to link {pid}: {why}"));
+                } else if let Some(link) = conn.link_mut(&pid) {
                     link.verified_name = Some(stored_name.clone());
                     link.admit_delegated(owner_pub, device_pub, access_end, ak.caps.clone());
                 }
