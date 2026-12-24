@@ -180,32 +180,47 @@ mod tests {
         );
     }
 
+    /// Every `bootout` or `bootstrap` run in `files` (path, source), named by
+    /// the file it is in through the source-scan helper (from the repository
+    /// root, `/` on every platform).
+    fn launch_sites(files: Vec<(std::path::PathBuf, String)>) -> Vec<String> {
+        let needle = concat!("\"boot", "out\"");
+        let load = concat!("[\"boot", "strap\"");
+        let mut sites = Vec::new();
+        for (path, text) in files {
+            let body = tunlion_source_scan::production(&text);
+            for _ in body.matches(needle).chain(body.matches(load)) {
+                sites.push(tunlion_source_scan::workspace_rel(&path));
+            }
+        }
+        sites.sort();
+        sites
+    }
+
+    /// A site is named the same on every platform: a Windows checkout gives
+    /// paths with `\\` separators, and the guard compared them with `/`
+    /// literals, so it failed there with the code right.
+    #[test]
+    fn a_launch_site_is_named_with_slashes_on_every_platform() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = format!("fn f() {{ run(&[{}]); }}\n", concat!("\"boot", "out\""));
+        assert_eq!(launch_sites(vec![(src.join(r"platform\launchd.rs"), text)]), ["cli/src/platform/launchd.rs"]);
+    }
+
     /// Guard: every launchd unload and load in the CLI is these two. A
     /// `bootout` or `bootstrap` run anywhere else is the old race back.
     #[test]
     fn every_bootout_goes_through_unload() {
-        let needle = concat!("\"boot", "out\"");
-        let load = concat!("[\"boot", "strap\"");
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src.clone()];
-        let mut sites = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("read src") {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let body = tunlion_source_scan::production(&tunlion_source_scan::read(&path));
-                    for _ in body.matches(needle).chain(body.matches(load)) {
-                        sites.push(path.strip_prefix(&src).expect("under src").display().to_string());
-                    }
-                }
-            }
-        }
-        sites.sort();
+        let files = tunlion_source_scan::workspace_files(&["cli/src"])
+            .into_iter()
+            .map(|(_, path)| {
+                let text = tunlion_source_scan::read(&path);
+                (path, text)
+            })
+            .collect();
         assert_eq!(
-            sites,
-            ["platform/launchd.rs", "platform/launchd.rs"],
+            launch_sites(files),
+            ["cli/src/platform/launchd.rs", "cli/src/platform/launchd.rs"],
             "launchctl bootout or bootstrap outside platform::launchd::{{unload, replace}}"
         );
     }
