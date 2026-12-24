@@ -666,7 +666,8 @@ class LocalMesh:
             return "not-member"
         # A peer of another build, refused at the link handshake (the channel
         # key exchange's or the direct protocol's version refusal).
-        if "of the link key exchange" in o or "another version of the direct link protocol" in o:
+        if ("of the link key exchange" in o or "another version of the direct link protocol" in o
+                or "without the current pairing key exchange" in o):
             return "version"
         # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
         if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):

@@ -419,7 +419,13 @@ handshake, visibly: the direct handshake fails with `no_application_protocol`
 (`DIRECT-VERSION-REFUSED`, said on the end that detects it), and the end of
 the channel key exchange that reads the other version's message refuses with
 "the other device runs version N of the link key exchange, this one runs 2;
-update both devices" and holds that refusal under the peer's name.
+update both devices" and holds that refusal under the peer's name. An
+answerer that refuses an offer of another version first writes an answer
+header carrying its own version, so the offerer says the same sentence. A
+pairing ceremony refuses a peer of another build at its first frame: PAKE
+frames carry `v: 4` (`filament_pair::WIRE_VERSION`), and any other is
+refused with "the other device runs a tunlion version without the current
+pairing key exchange; update both devices, then pair again".
 
 ### Transport eligibility and first contact
 
