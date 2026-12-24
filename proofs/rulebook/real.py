@@ -865,7 +865,9 @@ class LocalMesh:
         with ThreadPoolExecutor(max_workers=2 * len(pairs)) as ex:
             l3 = {f"{a}>{b}": ex.submit(self._l3, a, b, names) for a, b in pairs}
             dns = {f"{a}>{b}": ex.submit(self._dns, a, b, names) for a, b in pairs}
-            return {k: f.result() for k, f in l3.items()}, {k: f.result() for k, f in dns.items()}
+            dns = {k: f.result() for k, f in dns.items()}
+            # A lane that cannot observe name resolution answers None: omitted, not compared.
+            return {k: f.result() for k, f in l3.items()}, {k: v for k, v in dns.items() if v is not None}
 
     def _watch_heal(self, st):
         """A heal is about to happen: note, for every online device that has
