@@ -12,12 +12,14 @@
 //! RFC 9002's fixed thresholds and no undo, every reordered packet was a loss
 //! and a congestion cut: direct reached 26.7 KB/s and relayed 15.8 of a
 //! 125 KB/s link, and at 2 Mbit/s the same, 25.7 and 15.9. With the legs in
-//! order: direct 114 KB/s, relayed 105.
+//! order: direct 114 KB/s, relayed 105. With quinn-proto undoing the cuts a
+//! spurious loss caused and its reorder window following the reordering seen
+//! (RFC 8985 6.2): direct 105-108 KB/s, relayed 100-101, every cut undone.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,6 +83,7 @@ async fn pipe(
     out: Arc<UdpSocket>,
     to: Arc<Mutex<Option<SocketAddr>>>,
     stats: Arc<PipeStats>,
+    shaped: Arc<AtomicBool>,
 ) {
     let mut rng = seed | 1;
     let mut draw = move || {
@@ -107,6 +110,13 @@ async fn pipe(
         tokio::select! {
             p = rx.recv() => {
                 let Some(p) = p else { return };
+                if !shaped.load(Ordering::Relaxed) {
+                    let dest = *to.lock().expect("dest");
+                    if let Some(dest) = dest {
+                        let _ = out.send_to(&p, dest).await;
+                    }
+                    continue;
+                }
                 netem_last = netem_departure(Instant::now(), draw(), netem_last, shape.in_order);
                 netem.push(Reverse((netem_last, entered, p)));
                 entered += 1;
@@ -143,9 +153,11 @@ async fn pipe(
 
 /// A shaped leg in front of `target`: what is sent to [`Leg::addr`] reaches
 /// `target` (from the leg's own back address) and what `target` answers goes
-/// back to the last sender, each direction shaped.
+/// back to the last sender, each direction shaped from [`Leg::shape`] on: as
+/// in the gate, the link is up before its path is shaped.
 struct Leg {
     addr: SocketAddr,
+    shaped: Arc<AtomicBool>,
     up: Arc<PipeStats>,
     down: Arc<PipeStats>,
 }
@@ -157,10 +169,30 @@ async fn leg(target: SocketAddr, shape: Shape, seed: u64) -> Leg {
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     let (down_tx, down_rx) = mpsc::unbounded_channel();
-    let (up, down) = (Arc::new(PipeStats::default()), Arc::new(PipeStats::default()));
+    let (up, down) = (
+        Arc::new(PipeStats::default()),
+        Arc::new(PipeStats::default()),
+    );
     let target = Arc::new(Mutex::new(Some(target)));
-    tokio::spawn(pipe(shape, seed, up_rx, back.clone(), target, up.clone()));
-    tokio::spawn(pipe(shape, seed.rotate_left(17), down_rx, front.clone(), client.clone(), down.clone()));
+    let shaped = Arc::new(AtomicBool::new(false));
+    tokio::spawn(pipe(
+        shape,
+        seed,
+        up_rx,
+        back.clone(),
+        target,
+        up.clone(),
+        shaped.clone(),
+    ));
+    tokio::spawn(pipe(
+        shape,
+        seed.rotate_left(17),
+        down_rx,
+        front.clone(),
+        client.clone(),
+        down.clone(),
+        shaped.clone(),
+    ));
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         while let Ok((n, from)) = front.recv_from(&mut buf).await {
@@ -178,7 +210,18 @@ async fn leg(target: SocketAddr, shape: Shape, seed: u64) -> Leg {
             }
         }
     });
-    Leg { addr, up, down }
+    Leg {
+        addr,
+        shaped,
+        up,
+        down,
+    }
+}
+
+impl Leg {
+    fn shape(&self) {
+        self.shaped.store(true, Ordering::Relaxed);
+    }
 }
 
 fn payload(len: usize) -> Vec<u8> {
@@ -200,14 +243,45 @@ struct Run {
     sender: quinn::PathStats,
 }
 
-/// Dial `to` from `dialer`, accept on `acceptor`; the acceptor sends
-/// [`BYTES`] on one stream to the dialer.
-async fn move_bytes(dialer: &quinn::Endpoint, acceptor: &quinn::Endpoint, to: SocketAddr) -> Run {
-    let dial = async { dialer.connect(to, "filament-direct").expect("connect").await.expect("dial") };
-    let accept = async { acceptor.accept().await.expect("incoming").await.expect("accept") };
+/// Dial `to` from `dialer`, accept on `acceptor`, one byte across, then shape
+/// `legs`; the acceptor sends [`BYTES`] on one stream to the dialer.
+async fn move_bytes(
+    dialer: &quinn::Endpoint,
+    acceptor: &quinn::Endpoint,
+    to: SocketAddr,
+    legs: &[&Leg],
+) -> Run {
+    let dial = async {
+        dialer
+            .connect(to, "filament-direct")
+            .expect("connect")
+            .await
+            .expect("dial")
+    };
+    let accept = async {
+        acceptor
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("accept")
+    };
     let (d, a) = tokio::time::timeout(BOUND, async { tokio::join!(dial, accept) })
         .await
         .expect("handshake within the bound");
+    let first = async {
+        let mut s = a.open_uni().await.expect("open");
+        s.write_all(b"1").await.expect("write");
+        s.finish().expect("finish");
+        let mut r = d.accept_uni().await.expect("accept stream");
+        r.read_to_end(1).await.expect("read")
+    };
+    tokio::time::timeout(BOUND, first)
+        .await
+        .expect("first byte within the bound");
+    for l in legs {
+        l.shape();
+    }
     let data = payload(BYTES);
     let started = Instant::now();
     let send = async {
@@ -221,7 +295,12 @@ async fn move_bytes(dialer: &quinn::Endpoint, acceptor: &quinn::Endpoint, to: So
     };
     let (_, got) = tokio::time::timeout(BOUND, async { tokio::join!(send, recv) })
         .await
-        .unwrap_or_else(|_| panic!("{BYTES} bytes within {BOUND:?}; sender {:?}", a.stats().path));
+        .unwrap_or_else(|_| {
+            panic!(
+                "{BYTES} bytes within {BOUND:?}; sender {:?}",
+                a.stats().path
+            )
+        });
     assert_eq!(got, data, "the bytes arrive whole");
     let rate = BYTES as f64 / started.elapsed().as_secs_f64();
     let sender = a.stats().path;
@@ -232,14 +311,17 @@ async fn move_bytes(dialer: &quinn::Endpoint, acceptor: &quinn::Endpoint, to: So
 fn report(what: &str, r: &Run, legs: &[&Leg]) -> String {
     let p = &r.sender;
     let mut s = format!(
-        "{what}: {:.1} KB/s; sender rtt {:?} cwnd {} mtu {} sent {} lost {} congestion events {}",
+        "{what}: {:.1} KB/s; sender rtt {:?} cwnd {} mtu {} sent {} lost {} (spurious {}) cuts {} (undone {}) black holes {}",
         r.rate / 1e3,
         p.rtt,
         p.cwnd,
         p.current_mtu,
         p.sent_packets,
         p.lost_packets,
-        p.congestion_events,
+        p.spurious_losses,
+        p.congestion_cuts,
+        p.congestion_cuts_undone,
+        p.black_holes_detected,
     );
     for l in legs {
         for (dir, st) in [("up", &l.up), ("down", &l.down)] {
@@ -254,14 +336,14 @@ fn report(what: &str, r: &Run, legs: &[&Leg]) -> String {
     s
 }
 
-/// Direct and relayed over legs shaped by `shape`: the relayed link reaches
-/// most of the direct one's rate.
+/// Direct and relayed over legs shaped by `shape`: no packet is lost or cut
+/// for that was not.
 async fn compare(shape: Shape) -> (Run, Run) {
     // Direct: one leg between the two endpoints.
     let (dialer, _) = crate::direct::bind_endpoint().expect("dialer");
     let (acceptor, port) = crate::direct::bind_endpoint().expect("acceptor");
     let l = leg(SocketAddr::from(([127, 0, 0, 1], port)), shape, 0x1234_5678).await;
-    let direct = move_bytes(&dialer, &acceptor, l.addr).await;
+    let direct = move_bytes(&dialer, &acceptor, l.addr, &[&l]).await;
     let direct_report = report("direct", &direct, &[&l]);
     println!("{shape:?}\n{direct_report}");
 
@@ -284,36 +366,65 @@ async fn compare(shape: Shape) -> (Run, Run) {
     b.permit(vec![a.relayed().ip()]).await.expect("permit");
     a.bind(b.relayed()).await.expect("bind a");
     b.bind(a.relayed()).await.expect("bind b");
-    let relayed = move_bytes(&ea, &eb, b.relayed()).await;
+    let relayed = move_bytes(&ea, &eb, b.relayed(), &[&la, &lb]).await;
     let relayed_report = report("relayed", &relayed, &[&la, &lb]);
     println!("{relayed_report}");
     srv.close().await.expect("close");
 
-    assert!(
-        relayed.rate >= 0.8 * direct.rate,
-        "the relayed link reaches the direct one's rate over the same legs\n{direct_report}\n{relayed_report}"
-    );
+    for (r, what) in [(&direct, &direct_report), (&relayed, &relayed_report)] {
+        let p = &r.sender;
+        assert_eq!(
+            p.lost_packets, p.spurious_losses,
+            "legs that drop nothing lose nothing: every declared loss was reordering\n{what}"
+        );
+        assert_eq!(
+            p.congestion_cuts, p.congestion_cuts_undone,
+            "no congestion cut for a reordered packet stands\n{what}"
+        );
+        assert_eq!(
+            p.black_holes_detected, 0,
+            "reordering is not a black hole\n{what}"
+        );
+    }
     (direct, relayed)
 }
 
-/// The gate's legs, which reorder: the link keeps most of its rate.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn over_the_gates_reordering_legs_both_links_keep_the_rate() {
-    let (direct, _) = compare(GATE).await;
+/// Over the gate's legs, at the leg's rate: most of it, the relayed link most
+/// of the direct one's.
+fn keeps_the_rate(direct: &Run, relayed: &Run) {
     assert!(
         direct.rate >= 0.8 * (GATE.rate_bps / 8) as f64,
         "direct keeps most of the leg's rate: {:.1} KB/s",
         direct.rate / 1e3
     );
+    assert!(
+        relayed.rate >= 0.8 * direct.rate,
+        "the relayed link reaches the direct one's rate over the same legs: {:.1} KB/s of {:.1}",
+        relayed.rate / 1e3,
+        direct.rate / 1e3
+    );
+}
+
+/// The gate's legs, which reorder: the link keeps most of its rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_the_gates_reordering_legs_both_links_keep_the_rate() {
+    let (direct, relayed) = compare(GATE).await;
+    keeps_the_rate(&direct, &relayed);
 }
 
 /// The same legs in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn over_the_gates_legs_in_order_both_links_keep_the_rate() {
-    compare(Shape { in_order: true, ..GATE }).await;
+    let (direct, relayed) = compare(Shape {
+        in_order: true,
+        ..GATE
+    })
+    .await;
+    keeps_the_rate(&direct, &relayed);
 }
 
-/// A fast path: 20 ms RTT a leg, 20 Mbit/s, no jitter.
+/// A fast path: 20 ms RTT a leg, 20 Mbit/s, no jitter. Measured before the
+/// reordering window and undo: direct 2110 KB/s, relayed 1708.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn over_a_fast_path_both_links_keep_the_rate() {
     compare(Shape {
