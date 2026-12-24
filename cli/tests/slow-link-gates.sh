@@ -248,10 +248,21 @@ for at in "${SHAPED[@]}"; do
     && nsx "$ns" tc filter add dev "$dev" parent 1: protocol ip prio 1 handle 1 fw flowid 1:3 \
     || { echo "SKIP: netem, tbf or the fw filter is not available"; exit 0; }
 done
+# How far the shaped path reorders, reported: echo requests 2 ms apart from
+# namespace $1 to $2, their sequence numbers in the order the replies arrived.
+# netem's queue is sorted by send time, so under jitter a packet that drew a
+# shorter delay overtakes one sent before it, as Wi-Fi, cellular and ECMP paths
+# reorder too; a link must keep its rate through it.
+arrival_order() {
+  nsx "$1" ping -n -c 40 -i 0.002 -W 2 "$2" | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 | tr '\n' ' '
+}
 rtt=""
 for path in "${PING_PATHS[@]}"; do
   r=$(nsx "${path%%:*}" ping -c 10 -i 0.2 -q "${path##*:}" | awk -F/ '/rtt|round-trip/ {print $5}')
   rtt="${rtt:+$rtt + }${path%%:*} -> ${path##*:} $r"
+  order=$(arrival_order "${path%%:*}" "${path##*:}")
+  late=$(awk '{n = 0; m = 0; for (i = 1; i <= NF; i++) {if ($i < m) n++; if ($i > m) m = $i}; print n}' <<<"$order")
+  echo "## shaped path ${path%%:*} -> ${path##*:}: $late of 40 echo replies 2 ms apart arrived after a later one (arrival order: $order)"
 done
 rtt_owner=$(ip netns exec m2 ping -c 5 -i 0.2 -q 10.77.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
 echo "## $VARIANT shaped path at rest: ping RTT ${rtt} ms (each leg asked 200 +- 30), rate $RATE, queue 8 s"

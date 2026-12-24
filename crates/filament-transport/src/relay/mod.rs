@@ -28,3 +28,5 @@ mod race_tests;
 mod socket_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod throughput_tests;
