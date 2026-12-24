@@ -1102,8 +1102,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dtls"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f016db07b91e9d79cc60a152c163d3f0ce2d4c0173cb3964de3526aab6e07fa"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2041,8 +2040,7 @@ dependencies = [
 [[package]]
 name = "interceptor"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f73f4fdb971cab2d599cbdc2ccf0c6ea8fb27347b871ed14c65ce2353dbe75b"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3189,8 +3187,7 @@ checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
 [[package]]
 name = "rtcp"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb22f1cc99aea8152fdae6a4bc52a9caddf4bd1ff083d897c1f9f279956177e8"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "bytes",
  "thiserror 1.0.69",
@@ -3200,8 +3197,7 @@ dependencies = [
 [[package]]
 name = "rtp"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8d41f3565d9add11caabe7c61745517f4ef511c168a6aa2b59ce4c701802cde"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "bytes",
  "memchr",
@@ -3377,8 +3373,7 @@ dependencies = [
 [[package]]
 name = "sdp"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22c3b0257608d7de4de4c4ea650ccc2e6e3e45e3cd80039fcdee768bcb449253"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "rand 0.9.4",
  "substring",
@@ -3779,7 +3774,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "stun"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "base64",
  "crc",
@@ -4546,7 +4541,7 @@ dependencies = [
 [[package]]
 name = "turn"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "async-trait",
  "base64",
@@ -4995,8 +4990,7 @@ dependencies = [
 [[package]]
 name = "webrtc"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ba06986c4fcfbbb4b490abe4b88887b0ac9de0d3eb0aae36f3254e38d6ecdd1"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5037,8 +5031,7 @@ dependencies = [
 [[package]]
 name = "webrtc-data"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7ca42127ee64bcb71da36d151e6f87b12488c5f14c4f379e73d2d52a8e54aa0"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "bytes",
  "log",
@@ -5052,7 +5045,7 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5076,7 +5069,7 @@ dependencies = [
 [[package]]
 name = "webrtc-mdns"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "log",
  "socket2 0.5.10",
@@ -5088,8 +5081,7 @@ dependencies = [
 [[package]]
 name = "webrtc-media"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9a28290bd0cdda196f8bf5c6f7dddaef18cc913ee0702cd1ea237bad203e337"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "byteorder",
  "bytes",
@@ -5101,8 +5093,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sctp"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ea6633bf951b3fd71eba3244731c8d0814f6a80300620a4370cad2983a5a42f"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5119,8 +5110,7 @@ dependencies = [
 [[package]]
 name = "webrtc-srtp"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e437f74b04f42049192e25cbb33c21c86be308875e6afe14cf8e28d1ffa35ac"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "aead",
  "aes",
@@ -5142,7 +5132,7 @@ dependencies = [
 [[package]]
 name = "webrtc-util"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=3afca7f053d5f558c535afc820340ead56543cf7#3afca7f053d5f558c535afc820340ead56543cf7"
 dependencies = [
  "async-trait",
  "bitflags 1.3.2",

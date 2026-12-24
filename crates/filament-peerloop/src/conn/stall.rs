@@ -1440,25 +1440,36 @@ const UPGRADE_HANDOFF_SLACK: Duration = Duration::from_secs(5);
 /// A held relay is released at this bound, whatever still rides it.
 const RELEASE_BOUND: Duration = Duration::from_secs(30);
 
-/// Release a held relay once it is quiet, or at `RELEASE_BOUND`: releasing
-/// it while a send still rode it cut that send, which then resumed on the
-/// new path at the acked offset. Quiet means nothing crossed it for longer
-/// than a send's move may hold its frames: the moving end's barrier pauses
-/// them until our answer, for up to the verify window plus
-/// `UPGRADE_HANDOFF_SLACK`, and its ask may wait behind its own frames; a
-/// second more for the round trip. A 500 ms quiet read that pause as
-/// "nothing rides it" and released the relay under the paused send
-/// (relay-quic-gates R4, with rotations every 6.4 s).
-async fn release_retiring_when_quiet(retiring: RetiringLink) {
+/// Release a held relay once nothing rides it, or at `RELEASE_BOUND`:
+/// releasing it while a send still rode it cut that send, which then resumed
+/// on the new path at the acked offset (`retiring_path_ridden`).
+async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        let quiet = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK + Duration::from_secs(1);
-        while Instant::now() < until && !t.is_dead() && t.idle_ms() < quiet.as_millis() as u64 {
+        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t) {
             // allowance: time (quiet is time since the last byte crossed the relay)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     Self::release_retiring(retiring);
+}
+
+/// Does a session still ride the replaced path `t` of link `pid`? One of
+/// ours that stayed on it (its gate still serves on `t`), or the peer's: its
+/// stream data arrived on `t` within the time a send's move may hold its
+/// frames (the moving end's barrier pauses them until our answer, for up to
+/// the verify window plus `UPGRADE_HANDOFF_SLACK`, and its ask may wait
+/// behind its own frames; a second more for the round trip). A 500 ms window
+/// read that pause as "nothing rides it" and released the relay under the
+/// paused send (relay-quic-gates R4). Heartbeats and keepalives are no
+/// session: read as traffic in general they kept the path from ever being
+/// idle, and every replaced path was held to RELEASE_BOUND.
+fn retiring_path_ridden(pid: &str, t: &Arc<dyn Transport>) -> bool {
+    let window = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK + Duration::from_secs(1);
+    crate::l2::warm_send::rides(pid, t)
+        || t.data_received_at_ms().is_some_and(|at| {
+            filament_transport::clock::now_ms().saturating_sub(at) < window.as_millis() as u64
+        })
 }
 
 /// Release a held relay transport+peer after the switch was acknowledged:
@@ -1511,7 +1522,7 @@ pub(super) fn retire_replaced_path(
         // kept a link that ended meanwhile, with its socket, for up to
         // RELEASE_BOUND.
         drop(next);
-        Self::release_retiring_when_quiet(retiring).await;
+        Self::release_retiring_when_quiet(&who, retiring).await;
         released.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
@@ -1858,7 +1869,7 @@ pub(super) fn retire_replaced_path(
                 let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
                 crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
             }
-            Self::release_retiring_when_quiet(retiring).await;
+            Self::release_retiring_when_quiet(&who, retiring).await;
             released.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         if crate::route_kind::RouteKind::is_relay(&route) && crate::route_kind::RouteKind::is_relay(&old_route) {

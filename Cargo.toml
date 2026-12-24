@@ -174,12 +174,21 @@ opt-level = "z"
 # socket and the closed agent, with every socket it had, for the life of
 # the process (a WebRTC attempt closed while gathering, as a direct
 # adoption closes the attempt it beat; test peer_close_while_gathering).
+# A sixth, in the webrtc crate itself: stop ends a DTLS handshake still
+# running, and nothing stores a connection after stop; a peer connection
+# closed while DTLS was connecting kept its handshake retransmitting over
+# the closed ICE transport, holding the DTLS, SCTP and ICE transports and
+# every socket (same test). webrtc's own dependencies (dtls, sctp, srtp,
+# data, interceptor and the rest) come with it from the fork, by path.
+# A seventh, in webrtc-util: an optional census hook, a token each UDP socket
+# Net binds holds for its life (filament-transport live::IceSocketToken).
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }

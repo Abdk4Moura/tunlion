@@ -1560,16 +1560,13 @@ impl Conn {
                 if intent == DirectIntent::Normal {
                     self.note_binding(pid, (name.to_string(), secret.to_string()));
                 }
-                // Built from the roster entry, which carries the peer's uid:
-                // the pair-proof MAC is keyed on both uids, so a link built
-                // from a bare `{id, name}` fails it on BOTH ends (measured in
-                // the #892 gate). The arrival paths file the entry before
-                // dialling for that reason; the bare form is the last resort.
-                let info = self
-                    .roster
-                    .get(pid)
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "id": pid, "name": name }));
+                // Built from the roster entry only (`roster_info_to_build`).
+                let Some(info) = self.roster_info_to_build(pid) else {
+                    self.log.debug(&format!(
+                        "  not rebuilding toward {pid}: its sid is not in the roster (it left)"
+                    ));
+                    return;
+                };
                 if let Err(e) = self.establish_as(info, None).await {
                     self.log.debug(&format!("  re-establish for {pid} failed: {e}"));
                 }

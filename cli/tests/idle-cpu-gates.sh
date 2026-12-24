@@ -181,8 +181,8 @@ fi
 # ends must give back what it held. B is stopped and started CHURN times; A's
 # open sockets afterwards may not exceed what it held after the first
 # reconnect by more than FD_SLACK, every socket of a direct link that ended is
-# freed within its release bound (the link-ended line says it: QUIC's drain,
-# RFC 9000 10.2, plus the close grace), and A stays under the CPU budget.
+# freed by its own chain (close with a deadline, drain, transport let go,
+# free; RFC 9000 10.2 sets the drain), and A stays under the CPU budget.
 CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
@@ -207,53 +207,113 @@ for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink wit
 # "direct socket freed port=" when the endpoint and every connection on it
 # have let go. Read the sockets once every peer connection but the live
 # link's is freed and every ended direct link's socket is freed. The live
-# link has not ended, so its socket is the only one not waited for.
+# link has not ended, so its socket is the only one not waited for; a peer
+# connection is not waited for only while it is the live link, Up on WebRTC
+# (its last verdict line, not closed since), and neither are the ICE sockets
+# its candidates ride. Every other ICE socket must have closed: a peer
+# connection's "freed" line says its gatherer went, an ICE socket's census
+# line says the socket did.
+# The census rule, one program for both uses: in "wait" it exits 0 at the
+# first line where every peer connection, ICE socket and direct socket that
+# belongs to an ended attempt is freed (and want peer connections were
+# built); in "report" it reads the whole log and prints one line per one
+# still open, naming it, so the read can fail on what the census sees.
+CENSUS_AWK='
+    function field(k) { if (!match($0, k "=[^ ]+")) return ""; return substr($0, RSTART + length(k) + 1, RLENGTH - length(k) - 1) }
+    /tunlion: peer connection built peer=/ { built++; held[field("peer")]++ }
+    /tunlion: peer connection freed peer=/ { p = field("peer"); if ((p in held) && --held[p] == 0) delete held[p] }
+    /link verdict .* -> Up / { if (field("route") == "webrtc") on_webrtc[field("pid")] = 1; else delete on_webrtc[field("pid")] }
+    /link closed / { delete on_webrtc[field("pid")] }
+    /tunlion: peer connection socket peer=/ { rides[field("port")] = field("peer") }
+    /tunlion: ice socket bound port=/ { ice[field("port")]++ }
+    /tunlion: ice socket freed port=/ { p = field("port"); if ((p in ice) && --ice[p] == 0) delete ice[p] }
+    /tunlion: direct link ended port=/ { owed[field("port")]++ }
+    /tunlion: direct socket freed port=/ { p = field("port"); if ((p in owed) && --owed[p] == 0) delete owed[p] }
+    mode == "wait" {
+      n = 0; for (k in owed) n++
+      m = 0; for (k in held) if (!(k in on_webrtc)) m++
+      i = 0; for (k in ice) if (!((k in rides) && (rides[k] in on_webrtc))) i++
+      if (built >= want && m == 0 && n == 0 && i == 0) { released = 1; exit }
+    }
+    END {
+      if (mode == "wait") exit !released
+      for (k in held) if (!(k in on_webrtc)) print "peer connection of ended attempt peer=" k " still open"
+      for (k in ice) if (!((k in rides) && (rides[k] in on_webrtc))) print "ICE socket port=" k " peer=" ((k in rides) ? rides[k] : "unknown") " of ended attempt still open"
+      for (k in owed) print "direct socket port=" k " of ended link still open"
+    }
+'
 peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
-  awk -v want="$3" '
-    function port() { match($0, /port=[0-9]+/); return substr($0, RSTART + 5, RLENGTH - 5) }
-    /tunlion: peer connection built/ { built++ }
-    /tunlion: peer connection freed/ { freed++ }
-    /tunlion: direct link ended port=/ { owed[port()]++ }
-    /tunlion: direct socket freed port=/ { p = port(); if ((p in owed) && --owed[p] == 0) delete owed[p] }
-    { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) { released = 1; exit } }
-    END { exit !released }
-  ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
+  awk -v mode=wait -v want="$3" "$CENSUS_AWK" < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
-# Every direct link that ended, against its socket's census line: one line
-# per socket freed later than its bound, or never freed, with its port and
-# owner. Empty when every one was given back in time.
+census_held() {  # $1 log, $2 its lines at the read: what the census saw open of ended attempts then, "; "-joined
+  head -n "$2" "$1" | awk -v mode=report -v want=0 "$CENSUS_AWK" | sort | paste -sd ';' | sed 's/;/; /g'
+}
+# Every direct link that ended, against the census of its socket: the close
+# set a deadline within the release rule (release_by), the endpoint then
+# drained, the link's transport let go, and the socket was freed after both,
+# with nothing of ours pending: the free is caused by the last of those, not
+# by a timer of ours. When the scheduler ran each step is not part of the
+# verdict. One line per link that broke the chain, naming its port and
+# owner; empty when every one held.
 slow_releases() {  # $1 log
   python3 - "$1" <<'PY'
 import re, sys
-ended, out = [], []
+ended, out = {}, []
+order = []
 for line in open(sys.argv[1], errors="replace"):
-    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)", line)
-    if m:
-        ended.append([m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), None])
-        continue
-    m = re.search(r"tunlion: direct socket freed port=(\d+) at_us=(\d+)", line)
-    if m:
-        for e in ended:
-            if e[0] == m.group(1) and e[4] is None:
-                e[4] = int(m.group(2))
-                break
-for port, owner, at, bound, freed in ended:
-    if freed is None:
-        out.append(f"port {port} ({owner}) never freed")
-    elif freed - at > bound:
-        out.append(f"port {port} ({owner}) freed {freed - at} us after its link ended, bound {bound} us")
+    for kind, pat in (
+        ("ended", r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)"),
+        ("drained", r"tunlion: direct endpoint drained port=(\d+) at_us=(\d+)"),
+        ("dropped", r"tunlion: direct transport dropped port=(\d+) at_us=(\d+)"),
+        ("freed", r"tunlion: direct socket freed port=(\d+) at_us=(\d+)"),
+    ):
+        m = re.search(pat, line)
+        if m:
+            order.append((kind, m.groups()))
+            break
+open_links = {}
+for kind, g in order:
+    port = g[0]
+    if kind == "ended":
+        open_links[port] = {"owner": g[1], "at": int(g[2]), "by": int(g[3]), "drained": False, "dropped": False}
+    elif port in open_links:
+        link = open_links[port]
+        if kind in ("drained", "dropped"):
+            link[kind] = True
+        elif kind == "freed":
+            if not link["drained"]:
+                out.append(f"port {port} ({link['owner']}) freed before its endpoint drained")
+            if not link["dropped"]:
+                out.append(f"port {port} ({link['owner']}) freed before its transport was let go")
+            if link["by"] < link["at"]:
+                out.append(f"port {port} ({link['owner']}) closed with a deadline before its close")
+            del open_links[port]
+for port, link in open_links.items():
+    if not link["drained"]:
+        out.append(f"port {port} ({link['owner']}) never drained")
+    elif not link["dropped"]:
+        out.append(f"port {port} ({link['owner']}) drained, but its transport was never let go")
+    else:
+        out.append(f"port {port} ({link['owner']}) drained and its transport let go, but the socket was never freed")
 print("; ".join(out))
 PY
 }
 peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or ended links' sockets 120 s after the last restart"
 s_last=$(read_daemon boxa "$a_pid" socks)
+read_at=$(wc -l < "$WORK/upA.log")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 slow=$(slow_releases "$WORK/upA.log")
+open_at_read=$(census_held "$WORK/upA.log" "$read_at")
 gone=$(gone_in "$s_first" "$s_last")
 if [ -n "$gone" ]; then
   bad "I3 churn: ${gone} gone at the read"
+elif [ -n "$open_at_read" ]; then
+  # The census covers every peer connection and every ICE and direct socket:
+  # one of an ended attempt still open at the read fails, whatever the slack.
+  # The slack below is only for sockets it does not cover (mDNS).
+  bad "I3 churn: the census still holds what ended attempts owned at the read: $open_at_read"
 elif [ -n "$slow" ]; then
-  bad "I3 churn: an ended link's socket was not freed within its bound: $slow"
+  bad "I3 churn: an ended link's socket release broke its chain: $slow"
 elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
 else

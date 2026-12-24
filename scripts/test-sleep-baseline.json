@@ -1,5 +1,5 @@
 {
- "total": 561,
+ "total": 560,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -43,7 +43,7 @@
   "cli/tests/fleet-cert-gates.sh": 14,
   "cli/tests/fleet-send-serverless-gates.sh": 5,
   "cli/tests/forward-refusal-gates.sh": 8,
-  "cli/tests/gates.sh": 24,
+  "cli/tests/gates.sh": 23,
   "cli/tests/hostile-env-gates.sh": 11,
   "cli/tests/identity-expose-gates.sh": 1,
   "cli/tests/identity-relink-gates.sh": 5,

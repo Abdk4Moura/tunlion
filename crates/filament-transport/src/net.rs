@@ -2022,7 +2022,8 @@ impl Peer {
         // complete fires vs stalls (used for CI capability-harness debugging).
         // Counted for as long as the peer connection exists (`live`); its
         // handlers go when it does.
-        let census = crate::live::AgentToken::new();
+        crate::live::install_ice_census();
+        let census = crate::live::AgentToken::new(&peer_id);
         pc.on_ice_gathering_state_change(Box::new(move |s| {
             let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
@@ -2061,6 +2062,11 @@ impl Peer {
                         let addr = c.address.clone();
                         let port = c.port;
                         crate::hooks::trace(&format!("[ice-candidate] type={} addr={} port={}", typ, addr, port));
+                        // Which ICE socket this candidate rides (its census
+                        // line says "ice socket bound port="): a host
+                        // candidate's own port, any other's local base.
+                        let socket = if c.typ == RTCIceCandidateType::Host { port } else { c.related_port };
+                        crate::hooks::debug(&format!("tunlion: peer connection socket peer={to} port={socket}"));
                         if silent_first {
                             return;
                         }

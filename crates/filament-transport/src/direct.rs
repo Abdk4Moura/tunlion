@@ -477,11 +477,13 @@ fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
     let raced = std::time::Instant::now();
     tokio::spawn(async move {
         c.closed().await;
+        let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
+        let at = crate::live::census_us();
+        // The deadline this close sets: the drains it starts, at the PTOs
+        // quinn derives (`release_bound`), counted from now.
+        let release_by = at + release_bound(c.rtt(), raced.elapsed()).as_micros() as u64;
         crate::hooks::debug(&format!(
-            "tunlion: direct link ended port={} owner={owner} at_us={} release_by_us={}",
-            ep.local_addr().map(|a| a.port()).unwrap_or(0),
-            crate::live::census_us(),
-            release_bound(c.rtt(), raced.elapsed()).as_micros()
+            "tunlion: direct link ended port={port} owner={owner} at_us={at} release_by_us={release_by}"
         ));
         #[cfg(debug_assertions)]
         crate::hooks::trace(&format!(
@@ -490,6 +492,15 @@ fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
             ep.local_addr()
         ));
         ep.close(0u32.into(), b"link ended");
+        drop(c);
+        // Every connection on the endpoint has drained: quinn no longer holds
+        // the socket for any of them. What frees it from here is the last
+        // handle letting go (this one, and the link's transport), not a timer.
+        ep.wait_idle().await;
+        crate::hooks::debug(&format!(
+            "tunlion: direct endpoint drained port={port} at_us={}",
+            crate::live::census_us()
+        ));
     });
 }
 
@@ -634,6 +645,13 @@ pub struct DirectTransport {
 
 impl Drop for DirectTransport {
     fn drop(&mut self) {
+        if let Some(Ok(addr)) = self.ep.as_ref().map(|e| e.local_addr()) {
+            crate::hooks::debug(&format!(
+                "tunlion: direct transport dropped port={} at_us={}",
+                addr.port(),
+                crate::live::census_us()
+            ));
+        }
         let ep_info = self.ep.as_ref().map(|e| format!("ep={:?}", e.local_addr())).unwrap_or_else(|| "ep=None".to_string());
         #[cfg(debug_assertions)]
         crate::hooks::trace(&format!("[DROP] DirectTransport stable_id={} answerer={} {ep_info} close_reason={:?}",

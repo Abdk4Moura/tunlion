@@ -468,6 +468,11 @@ mod test_hooks {
     pub fn drop_peer_left() -> bool {
         std::env::var("TUNLION_TEST_DROP_PEER_LEFT").is_ok()
     }
+    /// gate 18: the sender vanishes once its file is delivered: it stops
+    /// there, sending nothing more and closing nothing (a power loss).
+    pub fn silent_after_delivery() -> bool {
+        std::env::var("TUNLION_TEST_SILENT_AFTER_DELIVERY").is_ok()
+    }
     /// P4 silent-data-loss gate: the receiver finalizes the file INTACT but
     /// suppresses the outbound `delivery-ack`, faithfully simulating an ack that
     /// never reaches the sender on an otherwise-healthy link (the black-hole-on-
@@ -560,6 +565,7 @@ mod test_hooks {
     #[inline] pub fn churn_after_complete() -> bool { false }
     #[inline] pub fn drop_file_end() -> bool { false }
     #[inline] pub fn drop_peer_left() -> bool { false }
+    #[inline] pub fn silent_after_delivery() -> bool { false }
     #[inline] pub fn suppress_delivery_ack() -> bool { false }
     #[inline] pub fn premature_close_after_ack() -> bool { false }
     #[inline] pub fn premature_close_once() -> bool { false }

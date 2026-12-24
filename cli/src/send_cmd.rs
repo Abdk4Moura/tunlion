@@ -3818,6 +3818,11 @@ pub(crate) async fn send_cmd(
                                 ui::Tone::Dim,
                                 &crate::send_report::delivered_line(&o.name, renamed.as_deref()),
                             ));
+                            // gate 18: vanish here, with the delivery acked and
+                            // nothing closed, as a peer that loses power does.
+                            if crate::test_hooks::silent_after_delivery() {
+                                crate::platform::stop_self();
+                            }
                         }
                     }
                     // Keep the report current per file, so a send that fails
