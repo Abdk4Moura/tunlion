@@ -10586,7 +10586,7 @@ async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
         assert!(conn.direct.webrtc_only.contains(pid));
         conn.resil.relay_committed.insert(pid.into());
         conn.resil.upgrade_probe.insert(pid.into(), UpgradeProbe::armed());
-        conn.start_upgrade_probe(pid, "s-mac").await;
+        conn.fire_upgrade_probe(pid, &("mac".to_string(), "s-mac".to_string())).await;
         assert_eq!(
             conn.direct_pending.get(pid).is_some_and(|p| p.probe),
             probes,
@@ -10723,6 +10723,107 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
         conn.links.get(pid).is_some_and(|l| l.expected_secret.is_none()),
         "the fleet binding was written onto the link (that would read as a pairing)"
     );
+}
+
+/// #892 gate F4-F6, the restart race: this end restarted inside the peer's
+/// cooldown, and the peer's `cooldown: true` hint arrived while our fleet dial
+/// to its sid was still pending ("is WebRTC-only, cancelled the direct-QUIC
+/// wait"). The cancelled dial's binding, the fleet label and the fleet
+/// rendezvous secret, is carried onto the WebRTC link. When the upgrade
+/// prober comes due it must dial that binding as a fleet probe. A probe that
+/// named its dial by looking the secret up among the pairings found no record
+/// for a rendezvous secret, armed nothing, and came due again on every pass:
+/// the peer's probes were never answered and direct never came back.
+#[tokio::test]
+async fn a_cooldown_hint_during_a_pending_fleet_dial_leaves_a_prober_that_dials() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet-restart";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.start_direct_fleet(pid, "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key(pid), "precondition: the fleet dial is pending");
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = None;
+    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true }))
+        .await;
+    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint cancelled the pending fleet dial");
+    assert!(conn.direct.cooldown_hinted.contains(pid));
+    // Committed to WebRTC, the prober due now, and this end leads.
+    conn.my_id = String::new();
+    conn.resil.relay_committed.insert(pid.into());
+    let mut up = UpgradeProbe::armed();
+    up.next_at = Some(Instant::now());
+    conn.resil.upgrade_probe.insert(pid.into(), up);
+    conn.tick_upgrade_prober().await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "the due prober armed no dial for the fleet binding the hint carried onto the link"
+    );
+}
+
+/// A due probe that arms nothing still moves the prober's schedule: here a
+/// plain (browser-style) `direct:false` hint holds back every dial, so the
+/// probe is refused. Its prober must not come due again on the next pass; a
+/// refusal left `next_at` in the past and the prober fired on every pass, four
+/// times a second, for as long as the link lived (#892 gate F4-F6 logs).
+#[tokio::test]
+async fn a_due_probe_that_arms_nothing_moves_the_schedule() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-refused";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false })).await;
+    assert!(!conn.direct.cooldown_hinted.contains(pid));
+    conn.my_id = String::new();
+    conn.resil.relay_committed.insert(pid.into());
+    let mut up = UpgradeProbe::armed();
+    up.next_at = Some(Instant::now());
+    conn.resil.upgrade_probe.insert(pid.into(), up);
+    conn.tick_upgrade_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint refused the probe");
+    let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
+    assert!(
+        next_at.is_some_and(|at| at > Instant::now()),
+        "a probe that armed nothing left the prober due: it fires again on the next pass"
+    );
+}
+
+/// A link carrying a fleet binding (the fleet label over the rendezvous
+/// secret, carried from a fleet dial a cooldown hint cancelled) is a fleet
+/// link: the peer's probe is joined when its hello proved a device key, and
+/// answered with a fleet probe, whatever `verified_name` says. A fleet
+/// binding never stands for a verified pairing: without a proved device key
+/// the probe is not joined, even with a name on the link.
+#[tokio::test]
+async fn a_probe_over_a_link_carrying_a_fleet_binding_is_joined_by_its_device_key() {
+    for proved in [true, false] {
+        let (mut conn, _far, _rx) = flap_conn().await;
+        let pid = "sid-fleet-carried";
+        conn.roster.insert(pid.into(), mac_entry(pid));
+        let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+        if proved {
+            l.verified_name = None;
+            l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+        } else {
+            l.verified_name = Some("mac".into());
+        }
+        conn.links.insert(pid.into(), l);
+        conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
+        assert_eq!(
+            conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined),
+            proved,
+            "joined a fleet-binding link's probe with a proved device key = {proved}"
+        );
+        assert_eq!(
+            conn.direct_pending.get(pid).is_some_and(|p| p.probe && p.fleet),
+            proved,
+            "answered with a fleet probe with a proved device key = {proved}"
+        );
+    }
 }
 
 /// A live link whose far end is at `remote`.
@@ -12613,6 +12714,99 @@ fn adopt_direct_reads_no_roster_name() {
     let after = &body[reads[0]..];
     let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
     assert!(info, "the one roster read is not the link's display info");
+}
+
+/// Guard: a held binding is told fleet or pairing in one place
+/// (`is_fleet_binding`, by the binding's name), and an upgrade probe is handed
+/// the whole binding, so it never names its dial from the secret alone. A
+/// probe that looked the fleet rendezvous secret up among the pairings found
+/// no record, armed nothing, and its prober came due on every pass (#892 gate
+/// F4-F6).
+#[test]
+fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
+    let fleet_name = concat!("FLEET_LINK", "_NAME");
+    let mut compares = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        for line in prod.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains(&format!("== {fleet_name}")) || t.contains(&format!("{fleet_name} ==")) {
+                compares.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        compares,
+        vec![format!("crates/filament-peerloop/src/conn/direct.rs: name == {fleet_name}")],
+        "a binding is told fleet outside is_fleet_binding"
+    );
+    let src = tunlion_source_scan::source!("direct.rs");
+    let start = src
+        .find(concat!("async fn start_upgrade", "_probe(&mut self, pid: &str, binding: &(String, String))"))
+        .expect("start_upgrade_probe takes the whole binding");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of start_upgrade_probe")];
+    assert!(
+        body.contains(concat!("self.dial_name_for", "_binding(binding)")),
+        "start_upgrade_probe does not name its dial from the binding"
+    );
+    assert!(
+        !body.contains(concat!("label_for", "_secret(")),
+        "start_upgrade_probe names its dial from the secret alone"
+    );
+    // The answer to a probe tells a fleet binding by `is_fleet_binding` too,
+    // never by the link carrying no binding at all.
+    let start = src.find(concat!("pub async fn answer_upgrade", "_probe(")).expect("answer_upgrade_probe");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of answer_upgrade_probe")];
+    assert!(body.contains(concat!("is_fleet", "_binding(")), "answer_upgrade_probe does not ask is_fleet_binding");
+    assert!(
+        !body.contains(concat!("expected_secret.is", "_none()")),
+        "answer_upgrade_probe tells a fleet link by a missing binding"
+    );
+}
+
+/// Guard: a probe is started in one place, `fire_upgrade_probe`, which sets
+/// the prober's schedule from what `start_upgrade_probe` answered. Any other
+/// production call could drop that answer and leave a due probe that armed
+/// nothing to fire again on every pass.
+#[test]
+fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
+    let call = concat!("start_upgrade", "_probe(");
+    let mut sites = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        for line in tunlion_source_scan::production(&text).lines() {
+            let t = line.trim();
+            if t.starts_with("//") || t.contains(&format!("fn {call}")) {
+                continue;
+            }
+            if t.contains(call) {
+                sites.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        sites,
+        vec![format!("crates/filament-peerloop/src/conn/direct.rs: let arm = self.{call}pid, binding).await;")],
+        "start_upgrade_probe is called outside fire_upgrade_probe"
+    );
+    let src = tunlion_source_scan::source!("direct.rs");
+    let start = src.find(concat!("async fn fire_upgrade", "_probe(")).expect("fire_upgrade_probe");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of fire_upgrade_probe")];
+    assert!(
+        body.contains("!arm.running()") && body.contains(concat!("self.mark_probe", "_failed(pid)")),
+        "fire_upgrade_probe does not back off a probe that armed nothing"
+    );
 }
 
 /// An interface change is reported to the loop once, and an unchanged set is
