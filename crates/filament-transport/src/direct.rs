@@ -1765,7 +1765,8 @@ pub fn make_transport(
 
 /// Give the path socket under `ep` this session's probe key for its peer, so
 /// a new address of the peer can be validated and our own answered
-/// (`path_socket`), for as long as the connection lives.
+/// (`path_socket`), and tell the connection when the socket switches its
+/// path, for as long as the connection lives.
 fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
     let stable = conn.remote_address();
     let Some(socket) = ep.and_then(|ep| path_socket::of(ep, stable)) else { return };
@@ -1773,10 +1774,18 @@ fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
     if conn.export_keying_material(&mut key, path_socket::PROBE_KEY_LABEL, b"").is_err() {
         return;
     }
-    socket.arm(stable, key);
+    let changed = socket.arm(stable, key);
     let conn = conn.clone();
     tokio::spawn(async move {
-        conn.closed().await;
+        // A switch of the session's route is a new path to the connection
+        // (`path_socket::Paths::rerouted`, RFC 9000 9.4). Told from here, off
+        // the socket's own calls, which quinn makes holding the connection.
+        loop {
+            tokio::select! {
+                _ = conn.closed() => break,
+                _ = changed.notified() => conn.path_changed(),
+            }
+        }
         socket.disarm(stable, key);
     });
 }

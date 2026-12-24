@@ -51,9 +51,11 @@
 //!   it is trusted, on the relay when only the relay is, on both when
 //!   neither is. A switch is a path event: no handshake, no new link, and
 //!   the connection's liveness (its idle timer, its heartbeats) is the
-//!   session's, carried by whichever path answers. At the switch the newest
-//!   small datagrams go again on the new path, so each end hears an
-//!   acknowledgement at once instead of after quinn's backed-off probe timer.
+//!   session's, carried by whichever path answers. A switch tells the
+//!   connection its path changed (quinn's `Connection::path_changed`, RFC
+//!   9000 9.4): a fresh congestion controller and RTT estimator for the new
+//!   path, and what the old one swallowed sent again at once, not counted
+//!   against the new path and not a congestion signal there.
 //!
 //! Probes are datagrams with the QUIC fixed bit clear. The endpoint does not
 //! grease that bit (`bind_endpoint`), so no QUIC packet to it has it clear and
@@ -116,9 +118,6 @@ const GONE_MAX: usize = 8;
 /// small ones (acknowledgements, heartbeats and their answers), never bulk.
 const RECENT_MAX: usize = 16;
 const RECENT_LEN: usize = 256;
-/// The newest datagrams of any size kept per session with a relay path, sent
-/// again at a switch of route ([`Paths::rerouted`]).
-const NEWEST_MAX: usize = 16;
 
 /// Which of the path socket's sockets a path is on.
 type Slot = usize;
@@ -211,9 +210,9 @@ struct Peer {
     candidate: Option<Candidate>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
-    /// The newest datagrams of any size quinn sent the peer, oldest first,
-    /// while it has a relay path to switch to.
-    newest: VecDeque<Vec<u8>>,
+    /// Woken at each switch of route: the session's connection is told its
+    /// path changed (`direct::arm_path_probes`).
+    changed: Arc<tokio::sync::Notify>,
     /// The direct path's (`current`) trust.
     direct: Trust,
     /// The warm relay path, once the peer announced its relayed address.
@@ -470,7 +469,7 @@ impl Paths {
             key: None,
             candidate: None,
             recent: VecDeque::new(),
-            newest: VecDeque::new(),
+            changed: Arc::default(),
             direct: Trust::default(),
             relay: None,
             route: Route::Direct,
@@ -607,10 +606,10 @@ impl Paths {
             }
             ANSWER => {
                 let i = if slot == PRIMARY { self.validated(from, nonce, mac, now) } else { None };
-                match i.or_else(|| self.answered(slot, from, nonce, mac, now)) {
-                    Some(i) => (self.rerouted(i, now), false),
-                    None => (Vec::new(), false),
+                if let Some(i) = i.or_else(|| self.answered(slot, from, nonce, mac, now)) {
+                    self.rerouted(i, now);
                 }
+                (Vec::new(), false)
             }
             RELAYED => (Vec::new(), self.announced(nonce, body, mac)),
             _ => (Vec::new(), false),
@@ -660,30 +659,24 @@ impl Paths {
         }
     }
 
-    /// The route of peer `i` now, and when it changed, the newest datagrams
-    /// sent to the peer, sent again on the new route: what the path that
-    /// stopped answering swallowed. The peer acknowledges them at once, and
-    /// an acknowledgement of our newest packet is what makes quinn declare
-    /// every older one the silent path swallowed lost and send it again: a
-    /// sender whose congestion window was full of them otherwise waits for
-    /// its backed-off probe timer, seconds after the switch.
-    fn rerouted(&mut self, i: usize, now: Instant) -> Vec<Out> {
+    /// Record the route of peer `i` now, and when it changed, tell its
+    /// connection that its path changed: the one place a switch reaches
+    /// quinn. Without it quinn kept the old path's congestion window, RTT and
+    /// in-flight packets, so a sender whose window was full of what the
+    /// silent path swallowed sent nothing until its backed-off probe timer
+    /// fired, seconds after the switch.
+    fn rerouted(&mut self, i: usize, now: Instant) {
         let peer = &mut self.peers[i];
         let route = peer.route_now(now);
         if route == peer.route {
-            return Vec::new();
+            return;
         }
         crate::hooks::debug(&format!(
             "tunlion: path: peer {} now on {route:?} (was {:?})",
             peer.stable, peer.route
         ));
-        let was = peer.targets(peer.route);
         peer.route = route;
-        let mut out = Vec::new();
-        for (slot, to) in peer.targets(route).into_iter().flatten().filter(|t| !was.contains(&Some(*t))) {
-            out.extend(peer.newest.iter().map(|bytes| Out { slot, to, from: None, bytes: bytes.clone() }));
-        }
-        out
+        peer.changed.notify_one();
     }
 
     /// The next moment a trusted path of a session stops being trusted.
@@ -720,7 +713,7 @@ impl Paths {
                     out.push(Out { slot, to, from: None, bytes });
                 }
             }
-            out.extend(self.rerouted(i, now));
+            self.rerouted(i, now);
         }
         out
     }
@@ -749,24 +742,13 @@ impl Paths {
     /// address), and a copy to its unvalidated candidate while the copies
     /// stay within the anti-amplification bound. A small single datagram is
     /// kept for a new address's first contact and for a switch of route.
-    /// With them, what a switch of route sends again ([`Paths::rerouted`]).
+    /// The route is recorded first ([`Paths::rerouted`]).
     fn send_to(&mut self, dest: SocketAddr, contents: &[u8], segment: usize, now: Instant) -> Sends {
         let len = contents.len();
         let single = segment >= len;
         let i = self.remember(dest);
-        let again = self.rerouted(i, now);
+        self.rerouted(i, now);
         let peer = &mut self.peers[i];
-        if peer.relay.is_some() {
-            for seg in contents.chunks(segment.max(1)) {
-                let mut buf = match peer.newest.len() >= NEWEST_MAX {
-                    true => peer.newest.pop_front().unwrap_or_default(),
-                    false => Vec::new(),
-                };
-                buf.clear();
-                buf.extend_from_slice(seg);
-                peer.newest.push_back(buf);
-            }
-        }
         if single && len <= RECENT_LEN {
             if peer.recent.len() >= RECENT_MAX {
                 peer.recent.pop_front();
@@ -780,7 +762,7 @@ impl Paths {
                 (c.addr, c.local)
             })
         });
-        Sends { to: peer.targets(peer.route), copy, again }
+        Sends { to: peer.targets(peer.route), copy }
     }
 }
 
@@ -790,8 +772,6 @@ struct Sends {
     to: [Option<(Slot, SocketAddr)>; 2],
     /// A copy to an unvalidated candidate of the direct path.
     copy: Option<(SocketAddr, Option<IpAddr>)>,
-    /// Datagrams a switch of route sends again.
-    again: Vec<Out>,
 }
 
 /// The socket under a direct link's quinn endpoint (see the module doc):
@@ -927,16 +907,19 @@ impl PathSocket {
     /// A session to the peer quinn knows at `stable` exported `key`: probes
     /// for that peer can be made and answered, and its paths are probed. Its
     /// direct path is trusted from now (the handshake ran on it).
-    pub(crate) fn arm(self: &Arc<Self>, stable: SocketAddr, key: [u8; 32]) {
-        {
+    /// Returns what wakes at each switch of the session's route.
+    pub(crate) fn arm(self: &Arc<Self>, stable: SocketAddr, key: [u8; 32]) -> Arc<tokio::sync::Notify> {
+        let changed = {
             let mut paths = self.paths.lock().expect("paths");
             let i = paths.remember(stable);
             paths.peers[i].key = Some(key);
             paths.peers[i].direct.proven(Instant::now());
-        }
+            paths.peers[i].changed.clone()
+        };
         if !self.prober.swap(true, Ordering::Relaxed) {
             tokio::spawn(prober(Arc::downgrade(self)));
         }
+        changed
     }
 
     /// That session ended: its key no longer answers, its relay path goes.
@@ -1017,12 +1000,9 @@ impl PathSocket {
     /// Switch every session whose route a lapse of trust changed.
     fn reroute(&self) {
         let now = Instant::now();
-        let outs = {
-            let mut paths = self.paths.lock().expect("paths");
-            (0..paths.peers.len()).flat_map(|i| paths.rerouted(i, now)).collect::<Vec<_>>()
-        };
-        for out in outs {
-            self.send_probe(out);
+        let mut paths = self.paths.lock().expect("paths");
+        for i in 0..paths.peers.len() {
+            paths.rerouted(i, now);
         }
     }
 
@@ -1117,9 +1097,6 @@ impl AsyncUdpSocket for PathSocket {
             transmit.segment_size.unwrap_or(transmit.contents.len()),
             Instant::now(),
         );
-        for out in sends.again {
-            self.send_probe(out);
-        }
         for (slot, to) in sends.to.into_iter().flatten() {
             if slot == PRIMARY {
                 self.inner.try_send(&Transmit { destination: to, ..*transmit })?;

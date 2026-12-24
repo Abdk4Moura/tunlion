@@ -59,6 +59,10 @@ fn only_the_route_decision_moves_a_session_between_paths() {
     hits.extend(outside(PATH, &text, "best_path(", &["best_path", "route_now"]));
     hits.extend(outside(PATH, &text, ".until = ", &["proven"]));
     hits.extend(outside(PATH, &text, ".view(Some(", &["reconcile_relays"]));
+    // The connection hears its path changed only from a switch of route.
+    hits.extend(outside(PATH, &text, ".changed.notify", &["rerouted"]));
+    let direct = tunlion_source_scan::workspace_read("crates/filament-transport/src/direct.rs");
+    hits.extend(outside("crates/filament-transport/src/direct.rs", &direct, ".path_changed()", &["arm_path_probes"]));
     assert!(
         hits.is_empty(),
         "a session's route changes only in `rerouted`, from `best_path` via `route_now`, over trust set only by `proven`; relay views only in `reconcile_relays`: {hits:#?}"

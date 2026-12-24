@@ -273,30 +273,24 @@ fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answe
     assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct)], "the direct path answered again");
 }
 
-/// At a switch the path that stopped answering had swallowed the newest
-/// datagrams, bulk among them; they go again on the new path at once, so the
-/// peer acknowledges the newest and quinn declares the older ones lost and
-/// sends them again, instead of waiting out its backed-off probe timer.
+/// A switch of route is the one place the connection hears its path
+/// changed (quinn's `path_changed`): once per switch, never without one.
 #[test]
-fn a_switch_of_route_sends_the_newest_datagrams_again_on_the_new_path() {
+fn a_switch_of_route_tells_the_connection_once() {
+    use futures_util::FutureExt;
     let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
     let mut p = with_relay(direct, theirs);
+    let changed = p.peers[0].changed.clone();
     let t0 = Instant::now();
-    // A batch of two bulk segments, then three small datagrams.
-    p.send_to(direct, &[0xbb; 2400], 1200, t0);
-    for n in 1..=3u8 {
-        p.send_to(direct, &[n; 60], 60, t0);
-    }
+    p.send_to(direct, &[0u8; 1200], 1200, t0);
+    assert!(changed.notified().now_or_never().is_none(), "no switch, no path change");
     let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
     let lapsed = t0 + TRUST_FOR;
-    let (again, _) = p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
-    let sent: Vec<(Slot, SocketAddr, u8, usize)> = again.iter().map(|o| (o.slot, o.to, o.bytes[0], o.bytes.len())).collect();
-    assert_eq!(
-        sent,
-        [(1, theirs, 0xbb, 1200), (1, theirs, 0xbb, 1200), (1, theirs, 1, 60), (1, theirs, 2, 60), (1, theirs, 3, 60)],
-        "the newest datagrams, each segment on its own, in the order sent, on the relay"
-    );
-    assert!(p.round(None, lapsed).iter().all(|o| parse_probe(&o.bytes).is_some()), "no second replay without a second switch");
+    p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    assert!(changed.notified().now_or_never().is_some(), "the switch to the relay is a path change");
+    p.round(None, lapsed);
+    p.send_to(direct, &[0u8; 1200], 1200, lapsed);
+    assert!(changed.notified().now_or_never().is_none(), "one switch, one path change");
 }
 
 #[test]
