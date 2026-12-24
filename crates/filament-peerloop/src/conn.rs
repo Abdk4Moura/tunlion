@@ -994,6 +994,8 @@ fn presence_glyph(
     }
     match verdict {
         Liveness::Suspect => ("●", Tone::Warn, "not answering"),
+        // A CLI peer's session, paused: it resumes on the peer's next packet.
+        Liveness::Unreachable => ("●", Tone::Warn, "unreachable"),
         Liveness::Down => ("◌", Tone::Warn, "reconnecting..."),
         _ => ("◌", Tone::Dim, "connecting..."),
     }
