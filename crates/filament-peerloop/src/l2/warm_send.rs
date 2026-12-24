@@ -272,6 +272,15 @@ pub fn gate_for(
     gate
 }
 
+/// Does a session of ours still ride `t` on link `pid` (its gate's current
+/// path)? One that moved, or ended, does not.
+pub fn rides(pid: &str, t: &std::sync::Arc<dyn filament_transport::net::Transport>) -> bool {
+    let mut g = gates().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = g.by_pid.get_mut(pid) else { return false };
+    list.retain(|w| w.strong_count() > 0);
+    list.iter().filter_map(std::sync::Weak::upgrade).any(|gate| gate.serves_on(t))
+}
+
 /// How a session's move went, for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandOffs {

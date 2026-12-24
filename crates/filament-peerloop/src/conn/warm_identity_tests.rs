@@ -12823,3 +12823,61 @@ async fn retiring_a_replaced_path_does_not_hold_the_new_link() {
     assert_eq!(Arc::strong_count(&next), 1, "the retiring path's waiter still holds the new link's transport");
     assert!(Arc::strong_count(&old) > 1, "the old path was released before it went quiet");
 }
+
+#[cfg(feature = "sim")]
+fn retiring_link(t: Arc<dyn Transport>) -> super::stall::RetiringLink {
+    super::stall::RetiringLink {
+        transport: Some(t),
+        peer: None,
+        direct: false,
+        direct_route: "webrtc".into(),
+        transport_id: crate::conn::next_transport_id(),
+        generation: 1,
+        source: net::SourceId::next(),
+        attempt: None,
+        identity_binding: BindingStrength::None,
+        identity_state: IdentityState::Pending,
+    }
+}
+
+/// Let the waiter's tasks run up to `secs` of paused time.
+#[cfg(feature = "sim")]
+async fn run_for(secs: u64) {
+    for _ in 0..secs * 10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// A replaced path that no session rides and that carries none of the
+/// peer's stream data is released at once, whatever else crosses it. Its
+/// heartbeats and keepalives kept its idle time near zero, so a quiet test on
+/// traffic in general never read it idle and it was always held to
+/// RELEASE_BOUND (30 s), with its peer connection and sockets.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_nothing_rides_is_released_at_once() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    conn.retire_replaced_path("sid-q", retiring_link(old.clone()), FakeQuic::live());
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path nothing rides was held past its close grace");
+}
+
+/// A session that stayed on the replaced path keeps it: the path is
+/// released only once that session no longer rides it.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_a_session_still_rides_is_kept() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let session = crate::l2::warm_send::gate_for("sid-r", old.clone());
+    conn.retire_replaced_path("sid-r", retiring_link(old.clone()), FakeQuic::live());
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a session that still rides it");
+    drop(session);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the session ended");
+}
