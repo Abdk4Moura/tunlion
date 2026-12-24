@@ -1,4 +1,5 @@
-//! A relayed link carries what a direct one carries over the same shaped legs.
+//! A relayed link carries what a direct one carries over the same shaped legs,
+//! and either keeps the link's rate when the legs reorder.
 //!
 //! The slow-link gate (cli/tests/slow-link-gates.sh) shapes each leg with
 //! netem (100 ms +- 30 ms) and then tbf (RATE, an 8 s queue). Here the same
@@ -6,11 +7,12 @@
 //! needs no root: a direct pair crosses one shaped leg each way, a relayed
 //! pair (relay to relay through the in-process TURN server) crosses two, as in
 //! the gate. Both move the same bytes on one stream, the gate's exec output
-//! direction. At 1 Mbit/s with a leg whose jitter reorders (netem's own queue
-//! is sorted by send time) direct reached 26.7 KB/s and relayed 15.8, both a
-//! fraction of the link, every lost packet a reordered one; at 2 Mbit/s the
-//! same, 25.7 and 15.9: the rate did not move them. With the leg in the order
-//! sent, as the gate now shapes it, direct 114 KB/s and relayed 105 KB/s.
+//! direction. netem's queue is sorted by send time, so its jitter reorders, as
+//! Wi-Fi, cellular and ECMP paths do. Over the gate's legs at 1 Mbit/s, with
+//! RFC 9002's fixed thresholds and no undo, every reordered packet was a loss
+//! and a congestion cut: direct reached 26.7 KB/s and relayed 15.8 of a
+//! 125 KB/s link, and at 2 Mbit/s the same, 25.7 and 15.9. With the legs in
+//! order: direct 114 KB/s, relayed 105.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -27,25 +29,40 @@ use super::socket::RelaySocket;
 use super::tests::{creds, server};
 use crate::direct::path_socket::PathSocket;
 
-/// The gate's leg, each direction: netem's delay and uniform jitter, then tbf
-/// at `RATE` with an 8 s queue (a packet that would wait longer is dropped).
-const RATE_BPS: u64 = 1_000_000;
-const DELAY: Duration = Duration::from_millis(100);
-const JITTER: Duration = Duration::from_millis(30);
+/// One leg, each direction: netem's delay and uniform jitter, then tbf at
+/// `rate_bps` with an 8 s queue (a packet that would wait longer is dropped).
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    rate_bps: u64,
+    delay: Duration,
+    jitter: Duration,
+    /// netem keeps the order sent (its `rate`); without it the jitter reorders.
+    in_order: bool,
+}
+
+/// The slow-link gate's leg at 1mbit.
+const GATE: Shape = Shape {
+    rate_bps: 1_000_000,
+    delay: Duration::from_millis(100),
+    jitter: Duration::from_millis(30),
+    in_order: false,
+};
 const QUEUE: Duration = Duration::from_secs(8);
 /// IPv4 + UDP + Ethernet: what tbf counts on a veth beyond the UDP payload.
 const WIRE_OVERHEAD: usize = 42;
 /// What each pair moves.
 const BYTES: usize = 1_000_000;
-/// The longest a transfer may take: at the leg's rate it takes 9 s.
+/// The longest a transfer may take: at the gate's rate it takes 9 s.
 const BOUND: Duration = Duration::from_secs(120);
 
 /// When a packet that entered the leg at `now` and drew `delay` leaves netem,
-/// the packet before it leaving at `last`: never before it, as the gate's
-/// netem (`rate` keeps its queue in the order sent; without it the jitter
-/// reorders).
-fn netem_departure(now: Instant, delay: Duration, last: Instant) -> Instant {
-    (now + delay).max(last)
+/// the packet before it leaving at `last`: in the order sent when `in_order`.
+fn netem_departure(now: Instant, delay: Duration, last: Instant, in_order: bool) -> Instant {
+    if in_order {
+        (now + delay).max(last)
+    } else {
+        now + delay
+    }
 }
 
 #[derive(Default, Debug)]
@@ -58,6 +75,7 @@ struct PipeStats {
 
 /// One direction of a leg: packets from `rx`, out through `out` to `to`.
 async fn pipe(
+    shape: Shape,
     seed: u64,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     out: Arc<UdpSocket>,
@@ -69,8 +87,8 @@ async fn pipe(
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        let jitter = JITTER.as_nanos() as u64;
-        DELAY - JITTER + Duration::from_nanos(rng % (2 * jitter))
+        let jitter = shape.jitter.as_nanos() as u64;
+        shape.delay - shape.jitter + Duration::from_nanos(rng % (2 * jitter).max(1))
     };
     let mut netem: BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>> = BinaryHeap::new();
     let mut netem_last = Instant::now();
@@ -89,7 +107,7 @@ async fn pipe(
         tokio::select! {
             p = rx.recv() => {
                 let Some(p) = p else { return };
-                netem_last = netem_departure(Instant::now(), draw(), netem_last);
+                netem_last = netem_departure(Instant::now(), draw(), netem_last, shape.in_order);
                 netem.push(Reverse((netem_last, entered, p)));
                 entered += 1;
             }
@@ -103,7 +121,7 @@ async fn pipe(
                         continue;
                     }
                     let wire = (p.len() + WIRE_OVERHEAD) as u64;
-                    tbf_free = start + Duration::from_nanos(wire * 8 * 1_000_000_000 / RATE_BPS);
+                    tbf_free = start + Duration::from_nanos(wire * 8 * 1_000_000_000 / shape.rate_bps);
                     tbf.push_back((tbf_free, n, p));
                 }
                 while tbf.front().is_some_and(|(t, _, _)| *t <= now) {
@@ -132,7 +150,7 @@ struct Leg {
     down: Arc<PipeStats>,
 }
 
-async fn leg(target: SocketAddr, seed: u64) -> Leg {
+async fn leg(target: SocketAddr, shape: Shape, seed: u64) -> Leg {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("front"));
     let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("back"));
     let addr = front.local_addr().expect("front addr");
@@ -141,8 +159,8 @@ async fn leg(target: SocketAddr, seed: u64) -> Leg {
     let (down_tx, down_rx) = mpsc::unbounded_channel();
     let (up, down) = (Arc::new(PipeStats::default()), Arc::new(PipeStats::default()));
     let target = Arc::new(Mutex::new(Some(target)));
-    tokio::spawn(pipe(seed, up_rx, back.clone(), target, up.clone()));
-    tokio::spawn(pipe(seed.rotate_left(17), down_rx, front.clone(), client.clone(), down.clone()));
+    tokio::spawn(pipe(shape, seed, up_rx, back.clone(), target, up.clone()));
+    tokio::spawn(pipe(shape, seed.rotate_left(17), down_rx, front.clone(), client.clone(), down.clone()));
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         while let Ok((n, from)) = front.recv_from(&mut buf).await {
@@ -236,19 +254,23 @@ fn report(what: &str, r: &Run, legs: &[&Leg]) -> String {
     s
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relayed_link_carries_what_a_direct_one_does_over_the_same_shaped_legs() {
+/// Direct and relayed over legs shaped by `shape`: the relayed link reaches
+/// most of the direct one's rate.
+async fn compare(shape: Shape) -> (Run, Run) {
     // Direct: one leg between the two endpoints.
     let (dialer, _) = crate::direct::bind_endpoint().expect("dialer");
     let (acceptor, port) = crate::direct::bind_endpoint().expect("acceptor");
-    let l = leg(SocketAddr::from(([127, 0, 0, 1], port)), 0x1234_5678).await;
+    let l = leg(SocketAddr::from(([127, 0, 0, 1], port)), shape, 0x1234_5678).await;
     let direct = move_bytes(&dialer, &acceptor, l.addr).await;
     let direct_report = report("direct", &direct, &[&l]);
-    println!("{direct_report}");
+    println!("{shape:?}\n{direct_report}");
 
     // Relayed: each end's allocation behind a leg of its own.
     let (srv, turn) = server().await;
-    let (la, lb) = (leg(turn, 0x1234_5678).await, leg(turn, 0x8765_4321).await);
+    let (la, lb) = (
+        leg(turn, shape, 0x1234_5678).await,
+        leg(turn, shape, 0x8765_4321).await,
+    );
     let a = RelaySocket::allocate(la.addr, creds(Duration::from_secs(3600)))
         .await
         .expect("allocate a");
@@ -267,11 +289,38 @@ async fn a_relayed_link_carries_what_a_direct_one_does_over_the_same_shaped_legs
     println!("{relayed_report}");
     srv.close().await.expect("close");
 
-    for (r, what) in [(&direct, &direct_report), (&relayed, &relayed_report)] {
-        assert_eq!(r.sender.lost_packets, 0, "a leg that drops nothing loses nothing\n{what}");
-    }
     assert!(
         relayed.rate >= 0.8 * direct.rate,
         "the relayed link reaches the direct one's rate over the same legs\n{direct_report}\n{relayed_report}"
     );
+    (direct, relayed)
+}
+
+/// The gate's legs, which reorder: the link keeps most of its rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_the_gates_reordering_legs_both_links_keep_the_rate() {
+    let (direct, _) = compare(GATE).await;
+    assert!(
+        direct.rate >= 0.8 * (GATE.rate_bps / 8) as f64,
+        "direct keeps most of the leg's rate: {:.1} KB/s",
+        direct.rate / 1e3
+    );
+}
+
+/// The same legs in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_the_gates_legs_in_order_both_links_keep_the_rate() {
+    compare(Shape { in_order: true, ..GATE }).await;
+}
+
+/// A fast path: 20 ms RTT a leg, 20 Mbit/s, no jitter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_a_fast_path_both_links_keep_the_rate() {
+    compare(Shape {
+        rate_bps: 20_000_000,
+        delay: Duration::from_millis(10),
+        jitter: Duration::ZERO,
+        in_order: true,
+    })
+    .await;
 }

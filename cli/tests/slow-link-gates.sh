@@ -13,9 +13,9 @@
 # (10.77.2.2), each joined to the hub by a veth pair, the hub forwarding
 # between them. Only forwarded packets, the member-to-member path, are shaped:
 # the hub marks them and each veth's egress sends the mark through netem
-# (100 ms +- 30 ms each way, so RTT 200 ms, in the order sent) and then tbf at
-# RATE with an 8 s queue. Signaling and the owner's links are not shaped. RTT
-# is measured by ping over the shaped path, not assumed.
+# (100 ms +- 30 ms each way, so RTT 200 ms) and then tbf at RATE with an 8 s
+# queue. Signaling and the owner's links are not shaped. RTT is measured by
+# ping over the shaped path, not assumed.
 #
 # VARIANT=relayed is the owner's Mac's real transport: WebRTC over a TURN
 # relay. The hub drops everything forwarded between m1 and m2 (proved by the
@@ -222,39 +222,29 @@ if [ "$VARIANT" = relayed ]; then
 fi
 
 # --------------------------------------------------------------- the shaping --
-# THE shaping of one leg, device $2 in namespace $1: the marked packets wait
-# 100 ms +- 30 ms in the order they were sent (netem), then leave at RATE with
-# an 8 s queue (tbf). netem alone reorders under jitter: its queue is sorted by
-# send time, so a packet that drew a shorter delay overtakes one sent up to
-# 60 ms before it, which a bufferbloated queue does not. QUIC reads each overtaken
-# packet as lost, so the window never grew and no queue ever stood (measured
-# at 1mbit: ping RTT 200 ms through the whole bulk, direct 40-60 KB/s; relayed,
-# two jittered legs each way and twice the RTT, 11-12 KB/s at 256kbit and
-# 1mbit alike). netem's rate keeps each packet behind the one before it; at
-# 10gbit it adds no delay of its own.
-shape_leg() {
-  nsx "$1" tc qdisc add dev "$2" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 \
-    && nsx "$1" tc qdisc add dev "$2" parent 1:3 handle 30: netem limit 100000 delay 100ms 30ms rate 10gbit \
-    && nsx "$1" tc qdisc add dev "$2" parent 30:1 handle 31: tbf rate "$RATE" burst 4kb latency 8s \
-    && nsx "$1" tc filter add dev "$2" parent 1: protocol ip prio 1 handle 1 fw flowid 1:3
-}
-# The guard: echo requests 2 ms apart over the shaped path from namespace $1
-# to $2 come back in the order sent. Prints the sequence numbers in the order
-# they arrived when they did not.
-reordered() {
-  local seqs
-  seqs=$(nsx "$1" ping -n -c 40 -i 0.002 -W 2 "$2" | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 | tr '\n' ' ')
-  awk '{for (i = 2; i <= NF; i++) if ($i < $(i - 1)) exit 1}' <<<"$seqs" || echo "$seqs"
-}
 for at in "${SHAPED[@]}"; do
-  shape_leg "${at%%:*}" "${at##*:}" || { echo "SKIP: netem, tbf or the fw filter is not available"; exit 0; }
+  ns=${at%%:*}; dev=${at##*:}
+  nsx "$ns" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 \
+    && nsx "$ns" tc qdisc add dev "$dev" parent 1:3 handle 30: netem limit 100000 delay 100ms 30ms \
+    && nsx "$ns" tc qdisc add dev "$dev" parent 30:1 handle 31: tbf rate "$RATE" burst 4kb latency 8s \
+    && nsx "$ns" tc filter add dev "$dev" parent 1: protocol ip prio 1 handle 1 fw flowid 1:3 \
+    || { echo "SKIP: netem, tbf or the fw filter is not available"; exit 0; }
 done
+# How far the shaped path reorders, reported: echo requests 2 ms apart from
+# namespace $1 to $2, their sequence numbers in the order the replies arrived.
+# netem's queue is sorted by send time, so under jitter a packet that drew a
+# shorter delay overtakes one sent before it, as Wi-Fi, cellular and ECMP paths
+# reorder too; a link must keep its rate through it.
+arrival_order() {
+  nsx "$1" ping -n -c 40 -i 0.002 -W 2 "$2" | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 | tr '\n' ' '
+}
 rtt=""
 for path in "${PING_PATHS[@]}"; do
   r=$(nsx "${path%%:*}" ping -c 10 -i 0.2 -q "${path##*:}" | awk -F/ '/rtt|round-trip/ {print $5}')
   rtt="${rtt:+$rtt + }${path%%:*} -> ${path##*:} $r"
-  out=$(reordered "${path%%:*}" "${path##*:}")
-  [ -z "$out" ] || refuse "the shaped path ${path%%:*} -> ${path##*:} reordered a burst: icmp_seq in arrival order $out"
+  order=$(arrival_order "${path%%:*}" "${path##*:}")
+  late=$(awk '{n = 0; m = 0; for (i = 1; i <= NF; i++) {if ($i < m) n++; if ($i > m) m = $i}; print n}' <<<"$order")
+  echo "## shaped path ${path%%:*} -> ${path##*:}: $late of 40 echo replies 2 ms apart arrived after a later one (arrival order: $order)"
 done
 rtt_owner=$(ip netns exec m2 ping -c 5 -i 0.2 -q 10.77.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
 echo "## $VARIANT shaped path at rest: ping RTT ${rtt} ms (each leg asked 200 +- 30), rate $RATE, queue 8 s"
