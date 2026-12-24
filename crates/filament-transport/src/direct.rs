@@ -452,17 +452,26 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
     Err(last.context("serve-tun connect failed after retries"))
 }
 
-/// Dropping a quinn `Endpoint` closes every connection it owns, so hold it until
-/// THIS connection closes (a detached waiter), then let it drop.
+/// The endpoint lives exactly as long as `conn`, the connection it was bound
+/// for: a detached waiter holds it until that connection closes, then closes
+/// it, and every other connection on it with it.
+///
+/// Dropping the last handle does not end an endpoint: it stays until each of
+/// its connections has ended, and a connection left on it (a race leg the
+/// peer dialed into this endpoint) is not closed by anyone, so the endpoint
+/// and its UDP socket outlived the link by the connection's idle timeout, one
+/// socket per rebuilt link (idle-cpu gate I3).
 fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection) {
     let c = conn.clone();
-    let ep_addr = ep.local_addr().ok();
-    let conn_id = conn.stable_id();
     tokio::spawn(async move {
         c.closed().await;
         #[cfg(debug_assertions)]
-        crate::hooks::trace(&format!("[KEEP-EP-DROP] conn_id={conn_id} ep={ep_addr:?}: connection closed, dropping endpoint"));
-        drop(ep);
+        crate::hooks::trace(&format!(
+            "[KEEP-EP-CLOSE] conn_id={} ep={:?}: connection closed, closing its endpoint",
+            c.stable_id(),
+            ep.local_addr()
+        ));
+        ep.close(0u32.into(), b"link ended");
     });
 }
 
@@ -2564,21 +2573,10 @@ pub async fn race_connect_legs(
         peer_id,
         conn.remote_address()
     ));
-    // Keep the endpoint alive for the connection's lifetime by leaking it into
-    // the transport's closure scope: hold it in a task that lives as long as the
-    // connection.
-    let ep_for_transport = endpoint.clone(); // clone: one for the keepalive task,
-                                             // one for the DirectTransport
-    {
-        let conn2 = conn.clone();
-        tokio::spawn(async move {
-            conn2.closed().await;
-            #[cfg(debug_assertions)]
-            crate::hooks::trace(&format!("[KEEP-EP-DROP] endpoint for primary conn_stable={} ep={:?}",
-                conn2.stable_id(), endpoint.local_addr()));
-            drop(endpoint);
-        });
-    }
+    // The endpoint lives as long as the link's connection (one for the
+    // waiter, one for the DirectTransport).
+    let ep_for_transport = endpoint.clone();
+    keep_endpoint_alive(endpoint, &conn);
     let conn_id = conn.stable_id();
     #[cfg(debug_assertions)]
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));

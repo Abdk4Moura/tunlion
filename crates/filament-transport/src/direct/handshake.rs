@@ -343,14 +343,58 @@ pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     socket.set_nonblocking(true).context("set nonblocking")?;
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+    let socket = Arc::new(CountedSocket { inner: runtime.wrap_udp_socket(socket)?, _token: crate::live::SocketToken::new() });
     let mut ep = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(server_config()?),
-        runtime.wrap_udp_socket(socket)?,
+        socket,
         runtime,
     )?;
     ep.set_default_client_config(client_config()?);
     Ok((ep, port))
+}
+
+/// A direct endpoint's UDP socket with its census token: the token is dropped
+/// with the socket, when the endpoint and every connection on it have let go.
+#[derive(Debug)]
+struct CountedSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    _token: crate::live::SocketToken,
+}
+
+impl quinn::AsyncUdpSocket for CountedSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 // ====================================================== authenticated handshake

@@ -1,5 +1,7 @@
 //! A census of what ended links still hold, for tests.
 //!
+//! [`SocketToken`] says when a direct link's UDP socket is bound and freed.
+//!
 //! [`ice_agents`] counts the WebRTC peer connections still allocated. Each one
 //! owns an ICE agent, and through its DTLS transport the agent's selected pair
 //! and the UDP sockets of its candidates, so a peer connection that outlives
@@ -45,6 +47,27 @@ impl Drop for AgentToken {
             AGENTS.fetch_sub(1, Ordering::SeqCst);
             agents_changed().notify_waiters();
         }
+    }
+}
+
+/// Held by a direct link's UDP socket for the socket's whole life
+/// (`direct::bind_endpoint`). The socket is closed when its last holder lets
+/// go: the endpoint and every connection made on it. A gate reads the two
+/// lines to know that the links which ended have given their sockets back,
+/// as it reads the peer connection lines for WebRTC.
+#[derive(Debug)]
+pub(crate) struct SocketToken(());
+
+impl SocketToken {
+    pub(crate) fn new() -> Self {
+        crate::hooks::debug("tunlion: direct socket bound");
+        SocketToken(())
+    }
+}
+
+impl Drop for SocketToken {
+    fn drop(&mut self) {
+        crate::hooks::debug("tunlion: direct socket freed");
     }
 }
 

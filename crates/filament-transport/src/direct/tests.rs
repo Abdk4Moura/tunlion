@@ -1121,3 +1121,36 @@ async fn a_direct_link_carries_a_full_size_overlay_packet_from_the_start() {
         .expect("receive lane closed");
     assert_eq!(&got[..], &packet[..]);
 }
+
+/// An endpoint lives exactly as long as the connection it was kept for. When
+/// that connection ends, the endpoint closes, and every other connection on it
+/// with it: one left open (here a second connection the peer dialed into the
+/// same endpoint, as a race leg can) kept the endpoint and its UDP socket
+/// until that connection idled out, one socket per rebuilt link while a peer
+/// came and went (idle-cpu gate I3).
+#[tokio::test]
+async fn a_kept_endpoint_closes_with_its_connection() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (ours, port) = bind_endpoint().expect("our endpoint");
+        let (theirs, _) = bind_endpoint().expect("their endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let dial = |ep: &Endpoint| ep.connect(addr, "filament-direct").expect("connect");
+        let (link_theirs, link_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("dial handshake") },
+            async { ours.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (_other_theirs, other_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("second dial handshake") },
+            async { ours.accept().await.expect("second accept").await.expect("second handshake") },
+        );
+        keep_endpoint_alive(ours, &link_ours);
+        drop(link_ours);
+        link_theirs.close(0u32.into(), b"dropped");
+        let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
+            .await
+            .expect("a connection on the endpoint outlived the connection the endpoint was kept for");
+        assert!(matches!(why, quinn::ConnectionError::LocallyClosed), "{why:?}");
+    })
+    .await
+    .expect("the kept-endpoint test did not finish");
+}
