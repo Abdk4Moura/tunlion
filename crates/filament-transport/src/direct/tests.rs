@@ -1154,3 +1154,27 @@ async fn a_kept_endpoint_closes_with_its_connection() {
     .await
     .expect("the kept-endpoint test did not finish");
 }
+
+/// The release rule, pinned in literals: a closed link's socket is released
+/// within the close grace (2 s) plus three probe timeouts (RFC 9000 10.2) at
+/// quinn's PTO (smoothed RTT + max(4 x RTT variance, 1 ms) + max_ack_delay
+/// 25 ms, the variance at its initial RTT/2), or, for the race's losing
+/// connections, three PTOs at the initial RTT (333 ms) counted from the race.
+/// The idle-cpu gate's ordering checks mean something only while this holds.
+#[test]
+fn release_bound_is_the_grace_plus_three_ptos() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    // A measured RTT of 10 ms, long after the race: 2 s + 3 x (10 + 20 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::from_secs(60)), ms(2000) + 3 * ms(55));
+    // 200 us on loopback: the 1 ms granularity floors the variance term.
+    assert_eq!(release_bound(us(200), Duration::from_secs(60)), ms(2000) + 3 * (us(200) + ms(1) + ms(25)));
+    // Right after the race the losing connections bound it: 3 x (333 + 666 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::ZERO), 3 * ms(1024));
+    // 100 ms after the race, 100 ms less of their drain is left.
+    assert_eq!(release_bound(ms(10), ms(100)), 3 * ms(1024) - ms(100));
+    // The constants the rule is built from.
+    assert_eq!(DROP_CLOSE_GRACE, ms(2000));
+    assert_eq!(INITIAL_RTT, ms(333));
+}
