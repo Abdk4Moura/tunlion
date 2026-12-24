@@ -1506,6 +1506,11 @@ pub(super) fn retire_replaced_path(
     tokio::spawn(async move {
         let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
         crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
+        // The new path belongs to its link: this waiter is done with it once
+        // the sessions moved, and holding it through the quiet wait below
+        // kept a link that ended meanwhile, with its socket, for up to
+        // RELEASE_BOUND.
+        drop(next);
         Self::release_retiring_when_quiet(retiring).await;
         released.store(true, std::sync::atomic::Ordering::Relaxed);
     });

@@ -12792,3 +12792,34 @@ async fn an_ended_link_to_a_departed_sid_is_retired_without_a_redial() {
     assert!(!conn.links.contains_key("sid-left"), "the ended link was not retired");
     assert!(!conn.direct_pending.contains_key("sid-left"), "a sid that left was redialled");
 }
+
+/// A direct adoption that replaced a live path hands the old path's sessions
+/// to the new link and then waits for the old path to go quiet (up to
+/// `RELEASE_BOUND`, 30 s). The new link's transport belongs to the link; the
+/// waiter held it to its end, so a new link that ended in the meantime kept
+/// its endpoint and UDP socket for up to 30 s (idle-cpu I3: freed 30.05 s
+/// after the link ended, bound 3.04 s).
+#[tokio::test]
+async fn retiring_a_replaced_path_does_not_hold_the_new_link() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let next = FakeQuic::live();
+    let old = FakeQuic::flowing();
+    let retiring = super::stall::RetiringLink {
+        transport: Some(old.clone()),
+        peer: None,
+        direct: false,
+        direct_route: "webrtc".into(),
+        transport_id: crate::conn::next_transport_id(),
+        generation: 1,
+        source: net::SourceId::next(),
+        attempt: None,
+        identity_binding: BindingStrength::None,
+        identity_state: IdentityState::Pending,
+    };
+    conn.retire_replaced_path("sid-1", retiring, next.clone());
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(Arc::strong_count(&next), 1, "the retiring path's waiter still holds the new link's transport");
+    assert!(Arc::strong_count(&old) > 1, "the old path was released before it went quiet");
+}
