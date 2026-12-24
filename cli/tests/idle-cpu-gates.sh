@@ -192,7 +192,7 @@ peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
     /tunlion: peer connection built/ { built++ }
     /tunlion: peer connection freed/ { freed++ }
     /tunlion: direct link ended port=/ { owed[port()]++ }
-    /tunlion: direct socket freed port=/ { p = port(); if (owed[p] > 0 && --owed[p] == 0) delete owed[p] }
+    /tunlion: direct socket freed port=/ { p = port(); if ((p in owed) && --owed[p] == 0) delete owed[p] }
     { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) { released = 1; exit } }
     END { exit !released }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
