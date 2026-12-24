@@ -511,7 +511,7 @@ impl RecvLoop<'_> {
         if !self.reads.access_cache.is_peer_cut(peer_key) {
             return false;
         }
-        self.conn.cut_link(pid);
+        self.conn.cut_link(pid, None);
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(
             &self.ports,

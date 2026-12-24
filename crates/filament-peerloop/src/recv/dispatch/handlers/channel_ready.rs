@@ -130,7 +130,7 @@ impl RecvLoop<'_> {
             }
             if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
                 if super::control_links::check_peer_cut(access_cache, &dk) {
-                    conn.cut_link(&pid);
+                    conn.cut_link(&pid, None);
                     return Ok(());
                 }
             }

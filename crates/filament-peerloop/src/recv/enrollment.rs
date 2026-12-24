@@ -246,7 +246,7 @@ impl EnrollmentService {
                     ));
                     self.deny(&t, "this device is frozen or removed; enrollment denied")
                         .await;
-                    conn.cut_link(&pid);
+                    conn.cut_link(&pid, None);
                     return;
                 }
                 // Burn ON SUCCESS only (never-reset live counter).

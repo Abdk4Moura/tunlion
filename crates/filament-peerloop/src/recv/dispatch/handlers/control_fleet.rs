@@ -416,42 +416,29 @@ impl RecvLoop<'_> {
                     // admission, so nothing records or announces the device.
                     // The same verdict also answers a revoked key: the cut
                     // outcome is told with the signed objects that cut it,
-                    // and every refusal emits the verdict line and the
-                    // transplant line when the key claims an existing name.
+                    // and the refusal is recorded once with the key and the
+                    // name the hello claimed (`Conn::refuse_key`), the same
+                    // record the cut before a hello makes, so a removed key
+                    // claiming another record's name is named a squat on
+                    // either path (`say_key_refusals`).
                     Ok(ok) if matches!(decision, Some(VerifiedHello::CutInStore | VerifiedHello::Revoked)) => {
                         fleet_unlisted_hellos.remove(&pid);
-                        // A removed key that also claims another record's name
-                        // is a squat too, and is named one: the transplant
-                        // refusal applies before the removal refuses it.
-                        if let Some(shown) = claimed_name_taken(ports.store.as_ref(), &ok.claimed_name) {
-                            log.critical(&name_taken_line(&shown));
-                        }
                         let cut_in_store = decision == Some(VerifiedHello::CutInStore);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
                             hex::encode(ok.device_pub)
                         ));
-                        refuse_hello(
-                            log.as_ref(),
-                            daemon,
-                            fleet_trace.as_deref(),
-                            &conn,
-                            &pid,
-                            &fhello_ctx,
-                            "device-revoked",
-                            &ok.device_pub,
-                            hello_cb,
-                        );
+                        refused_verdict(log.as_ref(), fleet_trace.as_deref(), &fhello_ctx, "device-revoked", &ok.device_pub);
                         if cut_in_store {
                             conn.remember_peer_key(&pid, ok.device_pub);
-                            let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
-                            conn.drop_link_after_refusal(&pid, f);
+                            conn.cut_link(&pid, Some((&ok.device_pub, &ok.claimed_name)));
                             fleet_verified.remove(&pid);
                             fleet_standing.forget(&pid);
                             log.say(&format!(
                                 "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
                             ));
                         } else {
+                            conn.refuse_key(&pid, Some(ok.device_pub), Some(&ok.claimed_name));
                             conn.retire_link(&pid, crate::conn::DropReason::Refused);
                         }
                         fleet_pending.remove(&pid);
@@ -682,7 +669,7 @@ impl RecvLoop<'_> {
                                 // the same length the other network-supplied
                                 // strings get: the name is peer-controlled, and
                                 // an unbounded one would be a log/record flood.
-                                let taken = claimed_name_taken(ports.store.as_ref(), &shown);
+                                let taken = claimed_name_taken(ports.store.as_ref(), &shown, Some(&ok.device_pub));
                                 let name_taken = taken.is_some();
                                 let shown: String = taken.unwrap_or_else(|| bounded_claim(ports.store.as_ref(), &shown));
                                 fhello_outcome = format!(
@@ -954,7 +941,7 @@ impl RecvLoop<'_> {
                             .map(|c| c.device_pub)
                             .is_some_and(|k| access_cache.is_peer_cut(&k));
                         if cut_claimant {
-                            conn.cut_link(&pid);
+                            conn.cut_link(&pid, None);
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
                             conn.retire_link(&pid, crate::conn::DropReason::Refused);
@@ -1660,6 +1647,12 @@ fn bounded_claim(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> St
     store.sanitize_device_name(claimed).chars().take(64).collect()
 }
 
+/// The trace verdict of a refused fleet hello, for every refusal of one.
+fn refused_verdict(log: &dyn LogSink, fleet_trace: Option<&std::path::Path>, fhello_ctx: &str, why: &str, device_pub: &[u8; 32]) {
+    let dev = hex::encode(device_pub);
+    fleet_hello_note(log, fleet_trace, &format!("fhello-verdict {fhello_ctx} outcome=refused why={why} dev={dev}"));
+}
+
 /// The one refusal verdict for a verified fleet hello: the trace verdict and
 /// the fleet step carry the same reason, so every refusal reaches a gate's
 /// evidence and an operator's log alike.
@@ -1675,12 +1668,8 @@ fn refuse_hello(
     device_pub: &[u8; 32],
     hello_cb: &str,
 ) {
+    refused_verdict(log, fleet_trace, fhello_ctx, why, device_pub);
     let dev = hex::encode(device_pub);
-    fleet_hello_note(
-        log,
-        fleet_trace,
-        &format!("fhello-verdict {fhello_ctx} outcome=refused why={why} dev={dev}"),
-    );
     fleet_step(
         log,
         daemon,
@@ -1694,16 +1683,41 @@ fn refuse_hello(
     );
 }
 
-/// The claimed name, as the store keys it, when an EXISTING record holds it:
-/// a hello is never indexed under it (the transplant refusal). The one rule,
-/// for an admitted hello and for a removed key's.
-fn claimed_name_taken(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> Option<String> {
+/// The claimed name, as the store keys it, when an EXISTING record of
+/// another device holds it: a hello is never indexed under it (the transplant
+/// refusal). The claimant's own record is not another device's: a removed or
+/// frozen device coming back under its own name squats on nothing. The one
+/// rule, for an admitted hello and for a refused key's.
+fn claimed_name_taken(store: &dyn crate::recv::ports::RecvStore, claimed: &str, claimant: Option<&[u8; 32]>) -> Option<String> {
     let shown = bounded_claim(store, claimed);
     store
         .devices_records()
         .iter()
-        .any(|d| crate::recv::store::record_label(d) == Some(shown.as_str()))
+        .any(|d| {
+            crate::recv::store::record_label(d) == Some(shown.as_str())
+                && (claimant.is_none() || crate::recv::store::record_key(d).as_ref() != claimant)
+        })
         .then_some(shown)
+}
+
+/// Say each refusal of a cut or revoked key once (`Conn::refuse_key`): the
+/// fleet step naming the key, and the transplant refusal when the name it
+/// claimed is another record's. The one place either is said for a refused
+/// key, whichever step refused it, and said even when its link is gone.
+pub(in crate::recv::dispatch) fn say_key_refusals(
+    log: &dyn LogSink,
+    daemon: bool,
+    fleet_trace: Option<&std::path::Path>,
+    conn: &mut Conn,
+    store: &dyn crate::recv::ports::RecvStore,
+) {
+    for refusal in std::mem::take(&mut conn.key_refusals) {
+        if let Some(shown) = refusal.claimed.as_deref().and_then(|c| claimed_name_taken(store, c, refusal.key.as_ref())) {
+            log.critical(&name_taken_line(&shown));
+        }
+        let dev = refusal.key.map_or_else(|| "none".to_string(), |k| hex::encode(k)[..16].to_string());
+        fleet_step(log, daemon, fleet_trace, conn, &refusal.pid, "refused", "device-revoked", "none", &dev);
+    }
 }
 
 /// The transplant refusal: a REFUSAL, not chatter (a peer tried to take over

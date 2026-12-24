@@ -1254,6 +1254,21 @@ fn test_a_removed_device_claiming_another_name_is_named_a_squat_on_any_path() {
     assert!(!squat.is_empty(), "alpha refused the returning removed key but never named its claim on 'charlie' a squat: {cut:?}");
 }
 
+/// The transplant refusal names a squat on ANOTHER device's record: a
+/// removed device coming back under its own name squats on nothing, whichever
+/// step refuses it.
+#[test]
+fn test_a_removed_device_back_under_its_own_name_is_not_named_a_squat() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    let squat: Vec<&str> = out
+        .events
+        .iter()
+        .filter(|e| e.node == "alpha" && e.message.contains("reason=name-taken"))
+        .map(|e| e.message.as_str())
+        .collect();
+    assert!(squat.is_empty(), "alpha named the removed bravo's own name a squat: {squat:?}");
+}
+
 /// A removed member still holds a valid owner-signed certificate, so the
 /// certificate chain alone can never keep it out: when it comes back and says
 /// hello, the access store (which holds the owner's removal) refuses it by the

@@ -295,28 +295,43 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
     ] {
         assert!(fleet.contains(needle), "{why}: missing {needle}");
     }
-    // One refusal emitter writes the verdict for every refusal reason, so a
-    // cut device is seen as evaluated (fhello-verdict + fleet step) just like
-    // a revoked one.
+    // One emitter writes the refused verdict for every refusal reason, so a
+    // cut device is seen as evaluated (fhello-verdict) just like a revoked one.
+    let verdict = tunlion_source_scan::body_of(&fleet, "fn refused_verdict(", "}");
+    assert!(
+        verdict.contains("fhello-verdict") && verdict.contains("outcome=refused"),
+        "refused_verdict emits the one refused verdict:\n{verdict}"
+    );
+    assert_eq!(fleet.matches("outcome=refused").count(), 1, "only refused_verdict emits a refused verdict");
     let refusal = tunlion_source_scan::body_of(&fleet, "fn refuse_hello(", "}");
     assert!(
-        refusal.contains("fhello-verdict") && refusal.contains("outcome=refused") && refusal.contains("fleet_step("),
-        "refuse_hello emits the one refusal verdict:\n{refusal}"
+        refusal.contains("refused_verdict(") && refusal.contains("fleet_step("),
+        "refuse_hello writes the verdict and its fleet step:\n{refusal}"
     );
-    assert_eq!(
-        fleet.matches("outcome=refused").count(),
-        1,
-        "only refuse_hello emits a refused verdict"
-    );
-    assert!(fleet.matches("refuse_hello(").count() >= 3, "own-key and cut/revoked refusals go through refuse_hello");
-    // A cut device is told with the signed cut objects; it also gets the
-    // transplant line when it claims an existing record's name.
+    // A cut or revoked key's hello is refused by the one decision on a cut
+    // key: the cut (`Conn::cut_link`, told with the signed cut objects) or,
+    // for a revoked key, the same record (`Conn::refuse_key`), each carrying
+    // the hello's key and claimed name. The arm says no fleet step and no
+    // transplant line of its own: `say_key_refusals` says both, once,
+    // whichever step refused the key.
     let cut_arm = fleet.find("VerifiedHello::CutInStore | VerifiedHello::Revoked").expect("the one refusal arm");
     let after = &fleet[cut_arm..];
     let arm = &after[..after.find("Ok(ok) => {").expect("the admit arm follows")];
-    for needle in ["name_taken_line(&shown)", "cert_revoked_frame(", "drop_link_after_refusal(", "refuse_hello("] {
+    for needle in [
+        "refused_verdict(",
+        "conn.cut_link(&pid, Some((&ok.device_pub, &ok.claimed_name)))",
+        "conn.refuse_key(&pid, Some(ok.device_pub), Some(&ok.claimed_name))",
+    ] {
         assert!(arm.contains(needle), "the refusal arm must keep {needle}:\n{arm}");
     }
+    for said_elsewhere in ["name_taken_line(", "fleet_step(", "refuse_hello(", "cert_revoked_frame(", "drop_link_after_refusal("] {
+        assert!(!arm.contains(said_elsewhere), "the refusal arm must not say {said_elsewhere} itself:\n{arm}");
+    }
+    let said = tunlion_source_scan::body_of(&fleet, "fn say_key_refusals(", "}");
+    assert!(
+        said.contains("name_taken_line(") && said.contains("claimed_name_taken(") && said.contains("\"device-revoked\""),
+        "say_key_refusals says the refused key's step and its transplant refusal:\n{said}"
+    );
     let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
     assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
     let conn_rs = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"])

@@ -102,3 +102,39 @@ fn a_cut_link_is_told_with_the_one_cut_frame() {
     }
     assert!(bad.is_empty(), "end a cut link with Conn::cut_link:\n{}", bad.join("\n"));
 }
+
+/// Every refusal of a cut or revoked key is recorded by the one decision
+/// (`Conn::refuse_key`), whichever step recognises the key first (its link,
+/// its hello, adoption, enrolment, the owner's cut): each function that tells
+/// a cut (`cert_revoked_frame`) records it, and the transplant refusal of a
+/// refused key is said only where that record is said (`say_key_refusals`).
+/// The other transplant refusal is the admitted hello's (`on_fleet_hello`),
+/// whose link stays up and whose name is not adopted.
+#[test]
+fn every_cut_or_revoked_refusal_is_recorded_by_the_one_decision() {
+    let mut unrecorded = Vec::new();
+    let mut said = Vec::new();
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if full.contains("/tests/") || full.ends_with("_tests.rs") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        let spans = tunlion_source_scan::fn_spans(&prod);
+        let lines: Vec<&str> = prod.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(f) = tunlion_source_scan::enclosing_fn(&spans, i) else { continue };
+            if line.contains("cert_revoked_frame(") && f.name != "cert_revoked_frame" {
+                let body = lines[f.head..=f.end].join("\n");
+                if !body.contains("refuse_key(") {
+                    unrecorded.push(format!("{full}:{}: {} in fn {}", i + 1, line.trim(), f.name));
+                }
+            }
+            if line.contains("name_taken_line(") && f.name != "name_taken_line" {
+                said.push(f.name.clone());
+            }
+        }
+    }
+    assert!(unrecorded.is_empty(), "a cut told without recording its refusal (Conn::refuse_key):\n{}", unrecorded.join("\n"));
+    said.sort();
+    assert_eq!(said, ["on_fleet_hello", "say_key_refusals"], "the transplant refusal of a refused key is said only by say_key_refusals");
+}
