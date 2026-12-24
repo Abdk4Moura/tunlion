@@ -1294,6 +1294,12 @@ impl Transport for DirectTransport {
         Some(self.data_heard.load(std::sync::atomic::Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
+    /// A direct QUIC link is a CLI peer's session: its path socket moves it
+    /// between paths, and silence on them is not its end.
+    fn durable_session(&self) -> bool {
+        true
+    }
+
     fn idle_ms(&self) -> u64 {
         if self.is_dead() {
             return u64::MAX;

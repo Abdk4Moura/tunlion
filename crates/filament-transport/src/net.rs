@@ -797,6 +797,13 @@ pub trait Transport: Send + Sync {
     fn is_alive(&self) -> bool {
         true
     }
+    /// A durable session (docs/design/durable-peer-session.md 6.1): the
+    /// QUIC session of a CLI peer, whose path changes underneath it. Silence
+    /// pauses it; only its transport closing ends it. A browser link
+    /// (WebRTC) is not one.
+    fn durable_session(&self) -> bool {
+        false
+    }
     /// The carrier can accept requests on a negotiated heartbeat lane.
     fn heartbeat_ready(&self) -> bool {
         false
