@@ -118,6 +118,7 @@ impl LinkLiveness {
             (TransportStage::Dialing, _, _) => Liveness::Dialing,
             (TransportStage::Ready, true, Some((sent, rtt_ms))) => {
                 match now_ms.saturating_sub(sent) {
+                    DOWN_MS.. if self.durable => Liveness::Unreachable,
                     DOWN_MS.. => Liveness::Down,
                     SUSPECT_MS.. => Liveness::Suspect,
                     _ => Liveness::Up { rtt_ms },
@@ -251,6 +252,11 @@ impl LinkLiveness {
     pub fn advance(&mut self, now_ms: u64) -> Transition {
         let before = self.verdict;
         self.verdict = self.verdict_at(now_ms);
+        // A durable session's silence is a path's to repair, under it: no
+        // new link is built for it (docs/design/durable-peer-session.md 6.5).
+        if self.durable {
+            return Transition::None;
+        }
         let entered_suspect = matches!(before, Liveness::Up { .. })
             && matches!(self.verdict, Liveness::Suspect | Liveness::Down);
         let entered_down = before == Liveness::Suspect && self.verdict == Liveness::Down;

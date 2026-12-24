@@ -35,6 +35,15 @@ impl PassGap {
     }
 }
 
+/// THE decision whether a link verdict asks for a new link: Suspect and
+/// Down do on a browser's link (a candidate beside it, then a redial); a CLI
+/// peer's durable session never does, its paths are repaired under it by
+/// the path socket (docs/design/durable-peer-session.md 6.5: no
+/// redial_for_verdict for CLI peers).
+pub(crate) fn verdict_redials(verdict: Liveness, durable: bool) -> bool {
+    !durable && matches!(verdict, Liveness::Suspect | Liveness::Down)
+}
+
 /// The link verdicts as the receive loop last said them, for the tasks that
 /// ride a link detached from the loop (a warm exec session). One writer (the
 /// loop, each pass), many readers; a reader never judges liveness by a timer
@@ -211,6 +220,10 @@ impl Conn {
     }
 
     async fn redial_for_verdict(&mut self, pid: &str, verdict: Liveness) {
+        let durable = self.links.get(pid).and_then(|l| l.transport.as_deref()).is_some_and(|t| t.durable_session());
+        if !verdict_redials(verdict, durable) {
+            return;
+        }
         let binding = self
             .links
             .get(pid)
@@ -329,6 +342,23 @@ fn verified_identity(
                 &|secret| conn.store_secret_revoked(secret),
             )
             .is_some()
+}
+
+#[cfg(test)]
+mod verdict_redial_tests {
+    use super::*;
+
+    /// A browser's silent link is answered with a new link; a CLI peer's
+    /// durable session never is, whatever its verdict (design 6.5).
+    #[test]
+    fn only_a_browser_link_is_redialled_for_its_verdict() {
+        for v in [Liveness::Suspect, Liveness::Down] {
+            assert!(verdict_redials(v, false), "{v:?} on a browser link");
+        }
+        for v in [Liveness::Suspect, Liveness::Unreachable, Liveness::Down, Liveness::Up { rtt_ms: 5 }, Liveness::Proving] {
+            assert!(!verdict_redials(v, true), "{v:?} on a CLI session built a new link");
+        }
+    }
 }
 
 #[cfg(test)]

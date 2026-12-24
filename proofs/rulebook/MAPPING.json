@@ -1044,6 +1044,26 @@
           "why": "a QUIC link built with a controller that is not the queue-bounded one: its bulk can fill a deep queue ahead of its control again"
         }
       ]
+    },
+    "session_reach": {
+      "says": "A CLI peer's session (a direct QUIC link, Transport::durable_session) is never ended by its peer's silence: past the Down window it reads Unreachable, which keeps everything riding it (warm exec, the L2 mux, L3 routes, transfers) and asks for no new link; only its transport closing reads Down. A browser link keeps Down (docs/design/durable-peer-session.md 6.4, 6.8; owner decision 1).",
+      "model": null,
+      "model_gap": "design step 7 replaces the link models with a session and path model; held by crates/filament-proto/src/link_liveness.rs::a_durable_session_that_goes_silent_is_unreachable_and_never_ended_by_silence and crates/filament-peerloop/src/link_manager/liveness/registry.rs::a_silent_cli_session_is_unreachable_not_down_until_its_transport_closes",
+      "code": [
+        "crates/filament-proto/src/link_liveness.rs::verdict_at"
+      ],
+      "guard": "crates/filament-peerloop/src/link_manager/liveness/registry.rs::a_silent_cli_session_is_unreachable_not_down_until_its_transport_closes",
+      "second_sources": []
+    },
+    "verdict_redial": {
+      "says": "Whether a link verdict asks for a new link: Suspect and Down do on a browser link (a candidate beside it, then a redial); a CLI peer's durable session never does, its paths are repaired under it by the path socket (design 6.5: no redial_for_verdict for CLI peers).",
+      "model": null,
+      "model_gap": "design step 7; held by crates/filament-peerloop/src/conn/heartbeat.rs::only_a_browser_link_is_redialled_for_its_verdict",
+      "code": [
+        "crates/filament-peerloop/src/conn/heartbeat.rs::verdict_redials"
+      ],
+      "guard": "crates/filament-peerloop/src/conn/heartbeat.rs::only_a_browser_link_is_redialled_for_its_verdict",
+      "second_sources": []
     }
   },
   "observations": {
