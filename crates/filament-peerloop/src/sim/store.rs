@@ -153,6 +153,24 @@ impl filament_overlay::SeqStore for SimStore {
 }
 
 impl RecvStore for SimStore {
+    /// The records the daemon wrote, read back as the production store reads
+    /// devices.json: each one labelled, with the device key it holds.
+    fn devices_records(&self) -> Vec<serde_json::Value> {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(name, key)| {
+                let mut record = serde_json::json!({});
+                crate::recv::store::set_record_label(&mut record, name);
+                if let Some(key) = key {
+                    crate::recv::store::set_record_key(&mut record, key);
+                }
+                record
+            })
+            .collect()
+    }
+
     fn devices_touch(
         &self,
         _name: &str,
