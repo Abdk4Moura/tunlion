@@ -61,16 +61,7 @@ impl RelayPath {
         &self,
         view: Arc<super::socket::RelayView>,
     ) -> anyhow::Result<quinn::Endpoint> {
-        let runtime =
-            quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
-        let mut ep = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(crate::direct::server_config()?),
-            view,
-            runtime,
-        )?;
-        ep.set_default_client_config(crate::direct::client_config()?);
-        Ok(ep)
+        crate::direct::endpoint_over(crate::direct::path_socket::PathSocket::over(view)?)
     }
 
     /// Race the direct handshake over this allocation to the peer's relayed

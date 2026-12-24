@@ -251,3 +251,83 @@ async fn a_full_size_overlay_packet_crosses_a_relay_that_refuses_dont_fragment()
     bounded("release b", b.release()).await.expect("release");
     srv.close().await.expect("close");
 }
+
+/// The slow-link gate's relayed S2 in one process: the accepting end's
+/// allocation moves under a live link (the host lost the address its TURN
+/// socket sent from, so the socket allocates anew; `RelaySocket::moved` is
+/// what a refused send calls), while a stream carries data from it. The
+/// link carries on over the new allocation: the stream opened before the
+/// move delivers after it in both directions, no allocation is latched lost,
+/// and the dialing end's link names the new relayed address once validated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_survives_its_accepting_end_moving_to_a_new_allocation() {
+    use crate::direct::path_socket::PathSocket;
+    let (srv, addr) = server().await;
+    let a = bounded("allocate a", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("b");
+    let ea = crate::direct::endpoint_over(PathSocket::over(a.view(Some(b.relayed()))).expect("a path socket"))
+        .expect("a endpoint");
+    let eb = crate::direct::endpoint_over(PathSocket::over(b.view(Some(a.relayed()))).expect("b path socket"))
+        .expect("b endpoint");
+    bounded("permit", b.permit(vec![a.relayed().ip()])).await.expect("permission");
+    let to = b.relayed();
+    let dial = async {
+        let conn = ea.connect(to, "filament-direct").expect("connect").await.expect("dial handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, true).await.expect("dialer MAC");
+        (conn, s, r)
+    };
+    let accept = async {
+        let conn = eb.accept().await.expect("incoming").await.expect("accept handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, false).await.expect("acceptor MAC");
+        (conn, s, r)
+    };
+    let ((a_conn, a_s, a_r), (b_conn, b_s, b_r)) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let link = crate::direct::make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(ea.clone()), true, None);
+    let _b_link = crate::direct::make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(eb.clone()), true, None);
+
+    let (mut a_send, mut a_recv) = bounded("open", a_conn.open_bi()).await.expect("open stream");
+    bounded("hello", a_send.write_all(b"hello")).await.expect("write hello");
+    let (mut b_send, mut b_recv) = bounded("accept stream", b_conn.accept_bi()).await.expect("accept stream");
+    let mut hello = [0u8; 5];
+    bounded("read hello", b_recv.read_exact(&mut hello)).await.expect("read hello");
+    let chunk = payload(256 * 1024);
+    let mut got = vec![0u8; chunk.len()];
+    bounded("write before", b_send.write_all(&chunk)).await.expect("write before");
+    bounded("read before", a_recv.read_exact(&mut got)).await.expect("read before");
+
+    let before = b.relayed();
+    bounded("the move", b.move_now()).await.expect("a new allocation");
+    let moved = b.relayed();
+    assert_ne!(moved, before, "the accepting end has a new relayed address");
+
+    let (wrote, read) = tokio::join!(
+        bounded("write after the move", b_send.write_all(&chunk)),
+        bounded("the stream after the move", a_recv.read_exact(&mut got)),
+    );
+    wrote.expect("write after");
+    read.expect("read after");
+    assert_eq!(got, chunk);
+    bounded("write back", a_send.write_all(b"after")).await.expect("write back");
+    let mut back = [0u8; 5];
+    bounded("read back", b_recv.read_exact(&mut back)).await.expect("read back");
+    assert_eq!(&back, b"after");
+    assert!(a_conn.close_reason().is_none() && b_conn.close_reason().is_none());
+    assert!(!a.lost() && !b.lost(), "a move is not a loss");
+    // The validation rides the link's own traffic: each exchange is a chance
+    // for the challenge and its answer to cross.
+    for _ in 0..50 {
+        if link.remote_addr() == Some(moved) {
+            break;
+        }
+        bounded("ping", a_send.write_all(b"p")).await.expect("ping");
+        bounded("pong", b_recv.read_exact(&mut back[..1])).await.expect("pong");
+    }
+    assert_eq!(link.remote_addr(), Some(moved), "the dialing end validated the new relayed address");
+    srv.close().await.expect("close");
+}

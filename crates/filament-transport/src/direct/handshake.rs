@@ -341,16 +341,25 @@ pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
     let socket: std::net::UdpSocket = sock.into();
     socket.set_nonblocking(true).context("set nonblocking")?;
+    let ep = endpoint_over(super::path_socket::PathSocket::over(super::path_socket::UdpSocket::new(socket)?)?)?;
+    Ok((ep, port))
+}
+
+/// A peer-link endpoint over `socket`, a path socket: the direct race's, and
+/// a relay allocation's view (`relay::path`).
+pub(crate) fn endpoint_over(socket: Arc<super::path_socket::PathSocket>) -> Result<Endpoint> {
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
-    let mut ep = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_config()?),
-        runtime.wrap_udp_socket(socket)?,
-        runtime,
-    )?;
+    // The path socket reads destination connection IDs, so their length is
+    // fixed here, and its probes are the datagrams with the fixed bit clear,
+    // so the endpoint never invites a peer to grease that bit.
+    let mut config = quinn::EndpointConfig::default();
+    config
+        .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(super::path_socket::CID_LEN)))
+        .grease_quic_bit(false);
+    let mut ep = Endpoint::new_with_abstract_socket(config, Some(server_config()?), socket, runtime)?;
     ep.set_default_client_config(client_config()?);
-    Ok((ep, port))
+    Ok(ep)
 }
 
 // ====================================================== authenticated handshake

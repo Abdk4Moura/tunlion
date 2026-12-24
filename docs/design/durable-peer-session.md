@@ -1,8 +1,18 @@
 # Durable peer session: one session per device, paths underneath
 
-> Status: proposal for the owner's approval (2026-12-23). Not implemented.
-> Follows the approved first step (delay-tolerant verdict, Down builds beside
-> the incumbent, no dropped probes on a busy SCTP queue), which ships separately.
+> Status: approved by the owner (2026-12-23, section 8). Follows the approved
+> first step (delay-tolerant verdict, Down builds beside the incumbent, no
+> dropped probes on a busy SCTP queue), which ships separately.
+>
+> Built (branch `fix/durable-session-step1`): the path table of 6.2 and 6.3,
+> `direct::path_socket`, under every direct endpoint and every relay view's
+> endpoint. A peer that changes address is accepted at once by connection ID,
+> validated by a MACed probe under a key exported from the session, and sent
+> bulk only once validated (copies within 3x before); a pinned local address
+> the host lost is replaced by the routed one; a relay allocation whose local
+> address went is allocated anew under the same views. Still one QUIC
+> connection per link: the warm second path, `peer_reach`, `session_end` and
+> the deletions of 6.5 are the steps that remain.
 
 tunlion line numbers name `fix/slow-link-liveness` at `4d14cb61a` unless said
 otherwise. `transport/` is `crates/filament-transport/src/`, `peerloop/` is

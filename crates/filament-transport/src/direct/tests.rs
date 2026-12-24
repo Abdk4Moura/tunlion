@@ -1121,3 +1121,154 @@ async fn a_direct_link_carries_a_full_size_overlay_packet_from_the_start() {
         .expect("receive lane closed");
     assert_eq!(&got[..], &packet[..]);
 }
+
+/// A NAT in front of one end, in user space: the outside world sees that end
+/// at the NAT's outside socket, and `rebind` swaps the outside socket for a
+/// fresh one, so the end's address and port change under its connections
+/// exactly as a NAT rebind (or a new address leaving through SNAT) changes
+/// them. The old outside socket is closed: nothing sent to it arrives.
+struct UserNat {
+    inner: SocketAddr,
+    inside: Arc<tokio::net::UdpSocket>,
+    outside: Arc<std::sync::Mutex<Arc<tokio::net::UdpSocket>>>,
+    /// The far end, learned from the datagrams it sends to the outside.
+    far: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    outside_reader: std::sync::Mutex<tokio::task::JoinHandle<()>>,
+    inside_reader: tokio::task::JoinHandle<()>,
+}
+
+impl UserNat {
+    async fn start(inner_port: u16) -> Self {
+        let inner = SocketAddr::from(([127, 0, 0, 1], inner_port));
+        let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("nat inside"));
+        let first = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("nat outside"));
+        let outside = Arc::new(std::sync::Mutex::new(first.clone()));
+        let far = Arc::new(std::sync::Mutex::new(None));
+        let outside_reader = std::sync::Mutex::new(Self::read_outside(first, inside.clone(), inner, far.clone()));
+        let inside_reader = {
+            let (inside, outside, far) = (inside.clone(), outside.clone(), far.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, _)) = inside.recv_from(&mut buf).await {
+                    let to = *far.lock().unwrap();
+                    let out = outside.lock().unwrap().clone();
+                    if let Some(to) = to {
+                        let _ = out.send_to(&buf[..n], to).await;
+                    }
+                }
+            })
+        };
+        Self { inner, inside, outside, far, outside_reader, inside_reader }
+    }
+
+    fn read_outside(
+        sock: Arc<tokio::net::UdpSocket>,
+        inside: Arc<tokio::net::UdpSocket>,
+        inner: SocketAddr,
+        far: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                *far.lock().unwrap() = Some(from);
+                let _ = inside.send_to(&buf[..n], inner).await;
+            }
+        })
+    }
+
+    fn outside_addr(&self) -> SocketAddr {
+        self.outside.lock().unwrap().local_addr().expect("outside addr")
+    }
+
+    /// The inside end now leaves from a new address and port; the old
+    /// outside socket closes, so what is still sent to it is lost.
+    async fn rebind(&self) {
+        let fresh = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("nat new outside"));
+        let reader = Self::read_outside(fresh.clone(), self.inside.clone(), self.inner, self.far.clone());
+        let old_reader = std::mem::replace(&mut *self.outside_reader.lock().unwrap(), reader);
+        old_reader.abort();
+        let _old = std::mem::replace(&mut *self.outside.lock().unwrap(), fresh);
+    }
+}
+
+impl Drop for UserNat {
+    fn drop(&mut self) {
+        self.outside_reader.lock().unwrap().abort();
+        self.inside_reader.abort();
+    }
+}
+
+/// The slow-link gate's S2 in one process: the end that accepted a direct
+/// link (the QUIC server) changes address and port while a stream carries
+/// data from it. The session carries on: the stream opened before the change
+/// delivers after it in both directions, the connection never closes, and the
+/// link names the new address once it is validated.
+///
+/// Before the path socket, the dialing end (the QUIC client) discarded every
+/// packet from the new address (RFC 9000 lets only a client migrate) and kept
+/// sending to the old one, so the link idled out and everything on it died.
+#[tokio::test]
+async fn a_link_survives_its_accepting_end_changing_address() {
+    const STEP: std::time::Duration = std::time::Duration::from_secs(10);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (a_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (b_ep, b_port) = bind_endpoint().expect("acceptor endpoint");
+        let nat = UserNat::start(b_port).await;
+        let dialing = a_ep.connect(nat.outside_addr(), "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+        );
+        let tkey = transport_key("rebind-secret");
+        let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+        let (a_s, a_r) = a_auth.expect("dialer auth");
+        let (b_s, b_r) = b_auth.expect("acceptor auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let _b = make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
+
+        // A stream opened before the change; the accepting end sends on it,
+        // the bulk's direction in the gate.
+        let (mut a_send, mut a_recv) = a_conn.open_bi().await.expect("open stream");
+        a_send.write_all(b"hello").await.expect("write hello");
+        let (mut b_send, mut b_recv) = b_conn.accept_bi().await.expect("accept stream");
+        let mut hello = [0u8; 5];
+        b_recv.read_exact(&mut hello).await.expect("read hello");
+        let chunk = vec![7u8; 256 * 1024];
+        let mut got = vec![0u8; chunk.len()];
+        b_send.write_all(&chunk).await.expect("write before");
+        a_recv.read_exact(&mut got).await.expect("read before");
+
+        let before = nat.outside_addr();
+        nat.rebind().await;
+        let after = nat.outside_addr();
+        assert_ne!(before, after, "the rebind gave the accepting end a new address");
+
+        let (wrote, read) = tokio::join!(
+            tokio::time::timeout(STEP, b_send.write_all(&chunk)),
+            tokio::time::timeout(STEP, a_recv.read_exact(&mut got)),
+        );
+        wrote.expect("the accepting end's write after its address changed did not complete").expect("write after");
+        read.expect("the stream opened before the address change delivered nothing after it").expect("read after");
+        tokio::time::timeout(STEP, a_send.write_all(b"after"))
+            .await
+            .expect("the dialing end's write after the change did not complete")
+            .expect("write after");
+        let mut back = [0u8; 5];
+        tokio::time::timeout(STEP, b_recv.read_exact(&mut back))
+            .await
+            .expect("the dialing end's bytes after the change never reached the accepting end")
+            .expect("read back");
+        assert_eq!(&back, b"after");
+        assert!(a_conn.close_reason().is_none(), "the dialing end's connection closed: {:?}", a_conn.close_reason());
+        assert!(b_conn.close_reason().is_none(), "the accepting end's connection closed: {:?}", b_conn.close_reason());
+        assert!(
+            within(|| a.remote_addr() == Some(after), 5_000).await,
+            "the link names {:?}, not the accepting end's new address {after}",
+            a.remote_addr()
+        );
+    })
+    .await
+    .expect("the rebind test did not finish within 60 s");
+}

@@ -85,6 +85,10 @@ pub enum TurnError {
     Timeout { method: &'static str },
     /// The socket failed.
     Io(String),
+    /// The socket's 5-tuple to the server is gone: the host no longer has
+    /// the local address it sent from, so the allocation, which belongs to
+    /// that 5-tuple (RFC 8656), cannot be reached again from it.
+    Moved(String),
     /// An answer we could not read, or one that failed its integrity check.
     Protocol(String),
 }
@@ -114,6 +118,7 @@ impl fmt::Display for TurnError {
             } => write!(f, "{method}: refused {code} ({reason})"),
             TurnError::Timeout { method } => write!(f, "{method}: no answer"),
             TurnError::Io(e) => write!(f, "TURN socket: {e}"),
+            TurnError::Moved(e) => write!(f, "TURN socket: {e} (the local address is gone)"),
             TurnError::Protocol(e) => write!(f, "TURN answer: {e}"),
         }
     }

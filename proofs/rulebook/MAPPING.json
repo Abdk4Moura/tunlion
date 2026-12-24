@@ -914,6 +914,26 @@
       ],
       "guard": "crates/filament-peerloop/src/link_arbiter/tests.rs::two_arbiters_converge_on_one_link",
       "second_sources": []
+    },
+    "peer_path": {
+      "says": "Where a link peer is reached: which peer a datagram from an address belongs to (its connection ID), when a new address becomes its path (an answer under the session key from that address), where each send goes (the validated path, a copy to a candidate within 3x what it sent) and the local address a send leaves from. A peer changing address never ends its link (docs/design/durable-peer-session.md 6.2, owner decision 5).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the rebind tests direct::tests::a_link_survives_its_accepting_end_changing_address and relay::socket_tests::a_link_survives_its_accepting_end_moving_to_a_new_allocation, and by the slow-link gate S2",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::datagram_peer",
+        "crates/filament-transport/src/direct/path_socket.rs::validated",
+        "crates/filament-transport/src/direct/path_socket.rs::best_path",
+        "crates/filament-transport/src/direct/path_socket.rs::send_source"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.rebind\\(|rebind_abstract\\(",
+          "allow": [],
+          "why": "a quinn endpoint moved to another socket: a path change made outside the path socket"
+        }
+      ]
     }
   },
   "observations": {

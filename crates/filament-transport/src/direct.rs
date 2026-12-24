@@ -331,6 +331,7 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod candidates;
 mod datagrams;
 mod handshake;
+pub(crate) mod path_socket;
 /// The WireGuard preshared key exported from a direct link.
 pub mod wg_psk;
 use candidates::{dials_claimed, record_observed_ip};
@@ -339,7 +340,7 @@ pub use candidates::{
     gather_candidates, local_ip_snapshot, local_ip_snapshot_with_context, observed_public_ip, warm_public_ip,
     OVERLAY_PREFIXES,
 };
-pub(crate) use handshake::{
+pub(crate) use handshake::{endpoint_over, 
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
@@ -1214,7 +1215,10 @@ impl Transport for DirectTransport {
         // this is the punched peer address, like what `tailscale ping` prints).
         // Canonical: a dual-stack endpoint (the lan listener) sees IPv4 peers
         // as `::ffff:a.b.c.d`, which would read as an IPv6 path.
-        let a = self.conn.remote_address();
+        // quinn knows the peer by its first address; the path socket says
+        // where its datagrams go now (a peer that moved, once validated).
+        let stable = self.conn.remote_address();
+        let a = self.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)).map_or(stable, |s| s.current(stable));
         Some(std::net::SocketAddr::new(a.ip().to_canonical(), a.port()))
     }
 
@@ -1608,6 +1612,24 @@ pub fn make_transport(
     unread.transport.clone()
 }
 
+/// Give the path socket under `ep` this session's probe key for its peer, so
+/// a new address of the peer can be validated and our own answered
+/// (`path_socket`), for as long as the connection lives.
+fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
+    let stable = conn.remote_address();
+    let Some(socket) = ep.and_then(|ep| path_socket::of(ep, stable)) else { return };
+    let mut key = [0u8; 32];
+    if conn.export_keying_material(&mut key, path_socket::PROBE_KEY_LABEL, b"").is_err() {
+        return;
+    }
+    socket.arm(stable, key);
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        conn.closed().await;
+        socket.disarm(stable, key);
+    });
+}
+
 /// `make_transport` without starting the reader: see `UnreadTransport`.
 #[allow(clippy::too_many_arguments)]
 pub fn make_transport_unread(
@@ -1628,6 +1650,7 @@ pub fn make_transport_unread(
     let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let born_ms = now_ms();
     let source = SourceId::next();
+    arm_path_probes(ep.as_ref(), &conn);
     #[cfg(feature = "test-hooks")]
     if primary {
         arm_test_path_drop(&conn, born_ms, &lost_at_ms);
