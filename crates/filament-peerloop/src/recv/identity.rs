@@ -213,7 +213,10 @@ impl IdentityService {
             return false;
         };
         let rec = self.record_exposed_identity(pid, &cert);
-        apply_identity_proof(conn, pid, &cert, &rec, self.log.as_ref());
+        if let Err(why) = apply_identity_proof(conn, pid, &cert, &rec, self.log.as_ref()) {
+            self.log.say(&format!("l2: identity-expose dropped for {pid}: {why}"));
+            return false;
+        }
         identity_nonces.remove(pid);
         true
     }
@@ -649,7 +652,7 @@ pub fn verify_expose(
     // A fleet-admitted sibling link may only be proven by the key it was
     // admitted on, and a link its pairing names by the key that record holds.
     // Checked before anything is stored or changed.
-    if let Some(why) = proves_another_device(conn, pid, &cert) {
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &cert.device_pub) {
         return Err(why);
     }
     Ok(cert)
@@ -761,29 +764,6 @@ pub fn check_remember_expose(
     check_expose(v, held_nonce, own_dpub, link_fps)
 }
 
-/// Why a proof of `cert` on link `pid` names a different device than the one
-/// the link already is, or None when it does not. One link cannot be two
-/// devices: a fleet-admitted sibling link is the key it was admitted on, and
-/// a link with a verified name is the device key that name's RECORD holds
-/// (read from the record, never from the link, whose key an earlier proof
-/// may have set). A record that holds no key takes none from a proof.
-pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Option<&'static str> {
-    if admitted_as_another_device(conn, pid, cert) {
-        return Some("the certificate names a different device than the sibling admitted on this link");
-    }
-    let l = conn.link(pid)?;
-    if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
-        return None;
-    }
-    l.verified_name.as_deref()?;
-    let secret = l.pair_secret()?;
-    let view = conn.store_view();
-    match crate::identity::record_device_key(l, secret, view.as_deref()) {
-        Some(k) if k == cert.device_pub => None,
-        Some(_) => Some("the certificate names a different device than the record this link is paired as"),
-        None => Some("this link's paired record holds no certificate; pair again to give it one"),
-    }
-}
 
 /// The links a device's new daemon incarnation replaces. A device runs one
 /// daemon, so when a daemon link proves device key `key` on sid `proven`, any
@@ -887,20 +867,6 @@ mod superseded_daemon_links_tests {
     }
 }
 
-/// Link `pid` was admitted as a sibling on a different device key than the
-/// one `cert` names: one link cannot be two devices.
-pub fn admitted_as_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> bool {
-    conn.link(pid).is_some_and(|l| {
-        let f = ProofFacts {
-            current: &l.principal_kind,
-            admitted_device: l.identity_device_pub.as_ref(),
-            proven_device: &cert.device_pub,
-            recognized: true,
-            cert_expires: cert.expires,
-        };
-        principal_after_proof(&f, PrincipalKind::OwnerDevice, 0, 0).is_none()
-    })
-}
 
 /// The possession message a `0x02` (nonce) proof signs: the challenge nonce,
 /// the transfer scope and caps, the certificate's hash and both device keys.
@@ -970,7 +936,10 @@ pub fn apply_identity_proof(
     cert: &DeviceCert,
     rec: &ExposeRecord,
     log: &dyn LogSink,
-) {
+) -> Result<(), &'static str> {
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &cert.device_pub) {
+        return Err(why);
+    }
     if let Some(l) = conn.link_mut(pid) {
         mark_link_proven(l, cert, rec);
     }
@@ -984,6 +953,7 @@ pub fn apply_identity_proof(
         pid,
         principal
     ));
+    Ok(())
 }
 
 /// The link half of [`apply_identity_proof`]: the link is proven by `cert`,

@@ -282,7 +282,11 @@ pub fn admit_verified_fleet_hello(
     owner_pub: [u8; 32],
     device_pub: [u8; 32],
     cert_expires: u64,
-) -> (bool, Vec<String>) {
+) -> Result<(bool, Vec<String>), &'static str> {
+    // Which device this link is: the one decision, before anything records it.
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &device_pub) {
+        return Err(why);
+    }
     let fresh = verified.insert(pid.to_string());
     if let Some(e) = link_epoch(conn, pid) {
         standing.verified(pid, e);
@@ -292,7 +296,7 @@ pub fn admit_verified_fleet_hello(
         l.admit_fleet(owner_pub, device_pub, cert_expires);
     }
     let retired = retire_superseded_daemon_links(conn, pid, &device_pub);
-    (fresh, retired)
+    Ok((fresh, retired))
 }
 
 /// Forget the loop's fleet state for a link this end is dropping as a
