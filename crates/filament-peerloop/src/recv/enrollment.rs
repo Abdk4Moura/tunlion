@@ -246,10 +246,7 @@ impl EnrollmentService {
                     ));
                     self.deny(&t, "this device is frozen or removed; enrollment denied")
                         .await;
-                    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                    refusal.annotate(&mut f);
-                    conn.drop_link_after_refusal(&pid, f);
+                    conn.cut_link(&pid);
                     return;
                 }
                 // Burn ON SUCCESS only (never-reset live counter).

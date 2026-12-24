@@ -275,7 +275,7 @@ fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
 
 /// A device the owner removed or froze is kept out by ONE verdict, whichever
 /// step reaches it first: the cut before its hello (the link's named keys
-/// asked of the store, `drop_cut_link_on_bind`), or the refusal of its hello
+/// asked of the store, `Conn::cut_link`), or the refusal of its hello
 /// (`check_peer_cut` in the fleet-hello arm). Both ask the access store's
 /// `is_peer_cut`; neither judges the standing from a record field or a
 /// `Standing` pair of its own, so the two steps cannot disagree about who is
@@ -319,7 +319,12 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
     }
     let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
     assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
-    let bind = tunlion_source_scan::body_of(&links, "fn drop_cut_link_on_bind(", "}");
+    let conn_rs = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"])
+        .into_iter()
+        .find(|(rel, _)| rel.ends_with("filament-peerloop/src/conn.rs"))
+        .map(|(_, t)| tunlion_source_scan::production(&t))
+        .expect("conn.rs is scanned");
+    let bind = tunlion_source_scan::body_of(&conn_rs, "pub fn cut_link(", "    }");
     assert!(bind.contains("access.is_peer_cut(k)"), "the cut before hello must ask the store's is_peer_cut:\n{bind}");
     for (path, text) in PRODUCTION {
         if matches!(*path, "dispatch/handlers/control_fleet.rs" | "dispatch/handlers/control_links.rs") {
