@@ -279,16 +279,16 @@ pub const DIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5)
 /// `DIRECT_BUDGET`: the extension needs a completed handshake.
 pub const DIRECT_ANSWERED_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// ALPN, distinguishes our QUIC app; both ends must agree.
-pub(crate) const ALPN: &[u8] = b"filament-direct/1";
-/// The same link from a build that reads a data lane beside the control
-/// stream (`crate::lane::has_data_lane`). Both ends offer it first and
-/// `ALPN` after it, so two such builds agree on it and a build that offers
-/// only `ALPN` gets `ALPN`, a link of one stream.
-pub(crate) const LANES_ALPN: &[u8] = b"filament-direct/2";
+/// ALPN, distinguishes our QUIC app; both ends must agree. The one direct
+/// link protocol: a primary link carries a data lane beside its control
+/// stream (`crate::lane::has_data_lane`). Both ends offer and accept this
+/// ALPN alone, so a build of the one-stream protocol (`filament-direct/1`)
+/// fails the handshake (`version_refusal`) instead of linking and losing
+/// every frame sent on the lane it never reads.
+pub(crate) const ALPN: &[u8] = b"filament-direct/2";
 /// Local pairing carrier, served on the same LAN listener. A distinct ALPN
 /// keeps the frozen direct handshake byte-for-byte unchanged: a peer that
-/// offers only `filament-direct/1` can never be mistaken for a pairing link.
+/// offers only the direct ALPN can never be mistaken for a pairing link.
 pub(crate) const PAIR_ALPN: &[u8] = b"filament-pair/1";
 // PROTOCOL LITERAL: frozen, do not rename (ALPN above, and these two):
 // both ends of a direct link derive and check these exact bytes.
@@ -348,7 +348,7 @@ pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -554,8 +554,7 @@ pub struct DirectTransport {
     /// the first data frame, on a link with `lanes` only.
     bulk: tokio::sync::OnceCell<Mutex<SendStream>>,
     /// The link carries a data lane, decided once by
-    /// `crate::lane::has_data_lane` when the transport is made: a primary link
-    /// whose peer negotiated `LANES_ALPN`.
+    /// `crate::lane::has_data_lane` when the transport is made.
     lanes: bool,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
@@ -1637,7 +1636,7 @@ pub fn make_transport_unread(
     let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let born_ms = now_ms();
     let source = SourceId::next();
-    let lanes = has_data_lane(primary, peer_reads_lanes(&conn));
+    let lanes = has_data_lane(primary);
     #[cfg(feature = "test-hooks")]
     if primary {
         arm_test_path_drop(&conn, born_ms, &lost_at_ms);
@@ -1724,13 +1723,6 @@ pub(crate) fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
     conn.handshake_data()
         .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|h| h.protocol)
-}
-
-/// Did the peer agree to a data lane on this connection? It did when the
-/// connection negotiated `LANES_ALPN`; a build that offers only `ALPN` reads
-/// the link's first stream and nothing else.
-fn peer_reads_lanes(conn: &quinn::Connection) -> bool {
-    negotiated_alpn(conn).as_deref() == Some(LANES_ALPN)
 }
 
 /// Mesh reuse: spawn a background task that accepts new incoming QUIC streams
@@ -2844,9 +2836,9 @@ mod frozen_protocol_literals {
     fn direct_transport_domains_are_frozen() {
         use sha2::{Digest, Sha256};
         for (name, bytes, digest) in [
+            // `filament-direct/2`: the owner retired `filament-direct/1`
+            // (2026-12-24, no compatibility with the one-stream protocol).
             ("ALPN", super::ALPN,
-             "195dae237f2fe31aadabf20426cc7eba0b7f31afd6fc60793fa1afbf5c3949bc"),
-            ("LANES_ALPN", super::LANES_ALPN,
              "2e240d89c70dd3514f23600240195e30666a0caca17a59f3d8961c2799a7b50c"),
             ("TRANSPORT_KEY_INFO", super::TRANSPORT_KEY_INFO,
              "8c62d12559ddea5e15363a835dcdea0213f91a0f7c6f3101004c9da5b3e31f31"),

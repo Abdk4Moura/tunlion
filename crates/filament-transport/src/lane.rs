@@ -2,8 +2,8 @@
 //! acks, closes, hellos, the key exchange) is never queued behind bulk data.
 //!
 //! A direct QUIC link gives data a stream of its own below the control stream
-//! (quinn sends a lower-priority stream only when no higher one has bytes),
-//! when both of its ends read one (`has_data_lane`).
+//! (quinn sends a lower-priority stream only when no higher one has bytes):
+//! every primary link has one (`has_data_lane`).
 //! A WebRTC link's channels all share one SCTP association send queue, so
 //! there bulk data is held to a share of that queue (`bulk_has_room`) and
 //! control and the heartbeat lane always find room in it.
@@ -17,16 +17,16 @@ pub enum Lane {
     Bulk,
 }
 
-/// Does a link carry a data lane beside its control stream? Only a primary
-/// link whose two ends both read one: `peer_reads_lanes` is what the peer
-/// agreed to when the link was made (for a direct link, the negotiated ALPN).
-/// A build before the data lane reads only the link's first stream, so every
-/// frame sent on a second one is lost to it: in the mixed fleet the refusal of
-/// an exec from such a build rode the data lane, never arrived, and the exec
-/// said the peer was offline while the devices list and `reach` said online.
+/// Does a link carry a data lane beside its control stream? Every primary
+/// link does: the direct protocol (`filament-direct/2`) has no one-stream
+/// mode, and a build of the one-stream protocol is refused at the handshake
+/// (`direct::version_refusal`), never linked. (Linked, it read only the first
+/// stream and lost every frame sent on the second: in the mixed fleet the
+/// refusal of an exec rode the data lane, never arrived, and the exec said
+/// the peer was offline while the devices list and `reach` said online.)
 /// A worker carries data only, on a stream of its own. Pure.
-pub fn has_data_lane(primary: bool, peer_reads_lanes: bool) -> bool {
-    primary && peer_reads_lanes
+pub fn has_data_lane(primary: bool) -> bool {
+    primary
 }
 
 /// The lane of a frame: data on a link with a data lane (`has_data_lane`) is
@@ -88,9 +88,7 @@ fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
 
 #[cfg(test)]
 #[test]
-fn a_data_lane_needs_a_primary_link_and_a_peer_that_reads_one() {
-    assert!(has_data_lane(true, true));
-    assert!(!has_data_lane(true, false), "a peer that reads one stream gets every frame on it");
-    assert!(!has_data_lane(false, true), "a worker has one stream");
-    assert!(!has_data_lane(false, false));
+fn every_primary_link_has_a_data_lane_and_a_worker_none() {
+    assert!(has_data_lane(true));
+    assert!(!has_data_lane(false), "a worker has one stream");
 }

@@ -180,7 +180,7 @@ online guess, counted by the existing attempt limit.
 
 A native client runs the ceremony on the announcing device's listener over a
 separate ALPN, `filament-pair/1`. The listener may advertise the direct
-ALPNs and `filament-pair/1`; a pairing dial offers only the
+ALPN and `filament-pair/1`; a pairing dial offers only the
 latter, so a direct-only listener refuses it without ambiguity and the joiner
 falls back to signaling.
 
@@ -289,8 +289,8 @@ third device relays) and is dialed like any other.
 
 ## 10. The handshake on a discovered address
 
-The listener is a QUIC endpoint (ALPN `filament-direct/2`, else
-`filament-direct/1`, any certificate)
+The listener is a QUIC endpoint (ALPN `filament-direct/2` only, any
+certificate; a dialer offering another fails the handshake)
 that authenticates each connection as in `direct.rs`: `km` = the 32-byte TLS
 exporter value with label `filament-direct-auth` and empty context; `tkey` =
 HKDF-SHA256 of the shared secret with info `filament-direct-transport-v1`; the

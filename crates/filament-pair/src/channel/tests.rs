@@ -69,9 +69,21 @@ fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
 #[test]
 fn another_version_type_or_length_is_refused() {
     let (o, offer) = Offerer::start();
-    let mut v2 = offer.clone();
-    v2[4] = 2;
-    assert_eq!(answer(&v2, FP_O, FP_A).err(), Some(ChannelError::Version(2)));
+    // Version 1, the build before the direct data lane (retired 2026-12-24),
+    // and the next one: each refused from either role, and named.
+    for other in [1u8, 3] {
+        let mut theirs = offer.clone();
+        theirs[4] = other;
+        assert_eq!(answer(&theirs, FP_O, FP_A).err(), Some(ChannelError::Version(other)));
+        let (o2, offer2) = Offerer::start();
+        let (mut ans, _) = answer(&offer2, FP_O, FP_A).unwrap();
+        ans[4] = other;
+        assert_eq!(o2.finish(&ans, FP_O, FP_A).err(), Some(ChannelError::Version(other)));
+    }
+    assert_eq!(
+        ChannelError::Version(1).to_string(),
+        "the other device runs version 1 of the link key exchange, this one runs 2; update both devices"
+    );
     // Both ends offering: the roles disagree.
     let (_, other_offer) = Offerer::start();
     assert_eq!(o.finish(&other_offer, FP_O, FP_A).err(), Some(ChannelError::Malformed));
@@ -126,7 +138,7 @@ fn link_identities_sort_as_the_fingerprints_do() {
 
 // ---------------------------------------------------------------- vectors --
 //
-// vectors/channel_v1.json is shared with the browser test
+// vectors/channel_v2.json is shared with the browser test
 // (frontend/src/lib/__tests__/channelKex.test.mjs, through the wasm module)
 // and checked by an independent Python key schedule
 // (proofs/channel_kex_vectors.py), so the three implementations cannot drift.
@@ -171,7 +183,7 @@ fn vector_json() -> serde_json::Value {
 fn the_shared_vectors_match() {
     // A literal path, so the build (and CI's impact analysis) knows the input.
     let have: serde_json::Value =
-        serde_json::from_str(include_str!("../../vectors/channel_v1.json")).expect("vectors json");
+        serde_json::from_str(include_str!("../../vectors/channel_v2.json")).expect("vectors json");
     assert_eq!(have, vector_json(), "the channel vectors changed: the wire format is frozen");
 }
 

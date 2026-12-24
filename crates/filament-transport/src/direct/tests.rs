@@ -240,6 +240,68 @@ async fn a_control_frame_is_not_queued_behind_data() {
     .expect("the control frame never arrived");
 }
 
+/// The one-stream direct protocol, as a build before the data lane offers it.
+const ONE_STREAM_ALPN: &[u8] = b"filament-direct/1";
+
+/// A peer on a build before the data lane reads only the link's first stream.
+/// Linked, it lost every frame this build sent on the data lane: mesh-matrix
+/// fleet_mixed, all three lanes, an exec from a device on the previous build
+/// to one on this build was refused, the refusal (`l2-close`) rode the data
+/// lane the old build never reads, and the exec said "offline" while the
+/// devices list and `reach` said online. The owner retired the one-stream
+/// protocol (2026-12-24, no compatibility): such a peer is refused at the
+/// handshake, from either role, and both ends say it is a version refusal.
+/// Where the handshake still completes (the build before this one), the test
+/// shows what the old end then sees: the data frame never reaches its only
+/// stream.
+#[tokio::test]
+async fn an_older_build_is_refused_at_the_handshake_with_a_version_reason() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let old_listener = || handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        let old_dialer = || handshake::client_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        for (role, server, client, new_dials) in [
+            ("this build dials", old_listener(), client_config().unwrap(), true),
+            ("this build listens", server_config().unwrap(), old_dialer(), false),
+        ] {
+            let (d, a) = dial_once(server.clone(), client.clone()).await;
+            if d.is_ok() && a.is_ok() {
+                let what = silent_loss_on_a_completed_link(server, client, new_dials).await;
+                panic!("{role}: linked with a build of the one-stream protocol: {what}");
+            }
+            let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+            let ours = ours.expect_err("this build's end fails the handshake");
+            let theirs = theirs.expect_err("the old build's end fails the handshake");
+            assert!(version_refusal(&ours), "{role}: this end: {ours:?}");
+            assert!(version_refusal(&theirs), "{role}: the old end: {theirs:?}");
+            assert!(!kx_refusal(&ours), "{role}: a version refusal is not a key exchange refusal");
+            let said = handshake_error(ours, "handshake").to_string();
+            assert!(
+                said.contains("DIRECT-VERSION-REFUSED") && said.contains("another version of the direct link protocol"),
+                "{role}: {said}"
+            );
+        }
+    })
+    .await
+    .expect("an older build: the exchange did not finish within 60s");
+}
+
+/// On a link that completed with a one-stream peer: send it a data frame and
+/// the close that follows it, and say whether its only stream got them.
+async fn silent_loss_on_a_completed_link(server: quinn::ServerConfig, client: quinn::ClientConfig, new_dials: bool) -> String {
+    let (d, a) = connected_pair_with(server, client).await;
+    let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+    let (conn_o, send_o, recv_o) = ours;
+    let (_conn_t, _send_t, mut recv_t) = theirs;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
+    new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
+    new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t)).await {
+        Err(_) => "the data frame never reached the old end's only stream (silent loss)".to_string(),
+        Ok((kind, _)) => format!("the old end's only stream got a frame of kind {kind}"),
+    }
+}
+
 /// One authenticated pair as `connected_pair` makes it, from the listener and
 /// dialer configs given, so a test can stand one end in for another build.
 async fn connected_pair_with(
@@ -283,71 +345,25 @@ async fn read_raw_frame(recv: &mut RecvStream) -> (u8, Vec<u8>) {
     (hdr[0], body)
 }
 
-/// A peer on a build before the data lane reads only the link's first stream.
-/// Every frame this build sends it, data and the close that follows the data,
-/// must arrive there. (Mesh-matrix fleet_mixed, all three lanes: an exec from
-/// a device on the previous build to one on this build was refused, the
-/// refusal (`l2-close`) rode the data lane the old build never reads, and the
-/// exec said "offline" while the devices list and `reach` said online.)
-/// Both roles: the old build dialing, and the old build listening.
+/// Both ends of a direct link offer and accept one ALPN: there is no other
+/// protocol to fall back to, so no build of another protocol can link.
 #[tokio::test]
-async fn a_peer_that_reads_one_stream_gets_every_frame_on_it() {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let old_listener = || handshake::server_config_with_alpn(&[ALPN]).unwrap();
-        let old_dialer = || handshake::client_config_with_alpn(&[ALPN]).unwrap();
-        for (role, (ours, theirs)) in [
-            ("this build dials", {
-                let (d, a) = connected_pair_with(old_listener(), client_config().unwrap()).await;
-                (d, a)
-            }),
-            ("this build listens", {
-                let (d, a) = connected_pair_with(server_config().unwrap(), old_dialer()).await;
-                (a, d)
-            }),
-        ] {
-            let (conn_o, send_o, recv_o) = ours;
-            let (_conn_t, _send_t, mut recv_t) = theirs;
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
-            new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
-            new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
-            let first = tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t))
-                .await
-                .unwrap_or_else(|_| panic!("{role}: the data frame never reached the peer's only stream"));
-            assert_eq!(first.0, KIND_DATA, "{role}: the first frame on the peer's stream");
-            let close = tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t))
-                .await
-                .unwrap_or_else(|_| panic!("{role}: the close never reached the peer's only stream"));
-            assert_eq!(close.0, KIND_CONTROL, "{role}: the close is a control frame");
-            let v: serde_json::Value = serde_json::from_slice(&close.1).expect("close json");
-            assert_eq!(v["type"], "l2-close", "{role}");
-        }
-    })
-    .await
-    .expect("a peer that reads one stream: the exchange did not finish within 30s");
-}
-
-/// Two builds that read the data lane agree on it, and a build that offers
-/// only the one-stream ALPN gets that, from either role.
-#[tokio::test]
-async fn the_data_lane_is_agreed_only_between_builds_that_read_it() {
+async fn a_direct_link_offers_and_accepts_one_protocol() {
     let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
     let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
-    assert!(peer_reads_lanes(&d) && peer_reads_lanes(&a));
-    let (d, a) = dial_once(handshake::server_config_with_alpn(&[ALPN]).unwrap(), client_config().unwrap()).await;
-    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
-    assert!(!peer_reads_lanes(&d) && !peer_reads_lanes(&a), "an old listener");
-    let (d, a) = dial_once(server_config().unwrap(), handshake::client_config_with_alpn(&[ALPN]).unwrap()).await;
-    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
-    assert!(!peer_reads_lanes(&d) && !peer_reads_lanes(&a), "an old dialer");
+    assert_eq!(negotiated_alpn(&d).as_deref(), Some(ALPN));
+    assert_eq!(negotiated_alpn(&a).as_deref(), Some(ALPN));
+    let (d, a) = dial_once(server_config_lan().unwrap(), client_config().unwrap()).await;
+    assert_eq!(negotiated_alpn(&d.expect("lan dialer")).as_deref(), Some(ALPN));
+    assert_eq!(negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
 }
 
 /// Source guard: which lane a frame rides rests on `lanes`, the one value
-/// `lane::has_data_lane` decides from what the peer agreed to. The data-lane
-/// change made it on `primary` (this end's role alone), and a peer that never
-/// reads a second stream lost every frame sent there.
+/// `lane::has_data_lane` decides, and the direct configs name one ALPN. The
+/// one-stream mode chose on what the peer negotiated; a peer that never reads
+/// a second stream is now refused at the handshake instead.
 #[test]
-fn the_lane_decision_rests_on_what_the_peer_agreed_to() {
+fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
     for line in body.lines().filter(|l| l.contains("frame_lane(") || l.contains("control_lane(")) {
         if line.trim_start().starts_with("//") || line.contains("use crate::lane") {
@@ -356,9 +372,13 @@ fn the_lane_decision_rests_on_what_the_peer_agreed_to() {
         assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
     }
     assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
-    assert!(body.contains("let lanes = has_data_lane(primary, peer_reads_lanes(&conn));"));
+    assert!(body.contains("let lanes = has_data_lane(primary);"));
     assert!(body.contains("if !lanes {\n                return;\n            }\n            let Ok(recv) = conn.accept_uni()"),
         "the data lane is read only on a link that has one");
+    let hs = tunlion_source_scan::production(&tunlion_source_scan::source!("handshake.rs"));
+    assert!(hs.contains("server_config_with_alpn(&[ALPN])") && hs.contains("client_config_with_alpn(&[ALPN])"),
+        "a direct listener and dialer name the one ALPN");
+    assert!(hs.contains("server_config_with_alpn(&[ALPN, PAIR_ALPN])"), "the LAN listener adds only the pairing carrier");
 }
 
 /// Data sent on a primary link arrives at the peer's transport as chunks,
@@ -1201,6 +1221,8 @@ fn kx_refusal_is_only_the_handshake_failure() {
     };
     assert!(kx_refusal(&closed(40)));
     assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+    assert!(version_refusal(&closed(120)), "no_application_protocol is a version refusal");
+    assert!(!version_refusal(&closed(40)) && !version_refusal(&other));
 }
 
 /// A direct link carries a full-size overlay packet (1280 bytes, the TUN MTU)

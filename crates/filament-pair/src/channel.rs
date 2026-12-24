@@ -65,7 +65,11 @@ const INFO_BEAT_OFFERER: &[u8] = b"tunlion-heartbeat-v1 offerer to answerer";
 const INFO_BEAT_ANSWERER: &[u8] = b"tunlion-heartbeat-v1 answerer to offerer";
 const MAGIC: [u8; 4] = *b"TLKX";
 /// The version of the exchange. No compatibility: any other is refused.
-pub const VERSION: u8 = 1;
+/// 2 since 2026-12-24 (owner decision): the link protocol of a build with
+/// the direct data lane (`filament-direct/2`). A build of version 1 linked
+/// over WebRTC as well as it did over direct QUIC, and the owner retired
+/// links between the two builds on every path; the key schedule is unchanged.
+pub const VERSION: u8 = 2;
 const OFFER: u8 = 1;
 const ANSWER: u8 = 2;
 const HEADER: usize = 6;
