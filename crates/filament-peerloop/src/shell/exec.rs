@@ -146,6 +146,31 @@ impl ExecExit {
 }
 
 /// Pure exit-status mapping, split out so it is unit-testable without spawning.
+/// How an exec whose peer reported its exit `status` ends for the caller:
+/// with that status only when every output byte the peer said it sent
+/// (`exec-close`'s counts) reached it; otherwise as a failure naming the
+/// shortfall. A clean exit over output that never arrived is the one result
+/// that must never be reported: it is silent data loss with a success code
+/// (slow-link gate: "exit 0, 0 of 2000000 bytes"). A close without counts
+/// claims none, so there is nothing to fall short of. One decision for the
+/// warm and the cold initiator.
+pub fn exec_end(status: i32, want: (Option<u64>, Option<u64>), got: (u64, u64)) -> Result<i32, String> {
+    let short = |want: Option<u64>, got: u64| want.filter(|w| got < *w).map(|w| (got, w));
+    match (short(want.0, got.0), short(want.1, got.1)) {
+        (None, None) => Ok(status),
+        (out, err) => {
+            let said: Vec<String> = [("stdout", out), ("stderr", err)]
+                .into_iter()
+                .filter_map(|(name, s)| s.map(|(got, want)| format!("{name} {got} of {want} bytes")))
+                .collect();
+            Err(format!(
+                "the command exited {status}, but its output did not all arrive ({})",
+                said.join(", ")
+            ))
+        }
+    }
+}
+
 pub fn status_code(code: Option<i32>, signal: Option<i32>) -> Option<i32> {
     match (code, signal) {
         (Some(c), _) => Some(c),
@@ -501,6 +526,15 @@ mod tests {
         );
         assert_eq!(alive_deadline(1), Duration::from_secs(10));
         assert_eq!(alive_deadline(u64::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_exit_over_output_that_did_not_arrive_is_a_failure() {
+        assert_eq!(exec_end(0, (Some(10), Some(0)), (10, 0)), Ok(0));
+        assert_eq!(exec_end(3, (None, None), (0, 0)), Ok(3), "a close without counts claims none");
+        let e = exec_end(0, (Some(2_000_000), Some(0)), (0, 0)).unwrap_err();
+        assert!(e.contains("stdout 0 of 2000000 bytes"), "{e}");
+        assert!(exec_end(0, (Some(5), Some(4)), (5, 1)).is_err());
     }
 
     #[test]

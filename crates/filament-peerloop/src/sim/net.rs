@@ -1306,6 +1306,7 @@ impl DirectBackend for SimDirectBackend {
                 let dead = Arc::new(AtomicBool::new(false));
                 let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
                 let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+        let data_heard_ms = Arc::new(AtomicU64::new(0));
                 {
                     let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
                     g.active_closers
@@ -1326,6 +1327,7 @@ impl DirectBackend for SimDirectBackend {
                     dead: dead.clone(),
                     last_heard_ms: last_heard_ms.clone(),
                     last_idle_ms: last_idle_ms.clone(),
+            data_heard_ms: data_heard_ms.clone(),
                     out_tx: tx,
                     beat_acks: beat_acks.clone(),
                     progress: progress.clone(),
@@ -1350,6 +1352,7 @@ impl DirectBackend for SimDirectBackend {
                         dead,
                         last_heard_ms,
                         last_idle_ms,
+                        data_heard_ms,
                         rx_chan,
                         ev_tx.into(),
                         true,
@@ -1390,6 +1393,7 @@ async fn sim_transport_reader(
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
+    data_heard_ms: Arc<AtomicU64>,
     mut rx: mpsc::Receiver<SimWireMsg>,
     ev_tx: EvSink,
     udp: bool,
@@ -1440,6 +1444,7 @@ async fn sim_transport_reader(
                 // Data moving is what idle_ms measures, as on the real
                 // transports: a delivered data frame, never a heartbeat.
                 last_idle_ms.store(clock::now_ms(), Ordering::Release);
+                data_heard_ms.store(clock::now_ms().max(1), Ordering::Release);
                 let _ = ev_tx.send(Ev::Sourced {
                     pid: pid.clone(),
                     source,
@@ -1570,6 +1575,7 @@ struct SimTransport {
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
+    data_heard_ms: Arc<AtomicU64>,
     out_tx: mpsc::Sender<SimWireMsg>,
     /// Heartbeat acks echoed back over the wire by the far end's reader,
     /// stamped at arrival; `take_heartbeat_ack` pops the latest. A
@@ -1646,6 +1652,10 @@ impl Transport for SimTransport {
         clock::now_ms().saturating_sub(self.last_idle_ms.load(Ordering::Acquire))
     }
 
+    fn data_received_at_ms(&self) -> Option<u64> {
+        Some(self.data_heard_ms.load(Ordering::Acquire)).filter(|at| *at > 0)
+    }
+
     fn heard_ms(&self) -> Option<u64> {
         Some(clock::now_ms().saturating_sub(self.last_heard_ms.load(Ordering::Acquire)))
     }
@@ -1674,10 +1684,16 @@ impl Transport for SimTransport {
     }
 
     fn is_alive(&self) -> bool {
-        !self.dead.load(Ordering::Acquire)
+        !self.is_dead()
     }
 
+    /// Closed, or silent past the real transport's idle timeout: QUIC ends a
+    /// connection that heard nothing for `IDLE_TIMEOUT` for good, so a
+    /// simulated one must too, or a link kept across a Down verdict never ends.
     fn is_dead(&self) -> bool {
+        if self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64) {
+            self.dead.store(true, Ordering::Release);
+        }
         self.dead.load(Ordering::Acquire)
     }
 
@@ -1742,6 +1758,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
             Arc::new(std::sync::Mutex::new(None));
         let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+        let data_heard_ms = Arc::new(AtomicU64::new(0));
         let transport = Arc::new(SimTransport {
             source: me.source,
             attempt: None,
@@ -1751,6 +1768,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             dead: dead.clone(),
             last_heard_ms: last_heard_ms.clone(),
             last_idle_ms: last_idle_ms.clone(),
+            data_heard_ms: data_heard_ms.clone(),
             out_tx,
             beat_acks: beat_acks.clone(),
             progress: progress.clone(),
@@ -1777,6 +1795,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             dead,
             last_heard_ms,
             last_idle_ms,
+            data_heard_ms,
             rx,
             me.tx.clone(),
             false,

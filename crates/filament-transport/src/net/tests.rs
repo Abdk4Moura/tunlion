@@ -251,6 +251,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_heard: latches.last_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_heard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peer_keepalives: latches.peer_keepalives.clone(),
         answerer: false,
         write_gate: Arc::new(WriteGate::new(sealer)),
@@ -878,6 +879,43 @@ async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio:
     )
 }
 
+/// Control always gets into a link's send queue: bulk data never fills the
+/// SCTP association's shared send queue, so a control frame written while a
+/// flood waits on a receiver that stopped reading goes out at once, instead
+/// of waiting behind the flood's write (the slow-link gate's exec opens and
+/// acks, and the heartbeat lane, which shares the association's queue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_write_is_not_held_behind_a_bulk_flood() {
+    let (o_raw, _a_raw, ticker) = raw_channel_pair().await;
+    let (t, _, _) = dc_transport(o_raw, sealed_pair().0);
+    let flood = {
+        let t = t.clone();
+        tokio::spawn(async move {
+            let chunk = vec![7u8; 60 * 1024];
+            for i in 0..1000u64 {
+                if t.send_frame(0x8000_0001, i, &chunk).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    // The far end never reads: its receive window fills, then the flood waits.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t0 = std::time::Instant::now();
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        t.send_control(&serde_json::json!({"type": "exec-open"})),
+    )
+    .await;
+    let took = t0.elapsed();
+    flood.abort();
+    ticker.abort();
+    assert!(
+        matches!(sent, Ok(Ok(()))) && took < Duration::from_millis(500),
+        "a control write waited {took:?} behind the bulk flood ({sent:?})"
+    );
+}
+
 /// The channel carries the key exchange first, and after it only sealed
 /// binary messages: a control and a data frame sent through the production
 /// transport arrive as ciphertext that opens under the link key, and their
@@ -1142,6 +1180,20 @@ fn every_channel_goes_through_admission() {
     let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
     assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
     assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
+}
+
+/// Bulk data on a WebRTC link pipelines: the largest data frame, sealed, is a
+/// fraction of the association-queue share bulk may hold, so several are in
+/// flight at once. When one frame was nearly the whole share, the next could
+/// go only once the previous was almost acknowledged: one frame per round
+/// trip (relayed slow-link gate, 1 Mbit/s: 77 KB/s, the 2 MB exec timed out).
+#[test]
+fn bulk_frames_pipeline_within_the_share() {
+    let (mut sealer, _) = sealed_pair();
+    let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
+    let sealed = sealer.seal(Kind::Frame, &frame).len();
+    let in_flight = crate::lane::BULK_QUEUE_SHARE / sealed;
+    assert!(in_flight >= 4, "only {in_flight} data frame(s) of {sealed} bytes fit the {} byte share", crate::lane::BULK_QUEUE_SHARE);
 }
 
 /// What the link sends after the key fits one data channel message. A

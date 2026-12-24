@@ -19,8 +19,9 @@
 
 /// The outcome of the one warm attempt.
 pub(crate) enum WarmExec {
-    /// Safe to cold-establish: no daemon, no warm link, or an explicit miss.
-    NoPath,
+    /// Safe to cold-establish: no daemon, no warm link, or an explicit miss,
+    /// with the daemon's own reason when it gave one (`no warm path: <why>`).
+    NoPath(Option<String>),
     /// The daemon owns the result now. Errors here are final; never replay.
     Done(anyhow::Result<i32>),
 }
@@ -129,12 +130,12 @@ mod imp {
     ) -> WarmExec {
         filament_peerloop::test_latmark("exec cli-ask-support");
         if crate::ctl::reuse_disabled() || !supports_warm_exec_at(path).await {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
         filament_peerloop::test_latmark("exec cli-supported");
         let mut sock = match ControlStream::connect(&path).await {
             Ok(s) => s,
-            Err(_) => return WarmExec::NoPath,
+            Err(_) => return WarmExec::NoPath(None),
         };
         let mut req = json!({
             "op": "exec",
@@ -167,23 +168,33 @@ mod imp {
         // The daemon's request line is bounded at 1 MiB. A bigger command line
         // never reached it, so falling back to the cold path is safe.
         if line.len() > 1024 * 1024 {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
         // Before the request is fully flushed, a failure means the daemon never
         // saw a complete request: no exec can have started, so cold is safe.
         if sock.write_all(&line).await.is_err() || sock.flush().await.is_err() {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
         filament_peerloop::test_latmark("exec cli-sent");
         // AFTER the flush the daemon may already have sent `exec-open`. A lost
         // reply is now a failure, never a fallback.
+        // The first line within 15 s; a `held` line means the daemon waits on
+        // a link in flight, and its answer follows within that link's bound.
         let reply = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
             read_line(&mut sock, 64 * 1024),
         )
         .await
         {
-            Ok(Ok(line)) => line,
+            Ok(Ok(mut line)) => {
+                while tunlion_client::is_held(&line) {
+                    match read_line(&mut sock, 64 * 1024).await {
+                        Ok(next) => line = next,
+                        Err(_) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
+                    }
+                }
+                line
+            }
             Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
@@ -209,8 +220,9 @@ mod imp {
             return WarmExec::Done(serve(sock, peer, opts, interrupted, ends_at).await);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
-        if err.starts_with("no warm path") {
-            return WarmExec::NoPath;
+        if let Some(why) = err.strip_prefix("no warm path") {
+            let why = why.trim_start_matches(':').trim();
+            return WarmExec::NoPath((!why.is_empty()).then(|| why.to_string()));
         }
         if let Some(frame) = err.strip_prefix("refused-frame: ") {
             if let Ok(v) = serde_json::from_str::<Value>(frame) {
@@ -483,7 +495,7 @@ mod imp {
             let execs = server.await.unwrap();
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             assert_eq!(execs, 1);
-            assert!(matches!(result, WarmExec::NoPath), "a miss");
+            assert!(matches!(&result, WarmExec::NoPath(Some(why)) if why == "no live link to that peer"), "a miss, with the daemon's reason");
         }
     }
 }
@@ -565,7 +577,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         match result {
             WarmExec::Done(Err(_)) => {}
-            WarmExec::NoPath => panic!("a failed after-open reply became a cold fallback"),
+            WarmExec::NoPath(_) => panic!("a failed after-open reply became a cold fallback"),
             WarmExec::Done(Ok(code)) => panic!("unexpected exit {code}"),
         }
     }
@@ -573,9 +585,9 @@ mod tests {
     #[test]
     fn only_no_path_falls_back() {
         fn is_fallback(w: &WarmExec) -> bool {
-            matches!(w, WarmExec::NoPath)
+            matches!(w, WarmExec::NoPath(_))
         }
-        assert!(is_fallback(&WarmExec::NoPath));
+        assert!(is_fallback(&WarmExec::NoPath(None)));
         assert!(!is_fallback(&WarmExec::Done(Err(anyhow::anyhow!(
             "the warm link died during exec"
         )))));

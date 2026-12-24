@@ -191,16 +191,23 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
             false
         });
         // Let the flood fill the peer's receive window and park.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Restated 2026-12-23 for the control/data lanes (`frame_lane`): a
+        // control send is no longer behind the data lane, so it does not wait
+        // for the wedged flood at all; it used to fail at its lock bound.
         let t0 = crate::clock::Instant::now();
-        let r = ours.send_control(&serde_json::json!({"type": "liveness-pong"})).await;
-        assert!(r.is_err(), "a control send behind a wedged peer must fail, not succeed silently");
+        ours.send_control(&serde_json::json!({"type": "liveness-pong"}))
+            .await
+            .expect("a control send must not wait behind a wedged data lane");
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(10),
-            "the control send must give up within its bound, took {:?}",
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "the control send waited behind the data lane: {:?}",
             t0.elapsed()
         );
-        assert!(ours.is_dead(), "a link whose peer stopped reading must be marked dead");
+        assert!(
+            within(|| ours.is_dead(), 10_000).await,
+            "a link whose peer stopped reading its data must be marked dead"
+        );
         let flood_failed = tokio::time::timeout(std::time::Duration::from_secs(10), flood)
             .await
             .expect("the parked data writer must be woken when the link is closed")
@@ -210,6 +217,92 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
     .await
     .expect("a control send behind a peer that stopped reading HUNG (the daemon-wedge bug)");
     TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// Control never queues behind bulk data: a control frame sent after a data
+/// frame is the next frame on the link's control stream, whatever the data
+/// lane still holds. (Slow-link gate, 1 Mbit/s: exec opens and their acks
+/// waited behind 2 MB of exec output on the one stream the link shared, and
+/// every warm exec placed during the output failed.)
+#[tokio::test]
+async fn a_control_frame_is_not_queued_behind_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, mut recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        ours.send_frame(0x8000_0001, 0, &vec![7u8; 60 * 1024]).await.expect("data frame");
+        ours.send_control(&serde_json::json!({"type": "exec-open"})).await.expect("control frame");
+        let mut hdr = [0u8; 5];
+        recv_a.read_exact(&mut hdr).await.expect("a frame on the control stream");
+        assert_eq!(hdr[0], KIND_CONTROL, "the control frame queued behind the data frame");
+    })
+    .await
+    .expect("the control frame never arrived");
+}
+
+/// Data sent on a primary link arrives at the peer's transport as chunks,
+/// whole and in order, whichever lane carried them.
+#[tokio::test]
+async fn data_on_a_primary_link_reaches_the_peers_reader() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        for i in 0..3u64 {
+            ours.send_frame(0x8000_0001, i, &[i as u8; 1000]).await.expect("data frame");
+        }
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            match rx_a.recv().await.expect("the peer's reader is gone") {
+                crate::net::Ev::Sourced { inner, .. } => {
+                    if let crate::net::Ev::Chunk(_, sid, Some(off), bytes) = *inner {
+                        got.push((sid, off, bytes.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got, vec![(0x8000_0001, 0, 1000), (0x8000_0001, 1, 1000), (0x8000_0001, 2, 1000)]);
+    })
+    .await
+    .expect("the data never reached the peer's reader");
+}
+
+/// A control frame that ends a stream never overtakes that stream's data:
+/// the peer drops a closed stream's pipe, so data arriving after its close is
+/// lost. (Slow-link gate, 64 kbit/s, data on its own lane: exec output
+/// crossed the path but none reached the caller, as the `exec-close` and the
+/// streams' `l2-close` arrived first.)
+#[tokio::test]
+async fn a_streams_close_arrives_after_its_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_frame(0x8000_0001, i, &chunk).await.expect("data frame");
+        }
+        ours.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+        let mut chunks = 0;
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(..) => chunks += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "l2-close" => {
+                    assert_eq!(chunks, 8, "the close arrived before its stream's data");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the stream's data or close never arrived");
 }
 
 /// The data path's own bound. `send_frame`'s production path wrote under
@@ -268,12 +361,13 @@ async fn a_slow_but_progressing_reader_keeps_the_link() {
     const SID: u32 = 0x8000_0001;
     TEST_STALL_MS.with(|c| c.set(BUDGET_MS));
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, recv_a)) = connected_pair().await;
+        let ((conn_d, send_d, recv_d), (conn_a, _send_a, _recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
         let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
         let reader = tokio::spawn(async move {
-            let mut recv = recv_a;
+            // Data rides the link's data lane (`frame_lane`).
+            let mut recv = conn_a.accept_uni().await.expect("the data lane");
             let mut got: Vec<u8> = Vec::with_capacity(total);
             let mut burst = 0usize;
             let mut buf = vec![0u8; 256 * 1024];
@@ -353,7 +447,9 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
             .expect("make_transport builds a DirectTransport");
         let data_bound = send_lock_budget(KIND_DATA);
         let control_bound = send_lock_budget(KIND_CONTROL);
-        // Another writer holds the lock for longer than either bound.
+        // Another writer holds each lane's lock for longer than either bound
+        // (data rides its own lane on a primary link, `frame_lane`).
+        let held_data = dt.bulk_lane().await.expect("data lane").lock().await;
         let held = dt.send.lock().await;
         let t0 = crate::clock::Instant::now();
         let r = ours.send_frame(0x8000_0001, 0, b"queued").await;
@@ -374,6 +470,7 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
         );
         assert!(!ours.is_dead(), "lock contention must not mark the link dead");
         drop(held);
+        drop(held_data);
         ours.send_frame(0x8000_0001, 0, b"after")
             .await
             .expect("once the lock is free the same link must carry data again");

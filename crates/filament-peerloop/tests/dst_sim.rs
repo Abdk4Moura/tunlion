@@ -347,11 +347,12 @@ fn test_fleet_daemons_verify_each_others_hello() {
 /// A mesh member whose link drops is redialled, within a bound, once it can
 /// be reached again: "which peers this device keeps linked" includes its
 /// fleet members, whatever dial holds them. alpha and bravo are partitioned
-/// for a stretch long enough to retire their link, then healed; a fresh
-/// admission between them must follow the heal.
+/// for a stretch long enough to retire their link (30 s: past the transport's
+/// 21 s idle timeout, since a Down verdict alone keeps an open transport),
+/// then healed; a fresh admission between them must follow the heal.
 #[test]
 fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
-    let heal_ms = 22_000u64;
+    let heal_ms = 40_000u64;
     let bound_ms = 15_000u64;
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
@@ -377,6 +378,46 @@ fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
         admitted(heal_ms, heal_ms + bound_ms) > 0,
         "the dropped member link was not redialled within {bound_ms} ms of the heal"
     );
+}
+
+/// A mesh member partitioned for less than the transport's idle timeout
+/// keeps its link: the verdict goes Down, the transport stays open, and the
+/// same link answers again within the bound of the heal, with no rebuild, so
+/// nothing riding it ends. (Restated 2026-12-23 for the approved rule "a
+/// Down verdict retires a link only when its transport ended": it asserted a
+/// fresh admission after this partition, which the rule removes.)
+#[test]
+fn test_a_mesh_members_partitioned_link_survives_and_answers_within_the_bound() {
+    let heal_ms = 22_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let bound_ms = 15_000u64;
+    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + bound_ms)];
+    let out = SimWorld::run(cfg);
+    let up_pid = |i: usize| -> Option<String> {
+        out.list_warm_results[i].response["links"]
+            .as_array()?
+            .iter()
+            .find(|l| l["name"] == "bravo" && l["state"] == "up")
+            .and_then(|l| l["pid"].as_str().map(str::to_string))
+    };
+    let before = up_pid(0).expect("bravo must be Up before the partition");
+    assert_eq!(up_pid(1).as_deref(), Some(before.as_str()), "the link did not come back after the heal: {:?}", out.list_warm_results[1]);
+    let closed: Vec<String> = out
+        .events
+        .iter()
+        .filter(|e| e.at_ms < 40_000 && e.message.contains("link closed") && (e.message.contains("name=\"bravo\"") || e.message.contains("name=\"alpha\"")))
+        .map(|e| format!("{} {} {}", e.at_ms, e.node, e.message))
+        .collect();
+    assert!(closed.is_empty(), "a link was closed across a short partition: {closed:#?}");
 }
 
 /// A slow disk makes a durable write ON the loop visible to the loop-budget

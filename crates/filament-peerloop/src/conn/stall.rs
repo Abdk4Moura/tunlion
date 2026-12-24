@@ -1169,6 +1169,7 @@ impl Conn {
         // (act_on_redial revalidates generation currency, so intents a
         // rollback just superseded are skipped there).
         let intents = self.observe_heartbeats();
+        self.tick_path_prober().await;
         // Before the prober's own gates: a cooldown commitment must end even
         // in a session where the prober cannot run.
         self.lift_expired_flap_commitments();

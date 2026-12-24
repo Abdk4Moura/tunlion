@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+mod path_prober;
 pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
@@ -1461,16 +1462,37 @@ impl Conn {
 /// past this is not about to prove anything.
 pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// How long the daemon holds a warm exec request for a link still in flight
-/// before it answers "no warm path" (the client's reply wait is 15 s).
-pub const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a warm request for a peer with no warm path waits on, and until
+/// when: the in-flight link's own deadline, never a hold constant of the
+/// request's. `Build`: a link for the peer is being built or proving; the
+/// build ends it (Up, or the link leaves), and each of those moves the link
+/// epoch, so a held request is looked at again then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFlight {
+    Build,
+    Until(Instant),
+}
 
-/// A link that just left, with the peer names and key it was known by, kept
-/// only for the replacement-in-flight window.
+impl InFlight {
+    /// The hold deadline a request takes from it (`None`: the build's end).
+    pub fn deadline(self) -> Option<Instant> {
+        match self {
+            InFlight::Build => None,
+            InFlight::Until(at) => Some(at),
+        }
+    }
+}
+
+/// A link that just left, with the peer names and key it was known by and
+/// why it closed. One a replacement may follow (`replaced`) counts as in
+/// flight for the proof window; every one gives a held request the reason
+/// it is answered with.
 struct RecentDrop {
     names: Vec<String>,
     key: Option<[u8; 32]>,
     at: Instant,
+    why: String,
+    replaced: bool,
 }
 
 /// The requests held, and the link epoch they were last checked at.
@@ -1484,12 +1506,14 @@ struct HeldExecs {
 }
 
 impl Conn {
-    /// Hold a warm request (an exec or a send) for a link that is still in flight. It is
-    /// served again (`take_ready_held`) when a warm path exists or the
-    /// in-flight link is gone, and given up on at `WARM_HOLD`.
+    /// Hold a warm request (an exec, a pty or a send) for a link that is
+    /// still in flight. It is served again (`take_ready_held`) when a warm
+    /// path exists or nothing is in flight for its peer any more; its
+    /// deadline is the in-flight link's own (`link_in_flight`).
     pub fn hold_request(&self, mut req: crate::control::Req) {
-        if let Some((_, hold_until)) = req.kind.holdable() {
-            hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
+        let now = Instant::now();
+        if let Some((peer, hold_until)) = req.kind.holdable() {
+            *hold_until = link_in_flight(self, peer, now).and_then(InFlight::deadline);
         }
         let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
         held.held.push(req);
@@ -1507,10 +1531,9 @@ impl Conn {
     /// pass re-evaluates it against the replacement link's up event.
     pub(crate) fn rehold_handle(&self) -> impl Fn(crate::control::Req) + Send + 'static {
         let held = self.held_execs.clone();
-        move |mut req: crate::control::Req| {
-            if let Some((_, hold_until)) = req.kind.holdable() {
-                hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
-            }
+        move |req: crate::control::Req| {
+            // Its deadline is taken again from what is in flight on the next
+            // pass (`dirty`).
             let mut guard = held.lock().unwrap_or_else(|e| e.into_inner());
             guard.held.push(req);
             guard.dirty = true;
@@ -1538,9 +1561,19 @@ impl Conn {
         for mut req in std::mem::take(&mut guard.held) {
             let serve = match req.kind.holdable() {
                 Some((peer, hold_until)) => {
-                    hold_until.is_some_and(|u| now >= u)
-                        || warm_link_for(self, peer).is_some()
-                        || !replacement_connecting(self, peer, now)
+                    if hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some() {
+                        true
+                    } else {
+                        match link_in_flight(self, peer, now) {
+                            // What it waits on now sets its deadline (a
+                            // build that became a proving link, say).
+                            Some(f) => {
+                                *hold_until = f.deadline();
+                                false
+                            }
+                            None => true,
+                        }
+                    }
                 }
                 None => true,
             };
@@ -1550,7 +1583,7 @@ impl Conn {
         ready
     }
 
-    fn note_recent_drop(&self, link: &Link) {
+    fn note_recent_drop(&self, link: &Link, why: &str, replaced: bool) {
         let now = Instant::now();
         let mut drops = self.recently_dropped.lock().unwrap_or_else(|e| e.into_inner());
         drops.retain(|d| now.saturating_duration_since(d.at) < PROOF_IN_FLIGHT);
@@ -1574,6 +1607,8 @@ impl Conn {
             names,
             key: crate::access_gate::peer_device_key(link),
             at: now,
+            why: why.to_string(),
+            replaced,
         });
     }
 }
@@ -1593,33 +1628,94 @@ fn link_mentions_peer(l: &Link, peer: &str) -> bool {
             .is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
-/// Is a replacement link for `peer` still connecting? True while a live fresh
-/// link that could be this peer has not become a warm path yet (key, caps or
-/// heartbeat still landing), or its old link just dropped within the proof
-/// window. `take_ready_held` re-checks on every link-epoch event, so the held
-/// request is served when the replacement's up event lands, or given up at
-/// `WARM_HOLD`.
+/// Is a link for `peer` in flight? (`link_in_flight`)
 pub fn replacement_connecting(conn: &Conn, peer: &str, now: Instant) -> bool {
-    if proof_in_flight(conn, now) {
-        return true;
-    }
-    let fresh = conn.links.values().any(|l| {
-        let fresh = l
-            .established_at
-            .is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
-        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
-        fresh && alive && link_mentions_peer(l, peer)
+    link_in_flight(conn, peer, now).is_some()
+}
+
+/// What a warm request for `peer` that found no warm path waits on: the one
+/// decision every holdable request asks (exec, pty, send).
+///   - A link that could be this peer is being built or proving (verdict
+///     Dialing or Proving): until the build ends (`InFlight::Build`). A peer
+///     that said it is away, or left signaling, has no build in flight.
+///   - A live fresh link that could be it, not a warm path yet (key, caps or
+///     heartbeat landing), or any proof in flight: until that link's proof
+///     window ends.
+///   - Its link just dropped and a replacement may follow: until the drop's
+///     proof window ends.
+/// The latest deadline wins; `None` is nothing in flight.
+pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight> {
+    use crate::link_manager::liveness::Liveness;
+    let building = conn.links.iter().any(|(pid, l)| {
+        link_mentions_peer(l, peer)
+            && !conn.is_away(pid)
+            && !conn.builds.departed.contains(pid)
+            && matches!(conn.link_liveness(pid), Liveness::Dialing | Liveness::Proving)
     });
-    if fresh {
-        return true;
+    if building {
+        return Some(InFlight::Build);
+    }
+    let window = |at: Instant| (now.saturating_duration_since(at) < PROOF_IN_FLIGHT).then(|| at + PROOF_IN_FLIGHT);
+    let alive = |l: &Link| l.transport.as_ref().is_some_and(|t| t.is_alive());
+    let mut until: Option<Instant> = proof_in_flight_until(conn, now);
+    let mut later = |at: Option<Instant>| {
+        if let Some(at) = at {
+            until = Some(until.map_or(at, |u| u.max(at)));
+        }
+    };
+    for l in conn.links.values() {
+        if alive(l) && link_mentions_peer(l, peer) {
+            later(l.established_at.and_then(window));
+        }
     }
     let drops = conn.recently_dropped.lock().unwrap_or_else(|e| e.into_inner());
-    drops.iter().any(|d| {
-        now.saturating_duration_since(d.at) < PROOF_IN_FLIGHT
-            && (d.names.iter().any(|n| crate::device_name::name_matches(n, peer))
-                || d.key
-                    .is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k)))
-    })
+    for d in drops.iter().filter(|d| d.replaced && drop_names_peer(d, peer)) {
+        later(window(d.at));
+    }
+    until.map(InFlight::Until)
+}
+
+fn drop_names_peer(d: &RecentDrop, peer: &str) -> bool {
+    d.names.iter().any(|n| crate::device_name::name_matches(n, peer))
+        || d.key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
+}
+
+/// Why the last link to `peer` closed, within the proof window: the reason a
+/// held request is answered with when what it waited on ended without a
+/// warm path.
+pub fn last_close_of(conn: &Conn, peer: &str, now: Instant) -> Option<String> {
+    let drops = conn.recently_dropped.lock().unwrap_or_else(|e| e.into_inner());
+    drops
+        .iter()
+        .rev()
+        .find(|d| now.saturating_duration_since(d.at) < PROOF_IN_FLIGHT && drop_names_peer(d, peer))
+        .map(|d| d.why.clone())
+}
+
+/// The one answer to a warm request that found no warm path: hold it while
+/// a link for its peer is in flight (`link_in_flight`), telling the client
+/// it is held (`{"held": ...}`, so the client waits on the daemon's bound,
+/// not its own), or answer `no_path` with why the last link closed.
+pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what: &str, no_path: &str) {
+    let now = Instant::now();
+    let Some((peer, hold_until)) = req.kind.holdable() else {
+        req.reject(no_path).await;
+        return;
+    };
+    let peer = peer.to_string();
+    let held_out = hold_until.is_some_and(|u| now >= u);
+    if !held_out {
+        if let Some(f) = link_in_flight(conn, &peer, now) {
+            conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({f:?})"));
+            crate::control::send_reply(&mut req.sock, &serde_json::json!({ "held": "its link is in flight" })).await;
+            conn.hold_request(req);
+            return;
+        }
+    }
+    match last_close_of(conn, &peer, now) {
+        Some(why) => req.reject(&format!("{no_path} (its link closed: {why})")).await,
+        None => req.reject(no_path).await,
+    }
 }
 
 /// Is a live link to a device's daemon still proving which device it is? A
@@ -1628,7 +1724,12 @@ pub fn replacement_connecting(conn: &Conn, peer: &str, now: Instant) -> bool {
 /// it. Only a link established within `PROOF_IN_FLIGHT` counts. Pure over
 /// the links.
 pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
-    conn.links.values().any(|l| {
+    proof_in_flight_until(conn, now).is_some()
+}
+
+/// [`proof_in_flight`], with the latest proof window end among such links.
+fn proof_in_flight_until(conn: &Conn, now: Instant) -> Option<Instant> {
+    conn.links.values().filter_map(|l| {
         let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
         let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
         let key_known = crate::access_gate::peer_device_key(l).is_some();
@@ -1637,8 +1738,9 @@ pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
         // verdict is Up before it does).
         let proving = l.peer_daemon && l.identity_state != filament_cap::capability::IdentityState::Resolved && !key_known;
         let caps_pending = !l.peer_daemon && key_known;
-        (proving || caps_pending) && alive && fresh
+        ((proving || caps_pending) && alive && fresh).then(|| l.established_at.map(|at| at + PROOF_IN_FLIGHT)).flatten()
     })
+    .max()
 }
 
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
@@ -3208,12 +3310,11 @@ impl Conn {
         let key = crate::access_gate::peer_device_key(link)
             .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
         format!(
-            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            "pid={pid} name={:?} verified={:?} key={} route={} gen={} age={}s",
             link.name,
             link.verified_name,
             key.as_deref().unwrap_or("none"),
-            link.direct_route,
-            link.direct,
+            crate::daemon_ctl::route_label(link.direct, &link.direct_route, Some(net::ROUTE_WEBRTC.to_string())),
             link.generation,
             link.established_at.map_or(0, |t| t.elapsed().as_secs()),
         )
@@ -3339,9 +3440,10 @@ impl Conn {
             self.log.note(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
             let no_replacement = why.starts_with("refused")
                 || matches!(why, "Refused" | "OwnerCut" | "PeerGone");
-            if !no_replacement {
-                self.note_recent_drop(l);
-            }
+            // A sid the ladder gave up on (retired before its link is
+            // dropped) is rebuilt by nothing: its drop is the build ending.
+            let replaced = !no_replacement && !self.sid_retired(pid);
+            self.note_recent_drop(l, why, replaced);
         }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown

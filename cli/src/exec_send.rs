@@ -301,7 +301,17 @@ pub(crate) async fn exec_cmd(server: &str, peer: &crate::device_names::DeviceAdd
     // so it is not the path the user asked for. Take the cold establish instead.
     if !relay {
         match crate::exec_warm::try_exec(peer, &opts, &mut interrupted).await {
-            crate::exec_warm::WarmExec::NoPath => {}
+            // A member has no cold path: what the daemon said is the answer.
+            crate::exec_warm::WarmExec::NoPath(said)
+                if !crate::l2::dials_cold(
+                    crate::device_names::pairing_of(peer.address_form()).is_some(),
+                    crate::device_names::is_key_member_only(peer.address_form()),
+                ) =>
+            {
+                let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
+                return Err(crate::exit_codes::err(kind, text));
+            }
+            crate::exec_warm::WarmExec::NoPath(_) => {}
             crate::exec_warm::WarmExec::Done(result) => return result,
         }
     }
@@ -422,7 +432,7 @@ async fn exec_once(
     // RECEIVER's reason (dropping it here reported every refusal as a
     // confusing transport error); anything else names what actually happened.
     let mut refused_frame: Option<Value> = None;
-    let ack_wait = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let ack_wait = tokio::time::timeout(filament_peerloop::l2::answer_wait(std::time::Duration::from_secs(10), t.rtt_ms()), async {
         loop {
             let ev = match crate::l2::recv_selected_event(&mut rx, t.source_id()).await {
                 Some(ev) => ev,
@@ -703,7 +713,8 @@ async fn exec_once(
             // The 3 s bound is on the LINK going quiet, not on the local
             // reader: it restarts whenever output arrives, so a slow reader
             // draining a full window is never cut short with a clean status.
-            let mut drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            let quiet = filament_peerloop::l2::answer_wait(std::time::Duration::from_secs(3), t.rtt_ms());
+            let mut drain_end = tokio::time::Instant::now() + quiet;
             loop {
                 let met = match (want_out, want_err) {
                     (Some(o), Some(e)) => out_recv >= o && err_recv >= e,
@@ -728,7 +739,7 @@ async fn exec_once(
                         local_closed = true;
                         return local_output_failed(e);
                     }
-                    drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    drain_end = tokio::time::Instant::now() + quiet;
                 }
                 while let Ok(Some(bytes)) = err_pipe.try_recv() {
                     err_recv += bytes.len() as u64;
@@ -737,7 +748,7 @@ async fn exec_once(
                         local_closed = true;
                         return local_output_failed(e);
                     }
-                    drain_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    drain_end = tokio::time::Instant::now() + quiet;
                 }
                 if let Err(e) = stdout.flush().await {
                     local_closed = true;
@@ -754,7 +765,8 @@ async fn exec_once(
         // No exit-status payload means the process did not exit cleanly: never
         // render that as success (contract). A clean remote 0 falls through to Ok.
         match exit_status {
-            Some(code) => Ok::<i32, anyhow::Error>(code),
+            Some(code) => filament_peerloop::shell::exec::exec_end(code, (want_out, want_err), (out_recv, err_recv))
+                .map_err(|why| anyhow::anyhow!("exec on '{peer}': {why}", peer = peer.shown())),
             None => bail!("'{peer}' closed the exec stream without an exit status", peer = peer.shown()),
         }
     };

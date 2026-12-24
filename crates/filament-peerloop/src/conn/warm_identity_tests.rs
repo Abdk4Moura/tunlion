@@ -746,6 +746,75 @@ async fn a_fresh_proven_link_whose_caps_has_not_arrived_is_in_flight() {
     );
 }
 
+/// A link the daemon is building for a peer (no transport yet: verdict
+/// Dialing) is a link in flight: a warm request for that peer waits for the
+/// build's outcome instead of being told at once there is no live link (the
+/// relayed slow-link gate: an exec during a rebuild failed in milliseconds
+/// while the link came Up seconds later). A peer the link does not name, or
+/// one that said it is away, has nothing in flight.
+#[tokio::test]
+async fn a_link_being_built_for_the_peer_is_in_flight() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "building";
+    let mut link = relay_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.transport = None;
+    link.established_at = None;
+    link.verified_name = None;
+    conn.links.insert(pid.to_string(), link);
+    let now = Instant::now();
+    assert_eq!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Dialing);
+    assert!(crate::conn::replacement_connecting(&conn, "test-b", now), "its link is being built: in flight");
+    assert!(!crate::conn::replacement_connecting(&conn, "test-c", now), "another peer: nothing in flight");
+}
+
+/// A warm exec held for a link being built waits on the build, not a clock:
+/// it is not given back while the build runs, however long, and when the
+/// ladder gives up on the link it is answered at once with why the link
+/// closed (not held again for a replacement nothing will build).
+#[tokio::test]
+async fn a_held_exec_waits_for_the_build_and_hears_why_it_ended() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "building";
+    let mut link = relay_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.transport = None;
+    link.established_at = None;
+    link.verified_name = None;
+    conn.links.insert(pid.to_string(), link);
+    let now = Instant::now();
+
+    let dir = std::env::temp_dir().join(format!("hb-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let mut client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock,
+    };
+    let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
+    let mut muxes = crate::l2::MuxMap::default();
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, req).await;
+    assert_eq!(conn.held_count(), 1, "held for the build");
+    let held = tunlion_client::read_line(&mut client, 4096).await.unwrap();
+    assert!(tunlion_client::is_held(&held), "{held}");
+    let much_later = now + Duration::from_secs(600);
+    assert!(conn.take_ready_held(much_later).is_empty(), "the build still runs: no clock gives it back");
+
+    conn.retire_sid(pid, false);
+    conn.retire_link(pid, crate::conn::DropReason::StuckLadder);
+    let ready = conn.take_ready_held(Instant::now());
+    assert_eq!(ready.len(), 1, "the build ended: the request comes back");
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, ready.into_iter().next().unwrap()).await;
+    assert_eq!(conn.held_count(), 0, "answered, not held again for a rebuild nothing makes");
+    let answer = tunlion_client::read_line(&mut client, 4096).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(v["ok"], false, "{answer}");
+    assert!(v["err"].as_str().unwrap().contains("StuckLadder"), "the answer says why the link closed: {answer}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A warm exec for a peer whose link is still in flight is held by the daemon,
 /// not bounced to the client to ask again: it comes back (`take_ready_execs`)
 /// when the link's caps arrives, and is not given back while it is still
@@ -786,7 +855,7 @@ async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
     conn.hold_request(ready.into_iter().next().unwrap());
     conn.links.get_mut(pid).unwrap().peer_daemon = false;
     assert!(conn.take_ready_held(now).is_empty(), "in flight again: waits");
-    let late = now + crate::conn::WARM_HOLD + Duration::from_secs(1);
+    let late = now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1);
     assert_eq!(conn.take_ready_held(late).len(), 1, "the hold ran out: it comes back to be answered");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -830,6 +899,13 @@ async fn the_daemon_holds_a_warm_exec_for_a_link_in_flight_and_answers_when_the_
 
     crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec(sock, None)).await;
     assert_eq!(conn.held_count(), 1, "the daemon holds the request");
+    // The client is told the request is held, and nothing else: no answer
+    // (ok or err) while the link is in flight.
+    let held = tokio::time::timeout(Duration::from_secs(1), tunlion_client::read_line(&mut client, 4096))
+        .await
+        .expect("the held line arrives")
+        .expect("a line");
+    assert!(tunlion_client::is_held(&held), "the first line says the request is held: {held}");
     let mut byte = [0u8; 1];
     let silent = tokio::time::timeout(Duration::from_millis(150), client.read(&mut byte)).await;
     assert!(silent.is_err(), "the client was answered while the link was in flight");
@@ -1053,6 +1129,13 @@ async fn the_daemon_holds_a_warm_send_for_a_link_in_flight_and_answers_when_the_
 
     crate::l2::warm_send::handle_warm_send(&conn, exec(sock, None)).await;
     assert_eq!(conn.held_count(), 1, "the daemon holds the request");
+    // The client is told the request is held, and nothing else: no answer
+    // (ok or err) while the link is in flight.
+    let held = tokio::time::timeout(Duration::from_secs(1), tunlion_client::read_line(&mut client, 4096))
+        .await
+        .expect("the held line arrives")
+        .expect("a line");
+    assert!(tunlion_client::is_held(&held), "the first line says the request is held: {held}");
     let mut byte = [0u8; 1];
     let silent = tokio::time::timeout(Duration::from_millis(150), client.read(&mut byte)).await;
     assert!(silent.is_err(), "the client was answered while the link was in flight");
@@ -12298,6 +12381,44 @@ async fn an_old_link_survives_a_reconnect_only_while_the_registry_says_up() {
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
     assert!(!t.is_dead() && t.is_alive(), "the transport itself is fine");
     assert!(!conn.old_link_survives_reconnect("sid-mac"), "a Suspect link is replaced by the reconnect");
+}
+
+/// A link's journal line names what the link rides: a WebRTC link logged the
+/// direct route it had tried (`route=direct-quic`), so a relayed Mac link read
+/// as direct QUIC through a whole incident.
+#[tokio::test]
+async fn the_link_line_names_the_transport_the_link_rides() {
+    let (conn, _far, _rx) = test_conn().await;
+    let webrtc = relay_link("sid-r", "mac", "mac", FakeQuic::flowing());
+    let direct = direct_link("sid-d", "mac", "mac", FakeQuic::flowing());
+    assert!(conn.link_facts("sid-r", &webrtc).contains(" route=webrtc "), "{}", conn.link_facts("sid-r", &webrtc));
+    assert!(conn.link_facts("sid-d", &direct).contains(" route=direct-quic "), "{}", conn.link_facts("sid-d", &direct));
+}
+
+/// Down does not retire a link whose transport is open: a peer that stopped
+/// answering on an open transport may be behind a slow path, and retiring
+/// the link there dropped every session it carried for a rebuild over the
+/// same path (the owner's Mac, 2026-12-22: 325 rebuilds in 19 h). The link
+/// stays and a replacement is built beside it; an ended transport is retired.
+#[tokio::test]
+async fn down_retires_a_link_only_when_its_transport_ended() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    conn.links.insert("sid-mac".into(), direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone()));
+    let tid = conn.links["sid-mac"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(conn.link_answers("sid-mac"), "premise: Up");
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
+    assert!(!conn.down_retires_link("sid-mac"), "an open transport is retired at Down");
+    conn.redial_pid("sid-mac").await;
+    assert!(conn.links.contains_key("sid-mac"), "the silent link with an open transport was retired");
+    assert!(t.is_alive() && !t.is_dead(), "its transport was closed");
+    t.alive.store(false, Ordering::Relaxed);
+    assert!(conn.down_retires_link("sid-mac"), "an ended transport is kept at Down");
 }
 
 /// "Is the peer answering" and "has the transport ended" are read from the

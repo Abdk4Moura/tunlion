@@ -881,14 +881,7 @@ pub async fn handle_warm_pty(
         // or heartbeat still landing): hold the shell open until it is Up or
         // the hold runs out, the same decision as a warm exec. Nothing was
         // sent to the peer yet, so holding is safe.
-        let now = filament_transport::clock::Instant::now();
-        let held_out = hold_until.is_some_and(|until| now >= until);
-        if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
-            conn.log.debug(&format!("warm-pty: '{peer}' held, its link is still connecting"));
-            conn.hold_request(req);
-        } else {
-            req.reject("no warm link to that peer").await;
-        }
+        crate::conn::hold_or_answer_miss(conn, req, "warm-pty", "no warm link to that peer").await;
         return;
     };
     let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);

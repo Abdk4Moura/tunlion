@@ -3,9 +3,13 @@
 //! timer, send a packet, or consult a transport.
 
 const BEAT_MS: u64 = 2_000;
-const ACK_WINDOW_MS: u64 = 2_000;
-const SUSPECT_MS: u64 = 2 * BEAT_MS + ACK_WINDOW_MS;
+/// Silence, measured from the last answer received: three beats unanswered.
+const SUSPECT_MS: u64 = 3 * BEAT_MS;
 const DOWN_MS: u64 = 9_000;
+/// The challenges kept for an answer. One is sent per beat and an answer
+/// retires every older one, so this many cover a path that delays answers
+/// by a minute; a path slower than that reads Down.
+const OUTSTANDING: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
@@ -72,11 +76,11 @@ pub struct LinkLiveness {
     transport: TransportStage,
     verified: bool,
     heartbeat_supported: bool,
+    /// When the peer's latest answer was received, and that answer's round trip.
     last_ack: Option<(u64, u64)>,
     next_beat_ms: u64,
-    // At most two challenges overlap at the inclusive deadline. An ACK for
-    // the previous challenge can arrive in the same dispatch as the next send.
-    pending: [Option<Challenge>; 2],
+    /// The challenges sent since the newest answered one, oldest first.
+    pending: std::collections::VecDeque<Challenge>,
 }
 
 impl Default for LinkLiveness {
@@ -88,13 +92,14 @@ impl Default for LinkLiveness {
             heartbeat_supported: false,
             last_ack: None,
             next_beat_ms: 0,
-            pending: [None; 2],
+            pending: std::collections::VecDeque::new(),
         }
     }
 }
 
 impl LinkLiveness {
-    /// The verdict at `now_ms`: a pure function of the last ACK age and the
+    /// The verdict at `now_ms`: a pure function of the time since the last
+    /// answer was received and the
     /// transport/identity state. Callers never read the stored verdict, which
     /// is only the last value `advance` published for transition edges; a
     /// process frozen past the windows would otherwise keep serving a stale Up.
@@ -125,7 +130,7 @@ impl LinkLiveness {
         self.transport = TransportStage::Closed;
         self.verdict = Liveness::Down;
         self.last_ack = None;
-        self.pending = [None; 2];
+        self.pending.clear();
     }
 
     /// The transport is re-establishing on the same generation (ICE restart
@@ -139,7 +144,7 @@ impl LinkLiveness {
         self.transport = TransportStage::Dialing;
         self.verdict = Liveness::Dialing;
         self.last_ack = None;
-        self.pending = [None; 2];
+        self.pending.clear();
     }
 
     /// True only when the link owner has verified the identity bound to
@@ -161,8 +166,10 @@ impl LinkLiveness {
             return false;
         }
         self.next_beat_ms = now_ms.saturating_add(BEAT_MS);
-        self.pending[1] = self.pending[0].take();
-        self.pending[0] = Some(Challenge {
+        if self.pending.len() == OUTSTANDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Challenge {
             nonce,
             sent_ms: now_ms,
         });
@@ -175,8 +182,9 @@ impl LinkLiveness {
             && now_ms >= self.next_beat_ms
     }
 
-    /// Stamp the arrival at the carrier. RTT excludes time queued before
-    /// manager dispatch, but the availability decision uses dispatch time.
+    /// Stamp the arrival at the carrier. The answer counts from when it was
+    /// received, however long it took: a slow path is not a silent one. A
+    /// queued answer is still dated at its arrival, never at dispatch.
     pub fn acknowledge(&mut self, nonce: u64, received_ms: u64, now_ms: u64) -> Transition {
         if self.record_ack(nonce, received_ms, now_ms) {
             self.advance(now_ms)
@@ -185,27 +193,37 @@ impl LinkLiveness {
         }
     }
 
+    /// The peer delivered stream data that arrived at `at_ms`. A link carrying
+    /// the peer's bytes is alive whatever its heartbeats meet: a full
+    /// bottleneck queue tail-drops heartbeat datagrams while the streams'
+    /// retransmissions still deliver (slow-link gate, 64 kbit/s, an 8 s
+    /// queue). It counts as an answer for silence, never for the round trip,
+    /// and only on a link that answered once (Up needs a measured RTT).
+    pub fn data_received(&mut self, at_ms: u64, now_ms: u64) {
+        if at_ms > now_ms {
+            return;
+        }
+        if let Some((heard, rtt)) = self.last_ack {
+            if at_ms > heard {
+                self.last_ack = Some((at_ms, rtt));
+            }
+        }
+    }
+
     /// Record one carrier result without publishing an intermediate verdict.
     /// An owner draining multiple ACKs calls `advance` once after the batch.
     pub fn record_ack(&mut self, nonce: u64, received_ms: u64, now_ms: u64) -> bool {
-        let Some(challenge) = self
-            .pending
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|probe| probe.nonce == nonce))
-            .and_then(Option::take)
-        else {
+        let Some(at) = self.pending.iter().position(|probe| probe.nonce == nonce) else {
             return false;
         };
+        let challenge = self.pending[at];
+        self.pending.drain(..=at);
         if let Some(rtt) = received_ms
             .checked_sub(challenge.sent_ms)
             .filter(|_| received_ms <= now_ms)
         {
-            if rtt <= ACK_WINDOW_MS
-                && self
-                    .last_ack
-                    .is_none_or(|(last, _)| challenge.sent_ms > last)
-            {
-                self.last_ack = Some((challenge.sent_ms, rtt));
+            if self.last_ack.is_none_or(|(heard, _)| received_ms > heard) {
+                self.last_ack = Some((received_ms, rtt));
             }
         }
         true
@@ -290,25 +308,73 @@ mod tests {
         }
     }
 
+    /// A slow path is not a silent one. Every probe is answered: 200 ms after
+    /// it was sent for the first 10 s, then 4.2 s after it (the overlay round
+    /// trip measured to a Mac on battery Wi-Fi while it uploaded 400 KB over
+    /// its link). The peer never stops answering, so the link reads Up
+    /// throughout and asks for no redial.
+    #[test]
+    fn a_slow_path_that_answers_every_probe_stays_up() {
+        let rtt = |sent: u64| if sent < 10_000 { 200 } else { 4_200 };
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        let mut sent = Vec::new();
+        for now in (0..=60_000).step_by(50) {
+            if link.try_probe(now, now) {
+                sent.push(now);
+            }
+            for &s in sent.iter().filter(|&&s| s + rtt(s) == now) {
+                link.record_ack(s, now, now);
+            }
+            assert_eq!(link.advance(now), Transition::None, "redial requested at {now} ms");
+            if now >= 200 {
+                assert!(
+                    link.verdict_at(now).answering(),
+                    "at {now} ms the link reads {:?} while every probe is answered",
+                    link.verdict_at(now)
+                );
+            }
+        }
+    }
+
+    /// Heartbeats lost, data delivered: the link stays Up while the peer's
+    /// bytes keep arriving, and goes Suspect once they stop too.
+    #[test]
+    fn data_from_the_peer_keeps_a_link_up_whose_heartbeats_are_lost() {
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        assert!(link.try_probe(1, 0));
+        link.acknowledge(1, 100, 100);
+        for now in (BEAT_MS..=30_000).step_by(500) {
+            link.try_probe(now, now);
+            link.data_received(now, now);
+            assert_eq!(link.advance(now), Transition::None, "redial at {now} ms with data flowing");
+            assert_eq!(link.verdict_at(now), Liveness::Up { rtt_ms: 100 });
+        }
+        assert_eq!(link.verdict_at(30_000 + SUSPECT_MS), Liveness::Suspect);
+        let mut fresh = ready();
+        fresh.identity_changed(true, 0);
+        fresh.data_received(10, 10);
+        assert_eq!(fresh.verdict_at(10), Liveness::Proving, "data alone never measures a round trip");
+    }
+
     #[test]
     fn silence_requests_one_redial_then_goes_down_without_severing() {
         let mut link = ready();
         link.identity_changed(true, 0);
         assert!(link.try_probe(1, 0));
-        link.acknowledge(1, 80, 80);
-        for seq in 1..=4 {
+        let heard = 80;
+        link.acknowledge(1, heard, heard);
+        for seq in 1..=3 {
             let now = seq * BEAT_MS;
             assert!(link.try_probe(seq + 1, now));
-            let want = if now == SUSPECT_MS {
-                Transition::Redial
-            } else {
-                Transition::None
-            };
-            assert_eq!(link.advance(now), want);
+            assert_eq!(link.advance(now), Transition::None);
         }
-        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
-        assert_eq!(link.advance(DOWN_MS), Transition::Redial);
-        assert_eq!(link.verdict_at(DOWN_MS), Liveness::Down);
+        assert_eq!(link.advance(heard + SUSPECT_MS - 1), Transition::None);
+        assert_eq!(link.advance(heard + SUSPECT_MS), Transition::Redial);
+        assert_eq!(link.verdict_at(heard + SUSPECT_MS), Liveness::Suspect);
+        assert_eq!(link.advance(heard + DOWN_MS), Transition::Redial);
+        assert_eq!(link.verdict_at(heard + DOWN_MS), Liveness::Down);
         assert!(
             link.try_probe(6, 10_000),
             "deadline did not close the transport"
@@ -318,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_duplicate_and_unknown_ack_cannot_extend_lifetime() {
+    fn duplicate_and_unknown_ack_cannot_extend_lifetime() {
         let mut link = ready();
         link.identity_changed(true, 0);
         assert!(link.try_probe(1, 0));
@@ -327,10 +393,36 @@ mod tests {
         link.acknowledge(1, 80, 80);
         link.acknowledge(1, 100, 100);
         assert_eq!(link.verdict_at(100), Liveness::Up { rtt_ms: 80 });
-        assert!(link.try_probe(2, 2_000));
-        link.acknowledge(2, 4_001, 4_001);
-        assert_eq!(link.advance(SUSPECT_MS), Transition::Redial);
-        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
+        assert_eq!(link.advance(80 + SUSPECT_MS), Transition::Redial, "the duplicate counted as an answer");
+        assert_eq!(link.verdict_at(80 + SUSPECT_MS), Liveness::Suspect);
+    }
+
+    /// An answer older challenges never got retires them: one answered
+    /// late, after a newer challenge was answered, is not a new answer.
+    #[test]
+    fn an_answer_retires_every_older_challenge() {
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        assert!(link.try_probe(1, 0));
+        assert!(link.try_probe(2, BEAT_MS));
+        link.acknowledge(2, 2_100, 2_100);
+        assert!(!link.record_ack(1, 7_000, 7_000), "a retired challenge was answered");
+        assert_eq!(link.verdict_at(2_100 + SUSPECT_MS), Liveness::Suspect);
+    }
+
+    /// A path that holds every answer longer than a beat still matches each
+    /// answer to its challenge: none of the outstanding ones is forgotten.
+    #[test]
+    fn every_outstanding_challenge_can_still_be_answered() {
+        let mut link = ready();
+        link.identity_changed(true, 0);
+        for seq in 0..OUTSTANDING as u64 {
+            assert!(link.try_probe(seq, seq * BEAT_MS));
+        }
+        let now = OUTSTANDING as u64 * BEAT_MS;
+        assert!(link.record_ack(0, now, now), "the oldest outstanding challenge was dropped");
+        assert!(link.try_probe(99, now));
+        assert!(!link.record_ack(1_000, now, now));
     }
 
     #[test]
@@ -342,7 +434,7 @@ mod tests {
         assert_eq!(link.verdict_at(80), Liveness::Up { rtt_ms: 80 });
         // The process was frozen past the ack windows: no observe/advance ran,
         // so a stored verdict would still say Up. Query time must see Down.
-        assert_eq!(link.verdict_at(SUSPECT_MS), Liveness::Suspect);
+        assert_eq!(link.verdict_at(80 + SUSPECT_MS), Liveness::Suspect);
         assert_eq!(link.verdict_at(35_000), Liveness::Down);
     }
 
@@ -354,9 +446,12 @@ mod tests {
         link.acknowledge(1, 80, 100);
         assert_eq!(link.verdict_at(100), Liveness::Up { rtt_ms: 80 });
         assert!(link.try_probe(2, 2_000));
-        link.advance(DOWN_MS);
-        assert_eq!(link.verdict_at(DOWN_MS), Liveness::Down);
-        link.acknowledge(2, 2_500, DOWN_MS + 2_000);
-        assert_eq!(link.verdict_at(DOWN_MS + 2_000), Liveness::Down);
+        link.advance(80 + DOWN_MS);
+        assert_eq!(link.verdict_at(80 + DOWN_MS), Liveness::Down);
+        // Received at 2.5 s, dispatched 8.6 s later: dated at its arrival, so
+        // it proves the peer answered 8.6 s ago, which is silence, not Up.
+        let dispatched = 80 + DOWN_MS + 2_000;
+        link.acknowledge(2, 2_500, dispatched);
+        assert_eq!(link.verdict_at(dispatched), Liveness::Suspect);
     }
 }
