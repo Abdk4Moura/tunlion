@@ -92,6 +92,22 @@ start_daemon() {
 # Cumulative CPU ticks (utime + stime, all threads) of a process.
 cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 
+# Every reading of a daemon goes through here: FN's value for a daemon that
+# is running, or "gone:NAME" when it is not (exited, killed, or a zombie not
+# yet reaped). A daemon that is gone reads as no CPU and no sockets, which
+# would pass every budget below; each gate fails instead.
+read_daemon() {  # $1 name, $2 pid, $3 fn
+  local state
+  state=$(awk '{print $3}' "/proc/$2/stat" 2>/dev/null)
+  if [ -z "$2" ] || [ -z "$state" ] || [ "$state" = Z ] || [ "$state" = X ]; then
+    echo "gone:$1"
+    return
+  fi
+  "$3" "$2"
+}
+# The daemons named by "gone:" among the readings given, or nothing.
+gone_in() { printf '%s\n' "$@" | sed -n 's/^gone://p' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+
 mkdir -p "$WORK/A" "$WORK/B" "$WORK/Adrop" "$WORK/Bdrop"
 access_identity "$WORK/A" boxa >"$WORK/pair.log" 2>&1 \
   && access_allow "$WORK/A" "$WORK/B" >>"$WORK/pair.log" 2>&1 \
@@ -108,13 +124,16 @@ wait_line "$WORK/upA.log" 'link verdict .* -> Up ' 60 && linked=1 || linked=0
 interval "$SETTLE_SECS"
 
 hz=$(getconf CLK_TCK)
-a0=$(cpu_ticks "$a_pid"); b0=$(cpu_ticks "$b_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); b0=$(read_daemon boxb "$b_pid" cpu_ticks); t0=$(date +%s.%N)
 interval "$WINDOW_SECS"
-a1=$(cpu_ticks "$a_pid"); b1=$(cpu_ticks "$b_pid"); t1=$(date +%s.%N)
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); b1=$(read_daemon boxb "$b_pid" cpu_ticks); t1=$(date +%s.%N)
 pct() { python3 -c "print(round(($2 - $1) / $hz / ($4 - $3) * 100, 1))" "$1" "$2" "$3" "$4"; }
-pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1")
-echo "## idle for ${WINDOW_SECS}s after ${SETTLE_SECS}s settled: boxa ${pa}% of a core, boxb ${pb}% (budget ${BUDGET_PCT}%)"
-if python3 -c "import sys; sys.exit(0 if max($pa, $pb) < $BUDGET_PCT else 1)"; then
+gone=$(gone_in "$a0" "$a1" "$b0" "$b1")
+[ -n "$gone" ] || { pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1"); }
+echo "## idle for ${WINDOW_SECS}s after ${SETTLE_SECS}s settled: boxa ${pa:-?}% of a core, boxb ${pb:-?}% (budget ${BUDGET_PCT}%)"
+if [ -n "$gone" ]; then
+  bad "I1 idle: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if max($pa, $pb) < $BUDGET_PCT else 1)"; then
   ok "I1 idle: boxa ${pa}% and boxb ${pb}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
 else
   grep -c "" "$WORK/upA.log" "$WORK/upB.log"
@@ -143,12 +162,15 @@ while time.time() < end:
     threading.Event().wait(0.4)
 print(n)
 PY
-a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); t0=$(date +%s.%N)
 polls=$(python3 "$WORK/poll.py" "$WORK/A/control.sock" "$WINDOW_SECS")
-a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
-pp=$(pct "$a0" "$a1" "$t0" "$t1")
-echo "## polled ${polls} times in ${WINDOW_SECS}s: boxa ${pp}% of a core (budget ${BUDGET_PCT}%)"
-if python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); t1=$(date +%s.%N)
+gone=$(gone_in "$a0" "$a1")
+[ -n "$gone" ] || pp=$(pct "$a0" "$a1" "$t0" "$t1")
+echo "## polled ${polls} times in ${WINDOW_SECS}s: boxa ${pp:-?}% of a core (budget ${BUDGET_PCT}%)"
+if [ -n "$gone" ]; then
+  bad "I2 polled: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
   ok "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, under ${BUDGET_PCT}%"
 else
   bad "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, budget ${BUDGET_PCT}%"
@@ -173,7 +195,7 @@ churn_once() {
   grep -qE 'link verdict .* -> Up ' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
-s_first=$(socks "$a_pid")
+s_first=$(read_daemon boxa "$a_pid" socks)
 locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
 first_locals=$(locals_of "$a_pid")
 for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
@@ -224,10 +246,13 @@ print("; ".join(out))
 PY
 }
 peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or ended links' sockets 120 s after the last restart"
-s_last=$(socks "$a_pid")
+s_last=$(read_daemon boxa "$a_pid" socks)
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 slow=$(slow_releases "$WORK/upA.log")
-if [ -n "$slow" ]; then
+gone=$(gone_in "$s_first" "$s_last")
+if [ -n "$gone" ]; then
+  bad "I3 churn: ${gone} gone at the read"
+elif [ -n "$slow" ]; then
   bad "I3 churn: an ended link's socket was not freed within its bound: $slow"
 elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
@@ -236,11 +261,14 @@ else
   echo "$first_locals" | sed 's/^/  after first: /'; locals_of "$a_pid" | head -40 | sed 's/^/  after last:  /'
   bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
 fi
-a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); t0=$(date +%s.%N)
 interval "$WINDOW_SECS"
-a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
-pc=$(pct "$a0" "$a1" "$t0" "$t1")
-if python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); t1=$(date +%s.%N)
+gone=$(gone_in "$a0" "$a1")
+[ -n "$gone" ] || pc=$(pct "$a0" "$a1" "$t0" "$t1")
+if [ -n "$gone" ]; then
+  bad "I4 after churn: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
   ok "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
 else
   bad "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"
