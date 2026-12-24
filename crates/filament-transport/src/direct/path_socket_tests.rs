@@ -273,6 +273,60 @@ fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answe
     assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct)], "the direct path answered again");
 }
 
+/// Answer every challenge of one path among `outs`, at `at`.
+fn answer_path(p: &mut Paths, outs: &[Out], slot: Slot, at: Instant) {
+    for o in outs.iter().filter(|o| o.slot == slot && parse_probe(&o.bytes).is_some_and(|(k, _, _)| k == CHALLENGE)) {
+        let (nonce, mac) = answer_to(o, &KEY);
+        p.probed(slot, o.to, None, PROBE_LEN, ANSWER, &nonce, &[], &mac, at);
+    }
+}
+
+/// Where a datagram of the session goes at `at`.
+fn route_at(p: &mut Paths, direct: SocketAddr, at: Instant) -> Vec<(Slot, SocketAddr)> {
+    p.send_to(direct, &[0u8; 1200], 1200, at).to.into_iter().flatten().collect()
+}
+
+/// A path whose challenge goes unanswered for three times its lowest recent
+/// round trip is suspect: the session sends on the direct and the relay path
+/// both, and the direct path keeps its trust. The moment it answers again
+/// the session is back on it alone: a slow path loses nothing.
+///
+/// Before, the session kept sending on the silent direct path alone until
+/// its trust ran out, 6.5 s after its last answer.
+#[test]
+fn a_challenge_unanswered_for_three_round_trips_sends_on_both_paths_until_the_path_answers() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    // Two rounds answered on both paths: the direct path's lowest round
+    // trip is 100 ms.
+    for k in 0..2 {
+        let at = t0 + PROBE_EVERY * k;
+        let outs = p.round(None, at);
+        answer_path(&mut p, &outs, PRIMARY, at + rtt);
+        answer_path(&mut p, &outs, 1, at + rtt);
+    }
+    assert_eq!(route_at(&mut p, direct, t0 + PROBE_EVERY + rtt), vec![(PRIMARY, direct)]);
+    // The third round: the relay answers, the direct path does not.
+    let t2 = t0 + PROBE_EVERY * 2;
+    let outs = p.round(None, t2);
+    answer_path(&mut p, &outs, 1, t2 + rtt);
+    let just_before = t2 + rtt * 3 - Duration::from_millis(1);
+    assert_eq!(route_at(&mut p, direct, just_before), vec![(PRIMARY, direct)], "within three round trips nothing is suspect");
+    let suspect = t2 + rtt * 3;
+    assert_eq!(
+        route_at(&mut p, direct, suspect),
+        vec![(PRIMARY, direct), (1, theirs)],
+        "a challenge unanswered for three round trips: both paths carry"
+    );
+    assert!(p.peers[0].direct.path_trusted(suspect), "a suspect path keeps its trust");
+    // The answer comes late: the path is slow, not gone.
+    let late = t2 + rtt * 5;
+    answer_path(&mut p, &outs, PRIMARY, late);
+    assert_eq!(route_at(&mut p, direct, late), vec![(PRIMARY, direct)], "the direct path answered again: it alone carries");
+}
+
 /// A switch of route is the one place the connection hears its path
 /// changed (quinn's `path_changed`): once per switch, never without one.
 #[test]
