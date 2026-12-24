@@ -1152,22 +1152,23 @@ say "18: recv quiet-exit when peer-left never arrives (G-k)"
 # do it: engine.io's ping timeout reaps the frozen client in ~30 s and the
 # legit peer-left wins the race against link teardown — measured.)
 D="$WORK/g18"; mkdir -p "$D"
-"$BIN" send "$SMALL" --word "$CODE_WORD" --server "$SERVER" >"$WORK/g18-send.log" 2>&1 &
+TUNLION_TEST_SILENT_AFTER_DELIVERY=1 \
+  "$BIN" send "$SMALL" --word "$CODE_WORD" --server "$SERVER" >"$WORK/g18-send.log" 2>&1 &
 SP=$!; pids+=($SP)
 W=$(wait_code "$WORK/g18-send.log") || { bad "quiet-exit (G-k) (no code minted)"; tail -n 3 "$WORK/g18-send.log"; }
 # The test precondition is "the file arrived AND the sender is GONE, but the
-# peer-left notification was LOST". So SIGKILL the sender the instant IT reports
-# the delivery+ack (its own log, the earliest reliable "done" signal), so the
-# receiver's post-delivery reconnect deterministically finds no live peer and the
-# dropped peer-left forces the quiet-exit. Without this, under suite load the
-# receiver reconnects to the still-lingering sender (a healthy link, which
-# correctly BLOCKS quiet-exit), so the gate hung to the 120s timeout: a
-# test-fidelity gap, not a product bug (the transfer always completed + verified).
-( for _ in $(seq 1 600); do
-    grep -q "delivered + verified\|^done\.\|delivered" "$WORK/g18-send.log" 2>/dev/null \
-      && { kill -9 $SP 2>/dev/null; break; }
-    sleep 0.1
-  done ) &
+# peer-left notification was LOST". So the sender VANISHES the instant it has
+# the delivery ack: TUNLION_TEST_SILENT_AFTER_DELIVERY stops it there, before
+# it closes anything, as a peer that loses power or its network goes silent
+# and its transport ends only at the idle or verdict timeout, after the
+# quiet-exit must already have fired. A sender that finishes closes its
+# transport, and a SIGKILL on localhost closes its sockets: either way the
+# receiver sees the transport end within a second, retires the link (the
+# transport's end is a retire edge) and the receive ends on that path before
+# the quiet-exit, so the gate no longer exercised what it names (a signal from
+# this script, even SIGSTOP, lands after the sender's own close). The dropped
+# peer-left is the test hook below; the stopped sender is killed once the
+# receive has ended.
 T0=$(date +%s)
 TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=3 \
   timeout 120 "$BIN" receive "$W" -y --dir "$D" --server "$SERVER" </dev/null >"$WORK/g18-recv.log" 2>&1
@@ -1175,7 +1176,7 @@ RC=$?
 T1=$(date +%s)
 kill -9 $SP 2>/dev/null; wait $SP 2>/dev/null
 if [ $RC -eq 0 ] \
-   && grep -q "peer-left never arrived" "$WORK/g18-recv.log" \
+   && grep -qF "(the sender is still connected but sent nothing more; a code receive ends here, add --keep-open to wait for more files)" "$WORK/g18-recv.log" \
    && grep -F "done (1 file" "$WORK/g18-recv.log" >/dev/null \
    && [ "$(hashof "$D/small.bin")" = "$H_SMALL" ] \
    && [ $((T1 - T0)) -lt 90 ]; then
