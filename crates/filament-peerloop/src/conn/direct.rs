@@ -21,6 +21,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// Is the binding named `name` a fleet binding (the fleet label over the
+/// fleet rendezvous secret) rather than a pairing? Decided by the binding's
+/// name, the one part that says so: no record holds a rendezvous secret, so
+/// the secret alone cannot. The one place a held binding is told apart; every
+/// dial of one asks this.
+pub(crate) fn is_fleet_binding(name: &str) -> bool {
+    name == FLEET_LINK_NAME
+}
+
 /// Grouped direct-QUIC race, offer buffering, and candidate gathering state on `Conn`.
 pub struct DirectRaceState {
     /// rung-1 (TUNLION_DIRECT): retired direct attempts awaiting terminal-drain
@@ -1350,10 +1359,24 @@ impl Conn {
     /// link's rebuild, a ladder rung) asks this, so a sibling's direct path
     /// comes back the way it was made.
     pub(super) async fn redial_direct(&mut self, pid: &str, binding: &(String, String)) {
-        if binding.0 == FLEET_LINK_NAME {
+        if is_fleet_binding(&binding.0) {
             self.start_direct_fleet(pid, &binding.1).await;
         } else {
             self.start_direct(pid, &binding.1).await;
+        }
+    }
+
+    /// The name a dial of the held `binding` goes by. A fleet binding is
+    /// dialled under the fleet label: no record holds the fleet rendezvous
+    /// secret, so looking it up among the pairings finds nothing. A pairing is
+    /// dialled under the label of the record that holds its secret (None when
+    /// no record does: the store dropped it). Every dial of a held binding asks
+    /// this, with the whole binding, never the secret alone.
+    pub(super) fn dial_name_for_binding(&self, binding: &(String, String)) -> Option<String> {
+        if is_fleet_binding(&binding.0) {
+            Some(FLEET_LINK_NAME.to_string())
+        } else {
+            self.label_for_secret(&binding.1)
         }
     }
 
@@ -1380,21 +1403,17 @@ impl Conn {
     /// probe so the winner posts `Ev::DirectUpgradeReady` (verify-before-upgrade)
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
-    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, secret: &str) {
-        // The name this dial goes by: the pairing's label, or, for a fleet
-        // sibling (no pairing, only the fleet rendezvous secret), the fleet
-        // name the probe itself holds for that secret.
-        let Some(name) = self.label_for_secret(secret).or_else(|| {
-            self.resil
-                .upgrade_probe
-                .get(pid)
-                .and_then(|u| u.fleet_dial.as_ref())
-                .filter(|(_, s)| s == secret)
-                .map(|(n, _)| n.clone())
-        }) else {
+    ///
+    /// `binding` is the one this probe dials: the link's, or the fleet dial the
+    /// probe holds. Its name says how it is dialled (`dial_name_for_binding`);
+    /// a fleet binding carried onto a link (a cooldown hint that cancelled a
+    /// pending fleet dial, `accept_transport_hint`) is still a fleet dial.
+    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) {
+        let Some(name) = self.dial_name_for_binding(binding) else {
             return;
         };
         let name = name.as_str();
+        let secret = binding.1.as_str();
         // A probe must not re-arm a binding the store dropped or a pid whose
         // current authorization was revoked. The relay path stays serving.
         if self.intent_blocked(pid, Some(&(name.to_string(), secret.to_string()))) {
@@ -1732,7 +1751,7 @@ impl Conn {
         self.next_gen += 1;
         // The auth domain follows the binding being dialled: a probe of a
         // fleet sibling is a fleet dial, as its link was made.
-        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && name == FLEET_LINK_NAME);
+        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && is_fleet_binding(name));
         let auth = match intent {
             DirectIntent::Promote => DirectAuth::ephemeral(self.next_gen),
             _ if fleet => DirectAuth::fleet(self.next_gen),
@@ -2149,8 +2168,8 @@ impl Conn {
             .get(pid)
             .and_then(|l| l.expected_secret.clone())
             .or_else(|| self.resil.upgrade_probe.get(pid).and_then(|u| u.fleet_dial.clone()));
-        if let Some((name, secret)) = known {
-            self.start_upgrade_probe(pid, &secret).await;
+        if let Some(binding) = known {
+            self.start_upgrade_probe(pid, &binding).await;
         }
     }
 

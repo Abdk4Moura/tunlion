@@ -961,7 +961,7 @@ impl Conn {
         ));
         self.arm_relay_rescue(pid);
         let _ = self.take_direct_pending(pid);
-        self.start_upgrade_probe(pid, &binding.1).await;
+        self.start_upgrade_probe(pid, &binding).await;
         true
     }
 
@@ -1300,7 +1300,7 @@ impl Conn {
                 .get(&pid)
                 .and_then(|l| l.expected_secret.clone())
                 .or_else(|| self.resil.upgrade_probe.get(&pid).and_then(|u| u.fleet_dial.clone()));
-            let Some((name, secret)) = known else {
+            let Some(binding) = known else {
                 // No stored secret to authenticate a direct dial, can't probe;
                 // disarm so we don't spin.
                 self.resil.upgrade_probe.remove(&pid);
@@ -1314,7 +1314,7 @@ impl Conn {
             // Pre-set the NEXT backoff deadline so a probe that silently makes no
             // progress still re-schedules (expired_direct also calls
             // mark_probe_failed on budget expiry; whichever fires first wins).
-            self.start_upgrade_probe(&pid, &secret).await;
+            self.start_upgrade_probe(&pid, &binding).await;
         }
         net_changed
     }

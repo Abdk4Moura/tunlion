@@ -10558,7 +10558,7 @@ async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
         assert!(conn.direct.webrtc_only.contains(pid));
         conn.resil.relay_committed.insert(pid.into());
         conn.resil.upgrade_probe.insert(pid.into(), UpgradeProbe::armed());
-        conn.start_upgrade_probe(pid, "s-mac").await;
+        conn.start_upgrade_probe(pid, &("mac".to_string(), "s-mac".to_string())).await;
         assert_eq!(
             conn.direct_pending.get(pid).is_some_and(|p| p.probe),
             probes,
@@ -12622,6 +12622,52 @@ fn adopt_direct_reads_no_roster_name() {
     let after = &body[reads[0]..];
     let info = after.find(".cloned()").is_some_and(|i| after[..i].contains(".get(pid)") && i < 80);
     assert!(info, "the one roster read is not the link's display info");
+}
+
+/// Guard: a held binding is told fleet or pairing in one place
+/// (`is_fleet_binding`, by the binding's name), and an upgrade probe is handed
+/// the whole binding, so it never names its dial from the secret alone. A
+/// probe that looked the fleet rendezvous secret up among the pairings found
+/// no record, armed nothing, and its prober came due on every pass (#892 gate
+/// F4-F6).
+#[test]
+fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
+    let fleet_name = concat!("FLEET_LINK", "_NAME");
+    let mut compares = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        for line in prod.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains(&format!("== {fleet_name}")) || t.contains(&format!("{fleet_name} ==")) {
+                compares.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        compares,
+        vec![format!("crates/filament-peerloop/src/conn/direct.rs: name == {fleet_name}")],
+        "a binding is told fleet outside is_fleet_binding"
+    );
+    let src = tunlion_source_scan::source!("direct.rs");
+    let start = src
+        .find(concat!("async fn start_upgrade", "_probe(&mut self, pid: &str, binding: &(String, String))"))
+        .expect("start_upgrade_probe takes the whole binding");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of start_upgrade_probe")];
+    assert!(
+        body.contains(concat!("self.dial_name_for", "_binding(binding)")),
+        "start_upgrade_probe does not name its dial from the binding"
+    );
+    assert!(
+        !body.contains(concat!("label_for", "_secret(")),
+        "start_upgrade_probe names its dial from the secret alone"
+    );
 }
 
 /// An interface change is reported to the loop once, and an unchanged set is

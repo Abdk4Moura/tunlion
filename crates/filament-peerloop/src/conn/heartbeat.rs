@@ -228,11 +228,11 @@ impl Conn {
             Liveness::Suspect | Liveness::Down
                 if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
             {
-                if let Some((name, secret)) = binding {
+                if let Some(binding) = binding {
                     self.log.debug(&format!(
                         "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
                     ));
-                    self.start_upgrade_probe(pid, &secret).await;
+                    self.start_upgrade_probe(pid, &binding).await;
                 }
             }
             Liveness::Down => {
