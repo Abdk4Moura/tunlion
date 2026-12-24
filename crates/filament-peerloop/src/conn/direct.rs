@@ -21,6 +21,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// What `Conn::start_upgrade_probe` did. `fire_upgrade_probe` sets the
+/// prober's schedule from it.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeArm {
+    /// A probe dial is now in flight.
+    Armed,
+    /// A probe dial was already in flight.
+    InFlight,
+    /// A standby is connected and in its verify window.
+    Verifying,
+    /// No record holds the pairing's secret: nothing to name the dial by.
+    NoRecord,
+    /// The binding was dropped or the pid's authorization revoked; the probe
+    /// is disarmed.
+    Blocked,
+    /// The dial path armed nothing.
+    Refused,
+}
+
+impl ProbeArm {
+    /// A probe is running for the pid: armed now or before, or verifying.
+    pub(crate) fn running(self) -> bool {
+        matches!(self, ProbeArm::Armed | ProbeArm::InFlight | ProbeArm::Verifying)
+    }
+}
+
 /// Is the binding named `name` a fleet binding (the fleet label over the
 /// fleet rendezvous secret) rather than a pairing? Decided by the binding's
 /// name, the one part that says so: no record holds a rendezvous secret, so
@@ -1408,9 +1435,12 @@ impl Conn {
     /// probe holds. Its name says how it is dialled (`dial_name_for_binding`);
     /// a fleet binding carried onto a link (a cooldown hint that cancelled a
     /// pending fleet dial, `accept_transport_hint`) is still a fleet dial.
-    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) {
+    ///
+    /// Answers what it did (`ProbeArm`); only `fire_upgrade_probe` calls it,
+    /// and sets the prober's schedule from that answer.
+    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) -> ProbeArm {
         let Some(name) = self.dial_name_for_binding(binding) else {
-            return;
+            return ProbeArm::NoRecord;
         };
         let name = name.as_str();
         let secret = binding.1.as_str();
@@ -1418,11 +1448,11 @@ impl Conn {
         // current authorization was revoked. The relay path stays serving.
         if self.intent_blocked(pid, Some(&(name.to_string(), secret.to_string()))) {
             self.resil.upgrade_probe.remove(pid);
-            return;
+            return ProbeArm::Blocked;
         }
         // A probe already in flight (its own DirectPending), don't double-dial.
         if self.direct_pending.contains_key(pid) {
-            return;
+            return ProbeArm::InFlight;
         }
         // A standby is already connected and being verified: its pending was
         // consumed when it won, so the check above cannot see it. The peer's
@@ -1436,20 +1466,39 @@ impl Conn {
             .get(pid)
             .is_some_and(|u| u.standby.is_some())
         {
-            return;
+            return ProbeArm::Verifying;
         }
         self.start_direct_inner(pid, name, secret, DirectIntent::Probe)
             .await;
         // Capture the upstream attempt and authorization BEFORE any readiness can
         // arrive; the probe token is an authorization identity, never inferred
         // from a ready.
-        if let Some(pending) = self.direct_pending.get(pid) {
-            let attempt = pending.attempt;
-            let auth = pending.auth.clone();
-            if let Some(probe) = self.resil.upgrade_probe.get_mut(pid) {
-                probe.token = Some(attempt);
-                probe.auth = Some(auth);
-            }
+        let Some(pending) = self.direct_pending.get(pid).filter(|p| p.probe) else {
+            // The dial path armed nothing (direct off for this session, the
+            // peer cut, a hint that holds back every dial, ...).
+            return ProbeArm::Refused;
+        };
+        let attempt = pending.attempt;
+        let auth = pending.auth.clone();
+        if let Some(probe) = self.resil.upgrade_probe.get_mut(pid) {
+            probe.token = Some(attempt);
+            probe.auth = Some(auth);
+        }
+        ProbeArm::Armed
+    }
+
+    /// Fire an upgrade probe for `pid` over `binding`, and set the prober's
+    /// schedule from what the probe did: the one way a probe is started. A
+    /// probe that armed nothing backs the prober off as a failed one does
+    /// (`mark_probe_failed`), so a due probe is never a silent no-op that
+    /// comes due again on the next pass.
+    pub(super) async fn fire_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) {
+        let arm = self.start_upgrade_probe(pid, binding).await;
+        if !arm.running() && self.resil.upgrade_probe.contains_key(pid) {
+            self.log.debug(&format!(
+                "tunlion: UPGRADE-PROBE for {pid} armed nothing ({arm:?}), backing off"
+            ));
+            self.mark_probe_failed(pid);
         }
     }
 
@@ -2116,12 +2165,23 @@ impl Conn {
         if self.direct_cooldown_for(pid, None).is_some() {
             return;
         }
+        // The link's pairing, when its binding is one. A fleet binding on the
+        // link (carried from a fleet dial a cooldown hint cancelled) is not.
+        let pairing = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .filter(|b| !is_fleet_binding(&b.0));
+        // A fleet link's dial: the fleet binding it carries, else the fleet
+        // rendezvous secret, and only once its hello proved a device key.
         let fleet_dial = self.links.get(pid).and_then(|l| {
             let proved = l.identity_binding == BindingStrength::Proven && l.identity_device_pub.is_some();
-            (l.expected_secret.is_none() && proved)
-                .then_some(fleet_rv)
-                .flatten()
-                .map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string()))
+            if !proved || pairing.is_some() {
+                return None;
+            }
+            l.expected_secret
+                .clone()
+                .or_else(|| fleet_rv.map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string())))
         });
         // Our link to it is a relayed QUIC link: answer as a prober of our
         // own, with no commitment (a re-dial still races direct first).
@@ -2141,7 +2201,7 @@ impl Conn {
                 && self.links.get(pid).is_some_and(|l| {
                     !l.direct
                         && l.transport.as_ref().is_some_and(|t| !t.is_dead())
-                        && ((l.expected_secret.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
+                        && ((pairing.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
                 });
             if !joinable {
                 return;
@@ -2169,7 +2229,7 @@ impl Conn {
             .and_then(|l| l.expected_secret.clone())
             .or_else(|| self.resil.upgrade_probe.get(pid).and_then(|u| u.fleet_dial.clone()));
         if let Some(binding) = known {
-            self.start_upgrade_probe(pid, &binding).await;
+            self.fire_upgrade_probe(pid, &binding).await;
         }
     }
 

@@ -10558,7 +10558,7 @@ async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
         assert!(conn.direct.webrtc_only.contains(pid));
         conn.resil.relay_committed.insert(pid.into());
         conn.resil.upgrade_probe.insert(pid.into(), UpgradeProbe::armed());
-        conn.start_upgrade_probe(pid, &("mac".to_string(), "s-mac".to_string())).await;
+        conn.fire_upgrade_probe(pid, &("mac".to_string(), "s-mac".to_string())).await;
         assert_eq!(
             conn.direct_pending.get(pid).is_some_and(|p| p.probe),
             probes,
@@ -12731,6 +12731,53 @@ fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
     assert!(
         !body.contains(concat!("label_for", "_secret(")),
         "start_upgrade_probe names its dial from the secret alone"
+    );
+    // The answer to a probe tells a fleet binding by `is_fleet_binding` too,
+    // never by the link carrying no binding at all.
+    let start = src.find(concat!("pub async fn answer_upgrade", "_probe(")).expect("answer_upgrade_probe");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of answer_upgrade_probe")];
+    assert!(body.contains(concat!("is_fleet", "_binding(")), "answer_upgrade_probe does not ask is_fleet_binding");
+    assert!(
+        !body.contains(concat!("expected_secret.is", "_none()")),
+        "answer_upgrade_probe tells a fleet link by a missing binding"
+    );
+}
+
+/// Guard: a probe is started in one place, `fire_upgrade_probe`, which sets
+/// the prober's schedule from what `start_upgrade_probe` answered. Any other
+/// production call could drop that answer and leave a due probe that armed
+/// nothing to fire again on every pass.
+#[test]
+fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
+    let call = concat!("start_upgrade", "_probe(");
+    let mut sites = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        for line in tunlion_source_scan::production(&text).lines() {
+            let t = line.trim();
+            if t.starts_with("//") || t.contains(&format!("fn {call}")) {
+                continue;
+            }
+            if t.contains(call) {
+                sites.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        sites,
+        vec![format!("crates/filament-peerloop/src/conn/direct.rs: let arm = self.{call}pid, binding).await;")],
+        "start_upgrade_probe is called outside fire_upgrade_probe"
+    );
+    let src = tunlion_source_scan::source!("direct.rs");
+    let start = src.find(concat!("async fn fire_upgrade", "_probe(")).expect("fire_upgrade_probe");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of fire_upgrade_probe")];
+    assert!(
+        body.contains("!arm.running()") && body.contains(concat!("self.mark_probe", "_failed(pid)")),
+        "fire_upgrade_probe does not back off a probe that armed nothing"
     );
 }
 

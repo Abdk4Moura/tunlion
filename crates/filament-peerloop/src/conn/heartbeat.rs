@@ -232,7 +232,7 @@ impl Conn {
                     self.log.debug(&format!(
                         "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
                     ));
-                    self.start_upgrade_probe(pid, &binding).await;
+                    self.fire_upgrade_probe(pid, &binding).await;
                 }
             }
             Liveness::Down => {

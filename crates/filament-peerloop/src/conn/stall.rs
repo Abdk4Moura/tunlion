@@ -961,7 +961,7 @@ impl Conn {
         ));
         self.arm_relay_rescue(pid);
         let _ = self.take_direct_pending(pid);
-        self.start_upgrade_probe(pid, &binding).await;
+        self.fire_upgrade_probe(pid, &binding).await;
         true
     }
 
@@ -1311,10 +1311,9 @@ impl Conn {
                 Tone::Dim,
                 "  probing for a direct path (alongside the relay)...",
             ));
-            // Pre-set the NEXT backoff deadline so a probe that silently makes no
-            // progress still re-schedules (expired_direct also calls
-            // mark_probe_failed on budget expiry; whichever fires first wins).
-            self.start_upgrade_probe(&pid, &binding).await;
+            // A probe that arms nothing backs off here (`fire_upgrade_probe`);
+            // one that arms and then expires backs off in `expired_direct`.
+            self.fire_upgrade_probe(&pid, &binding).await;
         }
         net_changed
     }
