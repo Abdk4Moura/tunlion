@@ -399,48 +399,46 @@ known-peer and channel-digest arrivals adopted as a Contact, so the server's
 re-push of a gone sid lifted the ladder's give-up about 8 s after each
 exhaustion.
 
-**Solution.** A per-device flap memory, pure in `link_manager.rs`
-(`classify_direct_end`, `note_direct_end`, `prefers_webrtc`), recorded in
-`Conn::unlink` from `Transport::path_life` (direct QUIC stamps when the network
-lost the path). Only a link to the device's daemon counts (a killed command
-leaves the same idle timeout), and only the path `start_direct_inner` chooses
-(not a LAN link). A loss within 60 s of setup is a strike; two within 10
-minutes start a cooldown of 30 minutes, doubling per cooldown up to 4 hours; a
-path that lives 10 minutes resets it all. A record is kept under the device's
-petname, or under the peer's install uid only while no petname is known (a
-fleet sibling before fleet-hello): the uid is the peer's own claim, so it is
-never a key for a named device. A uid that a verified pair-proof bound to a
-petname (the proof's MAC covers the prover's uid) resolves to that petname,
-so a fleet dial to it honours the named device's cooldown; a uid only
-announced in presence resolves to nothing. A link whose sid left signaling first (a
-graceful restart, a crash the server saw) is not a strike; a crash, OOM kill
-or lid close that signaling does not see within the 21 s idle timeout still
-is.
+**Solution.** A CLI peer's link is now its durable session
+(docs/design/durable-peer-session.md): one QUIC connection per peer device,
+over a path socket (`crates/filament-transport/src/direct/path_socket.rs`)
+that holds the session's paths underneath it. A path dying is a path event
+inside the session, never the end of the link, so there is nothing to
+remember about a device whose direct path dies: the per-device flap memory,
+its cooldown, the upgrade prober, the relay as a second link and the warm
+standby are deleted (the second-link guard keeps their names out).
 
-While a device cools, a Normal or Fleet dial takes the relay-committed branch
-(WebRTC with the normal ICE policy, never forced to TURN; fleet-hello verifies
-on WebRTC through the DTLS link binding) and arms the upgrade prober for the
-cooldown's end; the prober will not fire inside it, and the way back is the
-existing verify window. A device on probation (after any cooldown) re-cools on
-one early death. Liveness of the cooldown itself:
-
-- a session that cannot run the prober (`relay never`,
-  `TUNLION_UPGRADE_PROBE=0`, a one-shot command) does not apply the cooldown
-  at all, since nothing could bring the link back: it stays direct-first;
-- cooldown commitments are tracked apart from escalations
-  (`flap_committed`) and lifted once the cooldown is over with no prober
-  left; escalations are never lifted by it;
-- a WebRTC link rebuilt for a committed pid (a drop and re-dial during the
-  cooldown) gets its prober back, held to the cooldown's end;
-- an end that committed only to answer the peer's probe (UPGRADE-JOIN)
-  un-commits when that upgrade fails, and joins only over a pair-proven link;
-- every dial of a committed sid tells the peer `transport-hint {direct:false,
-  cooldown:true}`, so a peer that is not cooling goes straight to WebRTC; only
-  a hint tagged `cooldown` lets our later upgrade probe through the peer's
-  `webrtc_only`, so a browser's hint is honoured in full.
-
-`TUNLION_DIRECT_COOLDOWN_MS` and `TUNLION_DIRECT_EARLY_DEATH_MS` shorten the
-clock for the gate and exist only in a `--features test-hooks` build.
+- **The paths.** A direct path (the peer's validated address on the
+  endpoint's own UDP socket) and a warm relay path (our TURN allocation to the
+  peer's relayed address, kept refreshed for every session), both under the
+  same connection. A session born over the relay gains a direct path from the
+  addresses the peer announces, once one answers. A peer heard from a new
+  address is accepted at once by connection ID and sent bulk only once a MACed
+  challenge validates the address.
+- **Probing.** Every path is challenged every 2 s with a probe MACed under a
+  key exported from the session, as long as the session's datagrams, so a path
+  is trusted only for what it carries. An answer, however late, trusts the path
+  for 6.5 s; a slow path is slow, not dead.
+- **Path states**, one decision (`Trust::path_state`):
+  - *trusted*: answering, and nothing says it stopped;
+  - *suspect*: still trusted, but the connection's in-flight data on it had no
+    acknowledgement for 1 PTO (quinn's `Connection::ack_overdue` on our fork),
+    or a challenge on it is unanswered for 3 times its windowed minimum round
+    trip (the queue bound keeps the link's own queue near one base round trip,
+    so that minimum is the path's); it ends when the path answers a challenge
+    asked since;
+  - *failed*: no answer for 6.5 s, or the connection's in-flight data on it had
+    no acknowledgement progress for 3 PTO (`Connection::ack_stalled`). A failed
+    direct path is told to the peer over the relay path under the session key,
+    and the peer's direct path fails with it.
+- **Routing**, one decision (`best_path`): the direct path while it is
+  trusted; both paths while it is suspect, so a merely slow path loses nothing
+  and a dead one costs one probe timeout; the relay when the direct path failed
+  and the relay is trusted; both when neither is. Every switch tells the
+  connection its path changed (RFC 9000 9.4): a fresh congestion controller and
+  RTT estimator, and what the old path swallowed sent again at once.
+- **The session's connection never idles out**: a silence on every path
+  pauses it, and it carries on when a path answers again.
 
 Warm-hold now skips only a HELD link (proven, carrying, `peer_daemon`); a sid
 with any live link is never re-dialled (#246), and a live-but-not-held link
@@ -462,21 +460,18 @@ that takes. A member whose ladder ran out without its link ever coming up
 keeps the normal retirement window, so a sid that never answers backs off to
 one ladder per half hour instead of one per bound.
 
-Making the upgrade path hold between two daemons needed five fixes it never
-had: the relay-committed WebRTC link now carries its pair binding (it was born
-untrusted); the prober is not disarmed while that link is still building; the
-end with the larger signaling id defers its probe so two probes do not race
-two QUIC connections; a probe is not re-armed while a standby is being
-verified; and the peer's verify heartbeats are not buffered on the unadopted
-standby (they filled its 64-event bound in half a second and closed it). A
-peer that probes while this end never committed is joined.
-
-*Files:* `crates/filament-peerloop/src/link_manager.rs`, `conn/stall.rs`,
-`conn/direct.rs`, `conn.rs`, `conn/source_routing.rs`,
-`recv/dispatch/handlers/signaling.rs`, `crates/filament-transport/src/direct.rs`.
-*Gates:* `cli/tests/direct-flap-gates.sh` (test-hooks path drop),
-`proofs/link_manager_model.py` (C1-C6, W1-W4, S4-S5), whose answers are
-replayed against the Rust rules from `proofs/link_manager_vectors.json`
+*Files:* `crates/filament-transport/src/direct/path_socket.rs` (paths,
+probes, path states, routing), `crates/filament-transport/src/direct.rs` (the
+session task that hands the connection's evidence to the path socket and tells
+the connection its path changed), `crates/filament-peerloop/src/link_manager.rs`
+and `conn.rs` (warm-hold, member re-dial).
+*Gates:* `crates/filament-transport/src/direct/path_socket_tests.rs`, the
+transport tests `direct::tests` (a stream across a silent or black-holed direct
+path, the return to direct, the heartbeat across a cut under bulk),
+`cli/tests/slow-link-gates.sh` VARIANT=failover (S4),
+`crates/tunlion-source-guards/tests/path_decision_guard.rs`, and
+`proofs/link_manager_model.py` (C1-C6, W1-W4, S4-S5) for warm-hold, replayed
+against the Rust rules from `proofs/link_manager_vectors.json`
 (`link_manager::tests::model_vectors`).
 
 ## Testing
