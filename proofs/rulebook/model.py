@@ -585,9 +585,11 @@ def expect(s: State) -> dict:
             # A removed device serves no name once it has heard of its removal
             # (names_svc served_entries), and a viewer serves no name for a
             # device it has heard is removed.
-            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b) and same_build(s, a, b)
+            # Two builds hold no link, as a partition cuts one: a name keeps
+            # resolving from memory between devices that have met.
+            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b)
                       and GROUP not in (joined_as(s, a), joined_as(s, b))
-                      and (not separated(s, a, b) or frozenset((a, b)) in s.met))
+                      and ((not separated(s, a, b) and same_build(s, a, b)) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
