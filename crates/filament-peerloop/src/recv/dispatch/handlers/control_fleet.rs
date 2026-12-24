@@ -954,7 +954,7 @@ impl RecvLoop<'_> {
                             .map(|c| c.device_pub)
                             .is_some_and(|k| access_cache.is_peer_cut(&k));
                         if cut_claimant {
-                            super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
+                            conn.cut_link(&pid);
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
                             conn.retire_link(&pid, crate::conn::DropReason::Refused);

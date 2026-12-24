@@ -511,7 +511,7 @@ impl RecvLoop<'_> {
         if !self.reads.access_cache.is_peer_cut(peer_key) {
             return false;
         }
-        drop_cut_link_on_bind(self.conn, pid, &self.reads.access_cache, self.log.as_ref());
+        self.conn.cut_link(pid);
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(
             &self.ports,
@@ -792,27 +792,6 @@ impl RecvLoop<'_> {
             outcome,
         );
     }
-}
-
-pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
-    conn: &mut Conn,
-    pid: &str,
-    access: &crate::access_store::SharedAccessStore,
-    log: &dyn LogSink,
-) {
-    // The refusal tells the device WHY: the signed objects that cut it ride
-    // with it (`cert_revoked_frame`), the same as at the moment of the cut.
-    let cut = conn
-        .link(pid)
-        .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k)));
-    let f = crate::access_store::cert_revoked_frame(access, cut.as_ref());
-    let shown = conn.link(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
-    if conn.drop_link_after_refusal(pid, f) {
-        conn.cut_senders.push((pid.to_string(), shown.clone()));
-    }
-    log.say(&format!(
-        "closed the link to '{shown}': frozen or removed in access store (device revoked)"
-    ));
 }
 
 pub(in crate::recv::dispatch) fn check_peer_cut(

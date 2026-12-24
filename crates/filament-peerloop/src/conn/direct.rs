@@ -2562,10 +2562,7 @@ impl Conn {
                 .chain(prior_key)
                 .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
-                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                refusal.annotate(&mut f);
-                self.drop_link_after_refusal(pid, f);
+                self.cut_link(pid);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
@@ -2643,10 +2640,7 @@ impl Conn {
                 .and_then(|l| l.identity_device_pub)
                 .is_some_and(|dk| self.is_peer_cut(&dk))
             {
-                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                refusal.annotate(&mut f);
-                self.drop_link_after_refusal(pid, f);
+                self.cut_link(pid);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }

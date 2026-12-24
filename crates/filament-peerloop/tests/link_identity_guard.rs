@@ -81,3 +81,24 @@ fn every_use_of_a_claimed_key_says_why() {
     }
     assert!(bad.is_empty(), "say why the claim is needed (// claimed_key: ...):\n{}", bad.join("\n"));
 }
+
+/// A cut device's link is ended by the one cut (`Conn::cut_link`, its frame
+/// carrying the signed objects that cut it): no adoption or enrolment site
+/// builds a bare `link-revoked` for a cut key.
+#[test]
+fn a_cut_link_is_told_with_the_one_cut_frame() {
+    let mut bad = Vec::new();
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        let rel = full.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&full).to_string();
+        if !matches!(rel.as_str(), "conn/direct.rs" | "recv/enrollment.rs" | "conn.rs") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        for (i, line) in prod.lines().enumerate() {
+            if line.contains("\"link-revoked\"") && line.contains("json!") {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "end a cut link with Conn::cut_link:\n{}", bad.join("\n"));
+}

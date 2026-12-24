@@ -2025,6 +2025,27 @@ impl Conn {
         self.access_cache.is_peer_cut(device_pub)
     }
 
+    /// End `pid`'s link because its device is cut: the one cut. The device is
+    /// told why with the signed objects that cut it
+    /// (`access_store::cert_revoked_frame`), so it learns its own standing,
+    /// not only that a link closed; a sender riding the link is told too, and
+    /// the cut is said once.
+    pub fn cut_link(&mut self, pid: &str) {
+        let access = self.access_cache.clone();
+        let cut = self
+            .links
+            .get(pid)
+            .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k)));
+        let f = crate::access_store::cert_revoked_frame(&access, cut.as_ref());
+        let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
+        if self.drop_link_after_refusal(pid, f) {
+            self.cut_senders.push((pid.to_string(), shown.clone()));
+        }
+        self.log.say(&format!(
+            "closed the link to '{shown}': frozen or removed in access store (device revoked)"
+        ));
+    }
+
     /// Remember the device key `pid` was known by, under its sid and uid, so
     /// the cut check survives the link the key was proved on. A display name
     /// is never an identity: a stranger may claim it.
