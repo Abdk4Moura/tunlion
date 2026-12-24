@@ -427,6 +427,10 @@ if [ "$VARIANT" = failover ]; then
     || WHY="${WHY:+$WHY; }the shell did not echo during the drop"
   for m in m1 m2; do
     off=m1_path0; [ "$m" = m2 ] && off=m2_path0
+    # The bulk can finish over the relay before the direct path is back: the
+    # return comes once a probe round after the hub carries again validates
+    # it, so wait for that line, bounded, before reading the route changes.
+    grep -qE 'path: peer \S+ now on Direct' < <(timeout 30 tail -c +"$(( ${!off} + 1 ))" -F "$WORK/up-$m.log" 2>/dev/null)
     switches=$(tail -c +"$(( ${!off} + 1 ))" "$WORK/up-$m.log" | grep -oE 'path: peer \S+ now on (Relay|Direct|Both)' | awk '{print $NF}' | tr '\n' ' ')
     echo "## s4: $m's route changes: ${switches:-none}"
     case " $switches" in *" Relay "*Direct*) ;; *) WHY="${WHY:+$WHY; }$m did not log the relay and then the direct path" ;; esac
