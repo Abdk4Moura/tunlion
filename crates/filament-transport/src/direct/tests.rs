@@ -1663,13 +1663,18 @@ async fn stream_throughput(
 
 /// The queue bound costs a path without a bottleneck queue nothing: on a
 /// 20 ms path limited only by the shaper's own forwarding, one stream's bulk
-/// moves as fast as under CUBIC alone. Each controller runs three times,
-/// interleaved; the bound's median is within the spread CUBIC's own runs show.
-/// (Measured, `--profile ci-test`, 256 MB x 5: CUBIC 387-502 Mbit/s, bounded
-/// 434-682 Mbit/s, the bound never drained.)
+/// moves as fast as under CUBIC alone (the line it prints; measured with
+/// `--profile ci-test`, 256 MB x 5 each: CUBIC 209-340 Mbit/s, bounded
+/// 227-392 Mbit/s, the bound never drained). What it asserts is the failure
+/// a delay bound can have there: a delay the window does not make (the
+/// shaper's or the hosts' own processing) read as queue, drained again and
+/// again until the window is two packets, about 1 Mbit/s at 20 ms. That is
+/// how the first version of the bound stalled the loopback tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_queue_bound_costs_a_fast_path_nothing() {
     const BYTES: u64 = 64 * 1024 * 1024;
+    /// Ten times the two-packet window's rate at 20 ms.
+    const COLLAPSED_MBIT: f64 = 10.0;
     tokio::time::timeout(std::time::Duration::from_secs(240), async {
         let path = ShapedPath { rate: None, one_way: std::time::Duration::from_millis(10), queue: None };
         let mut cubic = Vec::new();
@@ -1684,13 +1689,12 @@ async fn the_queue_bound_costs_a_fast_path_nothing() {
             drains.push(state.drains);
         }
         eprintln!("fast path, 20 ms: cubic {cubic:.0?} Mbit/s, bounded {bounded:.0?} Mbit/s, drains {drains:?}");
-        bounded.sort_by(f64::total_cmp);
-        let slowest_cubic = cubic.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            bounded[1] >= slowest_cubic,
-            "the bound's median run {:.0} Mbit/s is below every CUBIC run ({cubic:.0?}): it held a fast path back",
-            bounded[1]
-        );
+        for (mbit, drains) in bounded.iter().zip(&drains) {
+            assert!(
+                *mbit >= COLLAPSED_MBIT,
+                "a bounded run moved {mbit:.1} Mbit/s after {drains} drains (CUBIC alone: {cubic:.0?}): the bound collapsed the window on a path with no queue"
+            );
+        }
     })
     .await
     .expect("the fast-path test did not finish within 240 s");

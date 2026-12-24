@@ -17,7 +17,9 @@
 //! path, where loss comes first) never engages it, and CUBIC alone decides,
 //! as before. Loss still cuts the window through CUBIC. A delay the drained
 //! window does not take away (`unanswered_drain`: an end's own processing, not
-//! a queue) is the path's real base from then on, and the bound lets go.
+//! a queue, or the serialization of full-sized packets on a slow link that
+//! the smallest packets' RTT never showed) is the path's real base from then
+//! on, and the bound grows back.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -215,10 +217,13 @@ impl Controller for QueueBounded {
             // Draining: one drain at a time, so a delay the window does not
             // make never drains it again and again towards nothing.
             (Verdict::Drain(_), Some(d)) => {
+                // Unanswered: judge by the base it measured from now on, and
+                // let the bound grow back from where it is (CUBIC's window,
+                // held while bounded, would come back as one burst).
                 if let Some(base) = unanswered_drain(now.saturating_duration_since(d.since), d.from_rtt, d.min_sample) {
                     self.learned_base = Some(base);
-                    self.bound = None;
                     self.draining = None;
+                    self.growing = true;
                 }
             }
         }
