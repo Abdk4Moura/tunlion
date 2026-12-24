@@ -10734,6 +10734,70 @@ async fn a_cooldown_hint_during_a_pending_fleet_dial_leaves_a_prober_that_dials(
     );
 }
 
+/// A due probe that arms nothing still moves the prober's schedule: here a
+/// plain (browser-style) `direct:false` hint holds back every dial, so the
+/// probe is refused. Its prober must not come due again on the next pass; a
+/// refusal left `next_at` in the past and the prober fired on every pass, four
+/// times a second, for as long as the link lived (#892 gate F4-F6 logs).
+#[tokio::test]
+async fn a_due_probe_that_arms_nothing_moves_the_schedule() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-refused";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false })).await;
+    assert!(!conn.direct.cooldown_hinted.contains(pid));
+    conn.my_id = String::new();
+    conn.resil.relay_committed.insert(pid.into());
+    let mut up = UpgradeProbe::armed();
+    up.next_at = Some(Instant::now());
+    conn.resil.upgrade_probe.insert(pid.into(), up);
+    conn.tick_upgrade_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint refused the probe");
+    let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
+    assert!(
+        next_at.is_some_and(|at| at > Instant::now()),
+        "a probe that armed nothing left the prober due: it fires again on the next pass"
+    );
+}
+
+/// A link carrying a fleet binding (the fleet label over the rendezvous
+/// secret, carried from a fleet dial a cooldown hint cancelled) is a fleet
+/// link: the peer's probe is joined when its hello proved a device key, and
+/// answered with a fleet probe, whatever `verified_name` says. A fleet
+/// binding never stands for a verified pairing: without a proved device key
+/// the probe is not joined, even with a name on the link.
+#[tokio::test]
+async fn a_probe_over_a_link_carrying_a_fleet_binding_is_joined_by_its_device_key() {
+    for proved in [true, false] {
+        let (mut conn, _far, _rx) = flap_conn().await;
+        let pid = "sid-fleet-carried";
+        conn.roster.insert(pid.into(), mac_entry(pid));
+        let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+        if proved {
+            l.verified_name = None;
+            l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+        } else {
+            l.verified_name = Some("mac".into());
+        }
+        conn.links.insert(pid.into(), l);
+        conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
+        assert_eq!(
+            conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined),
+            proved,
+            "joined a fleet-binding link's probe with a proved device key = {proved}"
+        );
+        assert_eq!(
+            conn.direct_pending.get(pid).is_some_and(|p| p.probe && p.fleet),
+            proved,
+            "answered with a fleet probe with a proved device key = {proved}"
+        );
+    }
+}
+
 /// A live link whose far end is at `remote`.
 struct AtAddr {
     addr: std::net::SocketAddr,
