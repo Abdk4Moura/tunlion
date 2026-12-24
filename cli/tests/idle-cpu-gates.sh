@@ -209,7 +209,10 @@ for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink wit
 # link's is freed and every ended direct link's socket is freed. The live
 # link has not ended, so its socket is the only one not waited for; a peer
 # connection is not waited for only while it is the live link, Up on WebRTC
-# (its last verdict line, not closed since).
+# (its last verdict line, not closed since), and neither are the ICE sockets
+# its candidates ride. Every other ICE socket must have closed: a peer
+# connection's "freed" line says its gatherer went, an ICE socket's census
+# line says the socket did.
 peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
   awk -v want="$3" '
     function field(k) { if (!match($0, k "=[^ ]+")) return ""; return substr($0, RSTART + length(k) + 1, RLENGTH - length(k) - 1) }
@@ -217,12 +220,16 @@ peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
     /tunlion: peer connection freed peer=/ { p = field("peer"); if ((p in held) && --held[p] == 0) delete held[p] }
     /link verdict .* -> Up / { if (field("route") == "webrtc") on_webrtc[field("pid")] = 1; else delete on_webrtc[field("pid")] }
     /link closed / { delete on_webrtc[field("pid")] }
+    /tunlion: peer connection socket peer=/ { rides[field("port")] = field("peer") }
+    /tunlion: ice socket bound port=/ { ice[field("port")]++ }
+    /tunlion: ice socket freed port=/ { p = field("port"); if ((p in ice) && --ice[p] == 0) delete ice[p] }
     /tunlion: direct link ended port=/ { owed[field("port")]++ }
     /tunlion: direct socket freed port=/ { p = field("port"); if ((p in owed) && --owed[p] == 0) delete owed[p] }
     {
       n = 0; for (k in owed) n++
       m = 0; for (k in held) if (!(k in on_webrtc)) m++
-      if (built >= want && m == 0 && n == 0) { released = 1; exit }
+      i = 0; for (k in ice) if (!((k in rides) && (rides[k] in on_webrtc))) i++
+      if (built >= want && m == 0 && n == 0 && i == 0) { released = 1; exit }
     }
     END { exit !released }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)

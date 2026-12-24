@@ -180,13 +180,15 @@ opt-level = "z"
 # the closed ICE transport, holding the DTLS, SCTP and ICE transports and
 # every socket (same test). webrtc's own dependencies (dtls, sctp, srtp,
 # data, interceptor and the rest) come with it from the fork, by path.
+# A seventh, in webrtc-util: an optional census hook, a token each UDP socket
+# Net binds holds for its life (filament-transport live::IceSocketToken).
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
-webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "119bc93f4fd55f1418763ae9b10eeb49d83037e1" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }

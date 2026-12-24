@@ -92,8 +92,7 @@ async fn peers_closed_while_their_srflx_is_answered_release_their_agents() {
 async fn closes_while_gathering_release(stun_addr: std::net::SocketAddr) {
     let sio = filament_signal::Client::offline().await.expect("offline signaling client");
     let (tx, _rx) = mpsc::unbounded_channel::<Ev>();
-    let base_agents = live::ice_agents();
-    let base_udp = live::udp_sockets();
+    let base = census();
 
     // Closed after 0 to 40 scheduler turns, three times each: gathering runs
     // in spawned tasks, so where the close lands in it varies with the turns.
@@ -110,33 +109,7 @@ async fn closes_while_gathering_release(stun_addr: std::net::SocketAddr) {
         }
     }
 
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let freed = live::agents_changed().notified();
-        tokio::pin!(freed);
-        freed.as_mut().enable();
-        if live::ice_agents() <= base_agents {
-            break;
-        }
-        if tokio::time::timeout_at(deadline, freed).await.is_err() {
-            panic!(
-                "{} of {n} peers closed while gathering were never freed ({} UDP sockets, baseline {base_udp})",
-                live::ice_agents() - base_agents,
-                live::udp_sockets()
-            );
-        }
-    }
-    loop {
-        let udp = live::udp_sockets();
-        if udp <= base_udp {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("every peer was freed, yet {udp} UDP sockets remain, baseline {base_udp}");
-        }
-        // allowance: time (the kernel's socket table has no close event to wait on; this re-reads it, bounded by the one deadline above)
-        tokio::time::sleep(SOCKET_TABLE_REREAD).await;
-    }
+    all_released(base, "closed while gathering").await;
 }
 
 /// The complete local description, candidates included, as a signal.
@@ -147,21 +120,24 @@ async fn description(p: &Peer, pc: u32) -> serde_json::Value {
     serde_json::json!({ "type": "description", "uid": "u", "pc": pc, "description": ld })
 }
 
-/// Wait until every peer connection the test made is freed and the UDP
-/// sockets are back at `base_udp`, or fail naming what was kept.
-async fn all_released(base_agents: usize, base_udp: usize, what: &str) {
+/// Wait until every peer connection the test made is freed and every ICE
+/// socket it bound is closed (each census changes by event), then until the
+/// kernel's UDP table agrees, or fail naming what was kept.
+async fn all_released(base: (usize, usize, usize), what: &str) {
+    let (base_agents, base_ice, base_udp) = base;
     let deadline = Instant::now() + SETTLE;
     loop {
-        let freed = live::agents_changed().notified();
-        tokio::pin!(freed);
-        freed.as_mut().enable();
-        if live::ice_agents() <= base_agents {
+        let changed = live::agents_changed().notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if live::ice_agents() <= base_agents && live::ice_sockets() <= base_ice {
             break;
         }
-        if tokio::time::timeout_at(deadline, freed).await.is_err() {
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
             panic!(
-                "{what}: {} peer connections never freed ({} UDP sockets, baseline {base_udp})",
-                live::ice_agents() - base_agents,
+                "{what}: {} peer connections never freed, {} ICE sockets never closed ({} UDP sockets, baseline {base_udp})",
+                live::ice_agents().saturating_sub(base_agents),
+                live::ice_sockets().saturating_sub(base_ice),
                 live::udp_sockets()
             );
         }
@@ -172,11 +148,15 @@ async fn all_released(base_agents: usize, base_udp: usize, what: &str) {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("{what}: every peer was freed, yet {udp} UDP sockets remain, baseline {base_udp}");
+            panic!("{what}: every peer and ICE socket was released, yet {udp} UDP sockets remain, baseline {base_udp}");
         }
         // allowance: time (the kernel's socket table has no close event to wait on; this re-reads it, bounded by the one deadline above)
         tokio::time::sleep(SOCKET_TABLE_REREAD).await;
     }
+}
+
+fn census() -> (usize, usize, usize) {
+    (live::ice_agents(), live::ice_sockets(), live::udp_sockets())
 }
 
 /// The attempt a direct path beat, closed at each step of connecting: when
@@ -188,8 +168,7 @@ async fn peers_closed_at_each_connecting_step_release_their_agents() {
     std::env::set_var("TUNLION_DIRECT_LOOPBACK_ONLY", "1");
     let sio = filament_signal::Client::offline().await.expect("offline signaling client");
     let (tx, _rx) = mpsc::unbounded_channel::<Ev>();
-    let base_agents = live::ice_agents();
-    let base_udp = live::udp_sockets();
+    let base = census();
     let mut n = 2000;
     for step in [Ice::Checking, Ice::Connected, Ice::Checking, Ice::Connected, Ice::Checking, Ice::Connected] {
         for _ in 0..3 {
@@ -208,10 +187,11 @@ async fn peers_closed_at_each_connecting_step_release_their_agents() {
             b.handle_signal(description(&a, n).await).await.expect("offer applies");
             a.handle_signal(description(&b, n).await).await.expect("answer applies");
             let _ = tokio::time::timeout(SETTLE, state.wait_for(|st| *st == step)).await;
+            assert!(live::ice_sockets() > base.1, "the ICE socket census does not see a connecting pair's sockets");
             a.mark_closed();
             a.close().await;
             b.close().await;
         }
     }
-    all_released(base_agents, base_udp, "closed at a connecting step").await;
+    all_released(base, "closed at a connecting step").await;
 }

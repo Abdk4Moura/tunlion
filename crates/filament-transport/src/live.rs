@@ -84,6 +84,50 @@ impl Drop for SocketToken {
     }
 }
 
+/// Held by each UDP socket webrtc binds for an ICE agent (host,
+/// server-reflexive and relay candidates) for exactly the socket's life:
+/// webrtc-util calls [`ice_socket_token`] at the bind and the socket keeps
+/// what it returns until its last holder lets go. A peer connection's
+/// "freed" line says its gatherer went; these say its sockets did.
+#[derive(Debug)]
+struct IceSocketToken {
+    port: u16,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static ICE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
+
+/// The census hook installed into webrtc-util (`install_ice_census`).
+fn ice_socket_token(port: u16) -> Box<dyn std::any::Any + Send + Sync> {
+    crate::hooks::debug(&format!("tunlion: ice socket bound port={port}"));
+    #[cfg(any(test, feature = "test-hooks"))]
+    ICE_SOCKETS.fetch_add(1, Ordering::SeqCst);
+    Box::new(IceSocketToken { port })
+}
+
+impl Drop for IceSocketToken {
+    fn drop(&mut self) {
+        crate::hooks::debug(&format!("tunlion: ice socket freed port={}", self.port));
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            ICE_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+            agents_changed().notify_waiters();
+        }
+    }
+}
+
+/// Install the ICE socket census into webrtc-util, once per process, before
+/// the first peer connection binds anything.
+pub(crate) fn install_ice_census() {
+    webrtc::util::conn::census::set_socket_census(ice_socket_token);
+}
+
+/// ICE sockets (see [`IceSocketToken`]) not yet closed.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn ice_sockets() -> usize {
+    ICE_SOCKETS.load(Ordering::SeqCst)
+}
+
 /// WebRTC peer connections (each with its ICE agent) not yet freed.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn ice_agents() -> usize {
