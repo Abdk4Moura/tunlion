@@ -178,3 +178,8 @@ webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc
 stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
 turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
 webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+# quinn-proto 0.11.15 with its BBR bandwidth estimator measuring the
+# delivery rate per acked packet (experiments/quinn-bbr). CUBIC, the default
+# controller, is unchanged; BBR is chosen only by the test-hooks
+# TUNLION_TEST_QUIC_CC=bbr, for the controller comparison.
+quinn-proto = { path = "experiments/quinn-bbr/quinn-proto" }
