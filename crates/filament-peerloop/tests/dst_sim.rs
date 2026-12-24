@@ -1215,6 +1215,45 @@ fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
     assert!(at >= 20_000, "told before it was back: {at}");
 }
 
+/// A removed device that comes back claiming another device's name is a
+/// squat, and the owner says so whichever step recognises the removed key
+/// first: the cut before its hello (the link's key) or the refusal of its
+/// hello. The cut refuses at once and records one event that carries the
+/// claimed name, so the transplant refusal is named on either path.
+#[test]
+fn test_a_removed_device_claiming_another_name_is_named_a_squat_on_any_path() {
+    let node = |n: &str, u: &str, p: &[(&str, &str)]| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: p.iter().map(|(p, s)| (p.to_string(), s.to_string())).collect(),
+    };
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![
+            node("alpha", "uid-alpha", &[("bravo", "s-ab"), ("charlie", "s-ac")]),
+            node("bravo", "uid-bravo", &[("alpha", "s-ab")]),
+            node("charlie", "uid-charlie", &[("alpha", "s-ac")]),
+        ],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), 10_000, 20_000)),
+        restart_announces: Some("charlie".into()),
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.quiet_logs = false;
+    let out = SimWorld::run(cfg);
+    let after_return: Vec<&str> =
+        out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str()).collect();
+    let cut: Vec<&&str> = after_return.iter().filter(|m| m.contains("closed the link to") || m.contains("refused fleet-hello")).collect();
+    println!("CUT: {cut:?}");
+    assert!(!cut.is_empty(), "alpha never refused the removed bravo after it returned");
+    let squat: Vec<&&str> = after_return.iter().filter(|m| m.contains("reason=name-taken claimed='charlie'")).collect();
+    assert!(!squat.is_empty(), "alpha refused the returning removed key but never named its claim on 'charlie' a squat: {cut:?}");
+}
+
 /// A removed member still holds a valid owner-signed certificate, so the
 /// certificate chain alone can never keep it out: when it comes back and says
 /// hello, the access store (which holds the owner's removal) refuses it by the
