@@ -12,7 +12,7 @@ const KEY: [u8; 32] = [9; 32];
 /// copy to a candidate.
 fn sent(p: &mut Paths, dest: SocketAddr, contents: &[u8], single: bool) -> (SocketAddr, Option<(SocketAddr, Option<IpAddr>)>) {
     let s = p.send_to(dest, contents, single, Instant::now());
-    (s.to[0].1, s.copy)
+    (s.to[0].expect("a path").1, s.copy)
 }
 
 /// A short-header QUIC packet to us carrying `cid`.
@@ -251,7 +251,7 @@ fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answe
     let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
     let mut p = with_relay(direct, theirs);
     let t0 = Instant::now();
-    let to = |p: &mut Paths, at: Instant| p.send_to(direct, &[0u8; 1200], false, at).to;
+    let to = |p: &mut Paths, at: Instant| p.send_to(direct, &[0u8; 1200], false, at).to.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)]);
     // The relay answers a challenge; the direct path says nothing more.
     let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();

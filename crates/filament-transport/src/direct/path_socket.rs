@@ -227,13 +227,13 @@ impl Peer {
         self.relay.as_ref().and_then(|r| r.view.as_ref().map(|(slot, _, _)| (*slot, r.theirs)))
     }
 
-    /// Where datagrams on `route` go: (slot, address).
-    fn targets(&self, route: Route) -> Vec<(Slot, SocketAddr)> {
+    /// Where datagrams on `route` go: (slot, address), the first always.
+    fn targets(&self, route: Route) -> [Option<(Slot, SocketAddr)>; 2] {
         let direct = (PRIMARY, self.current);
         match (route, self.relay_path()) {
-            (Route::Direct, _) | (_, None) => vec![direct],
-            (Route::Relay, Some(r)) => vec![r],
-            (Route::Both, Some(r)) => vec![direct, r],
+            (Route::Direct, _) | (_, None) => [Some(direct), None],
+            (Route::Relay, Some(r)) => [Some(r), None],
+            (Route::Both, Some(r)) => [Some(direct), Some(r)],
         }
     }
 }
@@ -595,7 +595,7 @@ impl Paths {
         let was = peer.targets(peer.route);
         peer.route = route;
         let mut out = Vec::new();
-        for (slot, to) in peer.targets(route).into_iter().filter(|t| !was.contains(t)) {
+        for (slot, to) in peer.targets(route).into_iter().flatten().filter(|t| !was.contains(&Some(*t))) {
             out.extend(peer.recent.iter().map(|bytes| Out { slot, to, from: None, bytes: bytes.clone() }));
         }
         out
@@ -678,8 +678,8 @@ impl Paths {
 
 /// Where one of quinn's datagrams goes ([`Paths::send_to`]).
 struct Sends {
-    /// The route's paths, the first one's error quinn's to see.
-    to: Vec<(Slot, SocketAddr)>,
+    /// The route's paths ([`Peer::targets`]).
+    to: [Option<(Slot, SocketAddr)>; 2],
     /// A copy to an unvalidated candidate of the direct path.
     copy: Option<(SocketAddr, Option<IpAddr>)>,
     /// Datagrams a switch of route sends again.
@@ -934,7 +934,10 @@ impl PathSocket {
                 *w = Some(cx.waker().clone());
             }
         }
-        let slots = self.slots.read().expect("slots").clone();
+        let slots = self.slots.read().expect("slots");
+        if slots.len() == 1 {
+            return self.inner.poll_recv(cx, bufs, meta).map_ok(|n| (PRIMARY, n));
+        }
         let first = self.recv_turn.fetch_add(1, Ordering::Relaxed);
         for k in 0..slots.len() {
             let slot = (first + k) % slots.len();
@@ -966,7 +969,7 @@ impl AsyncUdpSocket for PathSocket {
         for out in sends.again {
             self.send_probe(out);
         }
-        for (slot, to) in sends.to {
+        for (slot, to) in sends.to.into_iter().flatten() {
             if slot == PRIMARY {
                 self.inner.try_send(&Transmit { destination: to, ..*transmit })?;
             } else if let Some(sock) = self.slot(slot) {
