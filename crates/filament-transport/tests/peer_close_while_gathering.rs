@@ -1,30 +1,34 @@
-//! A peer connection closed while it is still gathering gives back every
-//! descriptor it opened.
+//! A peer connection closed while it is still gathering gives back its ICE
+//! agent and every socket the agent bound.
 //!
 //! A direct path that wins the race closes the WebRTC attempt beside it at
 //! once (the adoption closes the attempt it beat), which is often while that
-//! attempt is still gathering its candidates. This closes peers at a sweep of
-//! short delays after their gathering starts and requires the process's
-//! descriptor count to come back to where it started.
+//! attempt is still gathering. A candidate whose gathering finished after the
+//! close was started on the closed agent and kept: its receive loop held the
+//! agent, and through the gatherer's handlers the peer connection's
+//! internals, with every socket. This closes peers at a sweep of points in
+//! their gathering and requires every one to be freed and the process's UDP
+//! sockets to come back to where they started.
 //!
-//! Its own test binary, so no other test opens descriptors while it counts.
+//! Its own test binary, so no other test opens sockets while it counts.
 
-#![cfg(unix)]
+#![cfg(all(target_os = "linux", feature = "test-hooks"))]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use filament_transport::live;
 use filament_transport::net::{Ev, Peer};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
-/// Descriptors the runtime may legitimately settle on between counts. A
-/// leaked peer costs one per interface and address family, and more.
-const SLACK: usize = 3;
-
-fn open_fds() -> usize {
-    std::fs::read_dir("/dev/fd").expect("/dev/fd").count()
-}
+/// The one deadline for every closed peer to be freed: a closed peer's STUN
+/// request may wait out its gathering timeout (5 s) before it lets go.
+const SETTLE: Duration = Duration::from_secs(20);
+/// How often the kernel's socket table is re-read once every peer connection
+/// is freed. It has no close event to wait on.
+const SOCKET_TABLE_REREAD: Duration = Duration::from_millis(100);
 
 /// A STUN server that answers nothing, on loopback: each peer also gathers a
 /// server-reflexive candidate, whose request is in flight when it is closed.
@@ -44,49 +48,55 @@ async fn connect(
         .expect("peer")
 }
 
-async fn settles_to(baseline: usize, what: &str) {
-    // Bounded by the STUN gathering timeout of a closed peer's request.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let now = open_fds();
-        if now <= baseline + SLACK {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("{what}: {now} descriptors open, baseline {baseline} (a peer closed while gathering kept its sockets)");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn peers_closed_while_gathering_release_their_descriptors() {
+async fn peers_closed_while_gathering_release_their_agents() {
     let stun = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent stun");
     let stun_addr = stun.local_addr().unwrap();
     let sio = filament_signal::Client::offline().await.expect("offline signaling client");
     let (tx, _rx) = mpsc::unbounded_channel::<Ev>();
+    let base_agents = live::ice_agents();
+    let base_udp = live::udp_sockets();
 
-    let p = connect(&sio, &tx, 0, stun_addr).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    p.close().await;
-    drop(p);
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    let baseline = open_fds();
-
-    // Closed at once and after a few milliseconds, many times: gathering is
-    // spawned, so where the close lands in it varies from round to round.
-    let mut n = 1;
-    for delay_ms in [0u64, 0, 0, 1, 1, 2, 2, 3, 5, 8, 13] {
+    // Closed after 0 to 40 scheduler turns, three times each: gathering runs
+    // in spawned tasks, so where the close lands in it varies with the turns.
+    let mut n = 0;
+    for turns in [0usize, 0, 1, 2, 4, 8, 16, 24, 32, 40] {
         for _ in 0..3 {
             let p = connect(&sio, &tx, n, stun_addr).await;
             n += 1;
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            for _ in 0..turns {
+                tokio::task::yield_now().await;
             }
             p.mark_closed();
             p.close().await;
         }
     }
-    eprintln!("baseline {baseline}, after {} closes {}", n - 1, open_fds());
-    settles_to(baseline, "after close() while gathering").await;
+
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let freed = live::agents_changed().notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        if live::ice_agents() <= base_agents {
+            break;
+        }
+        if tokio::time::timeout_at(deadline, freed).await.is_err() {
+            panic!(
+                "{} of {n} peers closed while gathering were never freed ({} UDP sockets, baseline {base_udp})",
+                live::ice_agents() - base_agents,
+                live::udp_sockets()
+            );
+        }
+    }
+    loop {
+        let udp = live::udp_sockets();
+        if udp <= base_udp {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("every peer was freed, yet {udp} UDP sockets remain, baseline {base_udp}");
+        }
+        // allowance: time (the kernel's socket table has no close event to wait on; this re-reads it, bounded by the one deadline above)
+        tokio::time::sleep(SOCKET_TABLE_REREAD).await;
+    }
 }
