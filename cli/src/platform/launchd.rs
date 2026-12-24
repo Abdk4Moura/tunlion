@@ -181,16 +181,16 @@ mod tests {
     }
 
     /// Every `bootout` or `bootstrap` run in `files` (path, source), named by
-    /// the file it is in.
+    /// the file it is in through the source-scan helper (from the repository
+    /// root, `/` on every platform).
     fn launch_sites(files: Vec<(std::path::PathBuf, String)>) -> Vec<String> {
         let needle = concat!("\"boot", "out\"");
         let load = concat!("[\"boot", "strap\"");
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sites = Vec::new();
         for (path, text) in files {
             let body = tunlion_source_scan::production(&text);
             for _ in body.matches(needle).chain(body.matches(load)) {
-                sites.push(path.strip_prefix(&src).expect("under src").display().to_string());
+                sites.push(tunlion_source_scan::workspace_rel(&path));
             }
         }
         sites.sort();
@@ -211,23 +211,16 @@ mod tests {
     /// `bootout` or `bootstrap` run anywhere else is the old race back.
     #[test]
     fn every_bootout_goes_through_unload() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src.clone()];
-        let mut files = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("read src") {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = tunlion_source_scan::read(&path);
-                    files.push((path, text));
-                }
-            }
-        }
+        let files = tunlion_source_scan::workspace_files(&["cli/src"])
+            .into_iter()
+            .map(|(_, path)| {
+                let text = tunlion_source_scan::read(&path);
+                (path, text)
+            })
+            .collect();
         assert_eq!(
             launch_sites(files),
-            ["platform/launchd.rs", "platform/launchd.rs"],
+            ["cli/src/platform/launchd.rs", "cli/src/platform/launchd.rs"],
             "launchctl bootout or bootstrap outside platform::launchd::{{unload, replace}}"
         );
     }
