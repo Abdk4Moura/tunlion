@@ -10697,6 +10697,43 @@ async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending()
     );
 }
 
+/// #892 gate F4-F6, the restart race: this end restarted inside the peer's
+/// cooldown, and the peer's `cooldown: true` hint arrived while our fleet dial
+/// to its sid was still pending ("is WebRTC-only, cancelled the direct-QUIC
+/// wait"). The cancelled dial's binding, the fleet label and the fleet
+/// rendezvous secret, is carried onto the WebRTC link. When the upgrade
+/// prober comes due it must dial that binding as a fleet probe. A probe that
+/// named its dial by looking the secret up among the pairings found no record
+/// for a rendezvous secret, armed nothing, and came due again on every pass:
+/// the peer's probes were never answered and direct never came back.
+#[tokio::test]
+async fn a_cooldown_hint_during_a_pending_fleet_dial_leaves_a_prober_that_dials() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet-restart";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.start_direct_fleet(pid, "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key(pid), "precondition: the fleet dial is pending");
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = None;
+    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true }))
+        .await;
+    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint cancelled the pending fleet dial");
+    assert!(conn.direct.cooldown_hinted.contains(pid));
+    // Committed to WebRTC, the prober due now, and this end leads.
+    conn.my_id = String::new();
+    conn.resil.relay_committed.insert(pid.into());
+    let mut up = UpgradeProbe::armed();
+    up.next_at = Some(Instant::now());
+    conn.resil.upgrade_probe.insert(pid.into(), up);
+    conn.tick_upgrade_prober().await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "the due prober armed no dial for the fleet binding the hint carried onto the link"
+    );
+}
+
 /// A live link whose far end is at `remote`.
 struct AtAddr {
     addr: std::net::SocketAddr,
