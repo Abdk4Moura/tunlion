@@ -395,13 +395,24 @@ fresh_link() {
   M3_START=$(date +%s%3N)
   M3_TBF_START=$(tbf_state)
   up_member m3 m1 trace
-  wait_line "$WORK/up-m3.log" 'link opened \([a-z-]+\): .*"m2"|CHANNEL-KX-REFUSED' 120
+  # "link opened (built)" is said when the build starts; the link is live
+  # once its key exchange ends (CHANNEL-KEYED), or refused.
+  local pid=""
+  wait_line "$WORK/up-m3.log" 'link opened \([a-z-]+\): .*"m2"' 120 \
+    && pid=$(grep -m1 -oE 'link opened \([a-z-]+\): pid=[^ ]+ name="m2"' "$WORK/up-m3.log" | sed -E 's/.*pid=([^ ]+).*/\1/')
+  [ -n "$pid" ] && wait_line "$WORK/up-m3.log" "CHANNEL-(KEYED|KX-REFUSED) \\($pid" 120
   M3_TBF_KX=$(tbf_state)
   local s
   s=$(date +%s%N)
   timeout 120 "${M3[@]}" exec m2 -- true </dev/null >/dev/null 2>"$WORK/s3-exec.err"
   M3_EXEC="exit $? in $(( ($(date +%s%N) - s) / 1000000 )) ms"
 }
+# S2 may have lost m1's link to m2; S3 measures a fresh link beside a bulk,
+# so it starts once m1 holds m2 again: a verdict Up after m1's last loss of m2.
+m2k=$(access_key "$WORK/m2" | cut -c1-20)
+lost_at=$(grep -bE "link (closed|verdict [A-Za-z]+ -> Down).*key=$m2k" "$WORK/up-m1.log" | tail -1 | cut -d: -f1)
+grep -qE -- "-> Up .*key=$m2k" < <(timeout 120 tail -c +"$(( ${lost_at:-0} + 1 ))" -F "$WORK/up-m1.log" 2>/dev/null) \
+  || fixture_die "s3: m1 holds no live link to m2 120 s after S2"
 bulk_window s3 2000000 fresh_link
 echo "## s3: the m1 <-> m2 window: ${WHY:-clean}; warm exec m3 -> m2: $M3_EXEC $(tail -1 "$WORK/s3-exec.err")"
 echo "## s3: shaped tbfs when m3 started: $M3_TBF_START"
