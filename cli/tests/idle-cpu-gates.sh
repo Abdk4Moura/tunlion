@@ -178,23 +178,16 @@ for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink wit
 # Each restart leaves A holding a peer connection toward the sid that is gone
 # until its link ends or its retry ladder does ("ladder ended sid="), and each
 # one logs "peer connection freed" when the connection is dropped, its ICE
-# agent and sockets with it. A link that went direct holds a UDP socket of its
-# own, which logs "direct socket freed" when the endpoint and every connection
-# on it have let go; a WebRTC attempt that lost to the direct path is freed at
-# once, so the peer connections alone say nothing of those sockets. Read the
-# sockets once every peer connection but the live link's has been freed, and
-# every direct socket but the live link's and one direct attempt in flight
-# (the upgrade prober dials beside a link that is still connecting).
+# agent and sockets with it. Read the sockets
+# once every peer connection but the live link's has closed.
 peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
   awk -v want="$3" '
     /tunlion: peer connection built/ { built++ }
     /tunlion: peer connection freed/ { freed++ }
-    /tunlion: direct socket bound/ { bound++ }
-    /tunlion: direct socket freed/ { unbound++ }
-    { if (built >= want && built - freed <= 1 && bound - unbound <= 2) exit 0 }
+    { if (built >= want && built - freed <= 1) exit 0 }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
-peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or direct sockets 120 s after the last restart"
+peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections 120 s after the last restart"
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
