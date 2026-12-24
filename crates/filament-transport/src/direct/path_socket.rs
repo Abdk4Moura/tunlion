@@ -219,7 +219,14 @@ struct Peer {
     relay: Option<Relay>,
     /// The route its datagrams took last ([`best_path`]).
     route: Route,
+    /// The network paths that route went on last ([`Peer::network_paths`]).
+    paths: NetworkPaths,
 }
+
+/// The network paths a session's datagrams take: each socket and the IP it
+/// sends to. A port is not part of it: a port-only change is a NAT
+/// rebinding of the same path (RFC 9000 9.4 keeps its congestion state).
+type NetworkPaths = [Option<(Slot, IpAddr)>; 2];
 
 impl Peer {
     fn route_now(&self, now: Instant) -> Route {
@@ -230,6 +237,11 @@ impl Peer {
     /// The relay path's slot and address, once it has a view.
     fn relay_path(&self) -> Option<(Slot, SocketAddr)> {
         self.relay.as_ref().and_then(|r| r.view.as_ref().map(|(slot, _, _)| (*slot, r.theirs)))
+    }
+
+    /// The network paths datagrams on `route` go on.
+    fn network_paths(&self, route: Route) -> NetworkPaths {
+        self.targets(route).map(|t| t.map(|(slot, to)| (slot, to.ip())))
     }
 
     /// Where datagrams on `route` go: (slot, address), the first always.
@@ -473,6 +485,7 @@ impl Paths {
             direct: Trust::default(),
             relay: None,
             route: Route::Direct,
+            paths: [Some((PRIMARY, stable.ip())), None],
         });
         self.peers.len() - 1
     }
@@ -659,24 +672,28 @@ impl Paths {
         }
     }
 
-    /// Record the route of peer `i` now, and when it changed, tell its
-    /// connection that its path changed: the one place a switch reaches
-    /// quinn. Without it quinn kept the old path's congestion window, RTT and
-    /// in-flight packets, so a sender whose window was full of what the
-    /// silent path swallowed sent nothing until its backed-off probe timer
-    /// fired, seconds after the switch.
+    /// Record the route of peer `i` now and the network paths it takes, and
+    /// when those changed, tell its connection its path changed: THE one
+    /// decision that the connection is on a new path, for a switch of route
+    /// and for a validated new IP of the peer alike (RFC 9000 9.4). Without
+    /// it quinn kept the old path's congestion window, RTT and in-flight
+    /// packets, so a sender whose window was full of what a silent path
+    /// swallowed sent nothing until its backed-off probe timer fired.
     fn rerouted(&mut self, i: usize, now: Instant) {
         let peer = &mut self.peers[i];
         let route = peer.route_now(now);
-        if route == peer.route {
-            return;
+        if route != peer.route {
+            crate::hooks::debug(&format!(
+                "tunlion: path: peer {} now on {route:?} (was {:?})",
+                peer.stable, peer.route
+            ));
+            peer.route = route;
         }
-        crate::hooks::debug(&format!(
-            "tunlion: path: peer {} now on {route:?} (was {:?})",
-            peer.stable, peer.route
-        ));
-        peer.route = route;
-        peer.changed.notify_one();
+        let paths = peer.network_paths(route);
+        if paths != peer.paths {
+            peer.paths = paths;
+            peer.changed.notify_one();
+        }
     }
 
     /// The next moment a trusted path of a session stops being trusted.
@@ -734,6 +751,7 @@ impl Paths {
         peer.candidate = None;
         peer.direct = Trust::default();
         peer.direct.proven(now);
+        self.rerouted(i, now);
         Some(i)
     }
 
