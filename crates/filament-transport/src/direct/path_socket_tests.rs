@@ -672,3 +672,107 @@ fn an_announced_direct_address_becomes_the_path_only_once_it_answers() {
     assert_eq!(p.peers[0].current, Some(there), "the answering address is the direct path");
     assert_eq!(p.peers[0].route, Route::Direct, "and carries the session");
 }
+
+/// What the path socket costs a session in steady state, per end: each
+/// round (every [`PROBE_EVERY`], 2 s) a challenge, a relayed-address
+/// announce and a direct-addresses announce on each of the two paths, and
+/// the answers to the peer's two challenges, each datagram with 28 bytes of
+/// IPv4 and UDP header. A liveness challenge and its answer are bare probes
+/// (54 bytes); only a size proof is as long as the session's datagrams, and
+/// that is sparse (a path's validation, its return after it failed, a larger
+/// datagram). So per round: 2 x (54 + 72 + 73) sent, 2 x 54 answered, 8 x 28
+/// of headers: 730 bytes, 365 B/s, 2.9 kbit/s, under the budget of 400 B/s
+/// (3.2 kbit/s, 5 % of a 64 kbit/s link).
+///
+/// Before, every challenge and answer was a full-size datagram: 2 x (1448 +
+/// 72 + 73) + 2 x 1448 + 8 x 28 = 6306 bytes a round, 3153 B/s, 25 kbit/s:
+/// two fifths of a 64 kbit/s link, both ways, gone to probes.
+#[test]
+fn probes_cost_a_small_fraction_of_a_64_kbit_link() {
+    const BUDGET: u64 = 400;
+    const HEADER: u64 = 28;
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    p.peers[0].size = 1448;
+    p.ours = vec![addr("10.77.1.2:6000")];
+    let ours = Some(addr("192.0.2.8:49153"));
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let mut bytes = 0u64;
+    let rounds = 32u32;
+    for k in 0..rounds {
+        let at = t0 + PROBE_EVERY * k;
+        let outs = p.round(ours, at);
+        answer_path(&mut p, &outs, PRIMARY, at + rtt);
+        answer_path(&mut p, &outs, 1, at + rtt);
+        if k >= 2 {
+            for o in &outs {
+                bytes += o.bytes.len() as u64 + HEADER;
+                // The peer asks the same of us: our answer to its challenge
+                // is as long as ours.
+                if parse_probe(&o.bytes).is_some_and(|(kind, _, _)| kind == CHALLENGE) {
+                    bytes += o.bytes.len() as u64 + HEADER;
+                }
+            }
+        }
+    }
+    let per_sec = bytes / (PROBE_EVERY.as_secs() * u64::from(rounds - 2));
+    println!("probe bytes per second, steady state, one end: {per_sec}");
+    assert!(per_sec <= BUDGET, "the probes cost {per_sec} B/s, over the {BUDGET} B/s budget (5 % of 64 kbit/s)");
+    assert_eq!(route_at(&mut p, direct, t0 + PROBE_EVERY * rounds), vec![(PRIMARY, direct)], "the direct path stayed trusted");
+}
+
+/// A size proof is sparse and sufficient: a path is challenged at the
+/// session's datagram size when it is validated, when the session's
+/// datagram grows, and after its data stalled (a black hole is suspected);
+/// otherwise its challenges are bare. A failed path is trusted again only by
+/// a size proof answered, so a path that passes small datagrams and drops
+/// full-size ones stays failed after a stall.
+#[test]
+fn a_size_proof_is_asked_on_validation_growth_and_stall_and_only_it_trusts_a_failed_path() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    p.peers[0].size = 1200;
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let lens = |outs: &[Out], slot: Slot| -> Vec<usize> {
+        outs.iter()
+            .filter(|o| o.slot == slot && parse_probe(&o.bytes).is_some_and(|(k, _, _)| k == CHALLENGE))
+            .map(|o| o.bytes.len())
+            .collect()
+    };
+    let outs = p.round(None, t0);
+    assert_eq!((lens(&outs, PRIMARY), lens(&outs, 1)), (vec![1200], vec![1200]), "a size proof on each path at first");
+    answer_path(&mut p, &outs, PRIMARY, t0 + rtt);
+    answer_path(&mut p, &outs, 1, t0 + rtt);
+    let t1 = t0 + PROBE_EVERY;
+    let outs = p.round(None, t1);
+    assert_eq!((lens(&outs, PRIMARY), lens(&outs, 1)), (vec![PROBE_LEN], vec![PROBE_LEN]), "then bare liveness challenges");
+    answer_path(&mut p, &outs, PRIMARY, t1 + rtt);
+    answer_path(&mut p, &outs, 1, t1 + rtt);
+    p.peers[0].size = 1448;
+    let t2 = t1 + PROBE_EVERY;
+    let outs = p.round(None, t2);
+    assert_eq!(lens(&outs, PRIMARY), vec![1448], "the session's datagram grew: one size proof");
+    answer_path(&mut p, &outs, PRIMARY, t2 + rtt);
+    answer_path(&mut p, &outs, 1, t2 + rtt);
+    let t3 = t2 + PROBE_EVERY;
+    let outs = p.round(None, t3);
+    assert_eq!(lens(&outs, PRIMARY), vec![PROBE_LEN], "once");
+    answer_path(&mut p, &outs, 1, t3 + rtt);
+    // A stall: the path failed, and is asked for the size again.
+    let stalled = t3 + rtt;
+    p.evidence(0, Evidence::Stalled, stalled);
+    let t4 = t3 + PROBE_EVERY;
+    let outs = p.round(None, t4);
+    assert_eq!(lens(&outs, PRIMARY), vec![1448], "after a stall a size proof");
+    answer_path(&mut p, &outs, 1, t4 + rtt);
+    // A small answer asked since (a liveness challenge, as an answer to a
+    // challenge the evidence asked would be) does not trust it again.
+    let small = p.peers[0].direct.ask_len(t4, PROBE_LEN, false);
+    let mac = probe_mac(&KEY, ANSWER, &small);
+    p.probed(PRIMARY, direct, None, PROBE_LEN, ANSWER, &small, &[], &mac, t4 + rtt);
+    assert_eq!(route_at(&mut p, direct, t4 + rtt), vec![(1, theirs)], "a small answer trusted a path that stalled");
+    answer_path(&mut p, &outs, PRIMARY, t4 + rtt * 2);
+    assert_eq!(route_at(&mut p, direct, t4 + rtt * 2), vec![(PRIMARY, direct)], "the size proof answered: back to the direct path");
+}

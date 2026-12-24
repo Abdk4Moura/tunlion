@@ -77,10 +77,14 @@
 //!   and the peer, hearing us from the new relayed address and told it in a
 //!   MACed announce, moves its own. Never a session end.
 //! - **What a path is trusted for.** A path is trusted only for what it is
-//!   proven to carry: every challenge, and its answer, is as long as the
-//!   session's current datagram ([`proving_len`]), padded as PLPMTUD probes
-//!   are (RFC 8899 4.1). An MTU black hole that passes small datagrams and
-//!   drops full-size ones then loses the path its trust, as silence does.
+//!   proven to carry, and liveness is proven small ([`Trust::probe_len`]): a
+//!   size proof, a challenge as long as the session's current datagram
+//!   ([`proving_len`]) padded as PLPMTUD probes are (RFC 8899 4.1), and its
+//!   answer as long, is asked when the path is validated, when it returns
+//!   after it failed, and when the session's datagram grows; every other
+//!   challenge is a bare probe. An MTU black hole that passes small
+//!   datagrams and drops full-size ones stalls the session's data on it,
+//!   which fails the path, and only a size proof trusts it again.
 //!
 //! Probes are datagrams with the QUIC fixed bit clear. The endpoint does not
 //! grease that bit (`bind_endpoint`), so no QUIC packet to it has it clear and
@@ -216,8 +220,11 @@ pub(crate) fn proving_len(session: u16) -> usize {
 #[derive(Default)]
 struct Trust {
     until: Option<Instant>,
-    /// Each challenge out on the path and when it was asked.
-    asked: VecDeque<([u8; NONCE_LEN], Instant)>,
+    /// Each challenge out on the path, when it was asked, and whether it
+    /// was a size proof ([`Trust::probe_len`]).
+    asked: VecDeque<([u8; NONCE_LEN], Instant, bool)>,
+    /// The longest size proof asked of the path since it last failed.
+    size_asked: usize,
     /// The round trips of its answers, for their windowed minimum.
     rtts: RecentMin,
     /// The lowest round trip of the answers within [`TRUST_FOR`] of the
@@ -264,17 +271,53 @@ impl Trust {
     /// the delay an end may add before it answers (`allowed_queue`).
     fn suspect_at(&self) -> Option<Instant> {
         let min = self.min_rtt?;
-        let (_, asked) = self.asked.iter().find(|(_, at)| self.answered_asked.is_none_or(|a| *at > a))?;
+        let (_, asked, _) = self.asked.iter().find(|(_, at, _)| self.answered_asked.is_none_or(|a| *at > a))?;
         Some(*asked + allowed_queue(min) * SUSPECT_RTTS)
     }
 
-    /// A new challenge for the path, asked at `now`.
+    /// THE decision of how long the path's next challenge is (PLPMTUD,
+    /// RFC 8899 4.1): a size proof, as long as the session's datagrams
+    /// (`session`, [`proving_len`]), when the path is not trusted (its
+    /// validation, or its return after it failed: a data stall is how a
+    /// black hole shows, and it fails the path) or when the session's
+    /// datagram grew past the longest proof asked of it since; a bare probe
+    /// otherwise. Liveness is proven small: a full-size challenge and answer
+    /// on each path every [`PROBE_EVERY`] cost a 64 kbit/s link two fifths
+    /// of itself. A path stays trusted for the size until a stall fails it.
+    fn probe_len(&self, now: Instant, session: u16) -> usize {
+        let full = proving_len(session);
+        if !self.path_trusted(now) || full > self.size_asked {
+            full
+        } else {
+            PROBE_LEN
+        }
+    }
+
+    /// The path's next challenge, asked at `now`, as long as
+    /// [`Trust::probe_len`] decides: its nonce and length.
+    fn challenge(&mut self, now: Instant, session: u16) -> ([u8; NONCE_LEN], usize) {
+        let len = self.probe_len(now, session);
+        let sized = len == proving_len(session);
+        (self.ask_len(now, len, sized), len)
+    }
+
+    /// A size proof asked at `now` (a test's challenge).
+    #[cfg(test)]
     fn ask(&mut self, now: Instant) -> [u8; NONCE_LEN] {
+        self.ask_len(now, 0, true)
+    }
+
+    /// A new challenge for the path, `len` bytes long, asked at `now`;
+    /// `sized` when it proves the session's datagram size.
+    fn ask_len(&mut self, now: Instant, len: usize, sized: bool) -> [u8; NONCE_LEN] {
         let nonce = fresh_nonce();
         if self.asked.len() >= ASKED_MAX {
             self.asked.pop_front();
         }
-        self.asked.push_back((nonce, now));
+        self.asked.push_back((nonce, now, sized));
+        if sized {
+            self.size_asked = self.size_asked.max(len);
+        }
         nonce
     }
 
@@ -282,9 +325,14 @@ impl Trust {
     /// was one of ours, its round trip noted, and the path no longer owes
     /// it or any challenge asked before it.
     fn answered(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> bool {
-        let Some(i) = self.asked.iter().position(|(n, _)| n == nonce) else { return false };
-        let (_, asked) = self.asked.remove(i).expect("found above");
+        let Some(i) = self.asked.iter().position(|(n, _, _)| n == nonce) else { return false };
+        let (_, asked, sized) = self.asked.remove(i).expect("found above");
         if self.failed_since(now).is_some_and(|f| asked < f) {
+            return false;
+        }
+        // A path not trusted now is trusted only by a size proof
+        // ([`Trust::probe_len`]): a black hole answers small probes.
+        if !sized && !self.path_trusted(now) {
             return false;
         }
         self.rtts.push(now, now.saturating_duration_since(asked));
@@ -331,6 +379,7 @@ impl Trust {
         self.until = None;
         self.overdue = None;
         self.stalled = Some(now);
+        self.size_asked = 0;
     }
 }
 
@@ -988,19 +1037,19 @@ impl Paths {
         let route = peer.route_now(now);
         crate::hooks::debug(&format!("tunlion: path: peer {} {evidence:?} on {route:?}", peer.stable));
         let mut out = Vec::new();
-        let len = proving_len(peer.size);
+        let size = peer.size;
         match (evidence, route) {
             (Evidence::Overdue, Route::Direct) => {
                 if let (Some(key), Some(to)) = (peer.key, peer.current) {
                     peer.direct.suspected(now);
-                    let nonce = peer.direct.ask(now);
+                    let (nonce, len) = peer.direct.challenge(now, size);
                     out.push(Out { slot: PRIMARY, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
                 }
             }
             (Evidence::Overdue, Route::Relay) => {
                 if let (Some(key), Some((slot, to)), Some(r)) = (peer.key, peer.relay_path(), peer.relay.as_mut()) {
                     r.trust.suspected(now);
-                    let nonce = r.trust.ask(now);
+                    let (nonce, len) = r.trust.challenge(now, size);
                     out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
                 }
             }
@@ -1047,14 +1096,14 @@ impl Paths {
             let peer = &mut self.peers[i];
             let Some(key) = peer.key else { continue };
             let direct = peer.current;
-            let len = proving_len(peer.size);
+            let size = peer.size;
             if let Some(to) = direct {
-                let nonce = peer.direct.ask(now);
+                let (nonce, len) = peer.direct.challenge(now, size);
                 out.push(Out { slot: PRIMARY, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
             let relay = peer.relay_path();
             if let (Some((slot, to)), Some(r)) = (relay, peer.relay.as_mut()) {
-                let nonce = r.trust.ask(now);
+                let (nonce, len) = r.trust.challenge(now, size);
                 out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
             if let Some(ours) = ours {

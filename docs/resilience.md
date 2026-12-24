@@ -416,9 +416,12 @@ standby are deleted (the second-link guard keeps their names out).
   address is accepted at once by connection ID and sent bulk only once a MACed
   challenge validates the address.
 - **Probing.** Every path is challenged every 2 s with a probe MACed under a
-  key exported from the session, as long as the session's datagrams, so a path
-  is trusted only for what it carries. An answer, however late, trusts the path
-  for 6.5 s; a slow path is slow, not dead.
+  key exported from the session. Liveness is proven small (bare 54-byte
+  probes); a size proof, as long as the session's datagrams, is asked only when
+  the path is validated, returns after it failed, or the datagram grows, so a
+  path is trusted only for what it carries and probes cost about 365 B/s per
+  end (`Trust::probe_len`). An answer, however late, trusts the path for 6.5 s;
+  a slow path is slow, not dead.
 - **Path states**, one decision (`Trust::path_state`):
   - *trusted*: answering, and nothing says it stopped;
   - *suspect*: still trusted, but the connection's in-flight data on it had no

@@ -1006,11 +1006,12 @@
       ]
     },
     "path_probe_size": {
-      "says": "How much a path's trust proves it carries: every path challenge is as long as the session's current datagram (quinn's path MTU), padded after its MAC as PLPMTUD probes are (RFC 8899 4.1), and its answer as long as the challenge. A path that passes small datagrams and drops full-size ones (an MTU black hole) gets no answer and loses its trust as a silent one does, so the session moves to a path that carries it (docs/design/durable-peer-session.md 6.2, 6.3).",
+      "says": "How long a path challenge is (Trust::probe_len): liveness is proven small, with bare probes; a size proof, as long as the session's current datagram (quinn's path MTU, proving_len), padded after its MAC as PLPMTUD probes are (RFC 8899 4.1), with its answer as long, is asked only when the path is not trusted (its validation, its return after it failed) or the session's datagram grew past the longest proof asked of it. A path is trusted for the size until a data stall fails it, and a failed path is trusted again only by an answered size proof: a path that passes small datagrams and drops full-size ones (an MTU black hole) stalls the session's data, fails, and stays failed, so the session moves to a path that carries it. Probes cost a session about 365 B/s per end in steady state, under 5 % of a 64 kbit/s link (docs/design/durable-peer-session.md 6.2, 6.3).",
       "model": null,
-      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams, the transport test direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full_size_datagrams and the DST world crates/filament-peerloop/tests/dst_sim.rs::test_relay_rescues_a_blackholed_direct_data_path",
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams, ::a_size_proof_is_asked_on_validation_growth_and_stall_and_only_it_trusts_a_failed_path and ::probes_cost_a_small_fraction_of_a_64_kbit_link, the transport test direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full_size_datagrams and the DST world crates/filament-peerloop/tests/dst_sim.rs::test_relay_rescues_a_blackholed_direct_data_path",
       "code": [
-        "crates/filament-transport/src/direct/path_socket.rs::proving_len"
+        "crates/filament-transport/src/direct/path_socket.rs::proving_len",
+        "crates/filament-transport/src/direct/path_socket.rs::probe_len"
       ],
       "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
       "second_sources": [

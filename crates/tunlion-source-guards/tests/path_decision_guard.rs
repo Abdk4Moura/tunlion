@@ -129,8 +129,10 @@ fn a_relay_address_has_one_owner_and_datagrams_follow_view_for() {
 }
 
 /// A path is trusted only for what it is proven to carry: every function
-/// that makes a challenge sizes it by `proving_len`, and an answer is made
-/// only in `probed`, as long as the challenge it answers.
+/// that makes a challenge sizes it by `proving_len` (a candidate's
+/// validation) or by the path's own decision, `Trust::challenge` through
+/// `Trust::probe_len` (a bare liveness probe, or a size proof), and an
+/// answer is made only in `probed`, as long as the challenge it answers.
 #[test]
 fn every_challenge_is_sized_by_the_session() {
     let text = path_socket();
@@ -139,12 +141,12 @@ fn every_challenge_is_sized_by_the_session() {
     let mut hits = Vec::new();
     for f in tunlion_source_scan::fn_spans(&body) {
         let span = lines[f.head..=f.end.min(lines.len() - 1)].join("\n");
-        if span.contains("probe(CHALLENGE,") && !span.contains("proving_len(") {
-            hits.push(format!("{PATH}: `{}` makes a challenge not sized by `proving_len`", f.name));
+        if span.contains("probe(CHALLENGE,") && !span.contains("proving_len(") && !span.contains(".challenge(now, size)") {
+            hits.push(format!("{PATH}: `{}` makes a challenge not sized by `proving_len` or `Trust::challenge`", f.name));
         }
     }
     hits.extend(outside(PATH, &text, "probe(ANSWER,", &["probed"]));
-    assert!(hits.is_empty(), "challenges are as long as the session's datagrams, answers as long as their challenge: {hits:#?}");
+    assert!(hits.is_empty(), "challenges are sized by the path's size decision, answers as long as their challenge: {hits:#?}");
 }
 
 /// A rotation of our allocation is a path change, never a session end: a
