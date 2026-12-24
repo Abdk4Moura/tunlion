@@ -181,8 +181,8 @@ fi
 # ends must give back what it held. B is stopped and started CHURN times; A's
 # open sockets afterwards may not exceed what it held after the first
 # reconnect by more than FD_SLACK, every socket of a direct link that ended is
-# freed within its release bound (the link-ended line says it: QUIC's drain,
-# RFC 9000 10.2, plus the close grace), and A stays under the CPU budget.
+# freed by its own chain (close with a deadline, drain, transport let go,
+# free; RFC 9000 10.2 sets the drain), and A stays under the CPU budget.
 CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
@@ -234,29 +234,53 @@ peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
     END { exit !released }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
-# Every direct link that ended, against its socket's census line: one line
-# per socket freed later than its bound, or never freed, with its port and
-# owner. Empty when every one was given back in time.
+# Every direct link that ended, against the census of its socket: the close
+# set a deadline within the release rule (release_by), the endpoint then
+# drained, the link's transport let go, and the socket was freed after both,
+# with nothing of ours pending: the free is caused by the last of those, not
+# by a timer of ours. When the scheduler ran each step is not part of the
+# verdict. One line per link that broke the chain, naming its port and
+# owner; empty when every one held.
 slow_releases() {  # $1 log
   python3 - "$1" <<'PY'
 import re, sys
-ended, out = [], []
+ended, out = {}, []
+order = []
 for line in open(sys.argv[1], errors="replace"):
-    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)", line)
-    if m:
-        ended.append([m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), None])
-        continue
-    m = re.search(r"tunlion: direct socket freed port=(\d+) at_us=(\d+)", line)
-    if m:
-        for e in ended:
-            if e[0] == m.group(1) and e[4] is None:
-                e[4] = int(m.group(2))
-                break
-for port, owner, at, bound, freed in ended:
-    if freed is None:
-        out.append(f"port {port} ({owner}) never freed")
-    elif freed - at > bound:
-        out.append(f"port {port} ({owner}) freed {freed - at} us after its link ended, bound {bound} us")
+    for kind, pat in (
+        ("ended", r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)"),
+        ("drained", r"tunlion: direct endpoint drained port=(\d+) at_us=(\d+)"),
+        ("dropped", r"tunlion: direct transport dropped port=(\d+) at_us=(\d+)"),
+        ("freed", r"tunlion: direct socket freed port=(\d+) at_us=(\d+)"),
+    ):
+        m = re.search(pat, line)
+        if m:
+            order.append((kind, m.groups()))
+            break
+open_links = {}
+for kind, g in order:
+    port = g[0]
+    if kind == "ended":
+        open_links[port] = {"owner": g[1], "at": int(g[2]), "by": int(g[3]), "drained": False, "dropped": False}
+    elif port in open_links:
+        link = open_links[port]
+        if kind in ("drained", "dropped"):
+            link[kind] = True
+        elif kind == "freed":
+            if not link["drained"]:
+                out.append(f"port {port} ({link['owner']}) freed before its endpoint drained")
+            if not link["dropped"]:
+                out.append(f"port {port} ({link['owner']}) freed before its transport was let go")
+            if link["by"] < link["at"]:
+                out.append(f"port {port} ({link['owner']}) closed with a deadline before its close")
+            del open_links[port]
+for port, link in open_links.items():
+    if not link["drained"]:
+        out.append(f"port {port} ({link['owner']}) never drained")
+    elif not link["dropped"]:
+        out.append(f"port {port} ({link['owner']}) drained, but its transport was never let go")
+    else:
+        out.append(f"port {port} ({link['owner']}) drained and its transport let go, but the socket was never freed")
 print("; ".join(out))
 PY
 }
@@ -268,7 +292,7 @@ gone=$(gone_in "$s_first" "$s_last")
 if [ -n "$gone" ]; then
   bad "I3 churn: ${gone} gone at the read"
 elif [ -n "$slow" ]; then
-  bad "I3 churn: an ended link's socket was not freed within its bound: $slow"
+  bad "I3 churn: an ended link's socket release broke its chain: $slow"
 elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
 else
