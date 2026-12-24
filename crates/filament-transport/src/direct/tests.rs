@@ -400,11 +400,11 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
 async fn a_direct_link_offers_and_accepts_one_protocol() {
     let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
     let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
-    assert_eq!(negotiated_alpn(&d).as_deref(), Some(ALPN));
-    assert_eq!(negotiated_alpn(&a).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&d).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a).as_deref(), Some(ALPN));
     let (d, a) = dial_once(server_config_lan().unwrap(), client_config().unwrap()).await;
-    assert_eq!(negotiated_alpn(&d.expect("lan dialer")).as_deref(), Some(ALPN));
-    assert_eq!(negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&d.expect("lan dialer")).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
 }
 
 /// Source guard: which lane a frame rides rests on `lanes`, the one value

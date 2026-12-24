@@ -1740,12 +1740,6 @@ pub fn make_transport_unread(
     UnreadTransport { transport, reader: std::sync::Mutex::new(Some(reader)) }
 }
 
-/// The ALPN the peer selected, if the handshake exposed one.
-pub(crate) fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
-    conn.handshake_data()
-        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|h| h.protocol)
-}
 
 /// Mesh reuse: spawn a background task that accepts new incoming QUIC streams
 /// on an existing connection. Each accepted stream gets wrapped as a transport
