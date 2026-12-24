@@ -79,6 +79,10 @@
     "_how": "Raised 2026-12-23, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50941874302 on fresh-mesh b4718ab75 (.dmg 21,518,773 bytes, 20.52 MiB); measured: run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB, +77,498). No product code changed between the two: the diff is the 0.9.6 version strings (CLI 0.9.5 -> 0.9.6, desktop workspace 0.1.0 -> 0.9.6), CHANGELOG.md, lockfiles and one workflow line. Unpacked app compared file by file from both runs artifacts: tunlion CLI 26,600,416 -> 26,616,848 (+16,432, one 16 KiB arm64 page plus 48 bytes: the version string moving a segment), tunlion-popover +16, tunlion-desktop -16, tray, touchid, icons, plists and code signatures identical. The compressed image moved about 4.7 times its uncompressed content; the budget had 0.01 MiB headroom.",
     "darwin.installer_mb": ".dmg 20.53 -> 20.60: +0.07 measured (20.52 -> 20.60), the version bump above"
   },
+  "_raised_2026_12_24_46516ea1f": {
+    "_how": "Raised 2026-12-24, same ruling (old budget plus measured growth). Baseline: desktop-weight run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB), the measurement the block above was set from; measured: run 51459720123 on fresh-mesh 46516ea1f (.dmg 21,616,560 bytes, 20.62 MiB, +20,289). The product change between the two is fix/macos-helper-sturdy (launchd unload before load, the helper session read for its whole life, the launchd-held helper socket and its serving notification, the overlay start without an endpoint, the settled-absent label record). Unpacked app compared file by file from both runs artifacts: only the tunlion CLI changed, 26,616,848 -> 26,649,968 bytes (+33,120): __TEXT +32,768 (two 16 KiB arm64 pages), of which __text +31,616, __gcc_except_tab +1,960, __eh_frame +1,816, __cstring +454, __unwind_info +224; popover, desktop, tray, touchid, icons and plists identical. The growth is macOS-only code: the Linux release CLI built on build-1 at a25a8ddc8 and 46516ea1f (unstripped, cargo bloat --crates) has .text 26,825,017 -> 26,815,929 (-9,088; stripped 34,148,784 -> 34,138,576) with no crate moving more than 0.3 KiB, because the shared change deleted the live-lookup registration probe while the added code (label record, helper session, launchd socket and serving notification) is called only on macOS. No dependency changed; nothing to trim.",
+    "darwin.installer_mb": ".dmg 20.6 -> 20.62: +0.02 measured (20.60 -> 20.62), the macOS-only helper code above; installed 42.5 still fits 42.5"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -115,7 +119,7 @@
     "open_popover_private_mb": 40,
     "installed_mb": 42.5,
     "installer_mb": {
-      ".dmg": 20.6
+      ".dmg": 20.62
     }
   }
 }
