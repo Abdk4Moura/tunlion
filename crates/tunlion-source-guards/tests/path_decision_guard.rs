@@ -9,6 +9,8 @@
 //! a live link without the link noticing.
 
 const PATH: &str = "crates/filament-transport/src/direct/path_socket.rs";
+/// The relay allocation's socket, whose views share one allocation.
+const RELAY: &str = "crates/filament-transport/src/relay/socket.rs";
 
 /// Endpoints the transport builds over a socket the path socket does not
 /// wrap, each with why.
@@ -61,6 +63,35 @@ fn only_the_route_decision_moves_a_session_between_paths() {
         hits.is_empty(),
         "a session's route changes only in `rerouted`, from `best_path` via `route_now`, over trust set only by `proven`; relay views only in `reconcile_relays`: {hits:#?}"
     );
+}
+
+/// One owner per (allocation, peer address): a relay view claims an address
+/// only through `claim`, which never takes it from its owner, and a
+/// datagram goes to a view only by `view_for` (by connection ID first, the
+/// address alone only for its owner). `view_for` is defined once.
+#[test]
+fn a_relay_address_has_one_owner_and_datagrams_follow_view_for() {
+    let text = tunlion_source_scan::workspace_read(RELAY);
+    // `bind_one` inserts into the channel table's own `by_peer`.
+    let mut hits = outside(RELAY, &text, "by_peer.insert(", &["drop", "bind_one"]);
+    hits.extend(outside(RELAY, &text, "by_peer.entry(", &["claim"]));
+    hits.extend(outside(RELAY, &text, "tx.try_send((", &["deliver"]));
+    hits.extend(outside(RELAY, &text, "view_for(", &["view_for", "deliver"]));
+    assert!(
+        hits.is_empty(),
+        "a peer address is owned through `claim` (passed on only when its owner's view drops), and a datagram reaches a view only through `view_for`: {hits:#?}"
+    );
+    let defs = tunlion_source_scan::workspace_sources(&["crates", "cli/src"])
+        .into_iter()
+        .filter(|(rel, _)| !rel.ends_with("tests.rs") && !rel.contains("/tests/"))
+        .filter(|(_, text)| {
+            tunlion_source_scan::fn_spans(&tunlion_source_scan::production_keeping_lines(text))
+                .iter()
+                .any(|f| f.name == "view_for")
+        })
+        .map(|(rel, _)| rel)
+        .collect::<Vec<_>>();
+    assert_eq!(defs, [RELAY.to_string()], "`view_for` is defined once, in the relay socket");
 }
 
 #[test]

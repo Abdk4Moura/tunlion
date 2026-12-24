@@ -291,3 +291,30 @@ fn a_switch_of_route_sends_the_newest_small_datagrams_again_on_the_new_path() {
     assert_eq!(sent, [(1, theirs, 1), (1, theirs, 2), (1, theirs, 3)], "the small datagrams, again, on the relay; bulk never");
     assert!(p.round(None, lapsed).iter().all(|o| parse_probe(&o.bytes).is_some()), "no second replay without a second switch");
 }
+
+#[test]
+fn a_connection_id_carries_its_endpoints_tag_and_hides_it() {
+    use quinn_proto::ConnectionIdGenerator;
+    let mut g = TaggedCids { tag: 0x0102_0304 };
+    let (x, y) = (g.generate_cid(), g.generate_cid());
+    assert_eq!((x.len(), g.cid_len()), (CID_LEN, CID_LEN));
+    let tag_of = |cid: &quinn_proto::ConnectionId| cid_tag(&short(cid[..].try_into().expect("8 bytes")));
+    assert_eq!((tag_of(&x), tag_of(&y)), (Some(0x0102_0304), Some(0x0102_0304)));
+    assert_ne!(x[4..], y[4..], "two IDs of one endpoint share no visible tag");
+    assert_ne!(tag_of(&TaggedCids { tag: 9 }.generate_cid()), Some(0x0102_0304));
+}
+
+#[test]
+fn only_an_initial_to_an_id_we_did_not_issue_opens_a_connection() {
+    let mut initial = vec![0xc3, 0, 0, 0, 1, 20];
+    initial.extend_from_slice(&[7u8; 40]);
+    assert!(opens_connection(&initial));
+    let mut ours = initial.clone();
+    ours[5] = CID_LEN as u8;
+    assert!(!opens_connection(&ours), "an Initial to our own ID continues a connection");
+    let mut handshake = initial.clone();
+    handshake[0] = 0xe3;
+    assert!(!opens_connection(&handshake));
+    assert!(!opens_connection(&short([1; CID_LEN])));
+    assert!(!opens_connection(&probe(CHALLENGE, &[0; NONCE_LEN], &KEY)), "a path probe opens nothing");
+}

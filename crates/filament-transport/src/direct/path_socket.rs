@@ -359,6 +359,81 @@ pub(crate) fn dcid(seg: &[u8]) -> Option<[u8; CID_LEN]> {
     seg.get(at..at + CID_LEN)?.try_into().ok()
 }
 
+/// The process's key for the endpoint tags in connection IDs.
+fn cid_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        k[..NONCE_LEN].copy_from_slice(&fresh_nonce());
+        k[NONCE_LEN..].copy_from_slice(&fresh_nonce());
+        k
+    })
+}
+
+/// A fresh endpoint tag: one per path socket, so per endpoint.
+fn next_tag() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What hides a connection ID's tag: keyed on its random half, so an
+/// observer without the process's key cannot link two IDs of one endpoint.
+fn tag_mask(random: &[u8]) -> [u8; 4] {
+    let m = super::hmac_sha256_raw(cid_key(), random);
+    [m[0], m[1], m[2], m[3]]
+}
+
+/// The connection IDs a path socket's endpoint issues: four random bytes,
+/// then the endpoint's tag under a mask keyed on them. A relay allocation
+/// carrying several endpoints' links to one peer address hands each packet
+/// to the endpoint whose ID it names (`relay::socket`, `Views::view_for`).
+#[derive(Clone, Copy)]
+pub(crate) struct TaggedCids {
+    tag: u32,
+}
+
+impl quinn_proto::ConnectionIdGenerator for TaggedCids {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        let random = &fresh_nonce()[..4];
+        let mask = tag_mask(random);
+        let mut cid = [0u8; CID_LEN];
+        cid[..4].copy_from_slice(random);
+        for (i, b) in self.tag.to_be_bytes().iter().enumerate() {
+            cid[4 + i] = b ^ mask[i];
+        }
+        quinn_proto::ConnectionId::new(&cid)
+    }
+
+    fn cid_len(&self) -> usize {
+        CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The endpoint tag a QUIC packet's destination connection ID carries.
+pub(crate) fn cid_tag(seg: &[u8]) -> Option<u32> {
+    let cid = dcid(seg)?;
+    let mask = tag_mask(&cid[..4]);
+    let mut tag = [0u8; 4];
+    for i in 0..4 {
+        tag[i] = cid[4 + i] ^ mask[i];
+    }
+    Some(u32::from_be_bytes(tag))
+}
+
+/// A QUIC Initial to a connection ID no endpoint of ours issued: a client
+/// opening a connection (quinn's first Initial names a random 20-byte ID).
+pub(crate) fn opens_connection(seg: &[u8]) -> bool {
+    match seg.first() {
+        // Long header, fixed bit, type Initial.
+        Some(first) if first & 0xf0 == 0xc0 => seg.get(5).is_some_and(|len| *len as usize != CID_LEN),
+        _ => false,
+    }
+}
+
 fn fresh_nonce() -> [u8; NONCE_LEN] {
     let mut n = [0u8; NONCE_LEN];
     if rustls::crypto::ring::default_provider().secure_random.fill(&mut n).is_err() {
@@ -697,6 +772,8 @@ pub(crate) struct PathSocket {
     paths: Mutex<Paths>,
     /// The address the socket had when it was made, its name in the registry.
     local: SocketAddr,
+    /// The tag of the connection IDs its endpoint issues ([`TaggedCids`]).
+    tag: u32,
     /// The allocation relay paths ride ([`PathSocket::warm_relay`]).
     relay: Mutex<Option<crate::relay::pool::RelayPool>>,
     /// The receive task's waker, for a slot added while it waits.
@@ -771,6 +848,7 @@ impl PathSocket {
             inner,
             paths: Mutex::default(),
             local,
+            tag: next_tag(),
             relay: Mutex::default(),
             recv_waker: Mutex::default(),
             recv_turn: AtomicUsize::new(0),
@@ -785,7 +863,14 @@ impl PathSocket {
     /// The path table over a view of a relay allocation: a relayed link's
     /// endpoint.
     pub(crate) fn over_view(view: Arc<crate::relay::socket::RelayView>) -> io::Result<Arc<Self>> {
-        Self::over(view)
+        let me = Self::over(view.clone())?;
+        view.serve(me.tag);
+        Ok(me)
+    }
+
+    /// The connection IDs of the endpoint over this socket.
+    pub(crate) fn cids(&self) -> TaggedCids {
+        TaggedCids { tag: self.tag }
     }
 
     fn knows(&self, stable: SocketAddr) -> bool {
@@ -861,6 +946,7 @@ impl PathSocket {
                 relay.trust = Trust::default();
                 if let Some(ours) = ours {
                     let view = ours.view(Some(relay.theirs));
+                    view.serve(self.tag);
                     let slot = match slots.iter().position(Option::is_none) {
                         Some(free) => free,
                         None => {

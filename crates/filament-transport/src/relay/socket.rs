@@ -327,9 +327,7 @@ impl RelaySocket {
         let (tx, rx) = mpsc::channel(VIEW_QUEUE);
         let mut v = self.views.lock().expect("views");
         match peer {
-            Some(p) => {
-                v.by_peer.insert(p, tx.clone());
-            }
+            Some(p) => v.claim(p, tx.clone()),
             None => v.any = Some(tx.clone()),
         }
         Arc::new(RelayView {
@@ -402,62 +400,78 @@ impl RelaySocket {
     /// Hand a peer's datagram to the view that receives it; dropped when the
     /// view's queue is full or nothing receives it, as UDP would.
     ///
-    /// A datagram from an address no view knows goes to the view whose peer's
-    /// packets carried its QUIC destination connection ID (a peer whose own
-    /// allocation moved: its datagrams now come from a new relayed address),
-    /// and the address is pinned to that view; the view's path socket accepts
-    /// it and validates the address.
+    /// Which view: [`Views::view_for`]. An address no view owned is claimed
+    /// for the view that took its datagram (a peer whose own allocation
+    /// moved: its datagrams now come from a new relayed address); the view's
+    /// path socket accepts it and validates the address.
     fn deliver(&self, from: SocketAddr, data: Vec<u8>) {
         let mut v = self.views.lock().expect("views");
-        if !v.by_peer.contains_key(&from) {
-            if let Some(tx) = v.by_ip.get(&from.ip()).cloned() {
-                // Pin the address to the view that took it (`view_from`).
-                v.by_peer.insert(from, tx);
-            } else if let Some(tx) = v.by_cid(&data) {
-                v.by_peer.insert(from, tx);
-            }
+        let Some((tx, claim)) = v.view_for(from, &data) else { return };
+        if claim {
+            v.claim(from, tx.clone());
         }
-        let tx = v.by_peer.get(&from).or(v.any.as_ref()).cloned();
-        if let Some(tx) = tx {
-            v.learn_cid(&data, &tx);
-            let _ = tx.try_send((from, data));
-        }
+        let _ = tx.try_send((from, data));
     }
 }
 
 /// Packets queued for one view before it reads them.
 const VIEW_QUEUE: usize = 1024;
 
-/// Connection IDs remembered per allocation, for [`Views::by_cid`].
-const CIDS_MAX: usize = 256;
 
 type ViewTx = mpsc::Sender<(SocketAddr, Vec<u8>)>;
 
 #[derive(Default)]
 struct Views {
+    /// Each peer address's one owner: the oldest view that claims it.
     by_peer: HashMap<SocketAddr, ViewTx>,
+    /// Every claim of a peer address, oldest first. A second view for one
+    /// address (two links between the same pair of allocations) is reached
+    /// by its connection IDs, never by the address.
+    claims: Vec<(SocketAddr, ViewTx)>,
     /// A view for a peer's plain socket, by IP (`RelaySocket::view_from`).
     by_ip: HashMap<IpAddr, ViewTx>,
     any: Option<ViewTx>,
-    /// The QUIC destination connection IDs each view's peer sent, oldest first.
-    cids: std::collections::VecDeque<([u8; crate::direct::path_socket::CID_LEN], ViewTx)>,
+    /// Each view's endpoint tag, which every connection ID its endpoint
+    /// issues carries (`path_socket::TaggedCids`).
+    by_tag: HashMap<u32, ViewTx>,
 }
 
 impl Views {
-    fn learn_cid(&mut self, data: &[u8], tx: &ViewTx) {
-        let Some(cid) = crate::direct::path_socket::dcid(data) else { return };
-        if self.cids.iter().any(|(c, _)| *c == cid) {
-            return;
+    /// `tx` claims the peer address `addr`; it owns it when no view does.
+    fn claim(&mut self, addr: SocketAddr, tx: ViewTx) {
+        if !self.claims.iter().any(|(a, c)| *a == addr && c.same_channel(&tx)) {
+            self.claims.push((addr, tx.clone()));
         }
-        if self.cids.len() >= CIDS_MAX {
-            self.cids.pop_front();
-        }
-        self.cids.push_back((cid, tx.clone()));
+        self.by_peer.entry(addr).or_insert(tx);
     }
 
-    fn by_cid(&self, data: &[u8]) -> Option<ViewTx> {
-        let cid = crate::direct::path_socket::dcid(data)?;
-        self.cids.iter().find(|(c, _)| *c == cid).map(|(_, tx)| tx.clone())
+    /// THE decision of which view a datagram from `from` goes to, and
+    /// whether `from` is to be claimed for it:
+    ///
+    /// 1. A QUIC packet whose destination connection ID carries a view's
+    ///    endpoint tag goes to that view, whoever owns the address.
+    /// 2. A packet that opens a connection (an Initial to an ID our endpoints
+    ///    did not issue) goes to the newest view claiming the address: the
+    ///    one that came to build a connection.
+    /// 3. Anything else (path probes, an untagged endpoint) goes to the
+    ///    address's owner, then to a view for the sender's IP (the address
+    ///    claimed for it), then to the view for any peer.
+    fn view_for(&self, from: SocketAddr, data: &[u8]) -> Option<(ViewTx, bool)> {
+        if let Some(tx) = crate::direct::path_socket::cid_tag(data).and_then(|t| self.by_tag.get(&t)) {
+            return Some((tx.clone(), !self.by_peer.contains_key(&from)));
+        }
+        if crate::direct::path_socket::opens_connection(data) {
+            if let Some((_, tx)) = self.claims.iter().rev().find(|(a, _)| *a == from) {
+                return Some((tx.clone(), false));
+            }
+        }
+        if let Some(tx) = self.by_peer.get(&from) {
+            return Some((tx.clone(), false));
+        }
+        if let Some(tx) = self.by_ip.get(&from.ip()) {
+            return Some((tx.clone(), true));
+        }
+        self.any.clone().map(|tx| (tx, false))
     }
 }
 
@@ -541,12 +555,13 @@ impl RelayView {
     /// Receive what `addr` sends too (a peer's relayed address learned
     /// after the view was made).
     pub fn receive_from(&self, addr: SocketAddr) {
-        self.sock
-            .views
-            .lock()
-            .expect("views")
-            .by_peer
-            .insert(addr, self.tx.clone());
+        self.sock.views.lock().expect("views").claim(addr, self.tx.clone());
+    }
+
+    /// The endpoint over this view issues connection IDs tagged `tag`
+    /// (`path_socket::TaggedCids`): packets to them come here.
+    pub(crate) fn serve(&self, tag: u32) {
+        self.sock.views.lock().expect("views").by_tag.insert(tag, self.tx.clone());
     }
 }
 
@@ -556,9 +571,21 @@ impl Drop for RelayView {
     fn drop(&mut self) {
         let mut v = self.sock.views.lock().expect("views");
         let mine = |tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>| tx.same_channel(&self.tx);
-        v.by_peer.retain(|_, tx| !mine(tx));
+        v.claims.retain(|(_, tx)| !mine(tx));
+        // An address this view owned passes to its oldest other claimant.
+        let owned: Vec<SocketAddr> = v.by_peer.iter().filter(|(_, tx)| mine(tx)).map(|(a, _)| *a).collect();
+        for addr in owned {
+            match v.claims.iter().find(|(a, _)| *a == addr).map(|(_, tx)| tx.clone()) {
+                Some(next) => {
+                    v.by_peer.insert(addr, next);
+                }
+                None => {
+                    v.by_peer.remove(&addr);
+                }
+            }
+        }
         v.by_ip.retain(|_, tx| !mine(tx));
-        v.cids.retain(|(_, tx)| !mine(tx));
+        v.by_tag.retain(|_, tx| !mine(tx));
         if v.any.as_ref().is_some_and(mine) {
             v.any = None;
         }

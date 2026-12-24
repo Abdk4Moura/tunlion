@@ -361,12 +361,16 @@ pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
 pub(crate) fn endpoint_over(socket: Arc<super::path_socket::PathSocket>) -> Result<Endpoint> {
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
-    // The path socket reads destination connection IDs, so their length is
-    // fixed here, and its probes are the datagrams with the fixed bit clear,
+    // The path socket and a relay allocation read destination connection
+    // IDs: their length is fixed and each carries the endpoint's tag
+    // (`path_socket::TaggedCids`). The path socket's probes are the datagrams with the fixed bit clear,
     // so the endpoint never invites a peer to grease that bit.
     let mut config = quinn::EndpointConfig::default();
     config
-        .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(super::path_socket::CID_LEN)))
+        .cid_generator({
+            let cids = socket.cids();
+            move || Box::new(cids)
+        })
         .grease_quic_bit(false);
     let mut ep = Endpoint::new_with_abstract_socket(config, Some(server_config()?), socket, runtime)?;
     ep.set_default_client_config(client_config()?);

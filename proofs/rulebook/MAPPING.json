@@ -994,6 +994,27 @@
           "why": "a path judged trusted outside the path socket: a second answer to which path is alive"
         }
       ]
+    },
+    "relay_view": {
+      "says": "Which view of a relay allocation a datagram from a peer address goes to. One owner per (allocation, peer address): the oldest view that claims it, passed on only when that view drops. A QUIC packet goes to the view whose endpoint tag its destination connection ID carries (each path socket endpoint issues IDs with its tag under a keyed mask); a packet opening a connection goes to the newest claimant; anything else to the owner. A second claimant of an address (two links between the same pair of allocations, a warm relay path beside a second build) is reached by connection ID, never by the address alone.",
+      "model": null,
+      "model_gap": "transport routing is below the rule-book model; held by crates/filament-transport/src/relay/socket_tests.rs::two_links_between_one_pair_of_allocations_keep_their_own_datagrams and ::a_link_survives_its_accepting_end_moving_to_a_new_allocation",
+      "code": [
+        "crates/filament-transport/src/relay/socket.rs::view_for",
+        "crates/filament-transport/src/relay/socket.rs::claim",
+        "crates/filament-transport/src/direct/path_socket.rs::cid_tag"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "by_peer\\.insert\\(|\\bview_for\\(",
+          "allow": [
+            "crates/filament-transport/src/relay/socket.rs"
+          ],
+          "why": "a relay datagram routed, or an address owned, outside the one decision: two links on one allocation taking each other datagrams"
+        }
+      ]
     }
   },
   "observations": {
