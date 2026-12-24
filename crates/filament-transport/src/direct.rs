@@ -473,10 +473,10 @@ fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
     tokio::spawn(async move {
         c.closed().await;
         crate::hooks::debug(&format!(
-            "tunlion: direct link ended port={} owner={owner} at_ms={} release_by_ms={}",
+            "tunlion: direct link ended port={} owner={owner} at_us={} release_by_us={}",
             ep.local_addr().map(|a| a.port()).unwrap_or(0),
-            now_ms(),
-            release_bound(c.rtt(), raced.elapsed()).as_millis()
+            crate::live::census_us(),
+            release_bound(c.rtt(), raced.elapsed()).as_micros()
         ));
         #[cfg(debug_assertions)]
         crate::hooks::trace(&format!(

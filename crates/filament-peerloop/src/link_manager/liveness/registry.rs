@@ -16,6 +16,8 @@ struct Entry {
     state: LinkLiveness,
     logical_now: u64,
     real_now: u64,
+    /// This generation's transport ending was reported as its retire edge.
+    ended: bool,
 }
 
 impl Default for Entry {
@@ -25,6 +27,7 @@ impl Default for Entry {
             state: LinkLiveness::default(),
             logical_now: 0,
             real_now: filament_transport::clock::now_ms(),
+            ended: false,
         }
     }
 }
@@ -90,14 +93,25 @@ impl Registry {
         if entry.generation != current {
             entry.generation = current;
             entry.state = LinkLiveness::default();
+            entry.ended = false;
         }
         entry.logical_now = now_ms;
         entry.real_now = filament_transport::clock::now_ms();
-        let state = &mut entry.state;
         if transport.is_dead() || !transport.is_alive() {
-            state.transport_closed();
-            return None;
+            entry.state.transport_closed();
+            // The transport ending is this generation's retire edge, at once
+            // and once: nothing can cross the link again, so the redial
+            // intent retires it (`redial_for_verdict` at Down, where
+            // `down_retires_link` holds because the transport ended) instead
+            // of leaving it to a replacement proving the device or to the
+            // upkeep sweep.
+            let edge = !std::mem::replace(&mut entry.ended, true);
+            return edge.then(|| RedialIntent {
+                pid: pid.to_owned(),
+                generation: current,
+            });
         }
+        let state = &mut entry.state;
         if transport.is_gathering() {
             // Restart in flight on this generation: ack-age deadlines must
             // not retire a transport that is still being rebuilt (gathering
@@ -194,6 +208,7 @@ mod tests {
         sent: Mutex<Option<u64>>,
         incoming: Mutex<Option<HeartbeatAck>>,
         gathering: Mutex<bool>,
+        ended: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -219,6 +234,9 @@ mod tests {
         fn is_gathering(&self) -> bool {
             *self.gathering.lock().unwrap()
         }
+        fn is_dead(&self) -> bool {
+            *self.ended.lock().unwrap()
+        }
         fn send_heartbeat(&self, nonce: u64) -> anyhow::Result<()> {
             *self.sent.lock().unwrap() = Some(nonce);
             Ok(())
@@ -228,12 +246,43 @@ mod tests {
         }
     }
 
+    /// A transport that ends is a retire edge at once, once per generation:
+    /// the verdict is Down and nothing can cross the link again, so the loop
+    /// retires it through the same redial intent as a missed heartbeat
+    /// (`redial_for_verdict`, `down_retires_link`), instead of leaving it, and
+    /// the socket of a direct link, until a replacement proves the device or
+    /// the upkeep sweep finds it (8 s).
+    #[test]
+    fn an_ended_transport_is_a_retire_edge_once() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
+            ended: Mutex::new(false),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        *carrier.ended.lock().unwrap() = true;
+        let intent = registry
+            .observe("p", 1, &carrier, true, 30)
+            .expect("the transport ending is a retire edge");
+        assert!(registry.redial_is_current(&intent, 1, &carrier));
+        assert!(registry.observe("p", 1, &carrier, true, 40).is_none(), "one edge per generation");
+        assert!(registry.observe("p", 2, &carrier, true, 50).is_some(), "a new generation that ends is an edge again");
+    }
+
     #[test]
     fn observed_incumbent_ack_is_not_evidence_for_replacement() {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -260,6 +309,7 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -282,6 +332,7 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -312,6 +363,7 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());

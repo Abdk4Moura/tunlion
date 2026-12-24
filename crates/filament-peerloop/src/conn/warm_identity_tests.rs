@@ -12737,3 +12737,58 @@ async fn a_path_promote_before_cold_direct_adoption_is_answered_when_it_lands() 
         rec_log(&log)
     );
 }
+
+/// A dropped link whose transport already ended owes its peer no close: it is
+/// closed and released at once. Held for DROP_CLOSE_GRACE, a direct link's
+/// transport kept its endpoint and UDP socket open two seconds past the
+/// link's end (idle-cpu gate I3).
+#[tokio::test]
+async fn a_dropped_link_on_an_ended_transport_is_released_at_once() {
+    let t = FakeQuic::dead();
+    close_dropped_link(direct_link("sid-1", "x", "x", t.clone()));
+    tokio::task::yield_now().await;
+    assert_eq!(Arc::strong_count(&t), 1, "the close grace still holds a transport that ended");
+    assert_eq!(t.closes.load(Ordering::Relaxed), 1, "the ended transport was not closed");
+}
+
+/// A dropped link on a live transport still gets the grace: its last frame is
+/// delivered before the close.
+#[tokio::test]
+async fn a_dropped_link_on_a_live_transport_keeps_the_close_grace() {
+    let t = FakeQuic::live();
+    close_dropped_link(direct_link("sid-1", "x", "x", t.clone()));
+    tokio::task::yield_now().await;
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
+    assert!(Arc::strong_count(&t) > 1, "the grace does not hold the live transport");
+}
+
+/// A sid that left signaling cannot be reached again (its signals are
+/// refused): a direct attempt still in flight toward it ends at its
+/// departure, without the WebRTC fallback that would only build toward a sid
+/// that left (a peer connection and an upgrade prober per departed sid).
+#[tokio::test]
+async fn a_departed_sids_direct_attempt_ends_without_a_fallback() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    expired_direct_pending(&mut conn, "sid-gone", Instant::now());
+    conn.on_known_peer_left(&json!({ "id": "sid-gone", "channel": CH }));
+    assert!(!conn.direct_pending.contains_key("sid-gone"), "the attempt outlived its sid's departure");
+    assert!(conn.expired_direct().is_empty(), "a fallback toward a sid that left");
+}
+
+/// A link whose transport ended, to a sid that already left, is retired and
+/// not redialled: the departure is recorded on the link before its verdict
+/// edge, and a dial toward that sid could only fall back to a build toward it.
+#[tokio::test]
+async fn an_ended_link_to_a_departed_sid_is_retired_without_a_redial() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let t: Arc<dyn Transport> = FakeQuic::dead();
+    let mut link = direct_link("sid-left", "x", "user@x", t);
+    link.expected_secret = Some((FLEET_LINK_NAME.to_string(), "rv".to_string()));
+    conn.direct_ok = true;
+    conn.links.insert("sid-left".into(), link);
+    conn.on_known_peer_left(&json!({ "id": "sid-left", "channel": CH }));
+    conn.observe_heartbeats();
+    conn.redial_pid("sid-left").await;
+    assert!(!conn.links.contains_key("sid-left"), "the ended link was not retired");
+    assert!(!conn.direct_pending.contains_key("sid-left"), "a sid that left was redialled");
+}

@@ -59,23 +59,24 @@ pub(crate) struct SocketToken {
     port: u16,
 }
 
+/// The census clock: microseconds since this process first read it. The
+/// bound and freed lines and the link-ended line share it, so a gate compares
+/// their times at microsecond resolution.
+pub(crate) fn census_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
 impl SocketToken {
     pub(crate) fn new(port: u16) -> Self {
-        crate::hooks::debug(&format!(
-            "tunlion: direct socket bound port={port} at_ms={}",
-            crate::clock::now_ms()
-        ));
+        crate::hooks::debug(&format!("tunlion: direct socket bound port={port} at_us={}", census_us()));
         SocketToken { port }
     }
 }
 
 impl Drop for SocketToken {
     fn drop(&mut self) {
-        crate::hooks::debug(&format!(
-            "tunlion: direct socket freed port={} at_ms={}",
-            self.port,
-            crate::clock::now_ms()
-        ));
+        crate::hooks::debug(&format!("tunlion: direct socket freed port={} at_us={}", self.port, census_us()));
     }
 }
 

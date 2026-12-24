@@ -173,6 +173,20 @@ pub const DROP_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs
 /// race; quinn takes the PTO of the connection's highest packet space, which
 /// adds the ack delay once it reached the data space.
 pub fn release_bound(link_rtt: std::time::Duration, since_race: std::time::Duration) -> std::time::Duration {
+    release_drains(link_rtt, since_race) + TIMER_RESOLUTION
+}
+
+/// What the runtime adds to a drain that ends on a timer, and nothing else.
+/// tokio's timer wheel has a resolution of 1 ms and rounds a deadline up to
+/// the next millisecond, so quinn's close timer fires up to 1 ms after its
+/// drain ends; the expired entry is fired on the time driver's next turn,
+/// one more wheel tick (1 ms). The socket is then released by the endpoint
+/// driver's next poll on the same runtime. Two milliseconds: three orders of
+/// magnitude below the shortest real slow release the census catches (a
+/// close grace or an upkeep sweep, seconds).
+pub const TIMER_RESOLUTION: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn release_drains(link_rtt: std::time::Duration, since_race: std::time::Duration) -> std::time::Duration {
     let granularity = std::time::Duration::from_millis(1);
     let pto_data = link_rtt + (link_rtt * 2).max(granularity) + MAX_ACK_DELAY;
     let pto_unmeasured = INITIAL_RTT + (INITIAL_RTT * 2).max(granularity) + MAX_ACK_DELAY;

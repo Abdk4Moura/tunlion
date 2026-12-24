@@ -242,6 +242,14 @@ fn refusal_nonce() -> String {
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
 /// a short grace.
+/// Does a dropped link's transport still owe its peer a close, delivered
+/// after `DROP_CLOSE_GRACE` so a last frame written to it goes first? Not once
+/// it has ended (its connection closed, lost, or latched dead): nothing it
+/// holds can be delivered, and the grace only kept its socket open.
+fn close_still_owed(t: &dyn Transport) -> bool {
+    !t.is_dead()
+}
+
 pub(super) fn close_dropped_link(old: Link) {
     // Never await close in the event loop (F8): mark + spawn.
     if let Some(p) = old.peer.clone() {
@@ -264,8 +272,16 @@ pub(super) fn close_dropped_link(old: Link) {
     // a refusal). Closing immediately discarded that frame and the
     // client saw "no answer" instead of the reason. No-op for transports
     // without a connection to close (DataChannel, local).
-    let closing: Vec<Arc<dyn Transport>> =
-        old.transport.into_iter().chain(old.workers).collect();
+    let (closing, ended): (Vec<Arc<dyn Transport>>, Vec<Arc<dyn Transport>>) = old
+        .transport
+        .into_iter()
+        .chain(old.workers)
+        .partition(|t| close_still_owed(t.as_ref()));
+    // A transport that ended has no frame left to deliver: closed and
+    // released now, its socket with it.
+    for t in ended {
+        t.force_close();
+    }
     if !closing.is_empty() {
         tokio::spawn(async move {
             tokio::time::sleep(DROP_CLOSE_GRACE).await;
@@ -3827,6 +3843,9 @@ impl Conn {
         if self.link_liveness(pid).answering() {
             return false;
         }
+        // A direct attempt in flight toward it ends here, with no WebRTC
+        // fallback: the fallback could only build toward a sid that left.
+        let _ = self.take_direct_pending(pid);
         // An attempt toward it is still standing: its retry ladder ends at the
         // next rung instead of rebuilding toward a sid that left.
         if self.links.contains_key(pid) {

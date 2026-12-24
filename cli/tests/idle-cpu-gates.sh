@@ -193,7 +193,8 @@ peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
     /tunlion: peer connection freed/ { freed++ }
     /tunlion: direct link ended port=/ { owed[port()]++ }
     /tunlion: direct socket freed port=/ { p = port(); if (owed[p] > 0 && --owed[p] == 0) delete owed[p] }
-    { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) exit 0 }
+    { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) { released = 1; exit } }
+    END { exit !released }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
 # Every direct link that ended, against its socket's census line: one line
@@ -204,11 +205,11 @@ slow_releases() {  # $1 log
 import re, sys
 ended, out = [], []
 for line in open(sys.argv[1], errors="replace"):
-    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_ms=(\d+) release_by_ms=(\d+)", line)
+    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)", line)
     if m:
         ended.append([m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), None])
         continue
-    m = re.search(r"tunlion: direct socket freed port=(\d+) at_ms=(\d+)", line)
+    m = re.search(r"tunlion: direct socket freed port=(\d+) at_us=(\d+)", line)
     if m:
         for e in ended:
             if e[0] == m.group(1) and e[4] is None:
@@ -218,7 +219,7 @@ for port, owner, at, bound, freed in ended:
     if freed is None:
         out.append(f"port {port} ({owner}) never freed")
     elif freed - at > bound:
-        out.append(f"port {port} ({owner}) freed {freed - at} ms after its link ended, bound {bound} ms")
+        out.append(f"port {port} ({owner}) freed {freed - at} us after its link ended, bound {bound} us")
 print("; ".join(out))
 PY
 }

@@ -236,8 +236,13 @@ impl Conn {
                 }
             }
             Liveness::Down => {
+                // A sid that already left (`on_known_peer_left` marked its
+                // link) is retired and not redialled: its signals are refused,
+                // so a dial could only fall back to a build toward it.
+                let departed = self.builds.departed.contains(pid);
                 self.log.debug(&format!(
-                    "heartbeat: link {pid} down; retiring it and redialling direct"
+                    "heartbeat: link {pid} down; retiring it{}",
+                    if departed { " (its sid left)" } else { " and redialling direct" }
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
                 // The Suspect verdict's probe for direct was built alongside
@@ -250,7 +255,7 @@ impl Conn {
                 if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
                     let _ = self.take_direct_pending(pid);
                 }
-                if let Some(binding) = binding {
+                if let Some(binding) = binding.filter(|_| !departed) {
                     self.redial_direct(pid, &binding).await;
                 }
             }
