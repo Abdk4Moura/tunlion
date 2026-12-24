@@ -1765,3 +1765,19 @@ async fn the_session_returns_to_the_direct_path_when_it_answers_again() {
     .await
     .expect("the return test did not finish within 90 s");
 }
+
+/// A session's datagrams must fit every path it may switch to (design 6.2):
+/// path MTU discovery on a direct path stops at what the relay path
+/// carries, so the switch never meets datagrams too large for the relay.
+/// It stopped at quinn's 1452, four bytes more than a relayed datagram
+/// can carry on a 1500-byte path.
+#[tokio::test]
+async fn path_mtu_discovery_stops_at_what_the_relay_path_carries() {
+    let ((a, _, _), (_b, _, _)) = connected_pair().await;
+    assert!(
+        within(|| a.stats().path.current_mtu >= SESSION_MAX_UDP_PAYLOAD, 10_000).await,
+        "path MTU discovery did not reach {SESSION_MAX_UDP_PAYLOAD} on loopback within 10 s: {}",
+        a.stats().path.current_mtu
+    );
+    assert_eq!(a.stats().path.current_mtu, SESSION_MAX_UDP_PAYLOAD, "the direct path's MTU went past the relay's");
+}

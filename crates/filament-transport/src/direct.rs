@@ -345,7 +345,7 @@ pub(crate) use handshake::{endpoint_over,
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU, SESSION_MAX_UDP_PAYLOAD};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.

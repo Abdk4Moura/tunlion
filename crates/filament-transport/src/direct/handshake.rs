@@ -144,6 +144,14 @@ pub const fn initial_mtu() -> u16 {
     L3_MTU + DATAGRAM_OVERHEAD
 }
 
+/// The largest UDP payload a session sends on any path: quinn's default
+/// path MTU discovery bound (1452, a 1500-byte IPv6 path), less the
+/// ChannelData header the relay path wraps each datagram in. A session runs
+/// on its direct and its relay path under one connection (`path_socket`),
+/// so its MTU is the smaller of the two: a switch to the relay then never
+/// meets datagrams too large for it (design 6.2).
+pub const SESSION_MAX_UDP_PAYLOAD: u16 = 1452 - crate::relay::turn_client::CHANNEL_DATA_HEADER as u16;
+
 /// How long a direct link hears nothing from its peer before QUIC closes it
 /// (the keepalive above is under a third of it).
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
@@ -151,6 +159,9 @@ pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21)
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.initial_mtu(initial_mtu());
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(SESSION_MAX_UDP_PAYLOAD);
+    tc.mtu_discovery_config(Some(mtud));
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(IDLE_TIMEOUT) {
         tc.max_idle_timeout(Some(idle));
