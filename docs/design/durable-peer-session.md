@@ -322,6 +322,23 @@ established per end for the whole run, zero session ends, no exec or shell sees
 a link end, keystroke echo resumes within 3 s of each path event, no handshake
 after the first.
 
+**A rebind on either end.** The rig rebinds each end in turn, because today's
+gap is one-sided. A direct link's QUIC client is the end the race prefers to
+dial, the impolite one (`direct.rs` `preferred_connection(is_dialer, answerer)`
+is `is_dialer == !answerer`, and `net.rs` `polite_role` makes the end with the
+greater `(uid, sid)` the polite answerer, so the lower tuple dials and is the
+client). QUIC (RFC 9000 section 9) migrates only the client's address: when
+the client rebinds, the server sees its packets from the new address, validates
+it and carries on; when the server's address changes, the client keeps sending
+to the old one and the connection is lost until a new link. The slow-link gate
+showed the second case (256 kbit/s, S2: m2's address moved from 10.77.2.2 to
+10.77.2.3 with a new port; m1's verdict went Suspect, then Down, the transport
+ended 16 s later and a new link came Up 7 s after that, on a new sid). The
+acceptance is that a rebind on the server end is as invisible as one on the
+client end: the session survives it through its path probes (the peer learns
+the new address from a probe that authenticates, decision 5), not through QUIC
+migration alone.
+
 | Step | Contents | Acceptance |
 | --- | --- | --- |
 | 1 | `PathSocket` with one direct path under the shared endpoint; synthetic addresses; no behaviour change | all direct and LAN gates green; quinn loopback rate within 5 % of today |
