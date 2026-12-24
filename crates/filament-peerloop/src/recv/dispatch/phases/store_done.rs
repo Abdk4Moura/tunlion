@@ -974,6 +974,7 @@ impl RecvLoop<'_> {
                             for (pid, label) in &doomed {
                                 let f = if cut_as_revoked.contains(pid) {
                                     let key = conn.link(pid).and_then(|l| l.swept_key());
+                                    conn.refuse_key(pid, key, None);
                                     crate::access_store::cert_revoked_frame(access_cache, key.as_ref())
                                 } else {
                                     let refusal = crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None);
@@ -1779,6 +1780,7 @@ async fn retire_cut_devices(
         let Some(l) = conn.links.get(&pid) else { continue };
         let key = crate::access_gate::link_named_keys(l).find(|k| cut_keys.contains(k));
         doomed.push((pid.clone(), l.shown().to_string(), crate::access_store::cert_revoked_frame(access, key.as_ref())));
+        conn.refuse_key(&pid, key, None);
     }
     #[cfg(feature = "pty-server")]
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;

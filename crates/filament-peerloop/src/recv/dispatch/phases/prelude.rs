@@ -24,6 +24,7 @@ impl RecvLoop<'_> {
                 keep_open,
                 timeout,
                 daemon,
+                ref fleet_trace,
                 ref report,
                 receive_started,
                 ..
@@ -124,6 +125,13 @@ impl RecvLoop<'_> {
                 note_version_refusal(&report, &shown, why);
             }
         }
+        super::super::handlers::control_fleet::say_key_refusals(
+            log.as_ref(),
+            daemon,
+            fleet_trace.as_deref(),
+            conn,
+            ports.store.as_ref(),
+        );
         for (pid, sender) in std::mem::take(&mut conn.cut_senders) {
             st.recv_pending_offers.remove(&pid);
             if !daemon {

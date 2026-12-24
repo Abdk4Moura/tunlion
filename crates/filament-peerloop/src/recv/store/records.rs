@@ -611,6 +611,12 @@ pub fn set_record_label(record: &mut Value, label: &str) {
     record[LABEL_FIELD] = json!(label);
 }
 
+/// Give a record the device key it is bound to: its one stored key
+/// ([`record_key`]).
+pub fn set_record_key(record: &mut Value, key: &[u8; 32]) {
+    record["deviceKey"] = json!(hex::encode(key));
+}
+
 /// Bind the record `name`, stored with `secret` by an enrolling ceremony, to
 /// the device key that ceremony enrolled: the record's one stored key
 /// ([`record_key`]), with no certificate (the store's signed `Enrol` is what
@@ -632,7 +638,7 @@ pub fn bind_enrolled_key(arr: &mut [Value], name: &str, secret: &str, key: &[u8;
     if record_key_hex(existing).is_some_and(|k| k != incoming) {
         anyhow::bail!("'{name}' already holds another device key");
     }
-    existing["deviceKey"] = json!(incoming);
+    set_record_key(existing, key);
     if let Some(o) = existing.as_object_mut() {
         o.remove("pendingSince");
     }

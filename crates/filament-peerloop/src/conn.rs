@@ -514,6 +514,15 @@ pub fn next_transport_id() -> u64 {
     NEXT_TRANSPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// One refusal of a cut or revoked key ([`Conn::refuse_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRefusal {
+    pub pid: String,
+    pub key: Option<[u8; 32]>,
+    /// The name the peer claimed for itself, if it announced one.
+    pub claimed: Option<String>,
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -1198,6 +1207,11 @@ pub struct Conn {
     /// their device, as (pid, display name). A one-shot receive reads them as
     /// refusals: its sender is gone and was told why, so nothing will come.
     pub cut_senders: Vec<(String, String)>,
+    /// Refusals of a cut or revoked key, one per link it ended, with what was
+    /// known when it was refused ([`Conn::refuse_key`]). Kept apart from the
+    /// link, so a refusal is said once even when its link is gone before the
+    /// loop says it.
+    pub key_refusals: Vec<KeyRefusal>,
     /// Device keys peers were known by, keyed by pid and uid. Kept after the
     /// link ends so a redial decision can still ask the access store whether
     /// that device is frozen or removed.
@@ -1976,6 +1990,7 @@ impl Conn {
             sources: SourceRouting::default(),
             recv_done: false,
             cut_senders: Vec::new(),
+            key_refusals: Vec::new(),
             peer_device_keys: SimHashMap::default(),
             version_refusals: Vec::new(),
             direct_pending: SimHashMap::default(),
@@ -2031,17 +2046,23 @@ impl Conn {
         self.access_cache.is_peer_cut(device_pub)
     }
 
-    /// End `pid`'s link because its device is cut: the one cut. The device is
-    /// told why with the signed objects that cut it
+    /// End `pid`'s link because its device is cut: the one cut, whichever step
+    /// recognises the key first (its link, its hello, adoption, enrolment).
+    /// The device is told why with the signed objects that cut it
     /// (`access_store::cert_revoked_frame`), so it learns its own standing,
     /// not only that a link closed; a sender riding the link is told too, and
-    /// the cut is said once.
-    pub fn cut_link(&mut self, pid: &str) {
+    /// the refusal is recorded once ([`Conn::refuse_key`]). `hello`: the key
+    /// and name a fleet hello proved and claimed, when the cut is its verdict.
+    pub fn cut_link(&mut self, pid: &str, hello: Option<(&[u8; 32], &str)>) {
         let access = self.access_cache.clone();
-        let cut = self
-            .links
-            .get(pid)
-            .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k)));
+        let cut = match hello {
+            Some((key, _)) => Some(*key),
+            None => self
+                .links
+                .get(pid)
+                .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k))),
+        };
+        self.refuse_key(pid, cut, hello.map(|(_, claimed)| claimed));
         let f = crate::access_store::cert_revoked_frame(&access, cut.as_ref());
         let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
         if self.drop_link_after_refusal(pid, f) {
@@ -2050,6 +2071,21 @@ impl Conn {
         self.log.say(&format!(
             "closed the link to '{shown}': frozen or removed in access store (device revoked)"
         ));
+    }
+
+    /// Record the refusal of a cut or revoked key on `pid`'s link, once per
+    /// link it ends, with everything known now: the key, and the name the peer
+    /// claimed (its hello's, else the name it announced in its presence; never
+    /// a name this side gave the link). The loop says it.
+    pub fn refuse_key(&mut self, pid: &str, key: Option<[u8; 32]>, claimed: Option<&str>) {
+        if !self.links.contains_key(pid) || self.key_refusals.iter().any(|r| r.pid == pid && r.key == key) {
+            return;
+        }
+        let claimed = claimed
+            .map(str::to_string)
+            .or_else(|| self.roster.get(pid).and_then(|p| p["name"].as_str()).map(str::to_string))
+            .filter(|n| !n.is_empty());
+        self.key_refusals.push(KeyRefusal { pid: pid.to_string(), key, claimed });
     }
 
     /// Remember the device key `pid` was known by, under its sid and uid, so

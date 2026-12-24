@@ -2562,7 +2562,7 @@ impl Conn {
                 .chain(prior_key)
                 .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
-                self.cut_link(pid);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
@@ -2640,7 +2640,7 @@ impl Conn {
                 .and_then(|l| l.identity_device_pub)
                 .is_some_and(|dk| self.is_peer_cut(&dk))
             {
-                self.cut_link(pid);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
