@@ -756,9 +756,10 @@ async fn bring_up_to_known_in_span(
     // A solo room keeps strangers out; presence-channel subscription is how we
     // actually find the known device (same as `--to` identity mode).
     let solo = format!("l2-{}", crate::fresh_secret());
-    let join_payload =
-        json!({ "room": solo, "uid": my_uid.clone(), "name": crate::display_name() });
-    sio.emit("join", join_payload.clone()).await.ok();
+    // The session holds what the relay issues this socket, so a re-join on
+    // a fresh socket below continues it instead of leaving the old sid listed.
+    let mut sess = crate::session::Session::new(&crate::display_name(), &my_uid);
+    sess.join(&sio, &solo).await;
     // NOTE: subscribe is emitted on Ev::Welcome (below), not here, `welcome` is
     // the proof the socket.io connection is fully established, so the subscribe
     // can't be lost in the connect->emit race that intermittently left the client
@@ -1090,7 +1091,7 @@ async fn bring_up_to_known_in_span(
                             sio = fresh;
                         }
                     }
-                    sio.emit("join", join_payload.clone()).await.ok();
+                    sess.join(&sio, &solo).await;
                 } else if peer.is_none() && queue.is_empty() {
                     // Welcome landed but no candidate found yet: re-subscribe so a
                     // lost `known-peer` push / a late-appearing acceptor is still
@@ -1104,6 +1105,7 @@ async fn bring_up_to_known_in_span(
         match ev {
             Ev::Welcome(v) => {
                 my_id = v["id"].as_str().map(|s| s.to_string());
+                sess.note_issued(&v);
                 // Signaling is live (socket + welcome); we now subscribe and wait
                 // for the known device to appear, that is the Presence phase.
                 diag.enter(crate::diag::Phase::Presence);

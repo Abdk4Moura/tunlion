@@ -367,7 +367,6 @@ pub trait RecvServers: Send + Sync {
         shell_user: &mut Option<String>,
         sess: &mut crate::session::Session,
         sio: &SignalClient,
-        my_uid: &str,
     ) -> bool;
     /// Bind the persisted `expose` ports once the overlay is up.
     async fn start_expose(&mut self, tunnel: Arc<dyn MeshTunnel>) -> usize;
@@ -804,7 +803,6 @@ pub mod test_support {
             _: &mut Option<String>,
             _: &mut crate::session::Session,
             _: &SignalClient,
-            _: &str,
         ) -> bool {
             false
         }

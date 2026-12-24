@@ -159,12 +159,8 @@ pub(crate) async fn enroll_and_send_cmd(
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.channels = vec![enroll_chan.clone()];
     sess.room = Some(format!("enrollup-{}", fresh_secret()));
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": sess.room.as_ref().unwrap(), "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    let room = sess.room.clone().expect("room set above");
+    sess.join(&sio, &room).await;
     sess.emit(&sio, "subscribe", json!({ "channels": [enroll_chan] }))
         .await;
 
@@ -215,6 +211,7 @@ pub(crate) async fn enroll_and_send_cmd(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, true).await?;

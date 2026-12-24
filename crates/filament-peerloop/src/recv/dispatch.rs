@@ -664,12 +664,7 @@ async fn recv_run(
                                        // need the solo room for known-device discovery.
             let solo = format!("up-{}", fresh_secret());
             sess.room = Some(solo.clone());
-            sess.emit(
-                &sio,
-                "join",
-                json!({ "room": solo, "name": ports.env.display_name, "uid": my_uid }),
-            )
-            .await;
+            sess.join(&sio, &solo).await;
             // #211: the banner means SERVING, not "process started". Wait
             // (bounded) for the control socket to accept before announcing up;
             // a sibling `mint` that arms right after this line must not race a
@@ -782,12 +777,7 @@ async fn recv_run(
                 "  have a code? just type it here (like brave-otter-123) and press Enter",
             ));
             sess.room = Some(room.clone());
-            sess.emit(
-                &sio,
-                "join",
-                json!({ "room": room, "name": ports.env.display_name, "uid": my_uid }),
-            )
-            .await;
+            sess.join(&sio, &room).await;
             // C12: announce on every known device's presence channel
             if !devices.is_empty() {
                 let chans: Vec<String> = devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();

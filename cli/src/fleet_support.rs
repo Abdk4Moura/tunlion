@@ -347,14 +347,12 @@ pub(crate) fn fleet_share_root() -> PathBuf {
 /// live-reconfigure. Returns whether the change took effect without a restart.
 /// Keys woven into startup (relay/server force, or arming the L2 acceptor from
 /// cold) return `false`, so the client tells the user to run `tunlion up`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_reconfigure(
     key: &str,
     dir: &mut PathBuf,
     shell_user: &mut Option<String>,
     sess: &mut session::Session,
     sio: &filament_signal::Client,
-    my_uid: &str,
 ) -> bool {
     match key {
         "drop-dir" => {
@@ -381,13 +379,9 @@ pub(crate) async fn apply_reconfigure(
         "name" => {
             // Re-announce presence with the fresh name. Same uid + room, so peers
             // update the label without minting a new presence identity (no ghost).
+            sess.name = display_name();
             if let Some(room) = sess.room.clone() {
-                sess.emit(
-                    sio,
-                    "join",
-                    json!({ "room": room, "name": display_name(), "uid": my_uid }),
-                )
-                .await;
+                sess.join(sio, &room).await;
             }
             true
         }

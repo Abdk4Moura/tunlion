@@ -1352,12 +1352,9 @@ async fn pair_with_purpose(
     if code.is_none() {
         sess.room = Some(solo.clone());
     }
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": solo, "label": display_name(), "uid": my_uid }),
-    )
-    .await;
+    if let Some(room) = sess.room.clone() {
+        sess.join(&sio, &room).await;
+    }
     // A code that looks like a one-time TRANSFER code (word-word-NNN, 2-3 digit
     // trailing) typed into `pair`, which runs the PAKE pairing ceremony,
     // redirect clearly before the handshake stalls against a peer that isn't
@@ -2311,6 +2308,7 @@ async fn pair_with_purpose(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, true).await?;
@@ -2448,12 +2446,7 @@ async fn pair_with_purpose(
                 ui::say(&step_line("Code accepted"));
                 sess.room = Some(room.clone()); // C30: desire moves with us
                 sess.touch();
-                sess.emit(
-                    &sio,
-                    "join",
-                    json!({ "room": room, "label": display_name(), "uid": my_uid }),
-                )
-                .await;
+                sess.join(&sio, &room).await;
             }
             Ev::PairError(v) => {
                 // Creator nameplate collision: re-mint a FRESH nameplate (and

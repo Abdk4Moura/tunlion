@@ -72,7 +72,6 @@ impl RecvLoop<'_> {
             run: RunArgs {
                 ref mut dir,
                 ref mut shell_user,
-                ref my_uid,
                 #[cfg(feature = "fleet")]
                 ref fleet_trace,
                 ..
@@ -1248,7 +1247,7 @@ impl RecvLoop<'_> {
                         let key = key.clone();
                         let live = ports
                             .servers
-                            .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio, &my_uid)
+                            .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio)
                             .await;
                         req.reply(&json!({ "ok": true, "live": live })).await;
                     }

@@ -590,7 +590,6 @@ impl RecvServers for CliRecv {
         shell_user: &mut Option<String>,
         sess: &mut Session,
         sio: &SignalClient,
-        my_uid: &str,
     ) -> bool {
         crate::fleet_support::apply_reconfigure(
             key,
@@ -598,7 +597,6 @@ impl RecvServers for CliRecv {
             shell_user,
             sess,
             sio,
-            my_uid,
         )
         .await
     }
