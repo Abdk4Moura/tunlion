@@ -1012,16 +1012,17 @@ fn test_relay_establishes_under_direct_churn() {
     }
 }
 
-/// The direct data path goes dark for 30 s while the heartbeat keeps
-/// answering, restated for owner decisions 1 and 7 (a session never ends
-/// while both daemons run; the relay is the session's warm path, never a new
-/// link). The session is never torn down, rebuilt or joined by a relay link:
-/// the transfer waits on it and completes byte-exact (whole-file sha256, the
-/// file stored whole) once the path carries data again. (It asserted a relay
-/// link cut over to beside the direct one, the mechanism the decisions
-/// remove, under a black hole that never cleared: a data-only black hole
-/// whose probes answer leaves the direct path trusted, so the session does
-/// not move to its relay path; that case is open for the owner.)
+/// The direct data path black-holes the session's data for good while the
+/// heartbeat keeps answering (an MTU black hole: small datagrams pass,
+/// full-size ones die). A path is trusted only for what it is proven to
+/// carry (owner direction on the durable session: path probes go at the
+/// session's datagram size), so the direct path loses its trust and the
+/// session carries the transfer over its warm relay path: it completes
+/// byte-exact (whole-file sha256, the file stored whole) on the one
+/// session, never torn down, rebuilt or joined by a relay link (owner
+/// decisions 1 and 7). (The world had bounded the hole at 30 s, because a
+/// data-only black hole whose small probes answered left the direct path
+/// trusted and the transfer waited it out.)
 #[test]
 fn test_relay_rescues_a_blackholed_direct_data_path() {
     let mut cfg = fleet_config(2_026_122, vec![]);
@@ -1040,14 +1041,6 @@ fn test_relay_rescues_a_blackholed_direct_data_path() {
                 a: "alpha".to_string(),
                 b: "bravo".to_string(),
                 active: true,
-            },
-        },
-        ScheduledFault {
-            at_ms: 41_000,
-            fault: Fault::BlackholeData {
-                a: "alpha".to_string(),
-                b: "bravo".to_string(),
-                active: false,
             },
         },
     ];

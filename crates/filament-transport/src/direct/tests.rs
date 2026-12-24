@@ -1704,11 +1704,14 @@ async fn the_queue_bound_costs_a_fast_path_nothing() {
 /// end sends to the gate's address goes to the other end and back, until
 /// `silence` drops everything both ways (a path that stopped answering:
 /// Wi-Fi gone, a firewall, a NAT that forgot the mapping); `restore` carries
-/// it again. Counts the bytes it carried, so a test can see which path the
-/// session rides.
+/// it again; `black_hole_above` drops only the datagrams longer than a size
+/// both ways (an MTU black hole: small datagrams pass, full-size ones die).
+/// Counts the bytes it carried, so a test can see which path the session
+/// rides.
 struct Gate {
     addr: SocketAddr,
     silent: Arc<AtomicBool>,
+    largest: Arc<std::sync::atomic::AtomicUsize>,
     carried: Arc<std::sync::atomic::AtomicU64>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1733,10 +1736,11 @@ impl Gate {
         let addr = outside.local_addr().expect("gate addr");
         let near = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
         let silent = Arc::new(AtomicBool::new(false));
+        let largest = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         let carried = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut pacers = Vec::new();
         let mut forward = |from: Arc<tokio::net::UdpSocket>, to: Arc<tokio::net::UdpSocket>, outward: bool| {
-            let (near, silent, carried) = (near.clone(), silent.clone(), carried.clone());
+            let (near, silent, largest, carried) = (near.clone(), silent.clone(), largest.clone(), carried.clone());
             let paced = shape.map(|shape| {
                 let (q, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
                 let to = to.clone();
@@ -1761,7 +1765,7 @@ impl Gate {
                     } else {
                         *near.lock().unwrap()
                     };
-                    if silent.load(Ordering::Relaxed) {
+                    if silent.load(Ordering::Relaxed) || n > largest.load(Ordering::Relaxed) {
                         continue;
                     }
                     if let Some(dest) = dest {
@@ -1780,11 +1784,15 @@ impl Gate {
         };
         let mut tasks = vec![forward(outside.clone(), inside.clone(), true), forward(inside, outside, false)];
         tasks.extend(pacers);
-        Self { addr, silent, carried, tasks }
+        Self { addr, silent, largest, carried, tasks }
     }
 
     fn silence(&self) {
         self.silent.store(true, Ordering::Relaxed);
+    }
+
+    fn black_hole_above(&self, len: usize) {
+        self.largest.store(len, Ordering::Relaxed);
     }
 
     fn restore(&self) {
@@ -1991,6 +1999,69 @@ async fn a_stream_continues_over_the_relay_when_the_direct_path_goes_silent() {
     })
     .await
     .expect("the failover test did not finish within 90 s");
+}
+
+/// A path is trusted only for what it is proven to carry: an MTU black hole
+/// on the direct path (datagrams up to 1000 bytes pass, every longer one
+/// dies, both ways) in the middle of a stream. The session's full-size
+/// datagrams die there while its small probes pass, so the direct path must
+/// lose trust and the stream carry on over the relay, every byte in order,
+/// under the same connection.
+///
+/// Before, the path probes were 70 bytes: the black hole answered every one,
+/// the direct path stayed trusted, and the stream stalled on it for good
+/// (quinn's own black-hole fallback, 1200 bytes, is still above the hole).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full_size_datagrams() {
+    use sha2::Digest;
+    const STEP: std::time::Duration = std::time::Duration::from_secs(20);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let p = TwoPaths::start("black-hole-secret").await;
+        let ids = (p.a_conn.stable_id(), p.b_conn.stable_id());
+        let (mut a_send, mut a_recv) = tokio::time::timeout(STEP, p.a_conn.open_bi())
+            .await
+            .expect("no stream opened within the step")
+            .expect("open stream");
+        tokio::time::timeout(STEP, a_send.write_all(b"hello")).await.expect("hello not written").expect("write hello");
+        let (mut b_send, mut b_recv) = tokio::time::timeout(STEP, p.b_conn.accept_bi())
+            .await
+            .expect("no stream within the step")
+            .expect("accept stream");
+        let mut hello = [0u8; 5];
+        tokio::time::timeout(STEP, b_recv.read_exact(&mut hello)).await.expect("hello not read").expect("read hello");
+
+        let data = pattern(4 * 1024 * 1024, 0xb1ac);
+        let half = data.len() / 2;
+        let mut got = vec![0u8; data.len()];
+        let (wrote, read) = tokio::join!(
+            tokio::time::timeout(STEP, b_send.write_all(&data[..half])),
+            tokio::time::timeout(STEP, a_recv.read_exact(&mut got[..half])),
+        );
+        wrote.expect("the first half was not written").expect("write first half");
+        read.expect("the first half did not arrive").expect("read first half");
+
+        p.gate.black_hole_above(1000);
+        let (wrote, read) = tokio::join!(
+            async {
+                tokio::time::timeout(STEP, b_send.write_all(&data[half..])).await?.expect("write second half");
+                b_send.finish().expect("finish");
+                Ok::<_, tokio::time::error::Elapsed>(())
+            },
+            tokio::time::timeout(STEP, a_recv.read_exact(&mut got[half..])),
+        );
+        wrote.expect("the second half was not written after the direct path black-holed full-size datagrams");
+        read.expect("the stream delivered nothing more after the direct path black-holed full-size datagrams")
+            .expect("read second half");
+        assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived, in order");
+        assert_eq!(
+            p.route(),
+            (path_socket::Route::Relay, path_socket::Route::Relay),
+            "both ends send on the relay while the direct path black-holes full-size datagrams"
+        );
+        p.assert_one_session(ids.0, ids.1);
+    })
+    .await
+    .expect("the black-hole test did not finish within 90 s");
 }
 
 /// The other half of step 2: once the direct path answers again the session
