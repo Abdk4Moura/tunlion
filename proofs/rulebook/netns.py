@@ -229,9 +229,17 @@ class NetnsMesh(LocalMesh):
 
 
     def _dns(self, a, b, names):
-        """a resolves b's signed name through the daemon's responder."""
+        """a resolves b's signed name through the daemon's responder. None
+        when this lane cannot observe it: on the userspace netstack the
+        responder has no route from the namespace (names_svc: nothing to
+        register with the OS), and the proxy's only answer is a connection
+        through a live link, which is `l3` again, not name resolution. A
+        name the responder serves from memory with no link (two devices that
+        met, now cut apart by a partition or by two builds) is not
+        observable there, so the lane omits `dns` rather than report reach
+        under its name."""
         if os.environ.get("RULEBOOK_L3") == "userspace":
-            return self._by_name_over_proxy(a, b, names)
+            return None
         target = names.get(a, {}).get(b)
         st = self.j(self.devs[a], ["status"])
         label = (st.get("names") or {}).get("label")
