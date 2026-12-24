@@ -1420,7 +1420,7 @@ impl RecvLoop<'_> {
                     }
                     if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
                         if super::control_links::check_peer_cut(access_cache, &dk) {
-                            super::control_links::drop_cut_link_on_bind(conn, &from, access_cache, log.as_ref());
+                            conn.cut_link(&from);
                             return Ok(Step::NextPass);
                         }
                     }
