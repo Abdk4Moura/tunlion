@@ -2022,3 +2022,45 @@ async fn path_mtu_discovery_stops_at_what_the_relay_path_carries() {
     );
     assert_eq!(a.stats().path.current_mtu, SESSION_MAX_UDP_PAYLOAD, "the direct path's MTU went past the relay's");
 }
+
+/// Data on a primary link has one way out: its stream's own QUIC stream
+/// (`DataStreams`). The relay-to-direct upgrade hook
+/// (`TUNLION_TEST_DIRECT_UNBLOCK_MS`, the direct-flap gates) wrote its data
+/// frames through a path that named the data lane without a stream, and
+/// every one failed: "a data-lane write names its stream".
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_data_frame_through_the_upgrade_hook_arrives_on_its_stream() {
+    // The hook lifts its freeze for links born after 1 ms of uptime, so every
+    // link of this process takes the hook's path; once fixed, that path is
+    // the one every data frame takes.
+    std::env::set_var("TUNLION_TEST_DIRECT_UNBLOCK_MS", "1");
+    // Uptime is counted from the clock's first reading; the handshake below
+    // takes longer than the 1 ms the lift waits for.
+    let _ = now_ms();
+    let ((a_conn, a_s, a_r), (b_conn, b_s, b_r)) = connected_pair().await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_s, a_r, a_tx, false, None, true, None);
+    let _b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, None, true, None);
+    tokio::time::timeout(std::time::Duration::from_secs(10), a.send_frame(0x8000_0003, 0, b"through the hook"))
+        .await
+        .expect("the hook's data write did not finish within 10 s")
+        .expect("the hook's data write failed");
+    assert!(direct_unblock_after_ms().is_some_and(|after| now_ms() >= after), "the hook's lift is in force");
+    let got = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let ev = b_rx.recv().await.expect("receiver events");
+            let ev = match ev {
+                crate::net::Ev::Sourced { inner, .. } => *inner,
+                other => other,
+            };
+            if let crate::net::Ev::Chunk(_, 0x8000_0003, _, data) = ev {
+                break data;
+            }
+        }
+    })
+    .await
+    .expect("the frame never arrived");
+    assert_eq!(&got[..], b"through the hook");
+}
