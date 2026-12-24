@@ -936,11 +936,12 @@
       ]
     },
     "data_stream": {
-      "says": "Which QUIC stream a direct link data-lane write rides: the stream of its own L2 stream (sid), so one stream queued bulk never delays another stream bytes (a shell echo beside an exec output). Order holds within a sid.",
+      "says": "Which QUIC stream a direct link data-lane write rides: the stream of its own L2 stream (sid), so one stream queued bulk never delays another stream bytes (a shell echo beside an exec output). Order holds within a sid. A message that ends a stream rides that stream, after its data: the stream it names, or for a pty-close the input stream of its session (DataStreams::follows).",
       "model": null,
-      "model_gap": "transport scheduling is below the rule-book model; held by crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk (a 1 Mbit/s user-space bottleneck) and the slow-link gate S2",
+      "model_gap": "transport scheduling is below the rule-book model; held by crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk (a 1 Mbit/s user-space bottleneck) and the slow-link gate S2 and direct::tests::input_written_before_a_pty_close_arrives_before_it",
       "code": [
-        "crates/filament-transport/src/direct.rs::stream_for"
+        "crates/filament-transport/src/direct.rs::stream_for",
+        "crates/filament-transport/src/direct.rs::follows"
       ],
       "guard": "crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk",
       "second_sources": [

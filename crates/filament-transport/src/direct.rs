@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -630,7 +631,13 @@ const DATA_STREAMS_MAX: usize = 64;
 struct DataStreams {
     /// Open streams, least recently written first: (sid, stream, ended).
     open: Vec<(u32, Arc<Mutex<SendStream>>, bool)>,
+    /// The PTY sessions this end opened on the link, oldest first, with the
+    /// stream their input rides: a `pty-close` names its session, not a sid.
+    sessions: VecDeque<(String, u32)>,
 }
+
+/// The PTY sessions a link remembers for [`DataStreams::follows`].
+const SESSIONS_MAX: usize = 256;
 
 impl DataStreams {
     /// THE decision of which stream a data-lane write for `sid` rides: the
@@ -657,12 +664,48 @@ impl DataStreams {
         out
     }
 
+    /// THE decision of which data stream a control message must follow: a
+    /// message that ends a stream (`lane::control_lane`) follows the data
+    /// this end wrote on it, so it rides that stream and arrives after every
+    /// byte written before it. The stream is the one it names (`sid`), or for
+    /// a `pty-close` the input stream of the session it names, from that
+    /// session's `pty-open` on this link. `None`: the control stream (not a
+    /// close, or a session this end opened no stream for on this link, so no
+    /// input of it is here to overtake).
+    fn follows(&mut self, msg: &Value) -> Option<u32> {
+        let kind = msg["type"].as_str().unwrap_or("");
+        if kind == "pty-open" {
+            if let (Some(session), Some(sid)) = (msg["session"].as_str(), sid_of(msg)) {
+                self.sessions.retain(|(s, _)| s != session);
+                if self.sessions.len() >= SESSIONS_MAX {
+                    self.sessions.pop_front();
+                }
+                self.sessions.push_back((session.to_string(), sid));
+            }
+            return None;
+        }
+        if control_lane(kind, true) != Lane::Bulk {
+            return None;
+        }
+        if let Some(sid) = sid_of(msg) {
+            return Some(sid);
+        }
+        let session = msg["session"].as_str()?;
+        let i = self.sessions.iter().position(|(s, _)| s == session)?;
+        self.sessions.remove(i).map(|(_, sid)| sid)
+    }
+
     /// `sid` sent its end (an empty data frame, or a message that ends it).
     fn ended(&mut self, sid: u32) {
         if let Some(e) = self.open.iter_mut().find(|(s, _, _)| *s == sid) {
             e.2 = true;
         }
     }
+}
+
+/// The L2 stream a message names.
+fn sid_of(msg: &Value) -> Option<u32> {
+    msg["sid"].as_u64().and_then(|s| u32::try_from(s).ok())
 }
 
 /// Does this data frame end its stream? An empty payload is the L2 mux's
@@ -923,13 +966,11 @@ impl DirectTransport {
 impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
-        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.primary);
-        // A close follows its stream's data, on that stream's data lane. One
-        // that names no stream (`pty-close` names a session) ends a session,
-        // not a stream of data here: it rides the control stream.
-        match (lane, msg["sid"].as_u64().and_then(|s| u32::try_from(s).ok())) {
-            (Lane::Bulk, Some(sid)) => self.write_data_lane_control(sid, text.as_bytes()).await,
-            _ => self.write_framed_inner(Lane::Control, KIND_CONTROL, text.as_bytes(), false).await,
+        // A close follows its stream's data, on that stream (`follows`).
+        let follows = if self.primary { self.data.lock().await.follows(msg) } else { None };
+        match follows {
+            Some(sid) => self.write_data_lane_control(sid, text.as_bytes()).await,
+            None => self.write_framed_inner(Lane::Control, KIND_CONTROL, text.as_bytes(), false).await,
         }
     }
 

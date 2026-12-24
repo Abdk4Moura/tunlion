@@ -1396,3 +1396,65 @@ async fn a_streams_few_bytes_do_not_wait_behind_another_streams_bulk() {
     .await
     .expect("the lanes test did not finish within 60 s");
 }
+
+/// A shell fed input and then hung up, over a 1 Mbit/s bottleneck: the
+/// client opens a PTY session, writes 128 KiB of input on its stream (a
+/// paste), and sends `pty-close` naming the session, as the CLI and the warm
+/// PTY bridge send it. The acceptor acts on the close when it reads it, so
+/// every input byte written before the close must have arrived by then.
+///
+/// The close rode the control stream, which quinn sends ahead of the data
+/// streams: it arrived while most of the paste was still queued, and the
+/// shell was killed with that input unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_written_before_a_pty_close_arrives_before_it() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (a_ep, _) = bind_endpoint().expect("client endpoint");
+        let (b_ep, b_port) = bind_endpoint().expect("acceptor endpoint");
+        let shaper = Shaper::start(b_port, 125_000).await;
+        let dialing = a_ep.connect(shaper.addr, "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+        );
+        let tkey = transport_key("pty-close-secret");
+        let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+        let (a_s, a_r) = a_auth.expect("client auth");
+        let (b_s, b_r) = b_auth.expect("acceptor auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = make_transport("b".into(), a_conn, a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let _b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
+
+        const SID: u32 = 0x8000_0007;
+        a.send_control(&serde_json::json!({
+            "type": "pty-open", "sid": SID, "session": "s1", "cols": 80, "rows": 24, "term": "xterm"
+        }))
+        .await
+        .expect("pty-open");
+        let chunk = vec![b'x'; 8 * 1024];
+        let total = 16 * chunk.len();
+        for i in 0..16u64 {
+            a.send_frame(SID, i * chunk.len() as u64, &chunk).await.expect("input frame");
+        }
+        a.send_control(&serde_json::json!({ "type": "pty-close", "session": "s1" }))
+            .await
+            .expect("pty-close");
+        let mut got = 0usize;
+        loop {
+            let ev = b_rx.recv().await.expect("acceptor events");
+            let ev = match ev {
+                crate::net::Ev::Sourced { inner, .. } => *inner,
+                other => other,
+            };
+            match ev {
+                crate::net::Ev::Chunk(_, SID, _, data) => got += data.len(),
+                crate::net::Ev::Control(_, v) if v["type"] == "pty-close" => break,
+                _ => {}
+            }
+        }
+        assert_eq!(got, total, "the pty-close arrived with {got} of the {total} input bytes written before it");
+    })
+    .await
+    .expect("the pty-close test did not finish within 60 s");
+}
