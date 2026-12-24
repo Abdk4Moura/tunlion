@@ -344,12 +344,14 @@ fn test_fleet_daemons_verify_each_others_hello() {
     assert!(verified >= 2, "no fleet-hello was verified");
 }
 
-/// A mesh member whose link drops is redialled, within a bound, once it can
-/// be reached again: "which peers this device keeps linked" includes its
-/// fleet members, whatever dial holds them. alpha and bravo are partitioned
-/// for a stretch long enough to retire their link (30 s: past the transport's
-/// 21 s idle timeout, since a Down verdict alone keeps an open transport),
-/// then healed; a fresh admission between them must follow the heal.
+/// A mesh member partitioned for 30 s keeps its session, restated for owner
+/// decision 1 (a session never expires while both daemons run): it asserted
+/// that the link, retired past the transport's 21 s idle timeout, was
+/// redialled within the bound of the heal (a fresh admission). The session
+/// is paused by the silence, never closed or rebuilt: the same link (the same
+/// pid, opened once on each end, never closed, no second link built) is Up
+/// again within the bound of the heal, and both daemons answer cap-status
+/// before the partition and after the heal.
 #[test]
 fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
     let heal_ms = 40_000u64;
@@ -364,20 +366,28 @@ fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
         at_ms: heal_ms,
         fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
     });
+    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + bound_ms)];
+    cfg.cap_status_queries = vec![("alpha".to_string(), 9_000), ("bravo".to_string(), heal_ms + bound_ms)];
     let out = SimWorld::run(cfg);
-    let admitted = |from: u64, to: u64| {
-        out.events
+    let up_pid = |i: usize| -> Option<String> {
+        out.list_warm_results[i].response["links"]
+            .as_array()?
             .iter()
-            .filter(|e| e.at_ms >= from && e.at_ms < to)
-            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
-            .count()
+            .find(|l| l["name"] == "bravo" && l["state"] == "up")
+            .and_then(|l| l["pid"].as_str().map(str::to_string))
     };
-    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
-    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
-    assert!(
-        admitted(heal_ms, heal_ms + bound_ms) > 0,
-        "the dropped member link was not redialled within {bound_ms} ms of the heal"
+    let before = up_pid(0).expect("bravo must be Up before the partition: the world is vacuous");
+    assert_eq!(
+        up_pid(1).as_deref(),
+        Some(before.as_str()),
+        "the session was not Up again within {bound_ms} ms of the heal: {:?}",
+        out.list_warm_results[1]
     );
+    assert_eq!(out.cap_status_results.len(), 2);
+    for res in &out.cap_status_results {
+        assert_eq!(res.response["ok"], true, "cap status failed across the partition: {res:?}");
+    }
+    assert_one_session_throughout(&out, "alpha", "bravo", 60_000);
 }
 
 /// A mesh member partitioned for less than the transport's idle timeout
