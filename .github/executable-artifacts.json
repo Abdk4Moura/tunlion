@@ -1632,6 +1632,19 @@
       "invoked_by": []
     },
     {
+      "path": "cli/tests/slow-link-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "sudo env TUNLION_BIN=target/release/tunlion TUNLION_TEST_VENV=python3 RATE=256kbit VARIANT=direct bash cli/tests/slow-link-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "linux-netns"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
       "path": "cli/tests/lib/ceremony.sh",
       "disposition": "support",
       "invoked_by": [
