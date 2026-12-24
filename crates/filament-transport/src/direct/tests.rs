@@ -2194,9 +2194,20 @@ async fn a_data_frame_through_the_upgrade_hook_arrives_on_its_stream() {
 /// congestion window until its backed-off probe timer fired, about ten
 /// seconds after the switch; the answers waited behind it and the verdict
 /// went Down.
+///
+/// The silence must also stay under the slow-link gate's probe deadline
+/// (`PROBE_DEADLINE`): the gate's probe (`probe()` in
+/// cli/tests/slow-link-gates.sh) is a warm `exec m1 -- true` started every
+/// second during the bulk, failed when it exits non-zero, and the daemon
+/// fails a warm exec whose open is not acknowledged within
+/// `answer_wait(EXEC_ACK_WAIT, rtt)` (crates/filament-peerloop/src/l2/
+/// warm_exec.rs: `EXEC_ACK_WAIT`, 10 s, plus three round trips; the CLI
+/// waits 15 s for the daemon's first line and the gate 120 s, both longer).
+/// The 10 s floor is the deadline a probe opened at the cut must beat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down() {
     const DOWN: std::time::Duration = std::time::Duration::from_secs(9);
+    const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
     const BEAT: std::time::Duration = std::time::Duration::from_secs(2);
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         // The gate's direct path at 1 Mbit/s, 100 ms each way.
@@ -2283,6 +2294,10 @@ async fn the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_d
         assert!(
             silent < DOWN,
             "the heartbeat went unanswered for {silent:?} across the switch to the relay: the verdict says Down at {DOWN:?}"
+        );
+        assert!(
+            silent < PROBE_DEADLINE,
+            "the heartbeat went unanswered for {silent:?} across the switch to the relay: a warm exec opened at the cut fails at {PROBE_DEADLINE:?}"
         );
         writer.abort();
         reader.abort();
