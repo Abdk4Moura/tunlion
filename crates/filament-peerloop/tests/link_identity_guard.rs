@@ -97,22 +97,10 @@ fn every_device_key_binding_asks_the_one_decision() {
         if rel.contains("/tests/") || rel.ends_with("tests.rs") {
             continue;
         }
-        // Production code only: a `#[cfg(test)] mod` block (to its closing
-        // brace at column 0) is skipped.
-        let lines: Vec<&str> = text.lines().collect();
-        let mut in_tests = false;
-        let mut test_lines = vec![false; lines.len()];
+        let prod = tunlion_source_scan::production(&text);
+        let lines: Vec<&str> = prod.lines().collect();
         for (i, line) in lines.iter().enumerate() {
-            if !in_tests && line.starts_with("mod ") && i > 0 && lines[i - 1].trim() == "#[cfg(test)]" {
-                in_tests = true;
-            }
-            test_lines[i] = in_tests;
-            if in_tests && *line == "}" {
-                in_tests = false;
-            }
-        }
-        for (i, line) in lines.iter().enumerate() {
-            if test_lines[i] || !BINDERS.iter().any(|b| line.contains(b)) || line.trim_start().starts_with("//") {
+            if !BINDERS.iter().any(|b| line.contains(b)) || line.trim_start().starts_with("//") {
                 continue;
             }
             let start = (0..=i).rev().find(|&j| lines[j].trim_start().starts_with("pub fn ") || lines[j].trim_start().starts_with("fn ") || lines[j].trim_start().starts_with("pub(crate) fn ") || lines[j].trim_start().starts_with("pub async fn ") || lines[j].trim_start().starts_with("async fn ")).unwrap_or(0);
