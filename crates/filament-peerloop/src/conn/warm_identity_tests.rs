@@ -6210,7 +6210,7 @@ async fn offer_from(conn: &Conn, pid: &str, pc: u32) -> Value {
     let ld = offerer.raw_pc().local_description().await.expect("offer");
     json!({
         "from": pid,
-        "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld }
+        "data": { "type": "description", "link": 2, "uid": "cli-l2-far", "pc": pc, "description": ld }
     })
 }
 
@@ -6356,7 +6356,7 @@ async fn live_offerer(conn: &Conn, pc: u32) -> (Arc<net::Peer>, mpsc::UnboundedR
     let mut done = offerer.raw_pc().gathering_complete_promise().await;
     tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("offerer gathered");
     let ld = offerer.raw_pc().local_description().await.expect("offer");
-    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld } });
+    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "link": 2, "uid": "cli-l2-far", "pc": pc, "description": ld } });
     (offerer, orx, offer)
 }
 
@@ -6384,7 +6384,7 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("responder gathered");
     let answer = responder.raw_pc().local_description().await.expect("answer");
     second_offerer
-        .handle_signal(json!({ "type": "description", "uid": "zz-me", "pc": 7, "description": answer }))
+        .handle_signal(json!({ "type": "description", "link": 2, "uid": "zz-me", "pc": 7, "description": answer }))
         .await
         .expect("answer applies");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -11180,14 +11180,14 @@ async fn the_cli_offerer_answers_a_browser_renegotiation_as_dtls_server() {
     browser.set_remote_description(offer).await.expect("offer applies");
     let answer = browser.create_answer(None).await.expect("answer");
     browser.set_local_description(answer.clone()).await.expect("answer set");
-    cli.handle_signal(json!({ "type": "description", "description": answer }))
+    cli.handle_signal(json!({ "type": "description", "link": 2, "description": answer }))
         .await
         .expect("answer applies");
 
     let reoffer = browser.create_offer(None).await.expect("renegotiation offer");
     browser.set_local_description(reoffer.clone()).await.expect("reoffer set");
     let _ = cli
-        .handle_signal(json!({ "type": "description", "description": reoffer }))
+        .handle_signal(json!({ "type": "description", "link": 2, "description": reoffer }))
         .await;
     // The answer may finish off the inline budget; wait for it, bounded.
     let mut reanswer = None;

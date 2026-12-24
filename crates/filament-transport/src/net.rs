@@ -1837,6 +1837,9 @@ struct PcWorker {
     pc: std::sync::Weak<RTCPeerConnection>,
     state: Arc<Mutex<PeerSignalState>>,
     fps: Arc<Mutex<(Option<String>, Option<String>)>>,
+    /// The connection's link key exchange state: a description of another
+    /// link version is refused into it (`kex::description_version`).
+    kex: Arc<std::sync::Mutex<LinkKex>>,
     sio: Client,
     generation: u32,
     #[cfg(test)]
@@ -2115,6 +2118,7 @@ impl Peer {
             pc: Arc::downgrade(&pc),
             state: state.clone(),
             fps: fps.clone(),
+            kex: kex.clone(),
             sio: sio.clone(),
             generation,
             #[cfg(test)]
@@ -2140,7 +2144,7 @@ impl Peer {
             } else {
                 sio.emit(
                     "signal",
-                    json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
+                    json!({ "to": peer_id, "data": { "type": "description", "link": kex::VERSION, "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
                 )
                 .await
                 .ok();
@@ -2667,7 +2671,7 @@ impl PcWorker {
                         .sio
                         .emit(
                             "signal",
-                            json!({ "to": self.id, "data": { "type": "description", "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
+                            json!({ "to": self.id, "data": { "type": "description", "link": kex::VERSION, "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
                         )
                         .await;
                 }
@@ -2681,6 +2685,14 @@ impl PcWorker {
                 let desc: RTCSessionDescription =
                     serde_json::from_value(data["description"].clone())
                         .context("parse remote description")?;
+                // A peer of another link version is refused before its
+                // description is applied, from either role, as the key
+                // exchange refuses it: said, held for the link, the
+                // connection closed.
+                if let Err(why) = kex::description_version(data["link"].as_u64()) {
+                    refuse_link(&self.id, &KexFailure::Refused(why), &self.kex, &self.pc);
+                    return Ok(SignalOutcome::Handled);
+                }
                 let is_offer = desc.sdp_type.to_string() == "offer";
                 let state = pc.signaling_state();
                 if desc.sdp_type == RTCSdpType::Offer && state != RTCSignalingState::Stable {
@@ -2744,7 +2756,7 @@ impl PcWorker {
                     self.sio
                         .emit(
                             "signal",
-                            json!({ "to": self.id, "data": { "type": "description", "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
+                            json!({ "to": self.id, "data": { "type": "description", "link": kex::VERSION, "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
                         )
                         .await
                         .ok();
@@ -3988,7 +4000,7 @@ mod negotiation_off_loop_tests {
         let offerer = peer(false).await;
         let answerer = peer(true).await;
         let offer = offerer.raw_pc().local_description().await.expect("offer");
-        let signal = json!({ "type": "description", "pc": 1, "description": offer });
+        let signal = json!({ "type": "description", "link": kex::VERSION, "pc": 1, "description": offer });
         assert!(matches!(answerer.handle_signal(signal).await, Ok(SignalOutcome::Handled)));
         // Synchronous to the caller on the happy path: the answer is in force
         // when handle_signal returns, as it was when it ran inline.
@@ -4001,13 +4013,33 @@ mod negotiation_off_loop_tests {
         assert_eq!(answerer.negotiation_backlog(), 0);
     }
 
+    /// A description from a build before the link version field (it ran
+    /// version 1) is refused before it is applied, from either role, with the
+    /// key exchange's version sentence held for the link. Without it the end
+    /// that offered the key exchange to an old answerer learned nothing: the
+    /// old end closed the channel on the version 2 offer, and `add` said "the
+    /// other device disconnected" (mesh-matrix fleet_mixed, cross_join).
+    #[tokio::test]
+    async fn a_description_of_the_build_before_is_refused_with_the_version_sentence() {
+        let offerer = peer(false).await;
+        let answerer = peer(true).await;
+        let offer = offerer.raw_pc().local_description().await.expect("offer");
+        let old = json!({ "type": "description", "pc": 1, "description": offer });
+        assert!(matches!(answerer.handle_signal(old).await, Ok(SignalOutcome::Handled)));
+        assert_eq!(
+            answerer.refusal().as_deref(),
+            Some("the other device runs version 1 of the link key exchange, this one runs 2; update both devices")
+        );
+        assert!(answerer.raw_pc().local_description().await.is_none(), "an old description was answered");
+    }
+
     #[tokio::test]
     async fn glare_is_still_reported_to_the_caller() {
         // A polite peer holding its own local offer must hand a colliding
         // offer back to its owner, who rebuilds it as a responder.
         let other = peer(false).await;
         let offer = other.raw_pc().local_description().await.expect("offer");
-        let signal = json!({ "type": "description", "pc": 1, "description": offer });
+        let signal = json!({ "type": "description", "link": kex::VERSION, "pc": 1, "description": offer });
         let p = peer(true).await;
         let own = p.raw_pc().create_offer(None).await.expect("own offer");
         p.raw_pc().set_local_description(own).await.expect("have-local-offer");

@@ -219,6 +219,20 @@ pub fn answer_with_coins(
     Ok((frame(ANSWER, ct.as_slice()), keys))
 }
 
+/// The link version a WebRTC description signal names (`link`), checked
+/// before the description is applied: any other is refused as
+/// `Version(theirs)`. A description without the field is from a build before
+/// the field, which ran version 1. The offerer of the key exchange learns a
+/// peer's version here, from either role: from the key exchange it learns
+/// nothing when an old answerer closes the channel on its offer. Pure.
+pub fn description_version(link: Option<u64>) -> Result<(), ChannelError> {
+    match link {
+        Some(v) if v == u64::from(VERSION) => Ok(()),
+        Some(v) => Err(ChannelError::Version(u8::try_from(v).unwrap_or(u8::MAX))),
+        None => Err(ChannelError::Version(1)),
+    }
+}
+
 /// What an answerer sends an offerer of another version before it closes: an
 /// answer header with no body. Every version parses the version byte before
 /// the length (`parse`), so the offerer refuses it as `Version(VERSION)` and

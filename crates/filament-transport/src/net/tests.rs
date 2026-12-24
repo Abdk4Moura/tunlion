@@ -1159,6 +1159,9 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         [
             "raw.write_data_channel(&message, false).await?;",
             "raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;",
+            // The key exchange's refusal of another version: the answer header
+            // naming this end's version (an_offerer_of_another_version_hears_which_version_refused_it).
+            "let _ = raw.write_data_channel(&Bytes::from(kex::version_reply()), false).await;",
             "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
         ],
         "the raw channel primitive escaped write_raw and the key exchange"

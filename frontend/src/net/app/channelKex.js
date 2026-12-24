@@ -12,6 +12,10 @@
 // Pure apart from what is injected: `api` is the wasm module's exports,
 // `send(bytes)` writes one raw message, and the timers can be replaced in tests.
 
+/** The link version (the CLI's `channel::VERSION`): every description signal
+ * names it as `link`, and a CLI refuses a description of another. */
+export const LINK_VERSION = 2
+
 /** How long the exchange may take once the channel is open (the CLI's KEX_DEADLINE). */
 export const KEX_DEADLINE_MS = 20000
 

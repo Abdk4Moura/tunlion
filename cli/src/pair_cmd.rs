@@ -2178,8 +2178,10 @@ async fn pair_with_purpose(
         // The ceremony's link refused (a device of another link protocol
         // version): kept, because the link is gone by the time the fail-fast
         // budget below ends the ceremony, and it is why setup failed.
-        if let Some(why) = pake_peer.as_deref().and_then(|pid| conn.link_refusal(pid)) {
-            link_refused = Some(why);
+        // Before any PAKE frame (an old device closes on the first one) the
+        // partner is not known: any refused link of this ceremony is the one.
+        if link_refused.is_none() {
+            link_refused = conn.ceremony_refusal(pake_peer.as_deref());
         }
         // Fail fast: the code was claimed but the ceremony didn't finish in
         // time, the peer disconnected or never connected.

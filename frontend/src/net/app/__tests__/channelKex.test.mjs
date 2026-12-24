@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import initPake, * as api from '../../../pake/filament_pake.js'
-import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../channelKex.js'
+import { ChannelKex, openSealed, KEX_DEADLINE_MS, LINK_VERSION } from '../channelKex.js'
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url))
 await initPake({ module_or_path: readFileSync(here('../../../pake/filament_pake_bg.wasm')) })
@@ -149,6 +149,10 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   check('  and the offer goes out', sent.length === 1 && sent[0][0] === 0x54)
   k.cancel()
 }
+
+// The description's link version is the exchange's: the version byte of the
+// shared vectors' offer (the CLI refuses a description of another).
+check('the description names the exchange version', LINK_VERSION === parseInt(V.offer.slice(8, 10), 16))
 
 if (!ok) { console.log('FAIL'); process.exit(1) }
 console.log('channel key exchange (browser): all checks pass')

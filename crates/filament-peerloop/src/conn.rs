@@ -2197,6 +2197,17 @@ impl Conn {
         self.links.get(pid).and_then(|l| l.peer.as_ref()).and_then(|p| p.refusal())
     }
 
+    /// Why a pairing ceremony's link was refused: the partner's link once the
+    /// partner is known, else any link this command holds or held that was
+    /// refused (a command's connection holds only its ceremony's links).
+    pub fn ceremony_refusal(&self, partner: Option<&str>) -> Option<String> {
+        match partner {
+            Some(pid) => self.link_refusal(pid),
+            None => self.links.keys().find_map(|pid| self.link_refusal(pid)),
+        }
+        .or_else(|| self.refused.values().max_by_key(|h| h.at).map(|h| h.why.clone()))
+    }
+
     /// Record the refusal of a cut or revoked key on `pid`'s link, once per
     /// link it ends, with everything known now: the key, and the name the peer
     /// claimed (its hello's, else the name it announced in its presence; never

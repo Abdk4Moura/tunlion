@@ -103,7 +103,7 @@ async fn description(p: &Peer, pc: u32) -> Value {
     let mut complete = p.raw_pc().gathering_complete_promise().await;
     tokio::time::timeout(CONNECT, complete.recv()).await.expect("ICE gathering never completed");
     let ld = p.raw_pc().local_description().await.expect("local description");
-    json!({ "type": "description", "uid": "u", "pc": pc, "description": ld })
+    json!({ "type": "description", "link": 2, "uid": "u", "pc": pc, "description": ld })
 }
 
 struct Side {
