@@ -2215,3 +2215,50 @@ async fn the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_d
     .await
     .expect("the heartbeat failover test did not finish within 120 s");
 }
+
+/// Owner decision 1 (docs/design/durable-peer-session.md 8): a session
+/// never expires while both daemons run. Every path between the two ends
+/// goes silent for longer than QUIC's idle timeout used to allow (21 s), then
+/// carries again: the session is the same, and a stream opened before the
+/// silence delivers after it.
+///
+/// Before, quinn closed the connection 21 s into the silence and everything
+/// on it ended with it.
+#[tokio::test]
+async fn a_session_outlives_a_silence_longer_than_the_old_idle_timeout() {
+    const STEP: std::time::Duration = std::time::Duration::from_secs(20);
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let (a_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (b_ep, b_port) = bind_endpoint().expect("acceptor endpoint");
+        let gate = Gate::start(b_port).await;
+        let dialing = a_ep.connect(gate.addr, "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::time::timeout(STEP, async {
+            tokio::join!(
+                async { dialing.await.expect("dial handshake") },
+                async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+            )
+        })
+        .await
+        .expect("no handshake");
+        let (mut a_send, mut a_recv) = tokio::time::timeout(STEP, a_conn.open_bi()).await.expect("open").expect("open");
+        tokio::time::timeout(STEP, a_send.write_all(b"before")).await.expect("write").expect("write");
+        let (mut b_send, mut b_recv) = tokio::time::timeout(STEP, b_conn.accept_bi()).await.expect("accept").expect("accept");
+        let mut buf = [0u8; 6];
+        tokio::time::timeout(STEP, b_recv.read_exact(&mut buf)).await.expect("read").expect("read");
+
+        gate.silence();
+        // allowance: time (a silence longer than the old idle timeout is the subject)
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        gate.restore();
+
+        tokio::time::timeout(STEP, b_send.write_all(b"after!")).await.expect("write after").expect("write after");
+        tokio::time::timeout(STEP, a_recv.read_exact(&mut buf))
+            .await
+            .expect("the stream delivered nothing after the silence")
+            .expect("the session ended in the silence");
+        assert_eq!(&buf, b"after!");
+        assert!(a_conn.close_reason().is_none() && b_conn.close_reason().is_none(), "the session ended in the silence");
+    })
+    .await
+    .expect("the silence test did not finish within 120 s");
+}
