@@ -57,8 +57,30 @@ fn every_build_asks_the_one_decision() {
     assert!(hits.is_empty(), "a link started outside the decision's two entry points: {hits:#?}");
 }
 
+/// A LAN link asks the decision by device: its local id names nothing yet,
+/// so `on_linked` asks `may_build_link_keyed` with the pair secret it was
+/// keyed by, and which device a link is has one answer,
+/// `identity::device_of`, defined once.
+#[test]
+fn a_lan_link_asks_the_decision_by_device() {
+    let lan = tunlion_source_scan::workspace_read("crates/filament-peerloop/src/lan_glue.rs");
+    assert!(
+        body(&lan, "on_linked").contains("conn.may_build_link_keyed("),
+        "on_linked must ask `may_build_link_keyed` before seeding a LAN link"
+    );
+    let defs: Vec<String> = tunlion_source_scan::workspace_sources(&["crates", "cli/src"])
+        .into_iter()
+        .filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("tests.rs"))
+        .filter(|(_, text)| {
+            tunlion_source_scan::fn_spans(&tunlion_source_scan::production_keeping_lines(text)).iter().any(|f| f.name == "device_of")
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    assert_eq!(defs, ["crates/filament-peerloop/src/identity.rs".to_string()], "`device_of` is defined once");
+}
+
 /// The decision is made once: `resilience::may_build_link` is read only by
-/// `Conn::may_build_link`, and the stall ladder's choice of a rung only by
+/// `Conn::may_build_link_to`, and the stall ladder's choice of a rung only by
 /// `correct_stall`.
 #[test]
 fn the_decision_is_made_once() {
@@ -67,7 +89,7 @@ fn the_decision_is_made_once() {
         if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel == RESILIENCE {
             continue;
         }
-        let allowed_build: &[&str] = if rel == STALL { &["may_build_link"] } else { &[] };
+        let allowed_build: &[&str] = if rel == STALL { &["may_build_link_to"] } else { &[] };
         hits.extend(outside(&rel, &text, "resilience::may_build_link(", allowed_build));
         let allowed_rung: &[&str] = if rel == STALL { &["correct_stall"] } else { &[] };
         hits.extend(outside(&rel, &text, "decide_stall_action(", allowed_rung));

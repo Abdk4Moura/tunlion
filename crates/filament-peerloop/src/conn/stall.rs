@@ -341,7 +341,30 @@ impl Conn {
     /// Whether this end may start building a link toward `pid` now: the one
     /// place every build asks (`resilience::may_build_link`).
     pub(crate) fn may_build_link(&self, pid: &str, intent: resilience::BuildIntent) -> bool {
-        let allowed = resilience::may_build_link(self.direct.webrtc_only.contains(pid), self.live_link_kind(pid), intent);
+        self.may_build_link_to(pid, None, intent)
+    }
+
+    /// [`Conn::may_build_link`] for a link keyed by the pair secret `secret`
+    /// before it is a link (a LAN link, under a local id that names nothing
+    /// yet): asked by device ([`crate::identity::device_of`], the device-key
+    /// rule every proof is checked by), so a device that holds a session
+    /// under another local id gets nothing built beside it.
+    pub(crate) fn may_build_link_keyed(&self, secret: &str, pid: &str, intent: resilience::BuildIntent) -> bool {
+        self.may_build_link_to(pid, Some(crate::identity::DeviceOf::Secret(secret)), intent)
+    }
+
+    fn may_build_link_to(&self, pid: &str, of: Option<crate::identity::DeviceOf<'_>>, intent: resilience::BuildIntent) -> bool {
+        let device = of.and_then(|of| crate::identity::device_of(self, of));
+        // The live link held: under `pid`, or to the same device under any
+        // other local id.
+        let held = std::iter::once(pid)
+            .chain(self.links.keys().map(String::as_str).filter(|other| {
+                device.is_some() && crate::identity::device_of(self, crate::identity::DeviceOf::Link(other)) == device
+            }))
+            .filter_map(|p| self.live_link_kind(p).map(|k| (p, k)))
+            .max_by_key(|(_, k)| matches!(k, resilience::LinkKind::Session));
+        let browser = self.direct.webrtc_only.contains(held.map_or(pid, |(p, _)| p));
+        let allowed = resilience::may_build_link(browser, held.map(|(_, k)| k), intent);
         if !allowed {
             self.log.debug(&format!(
                 "tunlion: BUILD-REFUSED peer={pid}: a live link to it is held; nothing is built beside it ({intent:?})"

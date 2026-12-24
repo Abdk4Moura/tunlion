@@ -360,6 +360,15 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                 }
             }
         }
+        // A device that holds a session gets no link beside it: its LAN
+        // address is a path of that session, not a second link. Asked by
+        // device, since this link's local id names nothing yet (a
+        // fleet-keyed link proves its device only in its hello).
+        if !fleet && !conn.may_build_link_keyed(&secret, &pid, crate::resilience::BuildIntent::Establish) {
+            log.debug(&format!("lan: refused a link to {name} at {remote}: it holds a session"));
+            transport.transport().force_close();
+            return;
+        }
         log.debug(&format!(
             "lan: {} {name} at {remote} ({pid})",
             if dialer { "linked to" } else { "accepted" }

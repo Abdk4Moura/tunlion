@@ -1120,6 +1120,26 @@
           "why": "a build gated outside the one decision's caller: a second answer to whether a link may be built beside a live one"
         }
       ]
+    },
+    "link_device": {
+      "says": "Which device a link is, by key: a fleet-admitted sibling is the key it was admitted on; a link paired as a record, or a link keyed by a pair secret before it is a link (a LAN link), is the key that record holds, read from the record (the rule binds_another_device checks every proof against). A LAN link asks the build decision by that device, so a device holding a session under another local id gets no link beside it (owner decision 7; docs/design/durable-peer-session.md 6.1).",
+      "model": null,
+      "model_gap": "the rule-book model has no LAN links; held by crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_lan_link_toward_a_device_that_holds_a_session_is_refused",
+      "code": [
+        "crates/filament-peerloop/src/identity.rs::device_of",
+        "crates/filament-peerloop/src/conn/stall.rs::may_build_link_keyed"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/second_link_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "fn device_of\\b|fn device_of_link",
+          "allow": [
+            "crates/filament-peerloop/src/identity.rs"
+          ],
+          "why": "a second answer to which device a link is: two links to one device seen as two"
+        }
+      ]
     }
   },
   "observations": {
