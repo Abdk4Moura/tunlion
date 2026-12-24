@@ -197,6 +197,16 @@ mod tests {
         sites
     }
 
+    /// A site is named the same on every platform: a Windows checkout gives
+    /// paths with `\\` separators, and the guard compared them with `/`
+    /// literals, so it failed there with the code right.
+    #[test]
+    fn a_launch_site_is_named_with_slashes_on_every_platform() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = format!("fn f() {{ run(&[{}]); }}\n", concat!("\"boot", "out\""));
+        assert_eq!(launch_sites(vec![(src.join(r"platform\launchd.rs"), text)]), ["cli/src/platform/launchd.rs"]);
+    }
+
     /// Guard: every launchd unload and load in the CLI is these two. A
     /// `bootout` or `bootstrap` run anywhere else is the old race back.
     #[test]
