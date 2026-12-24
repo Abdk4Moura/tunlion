@@ -1,0 +1,19 @@
+[package]
+name = "quinn-bbr-repro"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the tunlion workspace.
+[workspace]
+
+[dependencies]
+quinn = { version = "=0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "=0.11.15", default-features = false, features = ["rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["full"] }
+
+# The patched BBR estimator; drop this table to measure quinn as released.
+[patch.crates-io]
+quinn-proto = { path = "../quinn-proto" }
