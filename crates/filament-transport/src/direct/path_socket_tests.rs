@@ -13,7 +13,7 @@ const KEY: [u8; 32] = [9; 32];
 fn sent(p: &mut Paths, dest: SocketAddr, contents: &[u8], single: bool) -> (SocketAddr, Option<(SocketAddr, Option<IpAddr>)>) {
     let segment = if single { contents.len() } else { contents.len() / 2 };
     let s = p.send_to(dest, contents, segment, Instant::now());
-    (s.to[0].expect("a path").1, s.copy)
+    (s.to[0].expect("a path").1, s.copy.map(|(_, to, local)| (to, local)))
 }
 
 /// A short-header QUIC packet to us carrying `cid`.
@@ -71,7 +71,7 @@ fn bulk_goes_to_a_new_address_only_once_its_answer_validates_it() {
     let (to, _) = sent(&mut p, old, &[0u8; 1200], false);
     assert_eq!(to, old, "an unvalidated address carried the send itself");
     let (nonce, mac) = answer_to(out, &KEY);
-    assert!(p.validated(new, &nonce, &mac, Instant::now()).is_some());
+    assert!(p.validated(PRIMARY, new, &nonce, &mac, Instant::now()).is_some());
     assert_eq!(sent(&mut p, old, &[0u8; 1200], false), (new, None), "a validated address is the path, with no copy");
 }
 
@@ -104,10 +104,10 @@ fn an_answer_from_elsewhere_or_under_another_key_validates_nothing() {
     let outs = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now()).1;
     let out = challenge(&outs);
     let (nonce, mac) = answer_to(out, &KEY);
-    assert!(p.validated(other, &nonce, &mac, Instant::now()).is_none(), "an answer from another address validated the candidate");
+    assert!(p.validated(PRIMARY, other, &nonce, &mac, Instant::now()).is_none(), "an answer from another address validated the candidate");
     let (_, forged) = answer_to(out, &[1; 32]);
-    assert!(p.validated(new, &nonce, &forged, Instant::now()).is_none(), "an answer under another key validated the candidate");
-    assert!(p.validated(new, &[0; NONCE_LEN], &probe_mac(&KEY, ANSWER, &[0; NONCE_LEN]), Instant::now()).is_none(), "a stale nonce validated it");
+    assert!(p.validated(PRIMARY, new, &nonce, &forged, Instant::now()).is_none(), "an answer under another key validated the candidate");
+    assert!(p.validated(PRIMARY, new, &[0; NONCE_LEN], &probe_mac(&KEY, ANSWER, &[0; NONCE_LEN]), Instant::now()).is_none(), "a stale nonce validated it");
     assert_eq!(sent(&mut p, old, &[0u8; 10], true).0, old);
 }
 
@@ -224,7 +224,7 @@ fn with_relay(direct: SocketAddr, theirs: SocketAddr) -> Paths {
     let i = p.remember(direct);
     p.peers[i].key = Some(KEY);
     p.peers[i].direct.proven(Instant::now());
-    p.peers[i].relay = Some(Relay { theirs, view: Some((1, theirs, 0)), trust: Trust::default() });
+    p.peers[i].relay = Some(Relay { theirs, view: Some((1, theirs, Weak::new())), trust: Trust::default() });
     p
 }
 
@@ -345,7 +345,7 @@ fn a_new_ip_is_a_new_path_and_a_new_port_is_not() {
         let changed = p.peers[0].changed.clone();
         let outs = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now()).1;
         let (nonce, mac) = answer_to(challenge(&outs), &KEY);
-        assert!(p.validated(new, &nonce, &mac, Instant::now()).is_some());
+        assert!(p.validated(PRIMARY, new, &nonce, &mac, Instant::now()).is_some());
         assert_eq!(
             changed.notified().now_or_never().is_some(),
             path_change,

@@ -354,17 +354,23 @@ pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()
 }
 
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
+    let socket = udp_socket()?;
+    let port = socket.local_addr().context("sock local addr")?.port();
+    let ep = endpoint_over(super::path_socket::PathSocket::over(super::path_socket::UdpSocket::new(socket)?)?)?;
+    Ok((ep, port))
+}
+
+/// A link's UDP socket: any port, its buffers sized, non-blocking.
+pub(crate) fn udp_socket() -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
     size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
-    let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
     let socket: std::net::UdpSocket = sock.into();
     socket.set_nonblocking(true).context("set nonblocking")?;
-    let ep = endpoint_over(super::path_socket::PathSocket::over(super::path_socket::UdpSocket::new(socket)?)?)?;
-    Ok((ep, port))
+    Ok(socket)
 }
 
 /// A peer-link endpoint over `socket`, a path socket: the direct race's, and

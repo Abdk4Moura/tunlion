@@ -857,8 +857,9 @@ pub trait Transport: Send + Sync {
 
     /// The link went quiet: check what it rides, off the caller. A link on
     /// an allocation of ours asks the TURN server whether the allocation is
-    /// still there, and a refusal or no answer makes the link dead
-    /// (`is_dead`). Nothing for any other path.
+    /// still there; a refusal or no answer latches it lost, so the pool
+    /// allocates anew and the session's relay path moves to the new one (a
+    /// path event, never the session's end). Nothing for any other path.
     fn check_path(&self) {}
     /// The underlying QUIC connection, when this transport has one.
     ///

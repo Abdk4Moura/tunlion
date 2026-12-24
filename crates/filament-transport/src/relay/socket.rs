@@ -558,6 +558,11 @@ impl RelayView {
         self.sock.views.lock().expect("views").claim(addr, self.tx.clone());
     }
 
+    /// The allocation this is a view of.
+    pub(crate) fn allocation(&self) -> &Arc<RelaySocket> {
+        &self.sock
+    }
+
     /// The endpoint over this view issues connection IDs tagged `tag`
     /// (`path_socket::TaggedCids`): packets to them come here.
     pub(crate) fn serve(&self, tag: u32) {

@@ -1025,6 +1025,23 @@
         }
       ]
     },
+    "relay_path_allocation": {
+      "says": "Which allocation of ours a session's relay path rides: the pool's current one. When the allocation rotates (a fresh one made before the old is released) or is lost and allocated anew, the relay path moves to the new allocation (its view added as the path, the old view removed, so the old allocation is let go of and released), our new relayed address is announced under the session key and probed, and the route follows; a session born over the relay rides the view it was born on as its relay path and moves the same way. An allocation's rotation or loss is a path event, never a session end (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 1 and 3).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/relay/socket_tests.rs::a_relay_born_session_rides_its_allocation_rotating and crates/filament-transport/src/relay/race_tests.rs::a_link_on_a_lost_allocation_lives_on_and_reports_it",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::reconcile_relays"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "relay_socket\\.get\\(\\)|fn ride_allocation",
+          "allow": [],
+          "why": "a link holding the allocation it was born on beside its path socket: the old allocation never let go of, and its loss ending the session"
+        }
+      ]
+    },
     "relay_view": {
       "says": "Which view of a relay allocation a datagram from a peer address goes to. One owner per (allocation, peer address): the oldest view that claims it, passed on only when that view drops. A QUIC packet goes to the view whose endpoint tag its destination connection ID carries (each path socket endpoint issues IDs with its tag under a keyed mask); a packet opening a connection goes to the newest claimant; anything else to the owner. A second claimant of an address (two links between the same pair of allocations, a warm relay path beside a second build) is reached by connection ID, never by the address alone.",
       "model": null,

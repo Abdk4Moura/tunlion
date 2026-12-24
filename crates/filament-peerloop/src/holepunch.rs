@@ -380,7 +380,6 @@ pub fn leg(punch_sock: UdpSocket, peer_srflx: SocketAddr, log: Arc<dyn LogSink>)
             // The punched race dials ONLY the srflx, never the claimed
             // server-asserted address.
             Some(direct::LegReady {
-                relay: None,
                 endpoint: Some(endpoint),
                 dials: vec![(peer_srflx, direct::RacePath::Punched, "holepunched")],
                 accepts: 1,

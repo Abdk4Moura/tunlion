@@ -1856,12 +1856,14 @@ impl Conn {
             {
                 if !crate::route_kind::RouteKind::is_relay(route) {
                     direct::test_setup_delay().await;
-                    // The relay rides under the direct link as its second
-                    // path, warm, so a direct path that stops answering is
-                    // a path event, not a new link (durable session 6.2).
-                    if relay_pool.started() {
-                        t.warm_relay(relay_pool);
-                    }
+                }
+                // The relay rides under the session as its warm path: under
+                // a direct link its second path, so a direct path that stops
+                // answering is a path event, not a new link; under a link
+                // born over the relay its one path, which a rotation of our
+                // allocation moves to the new one (durable session 6.2, 6.3).
+                if relay_pool.started() {
+                    t.warm_relay(relay_pool);
                 }
                 t.announce(&tx, |t| mk(pid_s, t, route));
                 return;

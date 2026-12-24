@@ -120,6 +120,27 @@ fn every_challenge_is_sized_by_the_session() {
     assert!(hits.is_empty(), "challenges are as long as the session's datagrams, answers as long as their challenge: {hits:#?}");
 }
 
+/// A rotation of our allocation is a path change, never a session end: a
+/// relay path's view is replaced or removed only where the relay paths are
+/// reconciled with the pool (`reconcile_relays`), and dropped only there
+/// and at the session's end (`disarm`); the peer's relayed address moves
+/// only by its MACed announce (`announced`) or a validated answer
+/// (`validated`). A session never holds the allocation it was born on
+/// outside its relay path, so the old allocation is let go of.
+#[test]
+fn a_rotation_moves_the_relay_path_and_nothing_else_holds_the_old_allocation() {
+    let text = path_socket();
+    let mut hits = outside(PATH, &text, "] = None", &["reconcile_relays", "disarm"]);
+    hits.extend(outside(PATH, &text, ".theirs = ", &["announced", "validated"]));
+    hits.extend(outside(PATH, &text, "relay.view = Some(", &["reconcile_relays"]));
+    let direct = tunlion_source_scan::workspace_read("crates/filament-transport/src/direct.rs");
+    hits.extend(outside("crates/filament-transport/src/direct.rs", &direct, "Arc<crate::relay::socket::RelaySocket>>,", &[]));
+    assert!(
+        hits.is_empty(),
+        "relay paths move only in `reconcile_relays`, the peer's relayed address only in `announced` or `validated`, and no link holds an allocation beside its path socket: {hits:#?}"
+    );
+}
+
 #[test]
 fn each_path_decision_is_one_function() {
     let mut defs: Vec<(String, String)> = Vec::new();
