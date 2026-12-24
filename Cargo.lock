@@ -2877,7 +2877,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.15"
-source = "git+https://github.com/Abdk4Moura/quinn?rev=3cfcf2c6346265ae8f75ce4725b8337d639260a6#3cfcf2c6346265ae8f75ce4725b8337d639260a6"
+source = "git+https://github.com/Abdk4Moura/quinn?rev=3d9883ca679d178c7f518bed6b96d3e70d46503f#3d9883ca679d178c7f518bed6b96d3e70d46503f"
 dependencies = [
  "bytes",
  "fastbloom",
