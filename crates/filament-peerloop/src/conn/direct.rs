@@ -2019,7 +2019,7 @@ impl Conn {
             // relay-only probe (rung d) races nothing else.
             if relay_pool.started() && (!is_probe || relay_only) {
                 legs.extend(filament_transport::relay::leg::race_legs(
-                    relay_pool,
+                    relay_pool.clone(),
                     peer_relay,
                     relay_peer_ips,
                     direct::DIRECT_BUDGET,
@@ -2047,6 +2047,12 @@ impl Conn {
             {
                 if !crate::route_kind::RouteKind::is_relay(route) {
                     direct::test_setup_delay().await;
+                    // The relay rides under the direct link as its second
+                    // path, warm, so a direct path that stops answering is
+                    // a path event, not a new link (durable session 6.2).
+                    if relay_pool.started() {
+                        t.warm_relay(relay_pool);
+                    }
                 }
                 t.announce(&tx, |t| mk(pid_s, t, route));
                 return;

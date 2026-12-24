@@ -1676,6 +1676,19 @@ impl UnreadTransport {
         }
     }
 
+    /// Keep a relay path warm under this direct link's connection, over the
+    /// allocation `pool` holds (design 6.2, owner decision 3): when the
+    /// direct path stops answering the session carries on over the relay,
+    /// and returns once the direct path answers again.
+    pub fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
+        if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
+            let stable = d.conn.remote_address();
+            if let Some(socket) = d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)) {
+                socket.warm_relay(pool);
+            }
+        }
+    }
+
     pub fn mark_relayed(&self) {
         if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
             d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);

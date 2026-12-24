@@ -5,7 +5,7 @@
 #
 #   sudo TUNLION_BIN=/path/to/tunlion TUNLION_TEST_VENV=/path/to/python RATE=256kbit VARIANT=direct ./slow-link-gates.sh
 #   (the `--features test-hooks` binary; run it at RATE=64kbit, 256kbit and 1mbit,
-#   VARIANT=direct and VARIANT=relayed)
+#   VARIANT=direct, VARIANT=relayed and VARIANT=failover)
 #
 # Topology, in a network namespace of the gate's own: the backend and the
 # owner's device in the gate's namespace (the hub, address 10.77.0.1), member
@@ -27,6 +27,13 @@
 # pair's link must be route=webrtc, coturn must log an ALLOCATE success and
 # relay-port UDP must cross the shaped qdiscs, or the gate refuses.
 #
+# VARIANT=failover is the durable session's step 2 (docs/design/
+# durable-peer-session.md 6.2, 6.3): the members link directly, as in
+# VARIANT=direct, with coturn on 10.77.0.2 handed to them as well, so each
+# direct link holds a warm relay path under its connection. The relay's
+# traffic to and from the members is shaped as the direct path is. S1 runs,
+# then S4; S2 and S3 do not.
+#
 # Gates:
 #   S1 bulk     while a warm `exec m2 -- sh -c 'head -c N /dev/urandom | base64'`
 #               from m1 streams (N = 400 KB, then 2 MB), a warm `exec m1 --
@@ -39,6 +46,13 @@
 #               SNATed to ports 20000-29999 as it leaves m2: a NAT rebind), and a
 #               warm `shell m2 cat` from m1 opened before the rebind echoes a
 #               line typed after it
+#   S4 failover (VARIANT=failover) the same with N = 2 MB, while the hub
+#               drops everything between m1 and m2 for 30 s and then carries
+#               it again: the bulk and a warm `shell m2 cat` opened before the
+#               drop carry on over the relay path under the same link (no
+#               "link closed", no verdict Down, no second build), the shell
+#               echoes a line typed during the drop, both daemons log the
+#               switch to the relay and the return to the direct path
 #   S3 kx       reports, does not fail: m3's daemon (in m1's namespace, so its
 #               path to m2 shares the full queue) starts during a 2 MB bulk;
 #               the time from its peer connection to m2 connecting to
@@ -97,8 +111,8 @@ esac
 VARIANT=${VARIANT:-direct}
 case "$VARIANT" in
   direct) ;;
-  relayed) command -v turnserver >/dev/null || refuse "VARIANT=relayed needs coturn (turnserver)" ;;
-  *) echo "setup: VARIANT is direct or relayed, got '$VARIANT'"; exit 2 ;;
+  relayed|failover) command -v turnserver >/dev/null || refuse "VARIANT=$VARIANT needs coturn (turnserver)" ;;
+  *) echo "setup: VARIANT is direct, relayed or failover, got '$VARIANT'"; exit 2 ;;
 esac
 # Runs a command in namespace $1, the gate's own (the hub) included.
 nsx() { local ns=$1; shift; if [ "$ns" = hub ]; then "$@"; else ip netns exec "$ns" "$@"; fi; }
@@ -130,12 +144,13 @@ done
 ip netns exec m2 sysctl -qw net.ipv4.conf.n2.promote_secondaries=1
 # S2's new address leaves m2 from a new port range: a NAT rebind.
 ip netns exec m2 iptables -t nat -A POSTROUTING -s 10.77.2.3 -p udp -j SNAT --to-source 10.77.2.3:20000-29999
-if [ "$VARIANT" = direct ]; then
+if [ "$VARIANT" != relayed ]; then
   # The member-to-member path is exactly what the hub forwards.
   iptables -t mangle -A FORWARD -j MARK --set-mark 1
   SHAPED=(hub:h1 hub:h2)
   PING_PATHS=(m2:10.77.1.2)
-else
+fi
+if [ "$VARIANT" = relayed ]; then
   iptables -A FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
   iptables -A FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
   ip netns exec m1 ping -c 2 -W 1 -q 10.77.2.2 >/dev/null 2>&1 && refuse "m1 reached m2 directly through the hub"
@@ -144,6 +159,10 @@ else
   read -r d12 d21 <<<"$drops"
   [ "${d12:-0}" -gt 0 ] && [ "${d21:-0}" -gt 0 ] || refuse "the hub's member-to-member DROP rules counted '${drops}'"
   echo "## no direct m1 <-> m2 path: the hub dropped $d12 and $d21 packets"
+  SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
+  PING_PATHS=(m2:10.77.0.2 m1:10.77.0.2)
+fi
+if [ "$VARIANT" != direct ]; then
   # The relay has an address of its own, so its traffic is told apart from
   # the owner's: what leaves the relay towards a member and what a member
   # sends to it cross the shaped qdiscs.
@@ -151,8 +170,7 @@ else
   iptables -t mangle -A OUTPUT -s 10.77.0.2 -p udp --sport 3478 -j MARK --set-mark 1
   iptables -t mangle -A OUTPUT -s 10.77.0.2 -p icmp -j MARK --set-mark 1
   for n in 1 2; do ip netns exec "m$n" iptables -t mangle -A OUTPUT -d 10.77.0.2 -j MARK --set-mark 1; done
-  SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
-  PING_PATHS=(m2:10.77.0.2 m1:10.77.0.2)
+  [ "$VARIANT" = failover ] && SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
   TURN_USER=tlrelay
   TURN_PASS="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   turnserver -n --log-file=stdout --simple-log -v \
@@ -204,7 +222,7 @@ done
 for m in m1 m2; do
   access_store_reached "$DA" "$WORK/$m" 120 "$WORK/up-$m.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
 done
-if [ "$VARIANT" = direct ]; then
+if [ "$VARIANT" != relayed ]; then
   "${M1[@]}" reach "$(access_key "$WORK/m2")" --until-direct --timeout 45 >/dev/null 2>&1 \
     || fixture_die "setup: m1 has no direct link to m2"
 else
@@ -329,7 +347,6 @@ for bytes in 400000 2000000; do
   fi
 done
 
-# ----------------------------------------------------------------------- S2 --
 # Echoes a line typed before $1 (a fifo) is written and one typed after.
 cat >"$WORK/holdshell.py" <<'PY'
 import os, pty, select, sys, time, json, fcntl, termios, struct
@@ -364,6 +381,55 @@ os.write(fd, b"after\r")
 ok = until(b"after\r\nafter", 120)
 done(ok, "after", round((time.monotonic() - t) * 1000))
 PY
+summary() {
+  echo
+  echo "slow-link gates, $VARIANT at $RATE (path RTT ${rtt} ms at rest): $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
+  [ "$FAIL" = 0 ]
+}
+
+# ----------------------------------------------------------------------- S4 --
+if [ "$VARIANT" = failover ]; then
+  mkfifo "$WORK/s4.go"
+  m1_path0=$(stat -c %s "$WORK/up-m1.log"); m2_path0=$(stat -c %s "$WORK/up-m2.log")
+  silence() {
+    python3 "$WORK/holdshell.py" "$WORK/s4.go" "${M1[@]}" shell m2 cat >"$WORK/s4.shell" 2>"$WORK/s4.shell.err" &
+    SHELL_PID=$!
+    wait_line "$WORK/s4.shell" '^ready|"ok"' 120
+    kill -0 "$BULK_PID" 2>/dev/null || WHY="$WHY; the bulk ended before the drop"
+    iptables -I FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
+    iptables -I FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
+    echo "## s4: the hub drops everything between m1 and m2"
+    timeout 30 sh -c 'echo go >"$1"' _ "$WORK/s4.go"
+    interval 30
+    drops=$(iptables -L FORWARD -v -n -x | awk '/DROP/ && /10\.77\.[12]\.0\/24 +10\.77\.[12]\.0\/24/ {printf "%s ", $1}')
+    iptables -D FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
+    iptables -D FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
+    echo "## s4: the direct path carries again (the hub dropped ${drops}packets)"
+    read -r d12 d21 <<<"$drops"
+    [ "${d12:-0}" -gt 0 ] || [ "${d21:-0}" -gt 0 ] || refuse "s4: the hub dropped nothing between m1 and m2: the direct path was not cut"
+  }
+  bulk_window s4 2000000 silence
+  wait "$SHELL_PID"
+  shell_out=$(tail -1 "$WORK/s4.shell")
+  echo "## s4: shell across the drop: $shell_out"
+  python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$shell_out" 2>/dev/null \
+    || WHY="${WHY:+$WHY; }the shell did not echo during the drop"
+  for m in m1 m2; do
+    off=m1_path0; [ "$m" = m2 ] && off=m2_path0
+    switches=$(tail -c +"$(( ${!off} + 1 ))" "$WORK/up-$m.log" | grep -oE 'path: peer \S+ now on (Relay|Direct|Both)' | awk '{print $NF}' | tr '\n' ' ')
+    echo "## s4: $m's route changes: ${switches:-none}"
+    case " $switches" in *" Relay "*Direct*) ;; *) WHY="${WHY:+$WHY; }$m did not log the relay and then the direct path" ;; esac
+  done
+  if [ -z "$WHY" ]; then
+    ok "S4 failover at $RATE: the direct path was cut for 30 s during a 2 MB bulk; the link held over the relay path, the shell echoed, and the session returned to the direct path"
+  else
+    bad "S4 failover at $RATE: $WHY"
+  fi
+  summary
+  exit
+fi
+
+# ----------------------------------------------------------------------- S2 --
 mkfifo "$WORK/s2.go"
 rebind() {
   python3 "$WORK/holdshell.py" "$WORK/s2.go" "${M1[@]}" shell m2 cat >"$WORK/s2.shell" 2>"$WORK/s2.shell.err" &
@@ -463,6 +529,4 @@ print(f"REPORT: S3 kx: m3 -> m2 fresh link: pc connected {at(connected)}, connec
       f"link opened {at(opened)}; ping RTT {rtt}")
 PY
 
-echo
-echo "slow-link gates, $VARIANT at $RATE (path RTT ${rtt} ms at rest): $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
-[ "$FAIL" = 0 ]
+summary

@@ -10,9 +10,20 @@
 > validated by a MACed probe under a key exported from the session, and sent
 > bulk only once validated (copies within 3x before); a pinned local address
 > the host lost is replaced by the routed one; a relay allocation whose local
-> address went is allocated anew under the same views. Still one QUIC
-> connection per link: the warm second path, `peer_reach`, `session_end` and
-> the deletions of 6.5 are the steps that remain.
+> address went is allocated anew under the same views.
+>
+> Built (branch `fix/durable-session-step2`): the warm relay as the second
+> path of a direct link, under the same QUIC connection. Each end announces
+> its relayed address in a probe MACed under the session key; the other end
+> makes a view of its own allocation to it, one more socket under the path
+> socket. Every path is challenged every 2 s and an answer, however late,
+> trusts it for 6.5 s (`path_trusted`); `best_path` sends direct while it is
+> trusted, relay when only the relay is, both when neither is, and returns
+> to direct when it answers again. At a switch the newest small datagrams go
+> again on the new path. Path MTU discovery stops at 1448, what the relay
+> carries. Remaining: deleting the upgrade prober and relay handoff for CLI
+> peers (6.5), a relayed link gaining a direct path (step 4's probe-learned
+> addresses), `peer_reach`, `session_end`.
 
 tunlion line numbers name `fix/slow-link-liveness` at `4d14cb61a` unless said
 otherwise. `transport/` is `crates/filament-transport/src/`, `peerloop/` is

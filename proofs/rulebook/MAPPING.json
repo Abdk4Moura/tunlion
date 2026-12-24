@@ -922,7 +922,7 @@
       "code": [
         "crates/filament-transport/src/direct/path_socket.rs::datagram_peer",
         "crates/filament-transport/src/direct/path_socket.rs::validated",
-        "crates/filament-transport/src/direct/path_socket.rs::best_path",
+        "crates/filament-transport/src/direct/path_socket.rs::send_to",
         "crates/filament-transport/src/direct/path_socket.rs::send_source"
       ],
       "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
@@ -952,6 +952,46 @@
             "crates/filament-transport/src/direct.rs"
           ],
           "why": "a data stream opened outside DataStreams: data that can queue behind another stream again"
+        }
+      ]
+    },
+    "path_route": {
+      "says": "Which path carries a session datagrams: the direct path while it is trusted (validated and answering), the warm relay path under the same QUIC connection when only the relay is, both when neither is. A switch is a path event: no handshake, no new link; the newest small datagrams go again on the new path at the switch (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::best_path"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bbest_path\\(|\\broute_now\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a session route chosen or changed outside the path socket: a path switch the session would see"
+        }
+      ]
+    },
+    "path_trust": {
+      "says": "Whether a session path is trusted: an answer, under the session key, to one of our challenges on that path arrived within the trust window (6.5 s, challenges every 2 s). A late answer counts as much as a prompt one: a slow path is slow, not dead; only silence lets trust lapse. Path trust only chooses the path; it never ends the session (docs/design/durable-peer-session.md 6.3, 6.4).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_late_answer_still_trusts_its_path_and_only_silence_lets_it_lapse",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::path_trusted"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bpath_trusted\\(|trusted_until",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a path judged trusted outside the path socket: a second answer to which path is alive"
         }
       ]
     }
