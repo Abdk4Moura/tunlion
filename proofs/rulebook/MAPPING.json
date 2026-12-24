@@ -1042,6 +1042,25 @@
         }
       ]
     },
+    "path_learned_direct": {
+      "says": "Which direct addresses a session challenges to gain a direct path without a new link (design step 4): the addresses its peer announced in a probe MACed under the session key, challenged from the session endpoint's own UDP socket at the session datagram size while the session has no trusted direct path; only an answer from one of them, to its nonce, under the session key, makes it the direct path (validated), and best_path then carries the session there under the same connection.",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::an_announced_direct_address_becomes_the_path_only_once_it_answers and direct::tests::a_session_born_over_the_relay_gains_a_direct_path_once_one_answers",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::learn_direct"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.learned\\.push\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs"
+          ],
+          "why": "a direct address taken from somewhere other than the peer's MACed announce"
+        }
+      ]
+    },
     "relay_view": {
       "says": "Which view of a relay allocation a datagram from a peer address goes to. One owner per (allocation, peer address): the oldest view that claims it, passed on only when that view drops. A QUIC packet goes to the view whose endpoint tag its destination connection ID carries (each path socket endpoint issues IDs with its tag under a keyed mask); a packet opening a connection goes to the newest claimant; anything else to the owner. A second claimant of an address (two links between the same pair of allocations, a warm relay path beside a second build) is reached by connection ID, never by the address alone.",
       "model": null,
@@ -1103,7 +1122,7 @@
       "second_sources": []
     },
     "second_link": {
-      "says": "Whether this end may start building a link toward a peer, given the live link it holds with it: toward a CLI peer nothing is built beside a live link, no relayed link (QUIC over TURN or WebRTC-TURN), no upgrade probe and no repair dial; the session's direct and warm relay paths change under its one QUIC connection instead (owner decisions 1 and 7; docs/design/durable-peer-session.md 6.1, 6.2, 6.5). The one build beside a live link toward a CLI peer is the post-PAKE promotion of a pairing ceremony's WebRTC link, until design step 6. A browser keeps its own repair (6.8). A peer with no live link is dialled as before; a session born over the relay stays relayed until design step 4 (probe-learned direct addresses).",
+      "says": "Whether this end may start building a link toward a peer, given the live link it holds with it: toward a CLI peer nothing is built beside a live link, no relayed link (QUIC over TURN or WebRTC-TURN), no upgrade probe and no repair dial; the session's direct and warm relay paths change under its one QUIC connection instead (owner decisions 1 and 7; docs/design/durable-peer-session.md 6.1, 6.2, 6.5). The one build beside a live link toward a CLI peer is the post-PAKE promotion of a pairing ceremony's WebRTC link, until design step 6. A browser keeps its own repair (6.8). A peer with no live link is dialled as before; a session born over the relay gains a direct path under its own connection from probe-learned direct addresses (design step 4, path_learned_direct), never a second link.",
       "model": null,
       "model_gap": "design step 7 replaces the link models with a session and path model; held by crates/filament-peerloop/src/resilience.rs::nothing_is_built_beside_a_cli_peers_session and ::a_session_always_resumes_on_itself, and the restated worlds crates/filament-peerloop/tests/dst_sim.rs::test_relay_establishes_under_direct_churn and ::test_a_mesh_members_dropped_link_is_redialled_within_the_bound",
       "code": [

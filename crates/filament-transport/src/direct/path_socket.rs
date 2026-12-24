@@ -102,6 +102,10 @@ const CHALLENGE: u8 = 1;
 const ANSWER: u8 = 2;
 /// The sender's relayed address, for the peer's relay path to it.
 const RELAYED: u8 = 3;
+/// The sender's direct addresses, for the peer to challenge (design step 4).
+const CANDIDATES: u8 = 4;
+/// The most direct addresses one announce carries.
+const CANDIDATES_MAX: usize = 8;
 const NONCE_LEN: usize = 16;
 const MAC_LEN: usize = 32;
 const PROBE_LEN: usize = 1 + PROBE_MARK.len() + 1 + NONCE_LEN + MAC_LEN;
@@ -236,6 +240,10 @@ struct Peer {
     size: u16,
     /// A new address the peer was heard from, until it validates.
     candidate: Option<Candidate>,
+    /// The direct addresses the peer announced, each with the nonce of the
+    /// challenges out to it from our own socket, while the session has no trusted direct
+    /// path ([`Paths::validated`] makes the one that answers its path).
+    learned: Vec<(SocketAddr, [u8; NONCE_LEN])>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
     /// Woken at each switch of route: the session's connection is told its
@@ -377,6 +385,7 @@ fn parse_probe_with(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8], &[u8])> {
     }
     let body_len = match seg[5] {
         RELAYED => ADDR_LEN,
+        CANDIDATES => 1 + ADDR_LEN * usize::from(*seg.get(6 + NONCE_LEN)?).min(CANDIDATES_MAX),
         _ => 0,
     };
     if seg.len() < PROBE_LEN + body_len {
@@ -534,6 +543,7 @@ impl Paths {
             key: None,
             size: 0,
             candidate: None,
+            learned: Vec::new(),
             recent: VecDeque::new(),
             changed: Arc::default(),
             direct: Trust::default(),
@@ -690,6 +700,7 @@ impl Paths {
                 (Vec::new(), false)
             }
             RELAYED => (Vec::new(), self.announced(nonce, body, mac)),
+            CANDIDATES => (self.learn_direct(nonce, body, mac, now), false),
             _ => (Vec::new(), false),
         }
     }
@@ -704,6 +715,47 @@ impl Paths {
         let peer = &mut self.peers[i];
         let trust = if slot == PRIMARY { &mut peer.direct } else { &mut peer.relay.as_mut()?.trust };
         trust.answered(nonce, now).then_some(i)
+    }
+
+    /// A peer announced its direct addresses under its session's key: while
+    /// the session has no trusted direct path each is challenged from our
+    /// own socket, at the session's datagram size ([`proving_len`]); the one
+    /// whose answer comes back becomes the direct path ([`Paths::validated`]).
+    /// No new link and no handshake: the path is under the same connection.
+    fn learn_direct(&mut self, nonce: &[u8; NONCE_LEN], body: &[u8], mac: &[u8], now: Instant) -> Vec<Out> {
+        let Some(i) = self
+            .peers
+            .iter()
+            .position(|p| p.key.is_some_and(|k| super::ct_eq(&probe_mac_with(&k, CANDIDATES, nonce, body), mac)))
+        else {
+            return Vec::new();
+        };
+        let addrs: Vec<SocketAddr> = body.get(1..).unwrap_or_default().chunks(ADDR_LEN).filter_map(addr_from).collect();
+        let peer = &mut self.peers[i];
+        peer.learned.retain(|(a, _)| addrs.contains(a));
+        for a in addrs {
+            if !peer.learned.iter().any(|(l, _)| *l == a) && peer.learned.len() < CANDIDATES_MAX {
+                peer.learned.push((a, fresh_nonce()));
+            }
+        }
+        self.challenge_learned(i, now)
+    }
+
+    /// Challenge each direct address peer `i` announced, from our own
+    /// socket, while it has no trusted direct path.
+    fn challenge_learned(&mut self, i: usize, now: Instant) -> Vec<Out> {
+        let peer = &mut self.peers[i];
+        let Some(key) = peer.key else { return Vec::new() };
+        if peer.current.is_some() && peer.direct.path_trusted(now) {
+            return Vec::new();
+        }
+        let len = proving_len(peer.size);
+        // One nonce per address, asked again until it is answered: a late
+        // answer to an earlier challenge still counts.
+        peer.learned
+            .iter()
+            .map(|(to, nonce)| Out { slot: PRIMARY, to: *to, from: None, bytes: probe(CHALLENGE, nonce, &key, len) })
+            .collect()
     }
 
     /// A peer announced its relayed address under its session's key: the
@@ -798,6 +850,17 @@ impl Paths {
                     out.push(Out { slot, to, from: None, bytes });
                 }
             }
+            if !self.ours.is_empty() {
+                let mut body = vec![self.ours.len().min(CANDIDATES_MAX) as u8];
+                for a in self.ours.iter().take(CANDIDATES_MAX) {
+                    body.extend_from_slice(&addr_bytes(*a));
+                }
+                for (slot, to) in direct.map(|to| (PRIMARY, to)).into_iter().chain(relay) {
+                    let bytes = probe_with(CANDIDATES, &fresh_nonce(), &body, &key);
+                    out.push(Out { slot, to, from: None, bytes });
+                }
+            }
+            out.extend(self.challenge_learned(i, now));
             self.rerouted(i, now);
         }
         out
@@ -816,8 +879,9 @@ impl Paths {
         now: Instant,
     ) -> Option<usize> {
         let i = self.peers.iter().position(|p| {
-            p.candidate.as_ref().is_some_and(|c| c.slot == slot && c.addr == from && c.nonce == *nonce)
-                && p.key.is_some_and(|k| super::ct_eq(&probe_mac(&k, ANSWER, nonce), mac))
+            let heard = p.candidate.as_ref().is_some_and(|c| c.slot == slot && c.addr == from && c.nonce == *nonce);
+            let learned = slot == PRIMARY && p.learned.iter().any(|(a, n)| *a == from && n == nonce);
+            (heard || learned) && p.key.is_some_and(|k| super::ct_eq(&probe_mac(&k, ANSWER, nonce), mac))
         })?;
         let peer = &mut self.peers[i];
         crate::hooks::debug(&format!(
@@ -828,6 +892,7 @@ impl Paths {
         peer.candidate = None;
         if slot == PRIMARY {
             peer.current = Some(from);
+            peer.learned.clear();
             peer.direct = Trust::default();
             peer.direct.proven(now);
         } else {

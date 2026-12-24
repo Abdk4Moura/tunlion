@@ -1681,6 +1681,26 @@ impl UnreadTransport {
         }
     }
 
+    /// Announce our direct addresses to the peer under the session's key
+    /// (design step 4): the session's own socket's port at each local
+    /// address and at the public address last observed, so the peer can
+    /// challenge them and the session gains a direct path under the same
+    /// connection, a session born over the relay among them.
+    pub async fn announce_direct_candidates(&self, context: &crate::TransportContext) {
+        let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() else { return };
+        let stable = d.conn.remote_address();
+        let Some(socket) = d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)) else { return };
+        let Ok(port) = d.ep.as_ref().map_or(Err(()), |ep| ep.local_addr().map(|a| a.port()).map_err(|_| ())) else { return };
+        let mut ips = candidates::local_ips();
+        if let Some(public) = candidates::observed_public_ip(context).await {
+            if !ips.contains(&public) {
+                ips.push(public);
+            }
+        }
+        // The socket is IPv4 (`handshake::udp_socket`).
+        socket.set_direct_candidates(ips.into_iter().filter(IpAddr::is_ipv4).map(|ip| SocketAddr::new(ip, port)).collect());
+    }
+
     pub fn mark_relayed(&self) {
         if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
             d.relayed.store(true, std::sync::atomic::Ordering::Relaxed);

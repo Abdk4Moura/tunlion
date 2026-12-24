@@ -1865,6 +1865,10 @@ impl Conn {
                 if relay_pool.started() {
                     t.warm_relay(relay_pool);
                 }
+                // Our direct addresses, for the peer to challenge: a session
+                // born over the relay gains a direct path under the same
+                // connection once one answers (design step 4).
+                t.announce_direct_candidates(&context).await;
                 t.announce(&tx, |t| mk(pid_s, t, route));
                 return;
             }

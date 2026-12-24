@@ -36,8 +36,8 @@ fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String>
 }
 
 /// The path decisions, each one function of the path socket.
-const DECISIONS: [&str; 7] =
-    ["best_path", "path_trusted", "send_to", "datagram_peer", "validated", "send_source", "proving_len"];
+const DECISIONS: [&str; 8] =
+    ["best_path", "path_trusted", "send_to", "datagram_peer", "validated", "send_source", "proving_len", "learn_direct"];
 
 fn path_socket() -> String {
     tunlion_source_scan::workspace_read(PATH)
@@ -48,6 +48,8 @@ fn only_a_validated_answer_moves_a_peers_path() {
     let text = path_socket();
     let mut hits = outside(PATH, &text, ".current = ", &["validated"]);
     hits.extend(outside(PATH, &text, ".candidate = Some(", &["arrived"]));
+    // A direct address is learned only from the peer's MACed announce.
+    hits.extend(outside(PATH, &text, ".learned.push(", &["learn_direct"]));
     assert!(hits.is_empty(), "a peer's path moves only in `validated`, a candidate is made only in `arrived`: {hits:#?}");
 }
 

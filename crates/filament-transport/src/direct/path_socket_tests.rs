@@ -376,3 +376,29 @@ fn a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams() {
     assert_eq!(answers[0].bytes.len(), 1448, "the answer proves the way back for the same size");
     assert_eq!(proving_len(0), PROBE_LEN, "before the session said its size a probe is bare");
 }
+
+/// Probe-learned direct addresses: a session with no direct path challenges
+/// the addresses its peer announced under the session key, from our own
+/// socket, and only an answer from one of them makes it the direct path.
+/// An announce under another key teaches nothing.
+#[test]
+fn an_announced_direct_address_becomes_the_path_only_once_it_answers() {
+    let (theirs, there) = (addr("198.51.100.9:3478"), addr("203.0.113.7:41000"));
+    let mut p = with_relay(addr("10.77.2.2:5000"), theirs);
+    p.peers[0].current = None;
+    let nonce = [5; NONCE_LEN];
+    let mut body = vec![1u8];
+    body.extend_from_slice(&addr_bytes(there));
+    let forged = probe_mac_with(&[1; 32], CANDIDATES, &nonce, &body);
+    assert!(p.probed(1, theirs, None, PROBE_LEN, CANDIDATES, &nonce, &body, &forged, Instant::now()).0.is_empty());
+    let announce = probe_with(CANDIDATES, &nonce, &body, &KEY);
+    let (kind, n, b, mac) = parse_probe_with(&announce).expect("an announce parses");
+    let (outs, _) = p.probed(1, theirs, None, announce.len(), kind, &n, b, mac, Instant::now());
+    assert_eq!(outs.len(), 1, "the announced address is challenged");
+    assert_eq!((outs[0].slot, outs[0].to), (PRIMARY, there), "from our own socket, to the announced address");
+    let (challenge_nonce, answer) = answer_to(&outs[0], &KEY);
+    assert!(p.validated(PRIMARY, addr("203.0.113.8:41000"), &challenge_nonce, &answer, Instant::now()).is_none());
+    assert!(p.validated(PRIMARY, there, &challenge_nonce, &answer, Instant::now()).is_some());
+    assert_eq!(p.peers[0].current, Some(there), "the answering address is the direct path");
+    assert_eq!(p.peers[0].route, Route::Direct, "and carries the session");
+}
