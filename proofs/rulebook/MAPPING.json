@@ -958,9 +958,9 @@
       ]
     },
     "path_route": {
-      "says": "Which path carries a session datagrams: the direct path while it is trusted (validated and answering), the warm relay path under the same QUIC connection when only the relay is, both when neither is. A switch is a path event: no handshake, no new link; the newest small datagrams go again on the new path at the switch (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
+      "says": "Which path carries a session datagrams: the direct path while it is trusted (validated and answering), the warm relay path under the same QUIC connection when only the relay is, both when neither is. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses, and the newest datagrams of any size go again on the new path, so the peer acknowledges the newest and quinn declares what the silent path swallowed lost at once instead of waiting out its backed-off probe timer (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
       "model": null,
-      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again",
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again and direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down",
       "code": [
         "crates/filament-transport/src/direct/path_socket.rs::best_path"
       ],

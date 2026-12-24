@@ -116,6 +116,9 @@ const GONE_MAX: usize = 8;
 /// small ones (acknowledgements, heartbeats and their answers), never bulk.
 const RECENT_MAX: usize = 16;
 const RECENT_LEN: usize = 256;
+/// The newest datagrams of any size kept per session with a relay path, sent
+/// again at a switch of route ([`Paths::rerouted`]).
+const NEWEST_MAX: usize = 16;
 
 /// Which of the path socket's sockets a path is on.
 type Slot = usize;
@@ -208,6 +211,9 @@ struct Peer {
     candidate: Option<Candidate>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
+    /// The newest datagrams of any size quinn sent the peer, oldest first,
+    /// while it has a relay path to switch to.
+    newest: VecDeque<Vec<u8>>,
     /// The direct path's (`current`) trust.
     direct: Trust,
     /// The warm relay path, once the peer announced its relayed address.
@@ -464,6 +470,7 @@ impl Paths {
             key: None,
             candidate: None,
             recent: VecDeque::new(),
+            newest: VecDeque::new(),
             direct: Trust::default(),
             relay: None,
             route: Route::Direct,
@@ -653,10 +660,13 @@ impl Paths {
         }
     }
 
-    /// The route of peer `i` now, and when it changed, the newest small
-    /// datagrams sent to the peer, sent again on the new route: what the
-    /// path that stopped answering swallowed (acknowledgements, quinn's
-    /// probes), so each end hears from the other on the new path at once.
+    /// The route of peer `i` now, and when it changed, the newest datagrams
+    /// sent to the peer, sent again on the new route: what the path that
+    /// stopped answering swallowed. The peer acknowledges them at once, and
+    /// an acknowledgement of our newest packet is what makes quinn declare
+    /// every older one the silent path swallowed lost and send it again: a
+    /// sender whose congestion window was full of them otherwise waits for
+    /// its backed-off probe timer, seconds after the switch.
     fn rerouted(&mut self, i: usize, now: Instant) -> Vec<Out> {
         let peer = &mut self.peers[i];
         let route = peer.route_now(now);
@@ -671,9 +681,20 @@ impl Paths {
         peer.route = route;
         let mut out = Vec::new();
         for (slot, to) in peer.targets(route).into_iter().flatten().filter(|t| !was.contains(&Some(*t))) {
-            out.extend(peer.recent.iter().map(|bytes| Out { slot, to, from: None, bytes: bytes.clone() }));
+            out.extend(peer.newest.iter().map(|bytes| Out { slot, to, from: None, bytes: bytes.clone() }));
         }
         out
+    }
+
+    /// The next moment a trusted path of a session stops being trusted.
+    fn next_lapse(&self, now: Instant) -> Option<Instant> {
+        self.peers
+            .iter()
+            .filter(|p| p.key.is_some())
+            .flat_map(|p| [p.direct.until, p.relay.as_ref().filter(|r| r.view.is_some()).and_then(|r| r.trust.until)])
+            .flatten()
+            .filter(|u| *u > now)
+            .min()
     }
 
     /// One round of probing (every [`PROBE_EVERY`]): a challenge on each path
@@ -729,11 +750,23 @@ impl Paths {
     /// stay within the anti-amplification bound. A small single datagram is
     /// kept for a new address's first contact and for a switch of route.
     /// With them, what a switch of route sends again ([`Paths::rerouted`]).
-    fn send_to(&mut self, dest: SocketAddr, contents: &[u8], single: bool, now: Instant) -> Sends {
+    fn send_to(&mut self, dest: SocketAddr, contents: &[u8], segment: usize, now: Instant) -> Sends {
         let len = contents.len();
+        let single = segment >= len;
         let i = self.remember(dest);
         let again = self.rerouted(i, now);
         let peer = &mut self.peers[i];
+        if peer.relay.is_some() {
+            for seg in contents.chunks(segment.max(1)) {
+                let mut buf = match peer.newest.len() >= NEWEST_MAX {
+                    true => peer.newest.pop_front().unwrap_or_default(),
+                    false => Vec::new(),
+                };
+                buf.clear();
+                buf.extend_from_slice(seg);
+                peer.newest.push_back(buf);
+            }
+        }
         if single && len <= RECENT_LEN {
             if peer.recent.len() >= RECENT_MAX {
                 peer.recent.pop_front();
@@ -809,15 +842,29 @@ fn send_on(sock: &dyn AsyncUdpSocket, transmit: &Transmit, to: SocketAddr, src_i
     }
 }
 
-/// Probe every path of the socket's sessions, every [`PROBE_EVERY`], while
-/// the socket lives.
+/// Probe every path of the socket's sessions, every [`PROBE_EVERY`], and
+/// switch a session's route the moment a path's trust lapses, not at the
+/// next round: a link heartbeat's verdict runs its own clock, and every
+/// second of a silent path waited out is a second of it. Runs while the
+/// socket lives.
 async fn prober(me: Weak<PathSocket>) {
-    let mut every = tokio::time::interval(PROBE_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut round = tokio::time::Instant::now();
     loop {
-        every.tick().await;
+        let lapse = {
+            let Some(me) = me.upgrade() else { return };
+            let lapse = me.paths.lock().expect("paths").next_lapse(Instant::now());
+            lapse
+        };
+        let wake = lapse.map_or(round, |l| round.min(tokio::time::Instant::from_std(l)));
+        tokio::time::sleep_until(wake).await;
         let Some(me) = me.upgrade() else { return };
-        me.probe_round();
+        let now = tokio::time::Instant::now();
+        if now >= round {
+            me.probe_round();
+            round = (round + PROBE_EVERY).max(now);
+        } else {
+            me.reroute();
+        }
     }
 }
 
@@ -967,6 +1014,18 @@ impl PathSocket {
         }
     }
 
+    /// Switch every session whose route a lapse of trust changed.
+    fn reroute(&self) {
+        let now = Instant::now();
+        let outs = {
+            let mut paths = self.paths.lock().expect("paths");
+            (0..paths.peers.len()).flat_map(|i| paths.rerouted(i, now)).collect::<Vec<_>>()
+        };
+        for out in outs {
+            self.send_probe(out);
+        }
+    }
+
     /// One round of probing ([`Paths::round`]).
     fn probe_round(&self) {
         let ours = self.our_relay();
@@ -1055,7 +1114,7 @@ impl AsyncUdpSocket for PathSocket {
         let sends = self.paths.lock().expect("paths").send_to(
             transmit.destination,
             transmit.contents,
-            transmit.segment_size.is_none_or(|s| s >= transmit.contents.len()),
+            transmit.segment_size.unwrap_or(transmit.contents.len()),
             Instant::now(),
         );
         for out in sends.again {
