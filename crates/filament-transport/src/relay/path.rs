@@ -61,7 +61,7 @@ impl RelayPath {
         &self,
         view: Arc<super::socket::RelayView>,
     ) -> anyhow::Result<quinn::Endpoint> {
-        crate::direct::endpoint_over(crate::direct::path_socket::PathSocket::over(view)?)
+        crate::direct::endpoint_over(crate::direct::path_socket::PathSocket::over_view(view)?)
     }
 
     /// Race the direct handshake over this allocation to the peer's relayed

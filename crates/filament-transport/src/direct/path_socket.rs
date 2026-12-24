@@ -782,6 +782,12 @@ impl PathSocket {
         Ok(me)
     }
 
+    /// The path table over a view of a relay allocation: a relayed link's
+    /// endpoint.
+    pub(crate) fn over_view(view: Arc<crate::relay::socket::RelayView>) -> io::Result<Arc<Self>> {
+        Self::over(view)
+    }
+
     fn knows(&self, stable: SocketAddr) -> bool {
         self.paths.lock().expect("paths").index_of(stable).is_some()
     }

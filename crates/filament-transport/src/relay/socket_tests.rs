@@ -269,9 +269,9 @@ async fn a_link_survives_its_accepting_end_moving_to_a_new_allocation() {
     let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
         .await
         .expect("b");
-    let ea = crate::direct::endpoint_over(PathSocket::over(a.view(Some(b.relayed()))).expect("a path socket"))
+    let ea = crate::direct::endpoint_over(PathSocket::over_view(a.view(Some(b.relayed()))).expect("a path socket"))
         .expect("a endpoint");
-    let eb = crate::direct::endpoint_over(PathSocket::over(b.view(Some(a.relayed()))).expect("b path socket"))
+    let eb = crate::direct::endpoint_over(PathSocket::over_view(b.view(Some(a.relayed()))).expect("b path socket"))
         .expect("b endpoint");
     bounded("permit", b.permit(vec![a.relayed().ip()])).await.expect("permission");
     let to = b.relayed();
@@ -329,5 +329,64 @@ async fn a_link_survives_its_accepting_end_moving_to_a_new_allocation() {
         bounded("pong", b_recv.read_exact(&mut back[..1])).await.expect("pong");
     }
     assert_eq!(link.remote_addr(), Some(moved), "the dialing end validated the new relayed address");
+    srv.close().await.expect("close");
+}
+
+/// Two links between the same two allocations at once (a session with its
+/// warm relay path, and a second build between the same pair): each end's
+/// allocation has two views for the same peer relayed address. Each link
+/// keeps its own datagrams: the second claimant of an address is reached by
+/// its connection IDs, never by the address alone, and the first keeps the
+/// address. Before, the second view took the address over, and every
+/// datagram of the first link went to the second link's endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_links_between_one_pair_of_allocations_keep_their_own_datagrams() {
+    use crate::direct::path_socket::PathSocket;
+    let (srv, addr) = server().await;
+    let a = bounded("allocate a", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("b");
+    let endpoint = |sock: &Arc<RelaySocket>, peer: SocketAddr| {
+        crate::direct::endpoint_over(PathSocket::over_view(sock.view(Some(peer))).expect("a path socket"))
+            .expect("an endpoint")
+    };
+    bounded("permit b", b.permit(vec![a.relayed().ip()])).await.expect("permission");
+    bounded("permit a", a.permit(vec![b.relayed().ip()])).await.expect("permission");
+    let link = |ea: quinn::Endpoint, eb: quinn::Endpoint, to: SocketAddr| async move {
+        let dial = async { ea.connect(to, "filament-direct").expect("connect").await.expect("dial handshake") };
+        let accept = async { eb.accept().await.expect("incoming").await.expect("accept handshake") };
+        bounded("handshake", async { tokio::join!(dial, accept) }).await
+    };
+    // Each link moves bytes both ways on a stream of its own.
+    async fn exchange(what: &str, x: &quinn::Connection, y: &quinn::Connection) {
+        let data = payload(64 * 1024);
+        let (mut s, mut r) = bounded(what, x.open_bi()).await.expect("open");
+        bounded(what, s.write_all(&data)).await.expect("write");
+        let (mut ys, mut yr) = bounded(what, y.accept_bi()).await.expect("accept");
+        let mut got = vec![0u8; data.len()];
+        bounded(what, yr.read_exact(&mut got)).await.expect("read");
+        assert_eq!(got, data, "{what}: the bytes arrived intact");
+        bounded(what, ys.write_all(&data)).await.expect("write back");
+        bounded(what, r.read_exact(&mut got)).await.expect("read back");
+        assert_eq!(got, data, "{what}: the bytes came back intact");
+    }
+    let (ea1, eb1) = (endpoint(&a, b.relayed()), endpoint(&b, a.relayed()));
+    let (a1, b1) = link(ea1.clone(), eb1.clone(), b.relayed()).await;
+    exchange("the first link", &a1, &b1).await;
+
+    let (ea2, eb2) = (endpoint(&a, b.relayed()), endpoint(&b, a.relayed()));
+    let (a2, b2) = link(ea2.clone(), eb2.clone(), b.relayed()).await;
+    exchange("the second link", &a2, &b2).await;
+    exchange("the first link beside the second", &a1, &b1).await;
+    assert_eq!((ea1.open_connections(), eb1.open_connections()), (1, 1), "the first link's endpoints hold its one connection");
+
+    // The second link ends; the first keeps its address and its datagrams.
+    a2.close(0u32.into(), b"done");
+    drop((a2, b2, ea2, eb2));
+    exchange("the first link after the second ended", &a1, &b1).await;
+    assert!(a1.close_reason().is_none() && b1.close_reason().is_none());
     srv.close().await.expect("close");
 }
