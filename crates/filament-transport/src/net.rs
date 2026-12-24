@@ -2685,13 +2685,19 @@ impl PcWorker {
                 let desc: RTCSessionDescription =
                     serde_json::from_value(data["description"].clone())
                         .context("parse remote description")?;
-                // A peer of another link version is refused before its
-                // description is applied, from either role, as the key
-                // exchange refuses it: said, held for the link, the
-                // connection closed.
-                if let Err(why) = kex::description_version(data["link"].as_u64()) {
-                    refuse_link(&self.id, &KexFailure::Refused(why), &self.kex, &self.pc);
-                    return Ok(SignalOutcome::Handled);
+                // The answer of a peer of another link version: this end
+                // offered the key exchange, and that peer refuses the offer
+                // and closes the channel without a word. Its answer names its
+                // version (or, from a build before the field, does not), so
+                // the refusal is said and held here. The answer is still
+                // applied: the old end must read the offer to say why on its
+                // side. An offer needs no check: this end answers the key
+                // exchange, refuses another version there, and tells the
+                // offerer which (`kex::version_reply`).
+                if desc.sdp_type == RTCSdpType::Answer {
+                    if let Err(why) = kex::description_version(data["link"].as_u64()) {
+                        note_refusal(&self.id, &KexFailure::Refused(why), &self.kex);
+                    }
                 }
                 let is_offer = desc.sdp_type.to_string() == "offer";
                 let state = pc.signaling_state();
@@ -3340,16 +3346,23 @@ fn refuse_link(
     state: &std::sync::Mutex<LinkKex>,
     pc: &std::sync::Weak<RTCPeerConnection>,
 ) {
+    note_refusal(peer_id, why, state);
+    if let Some(pc) = pc.upgrade() {
+        tokio::spawn(async move {
+            let _ = pc.close().await;
+        });
+    }
+}
+
+/// Say and record why a link is refused (`Peer::refusal`, for `doctor` and
+/// the commands addressed to the peer), without closing it: a closed channel
+/// is not a refusal (nothing is said or recorded).
+fn note_refusal(peer_id: &str, why: &KexFailure, state: &std::sync::Mutex<LinkKex>) {
     let line = why.to_string();
     crate::hooks::trace(&format!("tunlion: CHANNEL-KX-REFUSED ({peer_id}: {line})"));
     if !matches!(why, KexFailure::Closed) {
         crate::hooks::say(&format!("tunlion: a link was refused: {line}"));
         state.lock().expect("kex state").refusal = Some(line);
-    }
-    if let Some(pc) = pc.upgrade() {
-        tokio::spawn(async move {
-            let _ = pc.close().await;
-        });
     }
 }
 
@@ -4013,24 +4026,29 @@ mod negotiation_off_loop_tests {
         assert_eq!(answerer.negotiation_backlog(), 0);
     }
 
-    /// A description from a build before the link version field (it ran
-    /// version 1) is refused before it is applied, from either role, with the
-    /// key exchange's version sentence held for the link. Without it the end
-    /// that offered the key exchange to an old answerer learned nothing: the
-    /// old end closed the channel on the version 2 offer, and `add` said "the
-    /// other device disconnected" (mesh-matrix fleet_mixed, cross_join).
+    /// The answer of a build before the link version field (it ran version
+    /// 1) is held as a version refusal by the end that offered, and still
+    /// applied, so the old end reads the offer and says why on its side.
+    /// Without it the offerer learned nothing: the old end closed the channel
+    /// on the version 2 key exchange offer, and `add` said "the other device
+    /// disconnected" (mesh-matrix fleet_mixed, cross_join). An offer of the
+    /// build before is not refused here: the key exchange answers it.
     #[tokio::test]
-    async fn a_description_of_the_build_before_is_refused_with_the_version_sentence() {
+    async fn an_answer_of_the_build_before_is_held_as_a_version_refusal() {
         let offerer = peer(false).await;
         let answerer = peer(true).await;
         let offer = offerer.raw_pc().local_description().await.expect("offer");
-        let old = json!({ "type": "description", "pc": 1, "description": offer });
-        assert!(matches!(answerer.handle_signal(old).await, Ok(SignalOutcome::Handled)));
+        let old_offer = json!({ "type": "description", "pc": 1, "description": offer });
+        assert!(matches!(answerer.handle_signal(old_offer).await, Ok(SignalOutcome::Handled)));
+        assert!(answerer.refusal().is_none(), "an offer is the key exchange's to refuse");
+        let answer = answerer.raw_pc().local_description().await.expect("the offer was answered");
+        let old_answer = json!({ "type": "description", "pc": 1, "description": answer });
+        assert!(matches!(offerer.handle_signal(old_answer).await, Ok(SignalOutcome::Handled)));
         assert_eq!(
-            answerer.refusal().as_deref(),
+            offerer.refusal().as_deref(),
             Some("the other device runs version 1 of the link key exchange, this one runs 2; update both devices")
         );
-        assert!(answerer.raw_pc().local_description().await.is_none(), "an old description was answered");
+        assert!(offerer.raw_pc().remote_description().await.is_some(), "the old answer is applied: the old end reads the offer");
     }
 
     #[tokio::test]
