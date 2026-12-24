@@ -148,9 +148,41 @@ pub const fn initial_mtu() -> u16 {
 /// (the keepalive above is under a third of it).
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
 
+/// The RTT a connection assumes before it has measured one (quinn's default,
+/// set here so [`release_bound`] reads the same value).
+pub const INITIAL_RTT: std::time::Duration = std::time::Duration::from_millis(333);
+
+/// The largest delay the peer may hold an acknowledgement for (quinn's
+/// default `max_ack_delay`), part of the probe timeout in the data space.
+const MAX_ACK_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a dropped link's transport is held before it is closed, so a
+/// last frame written to it is delivered (QUIC has no flush on close).
+pub const DROP_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after a link's connection ends its endpoint's UDP socket may
+/// still be open, `since_race` after the race that made it.
+///
+/// RFC 9000 10.2: a closed connection stays in its closing or draining state
+/// for three probe timeouts. The link's connection drains from the close at
+/// the PTO of its measured RTT (quinn: smoothed RTT plus four RTT variances,
+/// the variance at its initial half of the RTT, plus the peer's ack delay),
+/// after the grace a dropped link's transport is held for. The race's losing
+/// connections on the same endpoint were closed when the race ended with no
+/// RTT measured, so they drain at the PTO of the initial RTT, counted from the
+/// race; quinn takes the PTO of the connection's highest packet space, which
+/// adds the ack delay once it reached the data space.
+pub fn release_bound(link_rtt: std::time::Duration, since_race: std::time::Duration) -> std::time::Duration {
+    let granularity = std::time::Duration::from_millis(1);
+    let pto_data = link_rtt + (link_rtt * 2).max(granularity) + MAX_ACK_DELAY;
+    let pto_unmeasured = INITIAL_RTT + (INITIAL_RTT * 2).max(granularity) + MAX_ACK_DELAY;
+    (DROP_CLOSE_GRACE + pto_data * 3).max((pto_unmeasured * 3).saturating_sub(since_race))
+}
+
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.initial_mtu(initial_mtu());
+    tc.initial_rtt(INITIAL_RTT);
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(IDLE_TIMEOUT) {
         tc.max_idle_timeout(Some(idle));
@@ -339,18 +371,67 @@ pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
-    let socket: std::net::UdpSocket = sock.into();
-    socket.set_nonblocking(true).context("set nonblocking")?;
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
-    let mut ep = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_config()?),
-        runtime.wrap_udp_socket(socket)?,
-        runtime,
-    )?;
-    ep.set_default_client_config(client_config()?);
+    let ep = counted_endpoint(sock.into(), Some(server_config()?))?;
     Ok((ep, port))
+}
+
+/// The one way a direct QUIC endpoint gets its UDP socket: `socket`, already
+/// bound, carries the census token (`live::SocketToken`) for exactly its life,
+/// and the endpoint dials with the direct client config.
+pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
+    socket.set_nonblocking(true).context("set nonblocking")?;
+    let port = socket.local_addr().context("socket local addr")?.port();
+    let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+    let counted = Arc::new(CountedSocket {
+        inner: runtime.wrap_udp_socket(socket)?,
+        _token: crate::live::SocketToken::new(port),
+    });
+    let mut ep = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), server, counted, runtime)?;
+    ep.set_default_client_config(client_config()?);
+    Ok(ep)
+}
+
+/// A direct endpoint's UDP socket with its census token: the token drops with
+/// the socket, once the endpoint and every connection on it have let go.
+#[derive(Debug)]
+struct CountedSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    _token: crate::live::SocketToken,
+}
+
+impl quinn::AsyncUdpSocket for CountedSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 // ====================================================== authenticated handshake

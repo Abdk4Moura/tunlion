@@ -183,7 +183,7 @@ fn newer_peer_connection(answered: Option<u64>, offered: Option<u64>) -> bool {
 }
 /// How long `drop_link` lets a dropped link's last frames reach the peer
 /// before it closes the QUIC connection under them.
-pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub(super) const DROP_CLOSE_GRACE: Duration = filament_transport::direct::DROP_CLOSE_GRACE;
 /// One bound for a revoked link's last act: write the `link-revoked` refusal
 /// and wait for the peer's `link-revoked-ack`. The link is already out of
 /// routing when this starts, so the bound only decides how long the cut

@@ -158,7 +158,9 @@ fi
 # minutes (2900 rebuilds in 27 h) and ended with 202 UDP sockets: a link that
 # ends must give back what it held. B is stopped and started CHURN times; A's
 # open sockets afterwards may not exceed what it held after the first
-# reconnect by more than FD_SLACK, and A stays under the CPU budget.
+# reconnect by more than FD_SLACK, every socket of a direct link that ended is
+# freed within its release bound (the link-ended line says it: QUIC's drain,
+# RFC 9000 10.2, plus the close grace), and A stays under the CPU budget.
 CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
@@ -178,19 +180,55 @@ for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink wit
 # Each restart leaves A holding a peer connection toward the sid that is gone
 # until its link ends or its retry ladder does ("ladder ended sid="), and each
 # one logs "peer connection freed" when the connection is dropped, its ICE
-# agent and sockets with it. Read the sockets
-# once every peer connection but the live link's has closed.
+# agent and sockets with it. A link that went direct holds a UDP socket of its
+# own: its end logs "direct link ended port=", and the socket's census logs
+# "direct socket freed port=" when the endpoint and every connection on it
+# have let go. Read the sockets once every peer connection but the live
+# link's is freed and every ended direct link's socket is freed. The live
+# link has not ended, so its socket is the only one not waited for.
 peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
   awk -v want="$3" '
+    function port() { match($0, /port=[0-9]+/); return substr($0, RSTART + 5, RLENGTH - 5) }
     /tunlion: peer connection built/ { built++ }
     /tunlion: peer connection freed/ { freed++ }
-    { if (built >= want && built - freed <= 1) exit 0 }
+    /tunlion: direct link ended port=/ { owed[port()]++ }
+    /tunlion: direct socket freed port=/ { p = port(); if (owed[p] > 0 && --owed[p] == 0) delete owed[p] }
+    { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) exit 0 }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
-peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections 120 s after the last restart"
+# Every direct link that ended, against its socket's census line: one line
+# per socket freed later than its bound, or never freed, with its port and
+# owner. Empty when every one was given back in time.
+slow_releases() {  # $1 log
+  python3 - "$1" <<'PY'
+import re, sys
+ended, out = [], []
+for line in open(sys.argv[1], errors="replace"):
+    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_ms=(\d+) release_by_ms=(\d+)", line)
+    if m:
+        ended.append([m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), None])
+        continue
+    m = re.search(r"tunlion: direct socket freed port=(\d+) at_ms=(\d+)", line)
+    if m:
+        for e in ended:
+            if e[0] == m.group(1) and e[4] is None:
+                e[4] = int(m.group(2))
+                break
+for port, owner, at, bound, freed in ended:
+    if freed is None:
+        out.append(f"port {port} ({owner}) never freed")
+    elif freed - at > bound:
+        out.append(f"port {port} ({owner}) freed {freed - at} ms after its link ended, bound {bound} ms")
+print("; ".join(out))
+PY
+}
+peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or ended links' sockets 120 s after the last restart"
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
-if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
+slow=$(slow_releases "$WORK/upA.log")
+if [ -n "$slow" ]; then
+  bad "I3 churn: an ended link's socket was not freed within its bound: $slow"
+elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
 else
   ss -anpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $1, $2}' | sort | uniq -c | sed 's/^/  held: /'

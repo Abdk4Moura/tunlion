@@ -332,15 +332,8 @@ pub fn punch(sock: &UdpSocket, peer_srflx: SocketAddr) -> Result<()> {
 /// quinn sets it nonblocking and manages its own addressing, we do NOT connect()
 /// it. Server + client config are rung-1's, verbatim.
 pub fn endpoint_from_socket(sock: UdpSocket) -> Result<Endpoint> {
-    let mut ep = Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(direct::server_config()?),
-        sock,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .context("build quinn endpoint on punched socket")?;
-    ep.set_default_client_config(direct::client_config()?);
-    Ok(ep)
+    direct::counted_endpoint(sock, Some(direct::server_config()?))
+        .context("build quinn endpoint on punched socket")
 }
 
 /// Rung-2 as a leg of rung 1's race (design 8.10): given a freshly-bound-

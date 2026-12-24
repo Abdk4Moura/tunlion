@@ -1143,7 +1143,7 @@ async fn a_kept_endpoint_closes_with_its_connection() {
             async { dial(&theirs).await.expect("second dial handshake") },
             async { ours.accept().await.expect("second accept").await.expect("second handshake") },
         );
-        keep_endpoint_alive(ours, &link_ours);
+        keep_endpoint_alive(ours, &link_ours, "test");
         drop(link_ours);
         link_theirs.close(0u32.into(), b"dropped");
         let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
