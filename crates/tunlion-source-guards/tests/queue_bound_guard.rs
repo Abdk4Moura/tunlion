@@ -26,8 +26,8 @@ fn only_the_verdict_drains_the_window() {
     let text = tunlion_source_scan::workspace_read(PATH);
     let hits = outside(PATH, &text, "Verdict::Drain(", &["queue_verdict", "on_end_acks"]);
     assert!(hits.is_empty(), "a drain is decided only in `queue_verdict` (and applied in `on_end_acks`): {hits:#?}");
-    let applied = outside(PATH, &text, "self.bound = Some(", &[]);
-    assert_eq!(applied.len(), 1, "the bound is set in one place, from the verdict: {applied:#?}");
+    let applied = outside(PATH, &text, "bound = Some(", &["on_end_acks"]);
+    assert!(applied.is_empty(), "the bound is set only in `on_end_acks`, from the verdict and the drain it answers: {applied:#?}");
 }
 
 #[test]

@@ -1664,8 +1664,8 @@ async fn stream_throughput(
 /// The queue bound costs a path without a bottleneck queue nothing: on a
 /// 20 ms path limited only by the shaper's own forwarding, one stream's bulk
 /// moves as fast as under CUBIC alone (the line it prints; measured with
-/// `--profile ci-test`, 256 MB x 5 each: CUBIC 209-340 Mbit/s, bounded
-/// 227-392 Mbit/s, the bound never drained). What it asserts is the failure
+/// `--profile ci-test`, 256 MB x 5 each: CUBIC 365-575 Mbit/s, bounded
+/// 352-602 Mbit/s, the bound never drained). What it asserts is the failure
 /// a delay bound can have there: a delay the window does not make (the
 /// shaper's or the hosts' own processing) read as queue, drained again and
 /// again until the window is two packets, about 1 Mbit/s at 20 ms. That is
@@ -1686,7 +1686,7 @@ async fn the_queue_bound_costs_a_fast_path_nothing() {
                 stream_throughput(path, Arc::new(queue_bound::QueueBoundedConfig::default()), BYTES).await;
             bounded.push(mbit);
             let state = state.into_any().downcast::<queue_bound::QueueBounded>().expect("the bounded controller");
-            drains.push(state.drains);
+            drains.push(state.drains());
         }
         eprintln!("fast path, 20 ms: cubic {cubic:.0?} Mbit/s, bounded {bounded:.0?} Mbit/s, drains {drains:?}");
         for (mbit, drains) in bounded.iter().zip(&drains) {

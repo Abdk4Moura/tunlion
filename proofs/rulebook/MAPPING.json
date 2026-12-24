@@ -1019,7 +1019,7 @@
       ]
     },
     "link_queue": {
-      "says": "How much of a bottleneck queue a direct link own traffic may hold: CUBIC window, bounded so the smoothed RTT stays within one base RTT of queueing delay (never under a delayed ACK); over it, the window drains to one bandwidth-delay product of the rate delivered over the last round trip and grows back while the queue is within. A path with no queue is CUBIC alone. So the link control and liveness never wait behind its own bulk at the bottleneck.",
+      "says": "How much of a bottleneck queue a direct link own traffic may hold: CUBIC window, bounded so the lowest RTT over the last base RTT (what a standing queue raises and jitter does not) stays within one base RTT of queueing delay (never under a delayed ACK); over it, the window drains to one bandwidth-delay product of the rate delivered over the last round trip and grows back while the queue is within. A path with no queue is CUBIC alone. So the link control and liveness never wait behind its own bulk at the bottleneck.",
       "model": null,
       "model_gap": "a transport property below the rule-book model; held by direct::tests::control_does_not_wait_behind_the_links_own_bulk_in_a_deep_queue, direct::tests::the_queue_bound_costs_a_fast_path_nothing, the queue_bound unit tests and the slow-link gate S1",
       "code": [
