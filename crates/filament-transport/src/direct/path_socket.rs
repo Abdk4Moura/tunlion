@@ -58,11 +58,15 @@
 //!   on the relay when the direct path failed and the relay answers, and on
 //!   both when neither is trusted. A switch is a path event: no handshake, no new link, and
 //!   the connection's liveness (its idle timer, its heartbeats) is the
-//!   session's, carried by whichever path answers. A switch tells the
-//!   connection its path changed (quinn's `Connection::path_changed`, RFC
-//!   9000 9.4): a fresh congestion controller and RTT estimator for the new
-//!   path, and what the old one swallowed sent again at once, not counted
-//!   against the new path and not a congestion signal there.
+//!   session's, carried by whichever path answers. A failed path is
+//!   trusted again only by an answer to a challenge asked since it failed
+//!   ([`Trust::failed_since`]). The session settling on another path tells
+//!   the connection its path changed (quinn's `Connection::path_changed`,
+//!   RFC 9000 9.4, [`Paths::rerouted`]): a fresh congestion controller and
+//!   RTT estimator for the new path, and what the old one swallowed sent
+//!   again at once, not counted against the new path and not a congestion
+//!   signal there. Sending on both while the direct path is suspect is not
+//!   settling elsewhere: the direct path keeps its congestion state.
 //!
 //! - **A session born over the relay** (`PathSocket::over_view`) rides
 //!   the relay view it was born on as its relay path, with no direct path
@@ -225,6 +229,9 @@ struct Trust {
     /// When the connection said the path's data was overdue ([`Paths::evidence`]),
     /// until the path answers a challenge asked since.
     overdue: Option<Instant>,
+    /// When the connection said the path's data stalled ([`Paths::evidence`]),
+    /// until the path answers a challenge asked since.
+    stalled: Option<Instant>,
 }
 
 impl Trust {
@@ -277,6 +284,9 @@ impl Trust {
     fn answered(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> bool {
         let Some(i) = self.asked.iter().position(|(n, _)| n == nonce) else { return false };
         let (_, asked) = self.asked.remove(i).expect("found above");
+        if self.failed_since(now).is_some_and(|f| asked < f) {
+            return false;
+        }
         self.rtts.push(now, now.saturating_duration_since(asked));
         self.min_rtt = self.rtts.min(now, TRUST_FOR);
         self.answered_asked = Some(self.answered_asked.map_or(asked, |a| a.max(asked)));
@@ -290,6 +300,22 @@ impl Trust {
     /// The path proved itself now (an answer, or the handshake on it).
     fn proven(&mut self, now: Instant) {
         self.until = Some(now + TRUST_FOR);
+        self.stalled = None;
+    }
+
+    /// Since when the path is failed: its data stalled, or its trust
+    /// lapsed. `None` while it is trusted, and for a path never trusted
+    /// (any answer of ours validates that one). THE guard of the return
+    /// from failed: an answer trusts the path again only if its challenge
+    /// was asked since ([`Trust::answered`]), as an answer ends a suspicion
+    /// only if asked since the sign. An answer that sat in a queue in front
+    /// of the path through a cut says nothing about the path now.
+    fn failed_since(&self, now: Instant) -> Option<Instant> {
+        match self.until {
+            Some(u) if now >= u => Some(u),
+            Some(_) => None,
+            None => self.stalled,
+        }
     }
 
     /// The connection's data on the path is overdue ([`Paths::evidence`]):
@@ -298,11 +324,13 @@ impl Trust {
         self.overdue.get_or_insert(now);
     }
 
-    /// The path's data stalled ([`Paths::evidence`]): trusted again only by
-    /// a new answer.
-    fn failed(&mut self) {
+    /// The path's data stalled at `now` ([`Paths::evidence`]): trusted
+    /// again only by an answer to a challenge asked from `now` on
+    /// ([`Trust::failed_since`]).
+    fn failed(&mut self, now: Instant) {
         self.until = None;
         self.overdue = None;
+        self.stalled = Some(now);
     }
 }
 
@@ -338,8 +366,9 @@ struct Peer {
     learned: Vec<(SocketAddr, [u8; NONCE_LEN])>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
-    /// Woken at each switch of route: the session's connection is told its
-    /// path changed (`direct::arm_path_probes`).
+    /// Woken when the path the session settles on changes ([`Paths::rerouted`]):
+    /// the session's connection is told its path changed
+    /// (`direct::arm_path_probes`).
     changed: Arc<tokio::sync::Notify>,
     /// The direct path's (`current`) trust.
     direct: Trust,
@@ -347,14 +376,14 @@ struct Peer {
     relay: Option<Relay>,
     /// The route its datagrams took last ([`best_path`]).
     route: Route,
-    /// The network paths that route went on last ([`Peer::network_paths`]).
-    paths: NetworkPaths,
+    /// The network path the session settled on last ([`Peer::settled_on`]).
+    settled: NetworkPath,
 }
 
-/// The network paths a session's datagrams take: each socket and the IP it
+/// A network path a session's datagrams take: the socket and the IP it
 /// sends to. A port is not part of it: a port-only change is a NAT
 /// rebinding of the same path (RFC 9000 9.4 keeps its congestion state).
-type NetworkPaths = [Option<(Slot, IpAddr)>; 2];
+type NetworkPath = Option<(Slot, IpAddr)>;
 
 impl Peer {
     fn route_now(&self, now: Instant) -> Route {
@@ -368,9 +397,15 @@ impl Peer {
         self.relay.as_ref().and_then(|r| r.view.as_ref().map(|(slot, _, _)| (*slot, r.theirs)))
     }
 
-    /// The network paths datagrams on `route` go on.
-    fn network_paths(&self, route: Route) -> NetworkPaths {
-        self.targets(route).map(|t| t.map(|(slot, to)| (slot, to.ip())))
+    /// The network path the session is settled on with `route`: the one
+    /// path its datagrams go on. `None` while they go on two: a suspect
+    /// path still carries, so sending on both is a hedge, not a new path,
+    /// and the session stays settled where it was.
+    fn settled_on(&self, route: Route) -> Option<NetworkPath> {
+        match self.targets(route) {
+            [one, None] => Some(one.map(|(slot, to)| (slot, to.ip()))),
+            [_, Some(_)] => None,
+        }
     }
 
     /// Where datagrams on `route` go: (slot, address), the first set
@@ -653,9 +688,9 @@ impl Paths {
             direct: Trust::default(),
             relay,
             route,
-            paths: [None, None],
+            settled: None,
         };
-        peer.paths = peer.network_paths(route);
+        peer.settled = peer.settled_on(route).flatten();
         self.peers.push_back(peer);
         self.peers.len() - 1
     }
@@ -899,13 +934,17 @@ impl Paths {
         }
     }
 
-    /// Record the route of peer `i` now and the network paths it takes, and
-    /// when those changed, tell its connection its path changed: THE one
-    /// decision that the connection is on a new path, for a switch of route
-    /// and for a validated new IP of the peer alike (RFC 9000 9.4). Without
-    /// it quinn kept the old path's congestion window, RTT and in-flight
-    /// packets, so a sender whose window was full of what a silent path
-    /// swallowed sent nothing until its backed-off probe timer fired.
+    /// Record the route of peer `i` now, and when the path the session
+    /// settles on changed ([`Peer::settled_on`]), tell its connection its
+    /// path changed: THE one decision that the connection is on a new path
+    /// (RFC 9000 9.4), for the relay once the direct path failed, the
+    /// direct path again once it answers, and a validated new IP of the
+    /// peer alike. Without it quinn kept the old path's congestion window,
+    /// RTT and in-flight packets, so a sender whose window was full of what
+    /// a silent path swallowed sent nothing until its backed-off probe
+    /// timer fired. A suspect path is not a path change: it still carries,
+    /// the session sends on both paths meanwhile, and the path keeps its
+    /// congestion state.
     fn rerouted(&mut self, i: usize, now: Instant) {
         let peer = &mut self.peers[i];
         let route = peer.route_now(now);
@@ -916,9 +955,8 @@ impl Paths {
             ));
             peer.route = route;
         }
-        let paths = peer.network_paths(route);
-        if paths != peer.paths {
-            peer.paths = paths;
+        if let Some(settled) = peer.settled_on(route).filter(|s| *s != peer.settled) {
+            peer.settled = settled;
             peer.changed.notify_one();
         }
     }
@@ -967,17 +1005,17 @@ impl Paths {
                 }
             }
             (Evidence::Stalled, Route::Direct) => {
-                peer.direct.failed();
+                peer.direct.failed(now);
                 if let (Some(key), Some((slot, to))) = (peer.key, peer.relay_path()) {
                     out.push(Out { slot, to, from: None, bytes: probe(DIRECT_STALLED, &fresh_nonce(), &key, 0) });
                 }
             }
             (Evidence::Stalled, Route::Relay) => {
                 if let Some(r) = peer.relay.as_mut() {
-                    r.trust.failed();
+                    r.trust.failed(now);
                 }
             }
-            (Evidence::PeersDirectStalled, _) => peer.direct.failed(),
+            (Evidence::PeersDirectStalled, _) => peer.direct.failed(now),
             (Evidence::Overdue | Evidence::Stalled, Route::Both) => {}
         }
         self.rerouted(i, now);

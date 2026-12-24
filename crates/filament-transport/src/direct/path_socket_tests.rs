@@ -241,7 +241,7 @@ fn a_path_is_suspect_on_the_first_sign_and_failed_only_on_a_stall_or_silence() {
     assert!(trust.answered(&owed, at + rtt));
     assert_eq!(trust.path_state(at + rtt), PathState::Trusted, "a late answer: slow, not gone");
     // A stall fails it at once; only a new answer trusts it again.
-    trust.failed();
+    trust.failed(at + rtt);
     assert_eq!(trust.path_state(at + rtt), PathState::Failed);
     let again = trust.ask(at + rtt);
     assert!(trust.answered(&again, at + rtt * 2));
@@ -397,6 +397,127 @@ fn a_switch_of_route_tells_the_connection_once() {
     p.round(None, lapsed);
     p.send_to(direct, &[0u8; 1200], 1200, lapsed);
     assert!(changed.notified().now_or_never().is_none(), "one switch, one path change");
+}
+
+/// A suspect direct path still carries: the session sends on both paths
+/// meanwhile, but it has not settled on another path, so the connection is
+/// not told its path changed and the direct path keeps its congestion
+/// window and RTT. The path the session settles on changing is a path
+/// change: the relay once the direct path failed, and the direct path again
+/// once it answers.
+///
+/// Before, every change of the network paths the datagrams took was a path
+/// change, so a slow direct path flagged suspect lost its congestion state
+/// twice, going to both paths and coming back.
+#[test]
+fn a_suspect_path_is_not_a_path_change_and_settling_on_another_is() {
+    use futures_util::FutureExt;
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let changed = p.peers[0].changed.clone();
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    for k in 0..2 {
+        let at = t0 + PROBE_EVERY * k;
+        let outs = p.round(None, at);
+        answer_path(&mut p, &outs, PRIMARY, at + rtt);
+        answer_path(&mut p, &outs, 1, at + rtt);
+    }
+    assert_eq!(route_at(&mut p, direct, t0 + PROBE_EVERY + rtt), vec![(PRIMARY, direct)]);
+    assert!(changed.notified().now_or_never().is_none(), "no switch, no path change");
+    // The direct path's challenge goes unanswered for three round trips:
+    // suspect, both carry, and it answers late.
+    let t2 = t0 + PROBE_EVERY * 2;
+    let outs = p.round(None, t2);
+    answer_path(&mut p, &outs, 1, t2 + rtt);
+    assert_eq!(route_at(&mut p, direct, t2 + rtt * 3), vec![(PRIMARY, direct), (1, theirs)], "suspect: both carry");
+    assert!(changed.notified().now_or_never().is_none(), "a suspect path is not a path change");
+    answer_path(&mut p, &outs, PRIMARY, t2 + rtt * 5);
+    assert_eq!(route_at(&mut p, direct, t2 + rtt * 5), vec![(PRIMARY, direct)]);
+    assert!(changed.notified().now_or_never().is_none(), "the suspect path answering again is not a path change");
+    // Data overdue on it: suspect again, and again no path change.
+    let t3 = t2 + rtt * 6;
+    let outs = p.evidence(0, Evidence::Overdue, t3);
+    assert_eq!(route_at(&mut p, direct, t3), vec![(PRIMARY, direct), (1, theirs)], "overdue: both carry");
+    assert!(changed.notified().now_or_never().is_none(), "overdue data is not a path change");
+    answer_path(&mut p, &outs, PRIMARY, t3 + rtt);
+    assert!(changed.notified().now_or_never().is_none());
+    // Data stalled on it: it failed, the session settles on the relay.
+    let t4 = t3 + rtt * 2;
+    p.evidence(0, Evidence::Stalled, t4);
+    assert_eq!(route_at(&mut p, direct, t4), vec![(1, theirs)]);
+    assert!(changed.notified().now_or_never().is_some(), "settling on the relay is a path change");
+    // The direct path answers a challenge asked since: back to it.
+    let outs = p.round(None, t4);
+    answer_path(&mut p, &outs, PRIMARY, t4 + rtt);
+    assert_eq!(route_at(&mut p, direct, t4 + rtt), vec![(PRIMARY, direct)]);
+    assert!(changed.notified().now_or_never().is_some(), "the return to the direct path is a path change");
+    assert!(changed.notified().now_or_never().is_none(), "one return, one path change");
+}
+
+/// A failed path is trusted again only by an answer to a challenge asked
+/// after it failed, as a suspect one only by an answer to a challenge asked
+/// after the sign: an answer that sat in a queue in front of the path
+/// through the cut says nothing about the path now.
+#[test]
+fn an_answer_asked_before_a_path_failed_does_not_trust_it_again() {
+    let t0 = Instant::now();
+    let rtt = Duration::from_millis(100);
+    // Failed by a stall.
+    let mut trust = Trust::default();
+    let first = trust.ask(t0);
+    assert!(trust.answered(&first, t0 + rtt));
+    let stale = trust.ask(t0 + rtt);
+    let stalled = t0 + rtt * 2;
+    trust.failed(stalled);
+    assert!(!trust.answered(&stale, stalled + rtt), "an answer asked before the stall counted");
+    assert_eq!(trust.path_state(stalled + rtt), PathState::Failed, "a stale answer trusted the failed path again");
+    let fresh = trust.ask(stalled + rtt);
+    assert!(trust.answered(&fresh, stalled + rtt * 2));
+    assert_eq!(trust.path_state(stalled + rtt * 2), PathState::Trusted, "an answer asked since the stall trusts it");
+    // Failed by silence: its trust lapsed.
+    let mut trust = Trust::default();
+    let first = trust.ask(t0);
+    assert!(trust.answered(&first, t0 + rtt));
+    let stale = trust.ask(t0 + rtt * 2);
+    let lapsed = t0 + rtt + TRUST_FOR;
+    assert_eq!(trust.path_state(lapsed), PathState::Failed);
+    assert!(!trust.answered(&stale, lapsed + rtt), "an answer asked before the lapse counted");
+    assert_eq!(trust.path_state(lapsed + rtt), PathState::Failed, "a stale answer trusted the lapsed path again");
+    let fresh = trust.ask(lapsed + rtt);
+    assert!(trust.answered(&fresh, lapsed + rtt * 2));
+    assert_eq!(trust.path_state(lapsed + rtt * 2), PathState::Trusted);
+    // Suspect on overdue data: only an answer asked since ends it.
+    let mut trust = Trust::default();
+    let first = trust.ask(t0);
+    assert!(trust.answered(&first, t0 + rtt));
+    let stale = trust.ask(t0 + rtt);
+    trust.suspected(t0 + rtt * 2);
+    assert!(trust.answered(&stale, t0 + rtt * 3));
+    assert_eq!(trust.path_state(t0 + rtt * 3), PathState::Suspect, "a stale answer ended the suspicion");
+}
+
+/// The session's route: a stale answer on the failed direct path, one that
+/// sat in the queue in front of it through the cut, does not take the
+/// session back to it; an answer to a challenge asked since does.
+#[test]
+fn a_stale_answer_does_not_take_the_session_back_to_a_failed_direct_path() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let outs = p.round(None, t0);
+    answer_path(&mut p, &outs, 1, t0 + rtt);
+    let stale = p.round(None, t0 + PROBE_EVERY);
+    answer_path(&mut p, &stale, 1, t0 + PROBE_EVERY + rtt);
+    let stalled = t0 + PROBE_EVERY + rtt;
+    p.evidence(0, Evidence::Stalled, stalled);
+    assert_eq!(route_at(&mut p, direct, stalled), vec![(1, theirs)]);
+    answer_path(&mut p, &stale, PRIMARY, stalled + rtt);
+    assert_eq!(route_at(&mut p, direct, stalled + rtt), vec![(1, theirs)], "a stale answer took the session back to the failed direct path");
+    let fresh = p.round(None, stalled + rtt);
+    answer_path(&mut p, &fresh, PRIMARY, stalled + rtt * 2);
+    assert_eq!(route_at(&mut p, direct, stalled + rtt * 2), vec![(PRIMARY, direct)], "an answer asked since the stall");
 }
 
 #[test]

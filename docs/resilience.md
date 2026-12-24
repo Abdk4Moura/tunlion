@@ -430,13 +430,19 @@ standby are deleted (the second-link guard keeps their names out).
   - *failed*: no answer for 6.5 s, or the connection's in-flight data on it had
     no acknowledgement progress for 3 PTO (`Connection::ack_stalled`). A failed
     direct path is told to the peer over the relay path under the session key,
-    and the peer's direct path fails with it.
+    and the peer's direct path fails with it. It is trusted again only by an
+    answer to a challenge asked since it failed (`Trust::failed_since`): an
+    answer that sat in a queue through the cut says nothing about it now.
 - **Routing**, one decision (`best_path`): the direct path while it is
   trusted; both paths while it is suspect, so a merely slow path loses nothing
   and a dead one costs one probe timeout; the relay when the direct path failed
-  and the relay is trusted; both when neither is. Every switch tells the
-  connection its path changed (RFC 9000 9.4): a fresh congestion controller and
-  RTT estimator, and what the old path swallowed sent again at once.
+  and the relay is trusted; both when neither is. When the path the session
+  settles on changes (the relay once the direct path failed, the direct path
+  again once it answers, a validated new direct IP), the connection is told its
+  path changed (RFC 9000 9.4, `Paths::rerouted`): a fresh congestion controller
+  and RTT estimator, and what the old path swallowed sent again at once.
+  Sending on both while the direct path is suspect is not a path change: the
+  direct path still carries and keeps its congestion window and RTT.
 - **The session's connection never idles out**: a silence on every path
   pauses it, and it carries on when a path answers again.
 

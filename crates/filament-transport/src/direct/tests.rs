@@ -1713,6 +1713,9 @@ struct Gate {
     silent: Arc<AtomicBool>,
     largest: Arc<std::sync::atomic::AtomicUsize>,
     carried: Arc<std::sync::atomic::AtomicU64>,
+    /// Extra delay, in ms, for the path socket's probes (QUIC fixed bit
+    /// clear), both ways ([`Gate::slow_probes`]).
+    probe_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1738,9 +1741,11 @@ impl Gate {
         let silent = Arc::new(AtomicBool::new(false));
         let largest = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         let carried = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probe_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut pacers = Vec::new();
         let mut forward = |from: Arc<tokio::net::UdpSocket>, to: Arc<tokio::net::UdpSocket>, outward: bool| {
             let (near, silent, largest, carried) = (near.clone(), silent.clone(), largest.clone(), carried.clone());
+            let probe_delay_ms = probe_delay_ms.clone();
             let paced = shape.map(|shape| {
                 let (q, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
                 let to = to.clone();
@@ -1770,6 +1775,16 @@ impl Gate {
                     }
                     if let Some(dest) = dest {
                         carried.fetch_add(n as u64, Ordering::Relaxed);
+                        let extra = probe_delay_ms.load(Ordering::Relaxed);
+                        if n > 0 && buf[0] & 0x40 == 0 && extra > 0 {
+                            let (to, d) = (to.clone(), buf[..n].to_vec());
+                            tokio::spawn(async move {
+                                // allowance: time (a path slow for its probes is the subject)
+                                tokio::time::sleep(std::time::Duration::from_millis(extra)).await;
+                                let _ = to.send_to(&d, dest).await;
+                            });
+                            continue;
+                        }
                         match &paced {
                             Some(q) => {
                                 let _ = q.send((buf[..n].to_vec(), dest));
@@ -1784,7 +1799,15 @@ impl Gate {
         };
         let mut tasks = vec![forward(outside.clone(), inside.clone(), true), forward(inside, outside, false)];
         tasks.extend(pacers);
-        Self { addr, silent, largest, carried, tasks }
+        Self { addr, silent, largest, carried, probe_delay_ms, tasks }
+    }
+
+    /// The path socket's probes (its challenges and their answers) take
+    /// `extra` longer both ways while the connection's own packets pass as
+    /// before: the direct path turns suspect on its challenges alone, with
+    /// nothing wrong in what the connection sees. Zero restores them.
+    fn slow_probes(&self, extra: std::time::Duration) {
+        self.probe_delay_ms.store(extra.as_millis() as u64, Ordering::Relaxed);
     }
 
     fn silence(&self) {
@@ -2068,6 +2091,59 @@ async fn a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full
     })
     .await
     .expect("the black-hole test did not finish within 90 s");
+}
+
+/// A slow direct path flagged suspect is not a new path (owner decision 7,
+/// docs/design/durable-peer-session.md 6.3): its challenges go unanswered
+/// for three of its round trips, so both paths carry the session for a
+/// while, and then it answers again. The connection is never told its path
+/// changed, so the direct path keeps its congestion window and RTT
+/// estimate; the session never settled on another path.
+///
+/// Before, sending on both paths was a change of the network paths the
+/// datagrams took and so a path change: quinn reset the direct path's
+/// congestion controller going to both paths and again coming back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspect_direct_path_keeps_its_congestion_state() {
+    use path_socket::Route::{Both, Direct};
+    const STEP: std::time::Duration = std::time::Duration::from_secs(10);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        // A 10 Mbit/s direct path, 20 ms each way.
+        let shape = Shape { bytes_per_sec: 1_250_000, delay: std::time::Duration::from_millis(20) };
+        let p = TwoPaths::start_shaped("suspect-secret", Some(shape)).await;
+        let ids = (p.a_conn.stable_id(), p.b_conn.stable_id());
+        let changes = || (p.a_conn.stats().path.path_changes, p.b_conn.stats().path.path_changes);
+        assert_eq!(p.route(), (Direct, Direct));
+        assert_eq!(changes(), (0, 0), "a path change before the episode");
+        // Challenges and answers take a second and a half longer: well
+        // over three round trips, well within the trust window.
+        p.gate.slow_probes(std::time::Duration::from_millis(1_500));
+        let (mut a_both, mut b_both) = (false, false);
+        assert!(
+            within(
+                || {
+                    let (a, b) = p.route();
+                    a_both |= a == Both;
+                    b_both |= b == Both;
+                    a_both && b_both
+                },
+                STEP.as_millis() as u64
+            )
+            .await,
+            "the direct path was not suspect on both ends within {STEP:?} of its challenges going unanswered: {:?}",
+            p.route()
+        );
+        p.gate.slow_probes(std::time::Duration::ZERO);
+        assert!(
+            within(|| p.route() == (Direct, Direct), STEP.as_millis() as u64).await,
+            "both ends did not settle back on the direct path alone within {STEP:?}: {:?}",
+            p.route()
+        );
+        assert_eq!(changes(), (0, 0), "a suspect episode told the connection its path changed: its congestion state was reset");
+        p.assert_one_session(ids.0, ids.1);
+    })
+    .await
+    .expect("the suspect path test did not finish within 90 s");
 }
 
 /// The other half of step 2: once the direct path answers again the session

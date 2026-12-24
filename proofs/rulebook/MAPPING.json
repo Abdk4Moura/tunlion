@@ -958,9 +958,9 @@
       ]
     },
     "path_route": {
-      "says": "Which path carries a session datagrams, from each path state (path_state): the direct path while it is trusted; both while it is suspect (it keeps its trust, so a merely slow path loses nothing); the warm relay path under the same QUIC connection when the direct path failed and the relay is trusted; both when neither is trusted. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses, and the switch (Paths::rerouted) is the one place the connection is told its path changed (quinn Connection::path_changed on the Abdk4Moura/quinn fork, RFC 9000 9.4): a fresh congestion controller and RTT estimator for the new path, and what the old path swallowed declared lost and sent again at once without counting as congestion (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
+      "says": "Which path carries a session datagrams, from each path state (path_state): the direct path while it is trusted; both while it is suspect (it keeps its trust, so a merely slow path loses nothing); the warm relay path under the same QUIC connection when the direct path failed and the relay is trusted; both when neither is trusted. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses. The path the session settles on changing (the relay once the direct path failed, the direct path again once it answers, a validated new direct IP) is the one place the connection is told its path changed (Paths::rerouted, Peer::settled_on; quinn Connection::path_changed on the Abdk4Moura/quinn fork, RFC 9000 9.4): a fresh congestion controller and RTT estimator for the new path, and what the old path swallowed declared lost and sent again at once without counting as congestion. Sending on both while the direct path is suspect is not settling elsewhere: it still carries and keeps its congestion state. A failed path is trusted again only by an answer to a challenge asked since it failed (Trust::failed_since) (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
       "model": null,
-      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again and direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down",
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again and direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down and direct::tests::a_suspect_direct_path_keeps_its_congestion_state",
       "code": [
         "crates/filament-transport/src/direct/path_socket.rs::best_path"
       ],
@@ -981,7 +981,7 @@
           "allow": [
             "crates/filament-transport/src/direct.rs"
           ],
-          "why": "a connection told its path changed outside the switch of route: a fresh controller without a new path"
+          "why": "a connection told its path changed outside the change of the settled path: a fresh controller without a new path"
         }
       ]
     },
