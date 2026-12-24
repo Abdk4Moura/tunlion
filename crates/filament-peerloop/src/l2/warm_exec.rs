@@ -73,7 +73,7 @@ pub async fn handle_warm_exec(
         tty,
         ask,
         account,
-        hold_until,
+        hold_until: _,
     } = req.kind.clone()
     else {
         return;
@@ -81,18 +81,9 @@ pub async fn handle_warm_exec(
     crate::test_hooks::latmark("exec daemon-req");
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         crate::daemon_ctl::log_warm_miss(conn, &peer);
-        // A link that may be this peer is still in flight (proving its key,
-        // or its caps not here yet): the daemon holds the request and serves
-        // it when the link is ready, or says no path when it ends or the hold
-        // runs out. Nothing was sent to the peer, so holding is safe.
-        let now = filament_transport::clock::Instant::now();
-        let held_out = hold_until.is_some_and(|until| now >= until);
-        if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
-            conn.log.debug(&format!("warm-exec: '{peer}' held, its link is still in flight"));
-            conn.hold_request(req);
-        } else {
-            req.reject("no warm path: no live link to that peer").await;
-        }
+        // Nothing was sent to the peer, so holding for a link in flight is
+        // safe: the one decision holds it or answers.
+        crate::conn::hold_or_answer_miss(conn, req, "warm-exec", "no warm path: no live link to that peer").await;
         return;
     };
     // Placement is said at info: which link carried this request, so a
@@ -824,6 +815,30 @@ mod tests {
                 assert!(!fixed || line.contains("const ") || line.contains("answer_wait("), "{path}: a fixed answer wait: {}", line.trim());
             }
         }
+    }
+
+    /// A warm request that found no warm path is held or answered by one
+    /// decision, `conn::hold_or_answer_miss`: no request site asks what is in
+    /// flight or holds a request itself, and no hold has a clock of its own.
+    #[test]
+    fn every_warm_miss_takes_the_one_hold_decision() {
+        let sources = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]);
+        let mut sites = 0;
+        for (rel, text) in &sources {
+            if rel.contains("/tests/") || rel.ends_with("tests.rs") {
+                continue;
+            }
+            let prod = tunlion_source_scan::production(text);
+            if rel.ends_with("filament-peerloop/src/conn.rs") {
+                assert!(!prod.contains("WARM_HOLD"), "a hold clock beside the in-flight link's deadline");
+                continue;
+            }
+            for needle in ["replacement_connecting(", ".hold_request(", "link_in_flight("] {
+                assert!(!prod.contains(needle), "{rel}: {needle} outside the one decision");
+            }
+            sites += prod.matches("hold_or_answer_miss(").count();
+        }
+        assert_eq!(sites, 3, "exec, pty and send each take the one decision");
     }
 
     /// The exec keeps no liveness timer of its own beside the link verdict.

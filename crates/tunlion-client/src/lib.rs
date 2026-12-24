@@ -141,6 +141,14 @@ pub use transport::{Access, ControlListener, ControlStream, HangupProbe, Peer};
 
 pub use imp::{read_line, try_list_warm_at, try_open_at};
 
+/// Is this reply line the daemon's word that it holds a warm request for a
+/// link still in flight (`{"held": ...}`)? The answer follows when what it
+/// waits on ends, bounded by the daemon (the link's own deadline), so a
+/// client bounds only its wait for the first line and then reads on.
+pub fn is_held(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.get("held").is_some())
+}
+
 /// How [`Client::try_stream`] ended.
 pub enum StreamOpen {
     /// The peer acked; the socket now carries the stream.
@@ -291,7 +299,10 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            while crate::is_held(&reply) {
+                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            }
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
@@ -327,7 +338,10 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            while crate::is_held(&reply) {
+                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            }
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
@@ -394,7 +408,10 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            while crate::is_held(&reply) {
+                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            }
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);

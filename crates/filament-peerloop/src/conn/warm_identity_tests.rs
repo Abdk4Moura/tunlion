@@ -767,6 +767,54 @@ async fn a_link_being_built_for_the_peer_is_in_flight() {
     assert!(!crate::conn::replacement_connecting(&conn, "test-c", now), "another peer: nothing in flight");
 }
 
+/// A warm exec held for a link being built waits on the build, not a clock:
+/// it is not given back while the build runs, however long, and when the
+/// ladder gives up on the link it is answered at once with why the link
+/// closed (not held again for a replacement nothing will build).
+#[tokio::test]
+async fn a_held_exec_waits_for_the_build_and_hears_why_it_ended() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "building";
+    let mut link = relay_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.transport = None;
+    link.established_at = None;
+    link.verified_name = None;
+    conn.links.insert(pid.to_string(), link);
+    let now = Instant::now();
+
+    let dir = std::env::temp_dir().join(format!("hb-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let mut client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock,
+    };
+    let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
+    let mut muxes = crate::l2::MuxMap::default();
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, req).await;
+    assert_eq!(conn.held_count(), 1, "held for the build");
+    let held = tunlion_client::read_line(&mut client, 4096).await.unwrap();
+    assert!(tunlion_client::is_held(&held), "{held}");
+    let much_later = now + Duration::from_secs(600);
+    assert!(conn.take_ready_held(much_later).is_empty(), "the build still runs: no clock gives it back");
+
+    conn.retire_sid(pid, false);
+    conn.retire_link(pid, crate::conn::DropReason::StuckLadder);
+    let ready = conn.take_ready_held(Instant::now());
+    assert_eq!(ready.len(), 1, "the build ended: the request comes back");
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, ready.into_iter().next().unwrap()).await;
+    assert_eq!(conn.held_count(), 0, "answered, not held again for a rebuild nothing makes");
+    let answer = tunlion_client::read_line(&mut client, 4096).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(v["ok"], false, "{answer}");
+    assert!(v["err"].as_str().unwrap().contains("StuckLadder"), "the answer says why the link closed: {answer}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A warm exec for a peer whose link is still in flight is held by the daemon,
 /// not bounced to the client to ask again: it comes back (`take_ready_execs`)
 /// when the link's caps arrives, and is not given back while it is still
@@ -807,7 +855,7 @@ async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
     conn.hold_request(ready.into_iter().next().unwrap());
     conn.links.get_mut(pid).unwrap().peer_daemon = false;
     assert!(conn.take_ready_held(now).is_empty(), "in flight again: waits");
-    let late = now + crate::conn::WARM_HOLD + Duration::from_secs(1);
+    let late = now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1);
     assert_eq!(conn.take_ready_held(late).len(), 1, "the hold ran out: it comes back to be answered");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -851,6 +899,13 @@ async fn the_daemon_holds_a_warm_exec_for_a_link_in_flight_and_answers_when_the_
 
     crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec(sock, None)).await;
     assert_eq!(conn.held_count(), 1, "the daemon holds the request");
+    // The client is told the request is held, and nothing else: no answer
+    // (ok or err) while the link is in flight.
+    let held = tokio::time::timeout(Duration::from_secs(1), tunlion_client::read_line(&mut client, 4096))
+        .await
+        .expect("the held line arrives")
+        .expect("a line");
+    assert!(tunlion_client::is_held(&held), "the first line says the request is held: {held}");
     let mut byte = [0u8; 1];
     let silent = tokio::time::timeout(Duration::from_millis(150), client.read(&mut byte)).await;
     assert!(silent.is_err(), "the client was answered while the link was in flight");
@@ -1074,6 +1129,13 @@ async fn the_daemon_holds_a_warm_send_for_a_link_in_flight_and_answers_when_the_
 
     crate::l2::warm_send::handle_warm_send(&conn, exec(sock, None)).await;
     assert_eq!(conn.held_count(), 1, "the daemon holds the request");
+    // The client is told the request is held, and nothing else: no answer
+    // (ok or err) while the link is in flight.
+    let held = tokio::time::timeout(Duration::from_secs(1), tunlion_client::read_line(&mut client, 4096))
+        .await
+        .expect("the held line arrives")
+        .expect("a line");
+    assert!(tunlion_client::is_held(&held), "the first line says the request is held: {held}");
     let mut byte = [0u8; 1];
     let silent = tokio::time::timeout(Duration::from_millis(150), client.read(&mut byte)).await;
     assert!(silent.is_err(), "the client was answered while the link was in flight");

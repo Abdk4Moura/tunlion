@@ -428,7 +428,7 @@ mod imp {
     /// Handle one `send-link` control request. Resolves the warm link inline
     /// (cheap) and spawns the session, so nothing here blocks the receive loop.
     pub async fn handle_warm_send(conn: &Conn, req: control::Req) {
-        let control::ReqKind::SendLink { peer, ids, any, hold_until } = req.kind.clone() else {
+        let control::ReqKind::SendLink { peer, ids, any, hold_until: _ } = req.kind.clone() else {
             return;
         };
         let Some((pid, t)) = warm_link_for(conn, &peer) else {
@@ -437,14 +437,7 @@ mod imp {
             // still in flight (key not proven, caps not here), and nothing was
             // sent to it, so the request is held until the link is ready or
             // the hold runs out, and not bounced to a cold path.
-            let now = filament_transport::clock::Instant::now();
-            let held_out = hold_until.is_some_and(|until| now >= until);
-            if !held_out && crate::conn::replacement_connecting(conn, &peer, now) {
-                conn.log.debug(&format!("warm-send: '{peer}' held, its link is still in flight"));
-                conn.hold_request(req);
-            } else {
-                req.reject("no warm path: no live link to that peer").await;
-            }
+            crate::conn::hold_or_answer_miss(conn, req, "warm-send", "no warm path: no live link to that peer").await;
             return;
         };
         let Some(link) = conn.link(&pid) else {

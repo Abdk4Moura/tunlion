@@ -422,10 +422,14 @@ async fn handshake(
     writer.flush().await.ok()?;
     // A daemon from before this op closes without a reply: that is a miss,
     // and so is any refusal or a reply that does not arrive in time.
-    let reply = tokio::time::timeout(REPLY_WAIT, read_line(&mut reader, 64 * 1024))
+    let mut reply = tokio::time::timeout(REPLY_WAIT, read_line(&mut reader, 64 * 1024))
         .await
         .ok()?
         .ok()?;
+    // Held for a link in flight: the answer follows within the daemon's bound.
+    while tunlion_client::is_held(&reply) {
+        reply = read_line(&mut reader, 64 * 1024).await.ok()?;
+    }
     let v: Value = serde_json::from_str(&reply).ok()?;
     if v["ok"].as_bool() != Some(true) {
         crate::ui::debug(&format!(

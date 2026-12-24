@@ -178,13 +178,23 @@ mod imp {
         filament_peerloop::test_latmark("exec cli-sent");
         // AFTER the flush the daemon may already have sent `exec-open`. A lost
         // reply is now a failure, never a fallback.
+        // The first line within 15 s; a `held` line means the daemon waits on
+        // a link in flight, and its answer follows within that link's bound.
         let reply = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
             read_line(&mut sock, 64 * 1024),
         )
         .await
         {
-            Ok(Ok(line)) => line,
+            Ok(Ok(mut line)) => {
+                while tunlion_client::is_held(&line) {
+                    match read_line(&mut sock, 64 * 1024).await {
+                        Ok(next) => line = next,
+                        Err(_) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
+                    }
+                }
+                line
+            }
             Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
