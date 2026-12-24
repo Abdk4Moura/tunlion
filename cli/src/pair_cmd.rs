@@ -176,9 +176,33 @@ pub(crate) fn person_own_device_msg(who: &str) -> String {
     )
 }
 
+/// Why a claimed code's setup did not finish: the refusal of the ceremony's
+/// link when it was refused (another link protocol version says which, and
+/// waiting longer or trying again cannot help), else the other device left.
+/// The one decision for the fail-fast end of `add`. Pure.
+fn setup_failed(link_refused: Option<&str>) -> String {
+    match link_refused {
+        Some(why) => format!("the other device refused the link: {why}"),
+        None => "the other device disconnected before setup finished; keep `tunlion add` running on one device while the other runs `tunlion join <code>`, then try again".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod relationship_tests {
     use super::*;
+
+    /// A device of another link protocol version claimed the code: setup ends
+    /// with the refusal that says so, not with "the other device
+    /// disconnected" (mesh-matrix fleet_mixed: an old device joining an
+    /// upgraded mesh; `add` said "a link was refused: ... version 1 ..." and
+    /// then ended with the disconnect sentence).
+    #[test]
+    fn setup_that_failed_on_a_refused_link_says_the_refusal() {
+        let line = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+        let said = setup_failed(Some(line));
+        assert!(said.contains(line) && !said.contains("disconnected"), "{said}");
+        assert!(setup_failed(None).starts_with("the other device disconnected before setup finished"));
+    }
 
     /// A yes being signed is the owner's decision in flight, like the question
     /// before it and the ack after it: the fail-fast budget, which a person
@@ -1526,6 +1550,8 @@ async fn pair_with_purpose(
     let mut identity_exchange_window: Option<std::time::Instant> = None;
     // Peer signaling sid we run the PAKE with (set when the link is adopted).
     let mut pake_peer: Option<String> = None;
+    // Why the ceremony's link was refused, once it was (`setup_failed`).
+    let mut link_refused: Option<String> = None;
     let caps = pair_v2_caps();
     // Start our SPAKE2 ceremony immediately: identity = nameplate, password =
     // words. Both sides MUST pass identical password AND nameplate (spec §3.1).
@@ -2149,6 +2175,12 @@ async fn pair_with_purpose(
         if !active_temporary && Instant::now() > deadline {
             bail!("timed out, the code was never used (codes expire after 10 minutes)");
         }
+        // The ceremony's link refused (a device of another link protocol
+        // version): kept, because the link is gone by the time the fail-fast
+        // budget below ends the ceremony, and it is why setup failed.
+        if let Some(why) = pake_peer.as_deref().and_then(|pid| conn.link_refusal(pid)) {
+            link_refused = Some(why);
+        }
         // Fail fast: the code was claimed but the ceremony didn't finish in
         // time, the peer disconnected or never connected.
         // A person deciding "is this one of mine" is not a stalled ceremony:
@@ -2168,9 +2200,7 @@ async fn pair_with_purpose(
                         bail!("{}", expose_unmet_msg(&unmet, &crate::device_names::DeviceAddr::new(who.as_str())));
                     }
                 }
-                bail!(
-                    "the other device disconnected before setup finished; keep `tunlion add` running on one device while the other runs `tunlion join <code>`, then try again"
-                );
+                bail!("{}", setup_failed(link_refused.as_deref()));
             }
         }
         sess.tick(&sio).await; // C30: converge every iteration (incl. ticks)

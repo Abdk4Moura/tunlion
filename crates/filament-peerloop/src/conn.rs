@@ -2191,6 +2191,12 @@ impl Conn {
         ));
     }
 
+    /// Why `pid`'s link was refused, while the link is held: its key exchange's
+    /// refusal (another version, a peer without the exchange).
+    pub fn link_refusal(&self, pid: &str) -> Option<String> {
+        self.links.get(pid).and_then(|l| l.peer.as_ref()).and_then(|p| p.refusal())
+    }
+
     /// Record the refusal of a cut or revoked key on `pid`'s link, once per
     /// link it ends, with everything known now: the key, and the name the peer
     /// claimed (its hello's, else the name it announced in its presence; never
