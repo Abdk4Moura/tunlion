@@ -1713,8 +1713,20 @@ struct Gate {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// A shaped direct path: each direction carries `bytes_per_sec` after
+/// `delay`, its queue unbounded, as the slow-link gate's netem and tbf do.
+#[derive(Clone, Copy)]
+struct Shape {
+    bytes_per_sec: u64,
+    delay: std::time::Duration,
+}
+
 impl Gate {
     async fn start(far_port: u16) -> Self {
+        Self::start_shaped(far_port, None).await
+    }
+
+    async fn start_shaped(far_port: u16, shape: Option<Shape>) -> Self {
         let far = SocketAddr::from(([127, 0, 0, 1], far_port));
         let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("gate outside"));
         let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("gate inside"));
@@ -1722,8 +1734,24 @@ impl Gate {
         let near = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
         let silent = Arc::new(AtomicBool::new(false));
         let carried = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let forward = |from: Arc<tokio::net::UdpSocket>, to: Arc<tokio::net::UdpSocket>, outward: bool| {
+        let mut pacers = Vec::new();
+        let mut forward = |from: Arc<tokio::net::UdpSocket>, to: Arc<tokio::net::UdpSocket>, outward: bool| {
             let (near, silent, carried) = (near.clone(), silent.clone(), carried.clone());
+            let paced = shape.map(|shape| {
+                let (q, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
+                let to = to.clone();
+                pacers.push(tokio::spawn(async move {
+                    let mut free = tokio::time::Instant::now();
+                    while let Some((d, dest)) = rx.recv().await {
+                        let now = tokio::time::Instant::now();
+                        free = free.max(now) + std::time::Duration::from_nanos(d.len() as u64 * 1_000_000_000 / shape.bytes_per_sec);
+                        // allowance: time (the shaped path's rate and delay are the subject)
+                        tokio::time::sleep_until(free.max(now + shape.delay)).await;
+                        let _ = to.send_to(&d, dest).await;
+                    }
+                }));
+                q
+            });
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 while let Ok((n, src)) = from.recv_from(&mut buf).await {
@@ -1738,12 +1766,20 @@ impl Gate {
                     }
                     if let Some(dest) = dest {
                         carried.fetch_add(n as u64, Ordering::Relaxed);
-                        let _ = to.send_to(&buf[..n], dest).await;
+                        match &paced {
+                            Some(q) => {
+                                let _ = q.send((buf[..n].to_vec(), dest));
+                            }
+                            None => {
+                                let _ = to.send_to(&buf[..n], dest).await;
+                            }
+                        }
                     }
                 }
             })
         };
-        let tasks = vec![forward(outside.clone(), inside.clone(), true), forward(inside, outside, false)];
+        let mut tasks = vec![forward(outside.clone(), inside.clone(), true), forward(inside, outside, false)];
+        tasks.extend(pacers);
         Self { addr, silent, carried, tasks }
     }
 
@@ -1811,10 +1847,14 @@ struct TwoPaths {
 
 impl TwoPaths {
     async fn start(secret: &str) -> Self {
+        Self::start_shaped(secret, None).await
+    }
+
+    async fn start_shaped(secret: &str, shape: Option<Shape>) -> Self {
         let (turn, turn_addr) = crate::relay::tests::server().await;
         let (a_ep, _) = bind_endpoint().expect("dialer endpoint");
         let (b_ep, b_port) = bind_endpoint().expect("acceptor endpoint");
-        let gate = Gate::start(b_port).await;
+        let gate = Gate::start_shaped(b_port, shape).await;
         let dialing = a_ep.connect(gate.addr, "filament-direct").expect("connect");
         let (a_conn, b_conn) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(
@@ -2063,4 +2103,115 @@ async fn a_data_frame_through_the_upgrade_hook_arrives_on_its_stream() {
     .await
     .expect("the frame never arrived");
     assert_eq!(&got[..], b"through the hook");
+}
+
+/// The slow-link gate's S4 in one process: the direct path goes silent while
+/// the accepting end is in the middle of a bulk send, its congestion window
+/// full of packets the silent path swallowed. The link heartbeat must be
+/// answered again over the relay before its verdict says Down: nine seconds
+/// after the last answer (`filament_proto::link_liveness`, `DOWN_MS`), the
+/// verdict a warm exec placed on the link ends on.
+///
+/// The path switch came in time, but quinn still counted every swallowed
+/// packet as in flight, so the answering end stayed blocked by its
+/// congestion window until its backed-off probe timer fired, about ten
+/// seconds after the switch; the answers waited behind it and the verdict
+/// went Down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down() {
+    const DOWN: std::time::Duration = std::time::Duration::from_secs(9);
+    const BEAT: std::time::Duration = std::time::Duration::from_secs(2);
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        // The gate's direct path at 1 Mbit/s, 100 ms each way.
+        let shape = Shape { bytes_per_sec: 125_000, delay: std::time::Duration::from_millis(100) };
+        let p = TwoPaths::start_shaped("bulk-failover-secret", Some(shape)).await;
+        let ids = (p.a_conn.stable_id(), p.b_conn.stable_id());
+        let (a, b) = (p._transports.0.clone(), p._transports.1.clone());
+        // The answering end's receive loop makes passes, as a daemon's does.
+        let passes = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    b.note_loop_progress();
+                    // allowance: time (a receive loop's passes are the subject)
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+        };
+        assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
+        let (mut a_send, mut a_recv) = tokio::time::timeout(DOWN, p.a_conn.open_bi())
+            .await
+            .expect("no stream opened")
+            .expect("open stream");
+        tokio::time::timeout(DOWN, a_send.write_all(b"go")).await.expect("go not written").expect("write go");
+        let (mut b_send, mut b_recv) = tokio::time::timeout(DOWN, p.b_conn.accept_bi())
+            .await
+            .expect("no stream accepted")
+            .expect("accept stream");
+        let mut go = [0u8; 2];
+        tokio::time::timeout(DOWN, b_recv.read_exact(&mut go)).await.expect("go not read").expect("read go");
+        // The accepting end sends without pause, as an exec's output does,
+        // and the reader drains it.
+        let writer = tokio::spawn(async move {
+            let _ = b_send.write_all(&pattern(64 * 1024 * 1024, 0xb01c)).await;
+            b_send
+        });
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(Some(_)) = a_recv.read(&mut buf).await {}
+        });
+        // The link heartbeat, as the daemon runs it: a challenge every beat,
+        // the time of each answer noted.
+        let answers: Arc<std::sync::Mutex<Vec<crate::clock::Instant>>> = Arc::default();
+        let heartbeat = {
+            let (a, answers) = (a.clone(), answers.clone());
+            tokio::spawn(async move {
+                let mut nonce = 0u64;
+                let mut next = crate::clock::Instant::now();
+                loop {
+                    if crate::clock::Instant::now() >= next {
+                        nonce += 1;
+                        let _ = a.send_heartbeat(nonce);
+                        next = crate::clock::Instant::now() + BEAT;
+                    }
+                    while a.take_heartbeat_ack().is_some() {
+                        answers.lock().unwrap().push(crate::clock::Instant::now());
+                    }
+                    // allowance: time (the heartbeat's beat is the subject)
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+        };
+        // The queue in front of the path fills: a quarter megabyte through it.
+        let filled = p.gate.carried() + 256 * 1024;
+        assert!(
+            within(|| p.gate.carried() >= filled, 60_000).await,
+            "the bulk did not put a quarter megabyte through the gate within 60 s"
+        );
+        assert!(!answers.lock().unwrap().is_empty(), "the heartbeat was not answered before the cut");
+        p.gate.silence();
+        let cut = crate::clock::Instant::now();
+        // The verdict's window and more: every gap between answers from the
+        // last one before the cut must stay under it.
+        // allowance: time (the verdict's window is the subject)
+        tokio::time::sleep(DOWN * 2).await;
+        heartbeat.abort();
+        let end = crate::clock::Instant::now();
+        let answers = answers.lock().unwrap().clone();
+        let before = answers.iter().filter(|t| **t <= cut).last().copied().expect("an answer before the cut");
+        let mut times: Vec<_> = std::iter::once(before).chain(answers.into_iter().filter(|t| *t > cut)).collect();
+        times.push(end);
+        let silent = times.windows(2).map(|w| w[1].duration_since(w[0])).max().unwrap_or_default();
+        println!("longest heartbeat silence across the switch: {silent:?}");
+        assert!(
+            silent < DOWN,
+            "the heartbeat went unanswered for {silent:?} across the switch to the relay: the verdict says Down at {DOWN:?}"
+        );
+        writer.abort();
+        reader.abort();
+        passes.abort();
+        p.assert_one_session(ids.0, ids.1);
+    })
+    .await
+    .expect("the heartbeat failover test did not finish within 120 s");
 }
