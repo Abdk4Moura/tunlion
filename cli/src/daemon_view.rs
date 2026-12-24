@@ -33,6 +33,8 @@ pub(crate) struct View {
     pub key_member_keys: Vec<[u8; 32]>,
     /// Those members as the store answers them (key, groups, end).
     pub key_members: Vec<filament_peerloop::authkey_access::KeyMember>,
+    /// The devices the owner cut (`device_names::cut_members_here`).
+    pub cut_members: Vec<[u8; 32]>,
     /// The device records as a reader lists them.
     pub records: Vec<Value>,
 }
@@ -102,9 +104,11 @@ impl View {
         let enrolled_members = crate::device_names::enrolled_members_here();
         let key_members = crate::device_names::key_members_here();
         let key_member_keys: Vec<[u8; 32]> = key_members.iter().map(|m| m.device).collect();
+        let cut_members = crate::device_names::cut_members_here();
         let mut keys: Vec<[u8; 32]> = vec![me];
         keys.extend(enrolled_members.iter().copied());
         keys.extend(key_member_keys.iter().copied());
+        keys.extend(cut_members.iter().copied());
         keys.extend(given_names.keys().copied());
         keys.extend(
             records
@@ -122,7 +126,7 @@ impl View {
             .min();
         let until = [standings_end, members_end].into_iter().flatten().min();
         let standings = keys.into_iter().zip(words).collect();
-        (View { me, standings, given_names, enrolled_members, key_member_keys, key_members, records }, until)
+        (View { me, standings, given_names, enrolled_members, key_member_keys, key_members, cut_members, records }, until)
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -133,6 +137,7 @@ impl View {
             "given_names": self.given_names.iter().map(|(k, n)| (hex::encode(k), json!(n))).collect::<serde_json::Map<_, _>>(),
             "enrolled_members": hexes(&self.enrolled_members),
             "key_members": hexes(&self.key_member_keys),
+            "cut_members": hexes(&self.cut_members),
             "key_member_terms": self.key_members.iter().map(|m| json!({
                 "device": hex::encode(m.device),
                 "key_id": m.key_id,
@@ -166,6 +171,7 @@ impl View {
             given_names,
             enrolled_members: keys(&v["enrolled_members"])?,
             key_member_keys: keys(&v["key_members"])?,
+            cut_members: keys(&v["cut_members"])?,
             key_members: v["key_member_terms"]
                 .as_array()?
                 .iter()

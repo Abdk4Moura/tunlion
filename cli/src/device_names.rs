@@ -212,9 +212,39 @@ pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
 /// name resolves to. None when the name is no known device or it is in good
 /// standing.
 pub(crate) fn named_standing_refusal(name: &str) -> Option<String> {
-    let known = known_devices();
+    let known = with_cut_members(known_devices(), &cut_members_here());
     let key = key_named(&known, &given_names_here(), name)?;
     standing_refusal(name, standing_here(&key))
+}
+
+/// The devices the owner cut that this device's store holds the cut of
+/// ([`filament_peerloop::access_store::cut_members`], the one decision): a
+/// member through a join key among them is gone from the members, and is
+/// known here only through this. Empty when this device holds no access store.
+pub(crate) fn cut_members_here() -> Vec<[u8; 32]> {
+    use filament_peerloop::access_store::{cut_members, PersistentAccessStore};
+    if let Some(view) = crate::daemon_view::get() {
+        return view.cut_members.clone();
+    }
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| cut_members(ps.store(), me.as_ref(), ps.local_state(), now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or_default();
+    }
+    crate::access_book::read_active(read).unwrap_or_default()
+}
+
+/// `known` with each of the `cut` devices it does not hold yet, by its key
+/// name (the name a member through a join key is addressed by; a device the
+/// owner named answers its given name too, [`key_named`]). Pure.
+pub(crate) fn with_cut_members(mut known: Vec<Known>, cut: &[[u8; 32]]) -> Vec<Known> {
+    for key in cut {
+        if !known.iter().any(|k| k.key.as_ref() == Some(key)) {
+            known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None, is_self: false });
+        }
+    }
+    known
 }
 
 /// The names the owner gave their devices, by key, read from the owner-signed

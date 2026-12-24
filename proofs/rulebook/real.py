@@ -640,10 +640,10 @@ class LocalMesh:
 
     # probes
     def do_exec(self, st, a, b):
-        self.last.setdefault("exec", {})[f"{a}>{b}"] = self._probe_exec(a, b)
+        self.last.setdefault("exec", {})[f"{a}>{b}"] = self._probe_exec(a, b, st)
 
     def do_send(self, st, a, b):
-        self.last.setdefault("send", {})[f"{a}>{b}"] = self._probe_send(a, b)
+        self.last.setdefault("send", {})[f"{a}>{b}"] = self._probe_send(a, b, st)
 
     def do_ping_ip(self, st, a, b):
         pass   # `l3` is observed for every pair after every step
@@ -674,18 +674,18 @@ class LocalMesh:
             return "offline"
         return "unnamed: " + out.strip().splitlines()[-1][:80] if out.strip() else "unnamed: silent"
 
-    def _probe_exec(self, a, b):
+    def _probe_exec(self, a, b, st=None):
         da = self.devs[a]
-        rc, out = self.run(da, ["exec", self._name_seen(da, b) or m.host_name(b), "--", "hostname"], timeout=45)
+        rc, out = self.run(da, ["exec", self._target(da, b, st), "--", "hostname"], timeout=45)
         return self._classify(rc, out)
 
-    def _probe_send(self, a, b):
+    def _probe_send(self, a, b, st=None):
         da, db = self.devs[a], self.devs[b]
         src = os.path.join(da.dir, "probe.bin")
         with open(src, "wb") as f:
             f.write(os.urandom(4096))
         want = hashlib.sha256(open(src, "rb").read()).hexdigest()
-        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or m.host_name(b), "--", src], timeout=60)
+        rc, out = self.run(da, ["send", "--to", self._target(da, b, st), "--", src], timeout=60)
         if rc == 0:
             got = os.path.join(db.inbox, "probe.bin")
             if not (os.path.exists(got) and hashlib.sha256(open(got, "rb").read()).hexdigest() == want):
@@ -709,6 +709,18 @@ class LocalMesh:
         if getattr(d, "addr", None) is None:
             d.addr = self.j(d, ["addr", "self"]).get("overlayV6")
         return d.addr
+
+    def _target(self, viewer, label, st=None):
+        """The name `viewer` types for `label`: the one its listing shows, else
+        the one the device is known by where no row lists it (removed, or
+        never met). A device that joined with a group key has no owner-given
+        name: it was addressed by its key name, and still is once removed."""
+        seen = self._name_seen(viewer, label)
+        if seen:
+            return seen
+        if st is not None and m.GROUP in (st.d(label).hist, st.d(label).was) and self._key(label):
+            return self._key(label)[:20]
+        return m.host_name(label)
 
     def _name_seen(self, viewer, label):
         """The name `viewer` addresses `label` by on the command line: its

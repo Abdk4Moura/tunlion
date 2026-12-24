@@ -308,3 +308,34 @@ fn a_device_listing_bridges_the_store_once() {
     assert_eq!(rows.len(), DEVICES + 2);
     assert_eq!(bridged, 1, "one listing of {} devices bridged the store {bridged} times", rows.len());
 }
+
+/// A member through a join key that the owner removed is refused in the
+/// owner's words ("was removed") by its key name, the name it was addressed
+/// by, on a device that holds the removal: not "no device named" as if it had
+/// never been a member. A key name no admission ever named stays unknown. The
+/// daemon's answers say the same. (mesh-matrix: setup a, code_join c,
+/// group_join b, remove b, exec c>b said not-member; the rule book says revoked.)
+#[test]
+fn a_removed_key_member_is_refused_as_removed_by_its_key_name() {
+    let _cfg = crate::tests::scratch_config_dir("removed-key-member");
+    let dir = crate::settings::config_dir();
+    let gone = [0xa0u8; 32];
+    fixture_with(&dir, |ps, by_phrase| {
+        ps.insert_signed(&by_phrase(Object::Remove { device: gone })).unwrap();
+    });
+    let key_name = |k: [u8; 32]| filament_peerloop::device_ref::DeviceRef::for_key(&k, None).key_name;
+    let refusal = crate::device_names::named_standing_refusal(&key_name(gone));
+    assert!(
+        refusal.as_deref().is_some_and(|r| r.contains("was removed from this mesh")),
+        "a removed key member is refused as removed: {refusal:?}"
+    );
+    assert_eq!(crate::device_names::named_standing_refusal(&key_name([0xa1; 32])), None, "a key member in good standing");
+    assert_eq!(crate::device_names::named_standing_refusal(&key_name([0x77; 32])), None, "a key no admission names");
+    let said = crate::identity_state::require_known_device(&key_name(gone)).unwrap_err().to_string();
+    assert!(said.contains("was removed from this mesh"), "{said}");
+    let never = crate::identity_state::require_known_device(&key_name([0x77; 32])).unwrap_err().to_string();
+    assert!(never.contains("no device named"), "{never}");
+    let wire = crate::daemon_view::View::compute().expect("the daemon has answers").to_json();
+    crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
+    assert_eq!(crate::device_names::named_standing_refusal(&key_name(gone)), refusal, "the daemon's answers say the same");
+}

@@ -247,7 +247,8 @@
       ],
       "code": [
         "crates/filament-peerloop/src/refusal.rs::code_for_engine_reason",
-        "cli/src/device_names.rs::standing_refusal"
+        "cli/src/device_names.rs::standing_refusal",
+        "crates/filament-peerloop/src/access_store.rs::cut_members"
       ],
       "guard": "cli/src/device_names.rs::a_removed_or_frozen_device_is_refused_in_its_own_words",
       "second_sources": [

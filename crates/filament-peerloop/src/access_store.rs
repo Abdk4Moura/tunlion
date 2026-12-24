@@ -1333,18 +1333,9 @@ pub fn owner_given_names(
     clock_now: u64,
 ) -> BTreeMap<DeviceKey, String> {
     let mut enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
-    // A device the owner removed or froze keeps its name: it is still the
-    // device that name means (a replacement is named apart from it), and a
-    // verb naming it can say why it is out instead of "no such device".
-    let ever: BTreeSet<DeviceKey> = store
-        .of_kind(Kind::Enrol)
-        .filter_map(|(_, s)| match &s.object {
-            Object::Enrol { device, .. } => Some(*device),
-            _ => None,
-        })
-        .collect();
-    for d in ever {
-        if !enrolled.contains(&d) && matches!(standing_of(store, local_device, local_state, &d, clock_now), Standing::Removed | Standing::Frozen) {
+    // A device the owner removed or froze keeps its name ([`cut_members`]).
+    for d in cut_members(store, local_device, local_state, clock_now) {
+        if !enrolled.contains(&d) {
             enrolled.push(d);
         }
     }
@@ -1587,6 +1578,40 @@ pub fn all_cut_devices(
             .filter(|d| Some(d) != local_device && engine.member_until(&device_id(d)) == 0 && !introduced(d)),
     );
     out.into_iter().collect()
+}
+
+/// Every device the mesh admitted (an `Enrol` or a `Redeem` names it: the
+/// owner's devices and the members through a join key alike) that the owner
+/// has since cut (removed or frozen). THE decision of
+/// which cut devices stay known: a cut device is still the device the name it
+/// went by means (its signed name, or its key name when no owner named it), so
+/// a verb naming it says why it is out instead of "no such device", on every
+/// device that holds the cut, not only the one that made it. The names the
+/// owner gave ([`owner_given_names`]) and the CLI's resolution of a typed name
+/// both read it.
+pub fn cut_members(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let mut admitted = BTreeSet::new();
+    let mut collect = |o: &Object| {
+        if let Object::Enrol { device, .. } | Object::Redeem { device, .. } = o {
+            admitted.insert(*device);
+        }
+    };
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Batch { items } => items.iter().for_each(|it| collect(&it.object)),
+            other => collect(other),
+        }
+    }
+    if admitted.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<DeviceKey> = admitted.into_iter().collect();
+    cut_devices(store, local_device, local_state, &candidates, clock_now)
 }
 
 /// Whether `peer` is currently cut (frozen or removed) in `store`.
