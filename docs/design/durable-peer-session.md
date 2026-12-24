@@ -349,6 +349,19 @@ change (an OS network change, or a refresh refused for the old 5-tuple) and the
 session must ride the new allocation without a link end; the rig's relayed
 variant rebinds the relayed end under load.
 
+**A replacement both ends hold.** Today one end can replace a link while the
+other keeps sending on the old one (CI run 51459722300, gate RESTART-B: the
+owner closed spoke2's link as "replaced by a proven build" and rebuilt it at
+23:32:32; spoke2 kept its old link Up, placed a warm exec on it at 23:32:33,
+read it Suspect at 23:32:40 and replaced it at 23:32:41, and the exec died). A
+build installing over a link is a decision of one end. Inside a session a path
+switch is never visible, so this cannot happen there; until then the link
+arbiter (`fix/arbiter-link-rotation`: one keeper end announces the kept link,
+the follower switches and acks, only then the keeper closes the rest) is the
+rule that closes it. Acceptance for step 1: a link replaced by either end is
+retired on both ends together, and no exec is placed on a link its peer has
+already retired.
+
 | Step | Contents | Acceptance |
 | --- | --- | --- |
 | 1 | `PathSocket` with one direct path under the shared endpoint; synthetic addresses; no behaviour change | all direct and LAN gates green; quinn loopback rate within 5 % of today |
