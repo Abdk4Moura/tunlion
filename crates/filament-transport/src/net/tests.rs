@@ -1182,6 +1182,20 @@ fn every_channel_goes_through_admission() {
     assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
 }
 
+/// Bulk data on a WebRTC link pipelines: the largest data frame, sealed, is a
+/// fraction of the association-queue share bulk may hold, so several are in
+/// flight at once. When one frame was nearly the whole share, the next could
+/// go only once the previous was almost acknowledged: one frame per round
+/// trip (relayed slow-link gate, 1 Mbit/s: 77 KB/s, the 2 MB exec timed out).
+#[test]
+fn bulk_frames_pipeline_within_the_share() {
+    let (mut sealer, _) = sealed_pair();
+    let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
+    let sealed = sealer.seal(Kind::Frame, &frame).len();
+    let in_flight = crate::lane::BULK_QUEUE_SHARE / sealed;
+    assert!(in_flight >= 4, "only {in_flight} data frame(s) of {sealed} bytes fit the {} byte share", crate::lane::BULK_QUEUE_SHARE);
+}
+
 /// What the link sends after the key fits one data channel message. A
 /// control part is sized by `max_payload()` (an auth-key reply split to fit
 /// it, #1068) and a data frame carries at most `MAX_DC_PAYLOAD` bytes behind
