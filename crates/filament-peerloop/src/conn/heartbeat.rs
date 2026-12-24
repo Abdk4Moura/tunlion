@@ -236,6 +236,15 @@ impl Conn {
                 }
             }
             Liveness::Down => {
+                // A sid whose leave was deferred while its link still flowed
+                // has left: the transport's end completes that departure,
+                // through the deferred-leave reaper and the peer-left handler
+                // (a transfer's partial parked for its resume, the rejoin
+                // window), not through a retire and a redial.
+                if self.digest.deferred_left.contains_key(pid) {
+                    self.reap_deferred();
+                    return;
+                }
                 // A sid that already left (`on_known_peer_left` marked its
                 // link) is retired and not redialled: its signals are refused,
                 // so a dial could only fall back to a build toward it.

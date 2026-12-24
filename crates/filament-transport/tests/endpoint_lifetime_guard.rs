@@ -47,11 +47,8 @@ fn every_direct_udp_socket_carries_the_census_token() {
     const OWNERS: &[&str] = &["crates/filament-transport/src/direct/handshake.rs"];
     const RELAY_VIEW: &str = "crates/filament-transport/src/relay/path.rs";
     let mut bad = Vec::new();
-    for (rel, text) in tunlion_source_scan::workspace_sources(&[
-        "crates/filament-transport/src",
-        "crates/filament-peerloop/src",
-        "cli/src",
-    ]) {
+    let sources = tunlion_source_scan::workspace_sources(&["crates/filament-transport/src", "crates/filament-peerloop/src", "cli/src"]);
+    for (rel, text) in sources {
         if rel.ends_with("/tests.rs") || rel.contains("/tests/") || rel.ends_with("_tests.rs") {
             continue;
         }
