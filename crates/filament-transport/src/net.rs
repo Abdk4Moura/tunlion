@@ -2019,7 +2019,7 @@ impl Peer {
         // complete fires vs stalls (used for CI capability-harness debugging).
         // Counted for as long as the peer connection exists (`live`); its
         // handlers go when it does.
-        let census = crate::live::AgentToken::new();
+        let census = crate::live::AgentToken::new(&peer_id);
         pc.on_ice_gathering_state_change(Box::new(move |s| {
             let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));

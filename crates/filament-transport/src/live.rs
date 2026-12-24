@@ -23,15 +23,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(test, feature = "test-hooks"))]
 static AGENTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Held by a peer connection for its whole life (see [`ice_agents`]).
-pub(crate) struct AgentToken(());
+/// Held by a peer connection for its whole life (see [`ice_agents`]), named
+/// by the sid it connects to, so a gate can tell which connection is still
+/// held.
+pub(crate) struct AgentToken {
+    peer: String,
+}
 
 impl AgentToken {
-    pub(crate) fn new() -> Self {
-        crate::hooks::debug("tunlion: peer connection built");
+    pub(crate) fn new(peer: &str) -> Self {
+        crate::hooks::debug(&format!("tunlion: peer connection built peer={peer}"));
         #[cfg(any(test, feature = "test-hooks"))]
         AGENTS.fetch_add(1, Ordering::SeqCst);
-        AgentToken(())
+        AgentToken { peer: peer.to_string() }
     }
 }
 
@@ -39,7 +43,7 @@ impl Drop for AgentToken {
     fn drop(&mut self) {
         // The line a gate waits on: the peer connection, with its ICE agent
         // and sockets, is freed (the token drops with the connection's internals).
-        crate::hooks::debug("tunlion: peer connection freed");
+        crate::hooks::debug(&format!("tunlion: peer connection freed peer={}", self.peer));
         #[cfg(any(test, feature = "test-hooks"))]
         {
             AGENTS.fetch_sub(1, Ordering::SeqCst);
