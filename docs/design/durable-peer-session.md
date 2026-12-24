@@ -339,6 +339,16 @@ client end: the session survives it through its path probes (the peer learns
 the new address from a probe that authenticates, decision 5), not through QUIC
 migration alone.
 
+**A rebind under the relay.** A TURN allocation belongs to the client's
+5-tuple (RFC 8656): when an end behind the relay changes address or port, its
+allocation, its permissions and every relayed candidate on it are gone, and the
+relayed WebRTC link of today drops until an ICE restart gathers a new one (the
+slow-link gate's relayed S2 at every rate: the verdict went Down and the shell
+never echoed again). The warm relay path must re-allocate on a local address
+change (an OS network change, or a refresh refused for the old 5-tuple) and the
+session must ride the new allocation without a link end; the rig's relayed
+variant rebinds the relayed end under load.
+
 | Step | Contents | Acceptance |
 | --- | --- | --- |
 | 1 | `PathSocket` with one direct path under the shared endpoint; synthetic addresses; no behaviour change | all direct and LAN gates green; quinn loopback rate within 5 % of today |
