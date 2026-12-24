@@ -995,6 +995,35 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
     }
 }
 
+/// An offerer of another version of the exchange (the build before VERSION 2
+/// sends version 1) is refused, and is told why before the channel closes:
+/// the answerer writes an answer header carrying its own version, which every
+/// version parses as `Version(ours)` and says. (Mesh-matrix fleet_mixed,
+/// reshaped: the previous build's exec to an upgraded device said "offline",
+/// its daemon having seen only a closed channel.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offerer_of_another_version_hears_which_version_refused_it() {
+    let (ours, theirs, ticker) = raw_channel_pair().await;
+    let (_, mut offer) = kex::Offerer::start();
+    offer[4] = 1;
+    theirs.write_data_channel(&Bytes::from(offer), false).await.unwrap();
+    let mut buf = vec![0u8; READ_BUF];
+    let err = tokio::time::timeout(Duration::from_secs(10), key_channel(&ours, false, FP_O, FP_A, &mut buf))
+        .await
+        .expect("refused at once, not at the deadline")
+        .err()
+        .expect("a version 1 offer is refused");
+    assert!(matches!(err, KexFailure::Refused(kex::ChannelError::Version(1))), "{err:?}");
+    let mut got = vec![0u8; READ_BUF];
+    let (n, is_text) = tokio::time::timeout(Duration::from_secs(5), theirs.read_data_channel(&mut got))
+        .await
+        .expect("the offerer of another version was told nothing: it sees only a closed channel")
+        .unwrap();
+    assert!(!is_text && got[..n].starts_with(b"TLKX"), "{:?}", &got[..n]);
+    assert_eq!(got[4], kex::VERSION, "the reply names this end's version");
+    ticker.abort();
+}
+
 /// The gate's guarantee rests on one fact of the source: a channel is written
 /// only by the key exchange (its two messages) and by `write_raw`, which only
 /// a write gate calls. The crate's sources are discovered by walking `src/`

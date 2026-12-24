@@ -219,6 +219,14 @@ pub fn answer_with_coins(
     Ok((frame(ANSWER, ct.as_slice()), keys))
 }
 
+/// What an answerer sends an offerer of another version before it closes: an
+/// answer header with no body. Every version parses the version byte before
+/// the length (`parse`), so the offerer refuses it as `Version(VERSION)` and
+/// says which version this end runs, instead of seeing only a closed channel.
+pub fn version_reply() -> Vec<u8> {
+    frame(ANSWER, &[])
+}
+
 fn frame(ty: u8, body: &[u8]) -> Vec<u8> {
     let mut m = Vec::with_capacity(HEADER + body.len());
     m.extend_from_slice(&MAGIC);

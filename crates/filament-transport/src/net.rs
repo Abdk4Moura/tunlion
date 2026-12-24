@@ -3299,7 +3299,18 @@ async fn key_channel(
         o.finish(&answer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)
     } else {
         let offer = read_kex_message(raw, buf).await?;
-        let (answer, keys) = kex::answer(&offer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)?;
+        let (answer, keys) = match kex::answer(&offer, fp_offerer, fp_answerer) {
+            Ok(v) => v,
+            Err(why @ kex::ChannelError::Version(_)) => {
+                // A peer of another version is told so before the link
+                // closes: it reads this end's version and says why, as this
+                // end does (the offerer of a build before VERSION 2 otherwise
+                // saw only a closed channel and called the device offline).
+                let _ = raw.write_data_channel(&Bytes::from(kex::version_reply()), false).await;
+                return Err(KexFailure::Refused(why));
+            }
+            Err(why) => return Err(KexFailure::Refused(why)),
+        };
         raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;
         Ok(keys)
     }
