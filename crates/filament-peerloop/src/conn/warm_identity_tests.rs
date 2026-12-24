@@ -9254,15 +9254,12 @@ async fn a_store_view_never_outlives_its_handler() {
     assert!(conn.store_view().is_none());
 }
 
-// --- #892: the direct flap memory and warm-hold's held link, on the Conn ---
+// --- #892: warm-hold's held link, on the Conn ---
 
-/// A direct-QUIC-shaped transport that reports how its path ended
-/// (`Transport::path_life`), with a real source and attempt so it can stand
-/// as an upgrade standby.
+/// A direct-QUIC-shaped transport with a real source and attempt so it can
+/// stand as an upgrade standby.
 struct FlapQuic {
     alive: AtomicBool,
-    lived_ms: u64,
-    lost: bool,
     source: net::SourceId,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
@@ -9275,11 +9272,9 @@ struct FlapQuic {
     noted: AtomicUsize,
 }
 impl FlapQuic {
-    fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
+    fn with(attempt: net::AttemptId) -> Arc<Self> {
         Arc::new(FlapQuic {
             alive: AtomicBool::new(true),
-            lived_ms,
-            lost,
             source: net::SourceId::next(),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -9289,7 +9284,7 @@ impl FlapQuic {
         })
     }
     fn healthy() -> Arc<Self> {
-        Self::with(net::AttemptId::next(), 0, false)
+        Self::with(net::AttemptId::next())
     }
 }
 #[async_trait::async_trait]
@@ -9351,12 +9346,6 @@ impl Transport for FlapQuic {
     }
     fn attempt_id(&self) -> Option<net::AttemptId> {
         Some(self.attempt)
-    }
-    fn path_life(&self) -> Option<net::PathLife> {
-        Some(net::PathLife {
-            lived_ms: self.lived_ms,
-            lost: self.lost,
-        })
     }
 }
 

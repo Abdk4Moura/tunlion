@@ -17,7 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use filament_peerloop::link_manager::FlapParams;
 use filament_peerloop::sim::{
     Fault, LinkEvent, NodeSpec, Proto, ScheduledFault, SimConfig, SimOutcome, SimSend, SimWorld,
 };
@@ -137,7 +136,6 @@ impl Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sequence {
     sim_seed: u64,
-    flap: bool,
     steps: Vec<Step>,
 }
 
@@ -509,14 +507,6 @@ fn build_plan(seq: &Sequence) -> Result<Plan, String> {
     if duration_ms > 180_000 {
         return Err(format!("world duration {duration_ms}ms exceeds the 180s fuzz budget"));
     }
-    let flap_params = seq.flap.then_some(FlapParams {
-        early_ms: 15_000,
-        proven_ms: 40_000,
-        strikes: 2,
-        strike_window_ms: 40_000,
-        base_ms: 5_000,
-        cap_ms: 10_000,
-    });
     let cfg = SimConfig {
         seed: seq.sim_seed,
         duration_ms,
@@ -542,7 +532,6 @@ fn build_plan(seq: &Sequence) -> Result<Plan, String> {
         fleet_primary: Some(NAMES[0].to_string()),
         l3: true,
         identity_proofs: true,
-        flap_params,
         ..Default::default()
     };
     Ok(Plan { cfg, checkpoints, auto_execs, planned_works, availability })
@@ -909,7 +898,6 @@ fn generate(root: u64, case: usize) -> Sequence {
     let mut rng = SplitMix(root ^ (case as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let sim_seed = rng.next();
     let mut steps = Vec::new();
-    let mut flap = false;
     let first = rng.range(3_000, 5_000);
 
     match case % 11 {
@@ -960,7 +948,6 @@ fn generate(root: u64, case: usize) -> Sequence {
             steps.push(Step::Work { at: first + rng.range(16_000, 18_000), kind: WorkKind::Exec, from: 0, to: 1 });
         }
         7 => {
-            flap = true;
             let p1_end = first + rng.range(10_000, 11_500);
             steps.push(Step::Partition { at: first, until: p1_end, proto: ProtoKind::Udp });
             let p2_start = p1_end + rng.range(6_000, 8_000);
@@ -1044,7 +1031,7 @@ fn generate(root: u64, case: usize) -> Sequence {
         }
     }
     steps.sort_by_key(|s| (s.start(), s.end()));
-    Sequence { sim_seed, flap, steps }
+    Sequence { sim_seed, steps }
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -1082,8 +1069,8 @@ fn link_lifecycle_fuzz() {
                 checked += verdicts.len();
                 total_coverage.add(&coverage);
                 println!(
-                    "LINKFUZZ_PASS root_seed={root} case={idx} sim_seed={} flap={} steps={} verdicts={} trace_hash={trace_hash:016x} replay=full",
-                    seq.sim_seed, seq.flap, seq.label(), verdicts.len()
+                    "LINKFUZZ_PASS root_seed={root} case={idx} sim_seed={} steps={} verdicts={} trace_hash={trace_hash:016x} replay=full",
+                    seq.sim_seed, seq.label(), verdicts.len()
                 );
             }
             Outcome::Fail { trace_hash, verdicts, coverage } => {
@@ -1113,9 +1100,8 @@ fn link_lifecycle_fuzz() {
                         }
                     }
                     let line = format!(
-                        "LINKFUZZ_FAILURE root_seed={root} case={idx} sim_seed={} flap={} invariant={} steps={} minimal={} original_trace_hash={trace_hash:016x} minimal_trace_hash={minimal_hash:016x} replay=full verdicts={:?}",
+                        "LINKFUZZ_FAILURE root_seed={root} case={idx} sim_seed={} invariant={} steps={} minimal={} original_trace_hash={trace_hash:016x} minimal_trace_hash={minimal_hash:016x} replay=full verdicts={:?}",
                         minimal.sim_seed,
-                        seq.flap,
                         id.label(),
                         seq.label(),
                         minimal.label(),
@@ -1171,7 +1157,7 @@ fn exhaustive_sequences(depth: usize, base_seed: u64) -> Vec<Sequence> {
     while let Some(steps) = stack.pop() {
         let mut steps = steps;
         steps.sort_by_key(|s: &Step| (s.start(), s.end()));
-        let seq = Sequence { sim_seed: base_seed.wrapping_add(out.len() as u64), flap: false, steps: steps.clone() };
+        let seq = Sequence { sim_seed: base_seed.wrapping_add(out.len() as u64), steps: steps.clone() };
         if build_plan(&seq).is_ok() {
             out.push(seq);
         }
@@ -1207,8 +1193,7 @@ fn link_lifecycle_exhaustive_small_depth() {
             let id = verdicts.iter().find(|v| !v.ok).expect("failure has a verdict").id;
             let minimal = shrink_identity(seq, id, evaluate);
             let line = format!(
-                "LINKFUZZ_EXHAUSTIVE_FAILURE seq={i} flap={} invariant={} steps={} minimal={} hash={trace_hash:016x} verdicts={:?}",
-                seq.flap,
+                "LINKFUZZ_EXHAUSTIVE_FAILURE seq={i} invariant={} steps={} minimal={} hash={trace_hash:016x} verdicts={:?}",
                 id.label(),
                 seq.label(),
                 minimal.label(),
@@ -1233,7 +1218,7 @@ fn shrink_is_deletion_one_minimal_and_retains_identity() {
     let wanted = Identity::L3(0, 1);
     let other = Identity::Exec(0, 1);
     let verdict = |id, ok| Verdict::new(id, ok, "stub");
-    let seq = Sequence { sim_seed: 9, flap: false, steps: vec![a.clone(), b.clone(), c.clone(), d.clone()] };
+    let seq = Sequence { sim_seed: 9, steps: vec![a.clone(), b.clone(), c.clone(), d.clone()] };
     let eval = |s: &Sequence| -> Outcome {
         let has = |step: &Step| s.steps.iter().any(|x| x == step);
         if !s.steps.iter().any(|x| matches!(x, Step::Partition { .. })) {
@@ -1255,7 +1240,7 @@ fn shrink_is_deletion_one_minimal_and_retains_identity() {
         let still = matches!(eval(&cand), Outcome::Fail { verdicts, .. } if verdicts.iter().any(|v| !v.ok && v.id == wanted));
         assert!(!still, "removing step {i} still fails {wanted:?}");
     }
-    let lone = Sequence { sim_seed: 9, flap: false, steps: vec![c] };
+    let lone = Sequence { sim_seed: 9, steps: vec![c] };
     assert_eq!(shrink_identity(&lone, wanted, |_| Outcome::Error("setup".into())).steps.len(), 1);
     assert_eq!(exhaustive_sequences(1, 0x5eed_0000).len(), exhaustive_alphabet().len() + 1);
 }

@@ -97,8 +97,9 @@ fn the_decision_is_made_once() {
     assert!(hits.is_empty(), "the build or stall decision read outside its one caller: {hits:#?}");
 }
 
-/// The relay as a second link, the upgrade prober and the relay handoff are
-/// deleted, not disabled: none of their names may come back.
+/// The relay as a second link, the upgrade prober, the relay handoff and the
+/// direct flap memory (with the path-life plumbing that fed it) are deleted,
+/// not disabled: none of their names may come back.
 #[test]
 fn the_second_link_mechanisms_are_gone() {
     const GONE: &[&str] = &[
@@ -126,6 +127,25 @@ fn the_second_link_mechanisms_are_gone() {
         "perform_upgrade",
         "finish_upgrade_switch",
         "RELAY-OFFER-BESIDE-DIRECT",
+        "FlapParams",
+        "DirectFlap",
+        "flap_keys",
+        "sim_flap_params",
+        "SIM_FLAP_PARAMS",
+        "flap_params",
+        "PathLife",
+        "path_life",
+        "lost_at_ms",
+        "mark_path_lost",
+        "prefers_webrtc",
+        "note_direct_end",
+        "classify_direct_end",
+        "DIRECT_PROVEN_MS",
+        "DIRECT_FLAP_STRIKES",
+        "DIRECT_FLAP_STRIKE_WINDOW_MS",
+        "DIRECT_COOLDOWN_BASE_MS",
+        "DIRECT_COOLDOWN_CAP_MS",
+        "DIRECT_EARLY_DEATH_MS",
     ];
     let mut hits = Vec::new();
     for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {

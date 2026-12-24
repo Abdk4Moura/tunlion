@@ -1371,8 +1371,6 @@ impl DirectBackend for SimDirectBackend {
                     source,
                     attempt: Some(req.attempt),
                     answerer,
-                    born_ms: clock::now_ms(),
-                    lost: Arc::new(AtomicBool::new(false)),
                     dead: dead.clone(),
                     last_heard_ms: last_heard_ms.clone(),
                     last_idle_ms: last_idle_ms.clone(),
@@ -1671,23 +1669,10 @@ async fn sim_heartbeat_lane(
     }
 }
 
-/// Stamp a simulated direct transport as lost to the network when the
-/// manager drops its link on the verdict-Down edge.
-#[cfg(feature = "sim")]
-pub(crate) fn mark_path_lost(t: &Arc<dyn Transport>) {
-    if let Some(st) = t.as_any().downcast_ref::<SimTransport>() {
-        st.lost.store(true, Ordering::Release);
-    }
-}
-
 struct SimTransport {
     source: SourceId,
     attempt: Option<AttemptId>,
     answerer: bool,
-    born_ms: u64,
-    /// The path was lost to the network (a verdict-Down drop), not closed by
-    /// either end's choice; read by `path_life`.
-    lost: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
@@ -1718,16 +1703,6 @@ impl Transport for SimTransport {
         } else {
             self.cb.clone()
         }
-    }
-
-    fn path_life(&self) -> Option<filament_transport::net::PathLife> {
-        if self.dtls.is_some() {
-            return None;
-        }
-        Some(filament_transport::net::PathLife {
-            lived_ms: clock::now_ms().saturating_sub(self.born_ms),
-            lost: self.lost.load(Ordering::Acquire),
-        })
     }
 
     async fn send_control(&self, msg: &Value) -> Result<()> {
@@ -1891,8 +1866,6 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             source: me.source,
             attempt: None,
             answerer: me.polite,
-            born_ms: clock::now_ms(),
-            lost: Arc::new(AtomicBool::new(false)),
             dead: dead.clone(),
             last_heard_ms: last_heard_ms.clone(),
             last_idle_ms: last_idle_ms.clone(),

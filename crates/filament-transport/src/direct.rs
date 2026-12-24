@@ -206,35 +206,23 @@ fn test_path_drop_after_ms(born_ms: u64) -> Option<u64> {
 }
 
 /// The application close code the path-drop hook closes with. Both ends read
-/// it as a LOST path (`is_test_path_drop`), not a close either end chose, so
-/// both ends' flap memory sees what a real idle timeout shows them.
+/// it as a LOST path (`is_test_path_drop`), not a close either end chose, as
+/// a real idle timeout shows them.
 #[cfg(feature = "test-hooks")]
 const TEST_PATH_DROP_CODE: u32 = 0x7e57_892;
 
 #[cfg(feature = "test-hooks")]
-fn arm_test_path_drop(
-    conn: &quinn::Connection,
-    born_ms: u64,
-    lost_at_ms: &Arc<std::sync::atomic::AtomicU64>,
-) {
+fn arm_test_path_drop(conn: &quinn::Connection, born_ms: u64) {
     let Some(after) = test_path_drop_after_ms(born_ms) else {
         return;
     };
     let conn = conn.clone();
-    let lost_at_ms = lost_at_ms.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(after)).await;
         if conn.close_reason().is_some() {
             return;
         }
         eprintln!("[test] direct path drop after {after} ms (TUNLION_TEST_DIRECT_DIE_AFTER_MS)");
-        // This end lost the path too; its reader will see LocallyClosed.
-        let _ = lost_at_ms.compare_exchange(
-            0,
-            now_ms().max(1),
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        );
         conn.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
     });
 }
@@ -592,17 +580,13 @@ pub struct DirectTransport {
     #[cfg(feature = "test-hooks")]
     frozen: std::sync::atomic::AtomicBool,
     /// Process-uptime (ms, `clock::now_ms`) at which THIS transport was born.
-    /// `path_life` measures the path's lifetime from it (the direct flap
-    /// memory). The P5 relay->direct upgrade gate also uses it with
+    /// The P5 relay->direct upgrade gate uses it with
     /// `TUNLION_TEST_DIRECT_UNBLOCK_MS` to LIFT the persistent freeze for
     /// transports born AFTER that moment, so the peer first falls to relay
     /// (early transports freeze) and then the prober's DIRECT standby (a late
     /// transport) actually carries data.
+    #[cfg(feature = "test-hooks")]
     born_ms: u64,
-    /// `now_ms` at which the reader saw the network lose this path (idle
-    /// timeout, reset, read error), or 0 while it has not. A close either end
-    /// chose never sets it. See `Transport::path_life`.
-    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for DirectTransport {
@@ -1332,15 +1316,6 @@ impl Transport for DirectTransport {
             && self.conn.close_reason().is_none()
     }
 
-    fn path_life(&self) -> Option<crate::net::PathLife> {
-        let lost_at = self.lost_at_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let end = if lost_at == 0 { now_ms() } else { lost_at };
-        Some(crate::net::PathLife {
-            lived_ms: end.saturating_sub(self.born_ms),
-            lost: lost_at != 0,
-        })
-    }
-
     fn relayed(&self) -> bool {
         self.relayed.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1446,19 +1421,8 @@ fn reader_task(
     answerer: bool,
     rx_ended: Arc<std::sync::atomic::AtomicBool>,
     primary: bool,
-    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
     hold_data_ms: u64,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    // The network lost the path: stamp when, once. `max(1)` keeps a loss in
-    // the first millisecond of process uptime distinct from "not lost".
-    let note_lost = move || {
-        let _ = lost_at_ms.compare_exchange(
-            0,
-            now_ms().max(1),
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    };
     async move {
         let mut frames: u64 = 0;
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
@@ -1496,7 +1460,6 @@ fn reader_task(
                 // exec, which a first-time-user test read as a crash.
                 #[cfg(feature = "test-hooks")]
                 if is_test_path_drop(&e) {
-                    note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
                         "l2: link idle-timed out peer={peer_id} primary={primary} answerer={answerer} frames={frames} (test path drop)"
@@ -1511,7 +1474,6 @@ fn reader_task(
                     break;
                 }
                 if is_idle_timeout(&e) {
-                    note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
                         "l2: link idle-timed out peer={peer_id} primary={primary} answerer={answerer} frames={frames} ({e})"
@@ -1519,7 +1481,6 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} answerer={answerer} read hdr error: {e:?}", peer_id));
-                note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(hdr)", frames, true);
                 break;
@@ -1558,7 +1519,6 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} read body error kind={} err={e:?}", peer_id, kind));
-                note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(body)", frames, true);
                 break;
@@ -1833,7 +1793,7 @@ pub fn make_transport_unread(
     let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rx_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    #[cfg(feature = "test-hooks")]
     let born_ms = now_ms();
     let source = SourceId::next();
     arm_path_probes(ep.as_ref(), &conn);
@@ -1847,7 +1807,7 @@ pub fn make_transport_unread(
     }
     #[cfg(feature = "test-hooks")]
     if primary {
-        arm_test_path_drop(&conn, born_ms, &lost_at_ms);
+        arm_test_path_drop(&conn, born_ms);
     }
     let control_reader = reader_task(
         peer_id.clone(),
@@ -1860,7 +1820,6 @@ pub fn make_transport_unread(
         answerer,
         rx_ended.clone(),
         primary,
-        lost_at_ms.clone(),
         0,
     );
     // The peer's data lane (`frame_lane`, `DataStreams`), on a primary link
@@ -1870,7 +1829,6 @@ pub fn make_transport_unread(
         let conn = conn.clone();
         let last_activity = last_activity.clone();
         let data_heard = data_heard.clone();
-        let lost_at_ms = lost_at_ms.clone();
         async move {
             if !primary {
                 return;
@@ -1887,7 +1845,6 @@ pub fn make_transport_unread(
                     answerer,
                     Arc::default(),
                     false,
-                    lost_at_ms.clone(),
                     data_lane_delay_ms(),
                 ));
             }
@@ -1917,8 +1874,8 @@ pub fn make_transport_unread(
         sent_data: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "test-hooks")]
         frozen: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "test-hooks")]
         born_ms,
-        lost_at_ms,
     });
     let reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
         Box::pin(reader);
