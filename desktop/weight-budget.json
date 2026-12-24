@@ -83,6 +83,12 @@
     "_how": "Raised 2026-12-24, same ruling (old budget plus measured growth). Baseline: desktop-weight run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB), the measurement the block above was set from; measured: run 51459720123 on fresh-mesh 46516ea1f (.dmg 21,616,560 bytes, 20.62 MiB, +20,289). The product change between the two is fix/macos-helper-sturdy (launchd unload before load, the helper session read for its whole life, the launchd-held helper socket and its serving notification, the overlay start without an endpoint, the settled-absent label record). Unpacked app compared file by file from both runs artifacts: only the tunlion CLI changed, 26,616,848 -> 26,649,968 bytes (+33,120): __TEXT +32,768 (two 16 KiB arm64 pages), of which __text +31,616, __gcc_except_tab +1,960, __eh_frame +1,816, __cstring +454, __unwind_info +224; popover, desktop, tray, touchid, icons and plists identical. The growth is macOS-only code: the Linux release CLI built on build-1 at a25a8ddc8 and 46516ea1f (unstripped, cargo bloat --crates) has .text 26,825,017 -> 26,815,929 (-9,088; stripped 34,148,784 -> 34,138,576) with no crate moving more than 0.3 KiB, because the shared change deleted the live-lookup registration probe while the added code (label record, helper session, launchd socket and serving notification) is called only on macOS. No dependency changed; nothing to trim.",
     "darwin.installer_mb": ".dmg 20.6 -> 20.62: +0.02 measured (20.60 -> 20.62), the macOS-only helper code above; installed 42.5 still fits 42.5"
   },
+  "_raised_2026_12_24_eca7cfd5e": {
+    "_how": "Raised 2026-12-24, same ruling (old budget plus measured growth). Baseline: desktop-weight run 51499497191 on fresh-mesh 2c5ee7303 (.dmg 21,617,133 bytes, 20.62 MiB; -setup.exe 17,699,625 bytes, 16.88 MiB; macOS installed 42.5); measured: run 51511141693 on fresh-mesh eca7cfd5e (.dmg 21,639,542 bytes, 20.64 MiB, +22,409; -setup.exe 17,717,397 bytes, 16.90 MiB, +17,772; macOS installed 42.6). The product change between the two is fix/path-prober-beside-build (the data lane below control on a direct link, stream data as a liveness answer, exec answer waits and early close, the link identity decision, one cut operation, the path prober). Only the tunlion CLI grew in both runs' binaries (macOS 25.42 -> 25.45 MB, Windows 41.80 -> 41.87 MB; desktop, tray and popover unchanged to 0.01). Linux release CLI built on build-1 at 2c5ee7303 and at fix/prober-socket-churn (eca7cfd5e plus the endpoint-lifetime fix), cargo bloat --crates: .text 26,818,873 -> 26,844,217 (+25,344; stripped 34,150,736 -> 34,178,384, +27,648): filament_peerloop +11,771, filament_transport +5,694, std +4,619, tunlion +3,989, tunlion_client +707, filament_proto +618, no other crate moving more than 1.8 KiB. No dependency changed; nothing to trim. The installed size is measured to 0.1 MB, so the +0.03 MB CLI growth moved it one step, 42.5 -> 42.6.",
+    "darwin.installed_mb": "42.5 -> 42.6: the CLI +0.03 MB above, one 0.1 MB measuring step",
+    "darwin.installer_mb": ".dmg 20.62 -> 20.64: +0.02 measured (20.62 -> 20.64)",
+    "windows.installer_mb": "-setup.exe 16.89 -> 16.91: +0.02 measured (16.88 -> 16.90, +17,772 bytes)"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -107,7 +113,7 @@
     "open_popover_private_mb": 9,
     "installed_mb": 59.6,
     "installer_mb": {
-      "-setup.exe": 16.89
+      "-setup.exe": 16.91
     }
   },
   "darwin": {
@@ -117,9 +123,9 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.5,
+    "installed_mb": 42.6,
     "installer_mb": {
-      ".dmg": 20.62
+      ".dmg": 20.64
     }
   }
 }

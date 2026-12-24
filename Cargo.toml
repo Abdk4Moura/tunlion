@@ -168,13 +168,18 @@ opt-level = "z"
 # link silent through the whole re-gathering and re-checking, and SCTP's
 # backed-off retransmission timer stretched that to 14-23 s without a byte
 # (turn-stream gates C8/C9). Four commits on v0.17.1, tagged
-# tunlion-webrtc-0.17.1-p1.3 in the fork.
+# tunlion-webrtc-0.17.1-p1.3 in the fork. A fifth (branch
+# fix/agent-owns-late-candidates): a candidate whose gathering finishes
+# after the agent closed is refused before it starts; kept, it held its
+# socket and the closed agent, with every socket it had, for the life of
+# the process (a WebRTC attempt closed while gathering, as a direct
+# adoption closes the attempt it beat; test peer_close_while_gathering).
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0126032ec63ee5ce035038b97ddbea84a2f6caf9" }

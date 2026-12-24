@@ -48,6 +48,38 @@ impl Drop for AgentToken {
     }
 }
 
+/// The census token of a direct QUIC endpoint's UDP socket, held by the
+/// socket for exactly its life (`direct::counted_endpoint`, the one way such a
+/// socket reaches quinn). The socket is closed when its last holder lets go:
+/// the endpoint and every connection made on it. A gate reads the two lines,
+/// with the link-ended line of `direct::keep_endpoint_alive`, to know when the
+/// sockets of the links that ended have been given back and how long it took.
+#[derive(Debug)]
+pub(crate) struct SocketToken {
+    port: u16,
+}
+
+/// The census clock: microseconds since this process first read it. The
+/// bound and freed lines and the link-ended line share it, so a gate compares
+/// their times at microsecond resolution.
+pub(crate) fn census_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+impl SocketToken {
+    pub(crate) fn new(port: u16) -> Self {
+        crate::hooks::debug(&format!("tunlion: direct socket bound port={port} at_us={}", census_us()));
+        SocketToken { port }
+    }
+}
+
+impl Drop for SocketToken {
+    fn drop(&mut self) {
+        crate::hooks::debug(&format!("tunlion: direct socket freed port={} at_us={}", self.port, census_us()));
+    }
+}
+
 /// WebRTC peer connections (each with its ICE agent) not yet freed.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn ice_agents() -> usize {

@@ -92,6 +92,22 @@ start_daemon() {
 # Cumulative CPU ticks (utime + stime, all threads) of a process.
 cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 
+# Every reading of a daemon goes through here: FN's value for a daemon that
+# is running, or "gone:NAME" when it is not (exited, killed, or a zombie not
+# yet reaped). A daemon that is gone reads as no CPU and no sockets, which
+# would pass every budget below; each gate fails instead.
+read_daemon() {  # $1 name, $2 pid, $3 fn
+  local state
+  state=$(awk '{print $3}' "/proc/$2/stat" 2>/dev/null)
+  if [ -z "$2" ] || [ -z "$state" ] || [ "$state" = Z ] || [ "$state" = X ]; then
+    echo "gone:$1"
+    return
+  fi
+  "$3" "$2"
+}
+# The daemons named by "gone:" among the readings given, or nothing.
+gone_in() { printf '%s\n' "$@" | sed -n 's/^gone://p' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+
 mkdir -p "$WORK/A" "$WORK/B" "$WORK/Adrop" "$WORK/Bdrop"
 access_identity "$WORK/A" boxa >"$WORK/pair.log" 2>&1 \
   && access_allow "$WORK/A" "$WORK/B" >>"$WORK/pair.log" 2>&1 \
@@ -108,13 +124,16 @@ wait_line "$WORK/upA.log" 'link verdict .* -> Up ' 60 && linked=1 || linked=0
 interval "$SETTLE_SECS"
 
 hz=$(getconf CLK_TCK)
-a0=$(cpu_ticks "$a_pid"); b0=$(cpu_ticks "$b_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); b0=$(read_daemon boxb "$b_pid" cpu_ticks); t0=$(date +%s.%N)
 interval "$WINDOW_SECS"
-a1=$(cpu_ticks "$a_pid"); b1=$(cpu_ticks "$b_pid"); t1=$(date +%s.%N)
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); b1=$(read_daemon boxb "$b_pid" cpu_ticks); t1=$(date +%s.%N)
 pct() { python3 -c "print(round(($2 - $1) / $hz / ($4 - $3) * 100, 1))" "$1" "$2" "$3" "$4"; }
-pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1")
-echo "## idle for ${WINDOW_SECS}s after ${SETTLE_SECS}s settled: boxa ${pa}% of a core, boxb ${pb}% (budget ${BUDGET_PCT}%)"
-if python3 -c "import sys; sys.exit(0 if max($pa, $pb) < $BUDGET_PCT else 1)"; then
+gone=$(gone_in "$a0" "$a1" "$b0" "$b1")
+[ -n "$gone" ] || { pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1"); }
+echo "## idle for ${WINDOW_SECS}s after ${SETTLE_SECS}s settled: boxa ${pa:-?}% of a core, boxb ${pb:-?}% (budget ${BUDGET_PCT}%)"
+if [ -n "$gone" ]; then
+  bad "I1 idle: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if max($pa, $pb) < $BUDGET_PCT else 1)"; then
   ok "I1 idle: boxa ${pa}% and boxb ${pb}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
 else
   grep -c "" "$WORK/upA.log" "$WORK/upB.log"
@@ -143,12 +162,15 @@ while time.time() < end:
     threading.Event().wait(0.4)
 print(n)
 PY
-a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); t0=$(date +%s.%N)
 polls=$(python3 "$WORK/poll.py" "$WORK/A/control.sock" "$WINDOW_SECS")
-a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
-pp=$(pct "$a0" "$a1" "$t0" "$t1")
-echo "## polled ${polls} times in ${WINDOW_SECS}s: boxa ${pp}% of a core (budget ${BUDGET_PCT}%)"
-if python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); t1=$(date +%s.%N)
+gone=$(gone_in "$a0" "$a1")
+[ -n "$gone" ] || pp=$(pct "$a0" "$a1" "$t0" "$t1")
+echo "## polled ${polls} times in ${WINDOW_SECS}s: boxa ${pp:-?}% of a core (budget ${BUDGET_PCT}%)"
+if [ -n "$gone" ]; then
+  bad "I2 polled: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
   ok "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, under ${BUDGET_PCT}%"
 else
   bad "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, budget ${BUDGET_PCT}%"
@@ -158,7 +180,9 @@ fi
 # minutes (2900 rebuilds in 27 h) and ended with 202 UDP sockets: a link that
 # ends must give back what it held. B is stopped and started CHURN times; A's
 # open sockets afterwards may not exceed what it held after the first
-# reconnect by more than FD_SLACK, and A stays under the CPU budget.
+# reconnect by more than FD_SLACK, every socket of a direct link that ended is
+# freed within its release bound (the link-ended line says it: QUIC's drain,
+# RFC 9000 10.2, plus the close grace), and A stays under the CPU budget.
 CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
@@ -171,37 +195,80 @@ churn_once() {
   grep -qE 'link verdict .* -> Up ' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
-s_first=$(socks "$a_pid")
+s_first=$(read_daemon boxa "$a_pid" socks)
 locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
 first_locals=$(locals_of "$a_pid")
 for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
 # Each restart leaves A holding a peer connection toward the sid that is gone
 # until its link ends or its retry ladder does ("ladder ended sid="), and each
 # one logs "peer connection freed" when the connection is dropped, its ICE
-# agent and sockets with it. Read the sockets
-# once every peer connection but the live link's has closed.
+# agent and sockets with it. A link that went direct holds a UDP socket of its
+# own: its end logs "direct link ended port=", and the socket's census logs
+# "direct socket freed port=" when the endpoint and every connection on it
+# have let go. Read the sockets once every peer connection but the live
+# link's is freed and every ended direct link's socket is freed. The live
+# link has not ended, so its socket is the only one not waited for.
 peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
   awk -v want="$3" '
+    function port() { match($0, /port=[0-9]+/); return substr($0, RSTART + 5, RLENGTH - 5) }
     /tunlion: peer connection built/ { built++ }
     /tunlion: peer connection freed/ { freed++ }
-    { if (built >= want && built - freed <= 1) exit 0 }
+    /tunlion: direct link ended port=/ { owed[port()]++ }
+    /tunlion: direct socket freed port=/ { p = port(); if ((p in owed) && --owed[p] == 0) delete owed[p] }
+    { n = 0; for (k in owed) n++; if (built >= want && built - freed <= 1 && n == 0) { released = 1; exit } }
+    END { exit !released }
   ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
 }
-peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections 120 s after the last restart"
-s_last=$(socks "$a_pid")
+# Every direct link that ended, against its socket's census line: one line
+# per socket freed later than its bound, or never freed, with its port and
+# owner. Empty when every one was given back in time.
+slow_releases() {  # $1 log
+  python3 - "$1" <<'PY'
+import re, sys
+ended, out = [], []
+for line in open(sys.argv[1], errors="replace"):
+    m = re.search(r"tunlion: direct link ended port=(\d+) owner=(\S+) at_us=(\d+) release_by_us=(\d+)", line)
+    if m:
+        ended.append([m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), None])
+        continue
+    m = re.search(r"tunlion: direct socket freed port=(\d+) at_us=(\d+)", line)
+    if m:
+        for e in ended:
+            if e[0] == m.group(1) and e[4] is None:
+                e[4] = int(m.group(2))
+                break
+for port, owner, at, bound, freed in ended:
+    if freed is None:
+        out.append(f"port {port} ({owner}) never freed")
+    elif freed - at > bound:
+        out.append(f"port {port} ({owner}) freed {freed - at} us after its link ended, bound {bound} us")
+print("; ".join(out))
+PY
+}
+peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or ended links' sockets 120 s after the last restart"
+s_last=$(read_daemon boxa "$a_pid" socks)
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
-if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
+slow=$(slow_releases "$WORK/upA.log")
+gone=$(gone_in "$s_first" "$s_last")
+if [ -n "$gone" ]; then
+  bad "I3 churn: ${gone} gone at the read"
+elif [ -n "$slow" ]; then
+  bad "I3 churn: an ended link's socket was not freed within its bound: $slow"
+elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
 else
   ss -anpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $1, $2}' | sort | uniq -c | sed 's/^/  held: /'
   echo "$first_locals" | sed 's/^/  after first: /'; locals_of "$a_pid" | head -40 | sed 's/^/  after last:  /'
   bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
 fi
-a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+a0=$(read_daemon boxa "$a_pid" cpu_ticks); t0=$(date +%s.%N)
 interval "$WINDOW_SECS"
-a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
-pc=$(pct "$a0" "$a1" "$t0" "$t1")
-if python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
+a1=$(read_daemon boxa "$a_pid" cpu_ticks); t1=$(date +%s.%N)
+gone=$(gone_in "$a0" "$a1")
+[ -n "$gone" ] || pc=$(pct "$a0" "$a1" "$t0" "$t1")
+if [ -n "$gone" ]; then
+  bad "I4 after churn: ${gone} gone during the window"
+elif python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
   ok "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
 else
   bad "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"

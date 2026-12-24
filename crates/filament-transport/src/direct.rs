@@ -343,7 +343,7 @@ pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -393,7 +393,8 @@ pub trait DirectBackend: Send + Sync {
 /// a bad tag) neither blocks `accept()` nor tears the listener down. Only a
 /// genuinely authenticated peer is returned; everyone else is dropped silently.
 pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<quinn::Connection> {
-    let ep = Endpoint::server(server_config()?, bind).context("bind serve-tun listener")?;
+    let sock = UdpSocket::bind(bind).context("bind serve-tun listener")?;
+    let ep = counted_endpoint(sock, Some(server_config()?))?;
     let secret = *secret;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<quinn::Connection>(1);
     loop {
@@ -401,7 +402,7 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
             // A candidate finished auth: keep it, let the rest of the in-flight
             // handshakes fall away (their tasks end and drop their connections).
             Some(conn) = rx.recv() => {
-                keep_endpoint_alive(ep, &conn);
+                keep_endpoint_alive(ep, &conn, "serve-tun");
                 return Ok(conn);
             }
             incoming = ep.accept() => {
@@ -429,8 +430,8 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
 /// Retries briefly so the connector can start before, or alongside, the listener
 /// (the lab and most setups don't guarantee ordering).
 pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<quinn::Connection> {
-    let mut ep = Endpoint::client("0.0.0.0:0".parse().unwrap()).context("bind serve-tun client")?;
-    ep.set_default_client_config(client_config()?);
+    let sock = UdpSocket::bind("0.0.0.0:0").context("bind serve-tun client")?;
+    let ep = counted_endpoint(sock, None)?;
     let mut last = anyhow!("serve-tun connect: no attempt made");
     for _ in 0..8 {
         let attempt = async {
@@ -440,7 +441,7 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
         };
         match attempt.await {
             Ok(conn) => {
-                keep_endpoint_alive(ep, &conn);
+                keep_endpoint_alive(ep, &conn, "serve-tun");
                 return Ok(conn);
             }
             Err(e) => {
@@ -452,17 +453,38 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
     Err(last.context("serve-tun connect failed after retries"))
 }
 
-/// Dropping a quinn `Endpoint` closes every connection it owns, so hold it until
-/// THIS connection closes (a detached waiter), then let it drop.
-fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection) {
+/// The endpoint lives exactly as long as `conn`, the connection it was bound
+/// for: a detached waiter holds it until that connection closes, then closes
+/// it, and every other connection on it with it.
+///
+/// Dropping the last handle does not end an endpoint: it stays until each of
+/// its connections has ended, and a connection left on it (a race leg the
+/// peer dialed into this endpoint) is not closed by anyone, so the endpoint
+/// and its UDP socket outlived the link by the connection's idle timeout, one
+/// socket per rebuilt link (idle-cpu gate I3).
+///
+/// When the connection ends it says so with the endpoint's port, `owner` and
+/// the time by which the socket must be freed ([`release_bound`]), so a gate
+/// can hold each ended link to its census line ("direct socket freed").
+fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
     let c = conn.clone();
-    let ep_addr = ep.local_addr().ok();
-    let conn_id = conn.stable_id();
+    let owner = owner.to_string();
+    let raced = std::time::Instant::now();
     tokio::spawn(async move {
         c.closed().await;
+        crate::hooks::debug(&format!(
+            "tunlion: direct link ended port={} owner={owner} at_us={} release_by_us={}",
+            ep.local_addr().map(|a| a.port()).unwrap_or(0),
+            crate::live::census_us(),
+            release_bound(c.rtt(), raced.elapsed()).as_micros()
+        ));
         #[cfg(debug_assertions)]
-        crate::hooks::trace(&format!("[KEEP-EP-DROP] conn_id={conn_id} ep={ep_addr:?}: connection closed, dropping endpoint"));
-        drop(ep);
+        crate::hooks::trace(&format!(
+            "[KEEP-EP-CLOSE] conn_id={} ep={:?}: connection closed, closing its endpoint",
+            c.stable_id(),
+            ep.local_addr()
+        ));
+        ep.close(0u32.into(), b"link ended");
     });
 }
 
@@ -2564,21 +2586,10 @@ pub async fn race_connect_legs(
         peer_id,
         conn.remote_address()
     ));
-    // Keep the endpoint alive for the connection's lifetime by leaking it into
-    // the transport's closure scope: hold it in a task that lives as long as the
-    // connection.
-    let ep_for_transport = endpoint.clone(); // clone: one for the keepalive task,
-                                             // one for the DirectTransport
-    {
-        let conn2 = conn.clone();
-        tokio::spawn(async move {
-            conn2.closed().await;
-            #[cfg(debug_assertions)]
-            crate::hooks::trace(&format!("[KEEP-EP-DROP] endpoint for primary conn_stable={} ep={:?}",
-                conn2.stable_id(), endpoint.local_addr()));
-            drop(endpoint);
-        });
-    }
+    // The endpoint lives as long as the link's connection (one for the
+    // waiter, one for the DirectTransport).
+    let ep_for_transport = endpoint.clone();
+    keep_endpoint_alive(endpoint, &conn, &peer_id);
     let conn_id = conn.stable_id();
     #[cfg(debug_assertions)]
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));

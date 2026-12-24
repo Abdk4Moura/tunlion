@@ -236,8 +236,22 @@ impl Conn {
                 }
             }
             Liveness::Down => {
+                // A sid whose leave was deferred while its link still flowed
+                // has left: the transport's end completes that departure,
+                // through the deferred-leave reaper and the peer-left handler
+                // (a transfer's partial parked for its resume, the rejoin
+                // window), not through a retire and a redial.
+                if self.digest.deferred_left.contains_key(pid) {
+                    self.reap_deferred();
+                    return;
+                }
+                // A sid that already left (`on_known_peer_left` marked its
+                // link) is retired and not redialled: its signals are refused,
+                // so a dial could only fall back to a build toward it.
+                let departed = self.builds.departed.contains(pid);
                 self.log.debug(&format!(
-                    "heartbeat: link {pid} down; retiring it and redialling direct"
+                    "heartbeat: link {pid} down; retiring it{}",
+                    if departed { " (its sid left)" } else { " and redialling direct" }
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
                 // The Suspect verdict's probe for direct was built alongside
@@ -250,7 +264,7 @@ impl Conn {
                 if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
                     let _ = self.take_direct_pending(pid);
                 }
-                if let Some(binding) = binding {
+                if let Some(binding) = binding.filter(|_| !departed) {
                     self.redial_direct(pid, &binding).await;
                 }
             }

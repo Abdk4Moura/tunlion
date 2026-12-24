@@ -15,6 +15,7 @@ on:
     branches: [main, "integration/**"]
     paths:
       - "crates/filament-pair/**"
+      - "crates/filament-proto/**"
       - "pake/**"
       - "frontend/src/pake/**"
       - ".github/workflows/pake-wasm.yml"
@@ -22,6 +23,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/filament-pair/**"
+      - "crates/filament-proto/**"
       - "pake/**"
       - "frontend/src/pake/**"
       - ".github/workflows/pake-wasm.yml"
@@ -84,6 +86,6 @@ jobs:
       - name: Committed module matches the source
         run: |
           if ! git diff --exit-code --stat -- frontend/src/pake/; then
-            echo "frontend/src/pake/ is out of date with crates/filament-pair. Download the pake-wasm artifact from this run and commit it."
+            echo "frontend/src/pake/ is out of date with its source (pake/, crates/filament-pair, crates/filament-proto). Download the pake-wasm artifact from this run and commit it."
             exit 1
           fi

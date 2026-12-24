@@ -3779,7 +3779,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "stun"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=a99021bf5cc9bd01102428359dd62344d168db39#a99021bf5cc9bd01102428359dd62344d168db39"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
 dependencies = [
  "base64",
  "crc",
@@ -4546,7 +4546,7 @@ dependencies = [
 [[package]]
 name = "turn"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=a99021bf5cc9bd01102428359dd62344d168db39#a99021bf5cc9bd01102428359dd62344d168db39"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
 dependencies = [
  "async-trait",
  "base64",
@@ -5052,7 +5052,7 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=a99021bf5cc9bd01102428359dd62344d168db39#a99021bf5cc9bd01102428359dd62344d168db39"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5076,7 +5076,7 @@ dependencies = [
 [[package]]
 name = "webrtc-mdns"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=a99021bf5cc9bd01102428359dd62344d168db39#a99021bf5cc9bd01102428359dd62344d168db39"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
 dependencies = [
  "log",
  "socket2 0.5.10",
@@ -5142,7 +5142,7 @@ dependencies = [
 [[package]]
 name = "webrtc-util"
 version = "0.17.1"
-source = "git+https://github.com/Abdk4Moura/webrtc?rev=a99021bf5cc9bd01102428359dd62344d168db39#a99021bf5cc9bd01102428359dd62344d168db39"
+source = "git+https://github.com/Abdk4Moura/webrtc?rev=0126032ec63ee5ce035038b97ddbea84a2f6caf9#0126032ec63ee5ce035038b97ddbea84a2f6caf9"
 dependencies = [
  "async-trait",
  "bitflags 1.3.2",

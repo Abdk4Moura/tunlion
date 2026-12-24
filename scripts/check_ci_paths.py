@@ -20,7 +20,7 @@ Policy:
       unexpanded name, so the required names would never report.
   (c) browser-gates.yml still runs for frontend changes and not for CLI-only
       ones; pake-wasm.yml still runs for the browser's copy of the handshake
-      and for its Rust source.
+      and for every crate the module compiles (pake_module_crates).
   (d) No required check carries a draft-fail guard step under its own name:
       every required job except "not a draft" skips on drafts at job level,
       and only "not a draft" fails on drafts. A same-named guard run can
@@ -54,7 +54,31 @@ REQUIRED_CHECKS = [
 BROWSER_DIFF = ["frontend/src/ui/Tunlion.jsx", "frontend/src/lib/wire.js", "docs/design-ux-from-jobs.md"]
 CLI_DIFF = ["cli/src/main.rs"]
 PAKE_DIFF = ["frontend/src/pake/filament_pake_bg.wasm"]
-PAIR_SRC_DIFF = ["crates/filament-pair/src/lib.rs"]
+
+
+def pake_module_crates(root: Path = ROOT) -> list[str]:
+    """The crate directories the browser PAKE module compiles: pake/ and its
+    path dependencies, transitively, for every target (the wasm32-only ones
+    included), never dev-dependencies. A change under any of them changes the
+    module, so pake-wasm.yml must run for it."""
+    import tomllib
+
+    seen: list[str] = []
+    todo = ["pake"]
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.append(rel)
+        doc = tomllib.loads((root / rel / "Cargo.toml").read_text())
+        tables = [doc.get("dependencies", {})]
+        tables += [t.get("dependencies", {}) for t in doc.get("target", {}).values()]
+        for deps in tables:
+            for spec in deps.values():
+                if isinstance(spec, dict) and "path" in spec:
+                    dep = (root / rel / spec["path"]).resolve().relative_to(root.resolve())
+                    todo.append(dep.as_posix())
+    return sorted(seen)
 
 GATE_OUTPUT = "needs.changes.outputs.rust != 'false'"
 RUST_STEP = re.compile(r"(^|[\s;|&(])(cargo|rustup)\s")
@@ -231,8 +255,11 @@ def check(workflows: dict[str, dict]) -> list[str]:
         errors.append("browser-gates.yml no longer runs for a frontend change")
     elif triggers(_on(bg), "pull_request", CLI_DIFF):
         errors.append("browser-gates.yml runs for a CLI-only change")
-    if pw is None or not (triggers(_on(pw), "pull_request", PAKE_DIFF) and triggers(_on(pw), "pull_request", PAIR_SRC_DIFF)):
-        errors.append("pake-wasm.yml no longer runs for the browser handshake or its Rust source")
+    if pw is None or not triggers(_on(pw), "pull_request", PAKE_DIFF):
+        errors.append("pake-wasm.yml no longer runs for the browser handshake")
+    for crate in pake_module_crates():
+        if pw is not None and not triggers(_on(pw), "pull_request", [f"{crate}/src/lib.rs"]):
+            errors.append(f"pake-wasm.yml does not run for {crate}/, a crate the browser PAKE module compiles")
     return errors
 
 
