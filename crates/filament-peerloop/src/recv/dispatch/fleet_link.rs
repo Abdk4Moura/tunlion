@@ -284,7 +284,7 @@ pub fn admit_verified_fleet_hello(
     cert_expires: u64,
 ) -> Result<(bool, Vec<String>), &'static str> {
     // Which device this link is: the one decision, before anything records it.
-    if let Some(why) = crate::recv::identity::binds_another_device(conn, pid, &device_pub) {
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &device_pub) {
         return Err(why);
     }
     let fresh = verified.insert(pid.to_string());

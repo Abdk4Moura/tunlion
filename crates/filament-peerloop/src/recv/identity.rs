@@ -652,7 +652,7 @@ pub fn verify_expose(
     // A fleet-admitted sibling link may only be proven by the key it was
     // admitted on, and a link its pairing names by the key that record holds.
     // Checked before anything is stored or changed.
-    if let Some(why) = binds_another_device(conn, pid, &cert.device_pub) {
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &cert.device_pub) {
         return Err(why);
     }
     Ok(cert)
@@ -764,31 +764,6 @@ pub fn check_remember_expose(
     check_expose(v, held_nonce, own_dpub, link_fps)
 }
 
-/// Which device link `pid` is: the one decision on whether a proof of
-/// `device_pub` may bind the link to that key, returning why not, or None
-/// when it may. One link cannot be two devices: a fleet-admitted sibling
-/// link is the key it was admitted on, and a link with a verified name is the
-/// device key that name's RECORD holds (read from the record, never from the
-/// link, whose key an earlier proof may have set). A record that holds no key
-/// takes none from a proof. Every proof that binds a link's device key asks
-/// here: an identity proof (`identity-expose`) and a fleet hello alike.
-pub fn binds_another_device(conn: &Conn, pid: &str, device_pub: &[u8; 32]) -> Option<&'static str> {
-    if admitted_as_another_device(conn, pid, device_pub) {
-        return Some("the certificate names a different device than the sibling admitted on this link");
-    }
-    let l = conn.link(pid)?;
-    if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
-        return None;
-    }
-    l.verified_name.as_deref()?;
-    let secret = l.pair_secret()?;
-    let view = conn.store_view();
-    match crate::identity::record_device_key(l, secret, view.as_deref()) {
-        Some(k) if k == *device_pub => None,
-        Some(_) => Some("the certificate names a different device than the record this link is paired as"),
-        None => Some("this link's paired record holds no certificate; pair again to give it one"),
-    }
-}
 
 /// The links a device's new daemon incarnation replaces. A device runs one
 /// daemon, so when a daemon link proves device key `key` on sid `proven`, any
@@ -892,20 +867,6 @@ mod superseded_daemon_links_tests {
     }
 }
 
-/// Link `pid` was admitted as a sibling on a different device key than the
-/// one `cert` names: one link cannot be two devices.
-pub fn admitted_as_another_device(conn: &Conn, pid: &str, device_pub: &[u8; 32]) -> bool {
-    conn.link(pid).is_some_and(|l| {
-        let f = ProofFacts {
-            current: &l.principal_kind,
-            admitted_device: l.identity_device_pub.as_ref(),
-            proven_device: device_pub,
-            recognized: true,
-            cert_expires: 0,
-        };
-        principal_after_proof(&f, PrincipalKind::OwnerDevice, 0, 0).is_none()
-    })
-}
 
 /// The possession message a `0x02` (nonce) proof signs: the challenge nonce,
 /// the transfer scope and caps, the certificate's hash and both device keys.
@@ -976,7 +937,7 @@ pub fn apply_identity_proof(
     rec: &ExposeRecord,
     log: &dyn LogSink,
 ) -> Result<(), &'static str> {
-    if let Some(why) = binds_another_device(conn, pid, &cert.device_pub) {
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &cert.device_pub) {
         return Err(why);
     }
     if let Some(l) = conn.link_mut(pid) {
