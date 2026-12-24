@@ -1990,10 +1990,13 @@ async fn a_stream_continues_over_the_relay_when_the_direct_path_goes_silent() {
         read.expect("the stream delivered nothing more after the direct path went silent")
             .expect("read second half");
         assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived, in order");
-        assert_eq!(
-            p.route(),
-            (path_socket::Route::Relay, path_socket::Route::Relay),
-            "both ends send on the relay while the direct path is silent"
+        // The silent direct path is suspect from its first unanswered sign
+        // and both paths carry; it fails once its trust lapses, at most
+        // TRUST_FOR after its last answer, which came before the cut.
+        assert!(
+            within(|| p.route() == (path_socket::Route::Relay, path_socket::Route::Relay), path_socket::TRUST_FOR.as_millis() as u64).await,
+            "both ends send on the relay while the direct path is silent: {:?}",
+            p.route()
         );
         p.assert_one_session(ids.0, ids.1);
     })
@@ -2053,10 +2056,13 @@ async fn a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full
         read.expect("the stream delivered nothing more after the direct path black-holed full-size datagrams")
             .expect("read second half");
         assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived, in order");
-        assert_eq!(
-            p.route(),
-            (path_socket::Route::Relay, path_socket::Route::Relay),
-            "both ends send on the relay while the direct path black-holes full-size datagrams"
+        // The silent direct path is suspect from its first unanswered sign
+        // and both paths carry; it fails once its trust lapses, at most
+        // TRUST_FOR after its last answer, which came before the cut.
+        assert!(
+            within(|| p.route() == (path_socket::Route::Relay, path_socket::Route::Relay), path_socket::TRUST_FOR.as_millis() as u64).await,
+            "both ends send on the relay while the direct path black-holes full-size datagrams: {:?}",
+            p.route()
         );
         p.assert_one_session(ids.0, ids.1);
     })

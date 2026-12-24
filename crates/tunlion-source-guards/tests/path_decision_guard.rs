@@ -2,8 +2,10 @@
 //! quinn endpoint (docs/design/durable-peer-session.md 6.2, owner decision 5):
 //! which peer a datagram from an address belongs to (`datagram_peer`), when a new
 //! address becomes the peer's path (`validated`), where a send goes
-//! (`send_to`, on the route `best_path` picks from each path's trust,
-//! `path_trusted`), how long a challenge is, so what a path's trust proves
+//! (`send_to`, on the route `best_path` picks from each path's state,
+//! `path_state`: trusted, suspect or failed, from its trust, `path_trusted`,
+//! its owed challenges and the connection's evidence, `evidence`), how long
+//! a challenge is, so what a path's trust proves
 //! it carries (`proving_len`), and the local address it leaves from
 //! (`send_source`).
 //! Nothing else moves a peer's path, and every peer-link endpoint the
@@ -36,8 +38,18 @@ fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String>
 }
 
 /// The path decisions, each one function of the path socket.
-const DECISIONS: [&str; 8] =
-    ["best_path", "path_trusted", "send_to", "datagram_peer", "validated", "send_source", "proving_len", "learn_direct"];
+const DECISIONS: [&str; 10] = [
+    "best_path",
+    "path_trusted",
+    "send_to",
+    "datagram_peer",
+    "validated",
+    "send_source",
+    "proving_len",
+    "learn_direct",
+    "path_state",
+    "evidence",
+];
 
 fn path_socket() -> String {
     tunlion_source_scan::workspace_read(PATH)
@@ -55,22 +67,35 @@ fn only_a_validated_answer_moves_a_peers_path() {
 
 /// A session moves between its direct and its relay path in one place:
 /// `rerouted` records the route `best_path` picks (through `route_now`),
-/// from trust only an answer sets (`proven`); relay views are made only
-/// where the relay paths are reconciled.
+/// from each path's state, decided only by `path_state`, over trust only an
+/// answer sets (`proven`) and only the connection's evidence takes away or
+/// puts in doubt (`evidence`); relay views are made only where the relay
+/// paths are reconciled.
 #[test]
 fn only_the_route_decision_moves_a_session_between_paths() {
     let text = path_socket();
     let mut hits = outside(PATH, &text, ".route = ", &["rerouted"]);
     hits.extend(outside(PATH, &text, "best_path(", &["best_path", "route_now"]));
-    hits.extend(outside(PATH, &text, ".until = ", &["proven"]));
+    hits.extend(outside(PATH, &text, ".until = ", &["proven", "failed"]));
+    // A path's state is read for routing only through `route_now`, and its
+    // suspicion by time only by `path_state` and the prober's wake.
+    hits.extend(outside(PATH, &text, ".path_state(", &["route_now"]));
+    hits.extend(outside(PATH, &text, ".suspect_at()", &["path_state", "next_lapse"]));
+    hits.extend(outside(PATH, &text, ".overdue = ", &["answered", "failed"]));
+    // Trust fails early, or is put in doubt, only on the connection's
+    // evidence (or the peer's, about its direct path to us).
+    hits.extend(outside(PATH, &text, ".failed()", &["evidence"]));
+    hits.extend(outside(PATH, &text, ".suspected(", &["evidence"]));
+    hits.extend(outside(PATH, &text, ".evidence(", &["evidence_of", "probed"]));
     hits.extend(outside(PATH, &text, ".view(Some(", &["reconcile_relays"]));
     // The connection hears its path changed only from a switch of route.
     hits.extend(outside(PATH, &text, ".changed.notify", &["rerouted"]));
     let direct = tunlion_source_scan::workspace_read("crates/filament-transport/src/direct.rs");
+    hits.extend(outside("crates/filament-transport/src/direct.rs", &direct, ".evidence_of(", &["arm_path_probes"]));
     hits.extend(outside("crates/filament-transport/src/direct.rs", &direct, ".path_changed()", &["arm_path_probes"]));
     assert!(
         hits.is_empty(),
-        "a session's route changes only in `rerouted`, from `best_path` via `route_now`, over trust set only by `proven`; relay views only in `reconcile_relays`: {hits:#?}"
+        "a session's route changes only in `rerouted`, from `best_path` via `route_now` over each path's `path_state`, over trust set only by `proven` and taken or doubted only by `evidence`; relay views only in `reconcile_relays`: {hits:#?}"
     );
 }
 

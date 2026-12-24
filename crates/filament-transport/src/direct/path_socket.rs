@@ -47,9 +47,16 @@
 //!   end announces its relayed address in a MACed probe; the other end makes
 //!   the view and challenges it. Every [`PROBE_EVERY`] each path of a session
 //!   is challenged, and an answer, however late, trusts it for [`TRUST_FOR`]
-//!   ([`Trust::path_trusted`]). [`best_path`] sends on the direct path while
-//!   it is trusted, on the relay when only the relay is, on both when
-//!   neither is. A switch is a path event: no handshake, no new link, and
+//!   ([`Trust::path_trusted`]). A path is trusted, suspect or failed
+//!   ([`Trust::path_state`]): suspect at the first sign it stopped carrying
+//!   (a challenge unanswered for three of its lowest recent round trips, or
+//!   the connection's data on it unacknowledged for 1 PTO) until it answers
+//!   again; failed when its trust lapses or the connection's data on it
+//!   stalled for 3 PTO. [`best_path`] sends on the direct path while it is
+//!   trusted, on both while it is suspect (so a merely slow path loses
+//!   nothing, and a dead one costs one probe timeout, not a trust window),
+//!   on the relay when the direct path failed and the relay answers, and on
+//!   both when neither is trusted. A switch is a path event: no handshake, no new link, and
 //!   the connection's liveness (its idle timer, its heartbeats) is the
 //!   session's, carried by whichever path answers. A switch tells the
 //!   connection its path changed (quinn's `Connection::path_changed`, RFC
@@ -89,6 +96,8 @@ use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::Interest;
 
+use super::queue_bound::{allowed_queue, RecentMin};
+
 /// The length of every connection ID the endpoint issues (`bind_endpoint`
 /// sets its generator to it), so a short header's destination ID can be read.
 pub(crate) const CID_LEN: usize = 8;
@@ -104,6 +113,9 @@ const ANSWER: u8 = 2;
 const RELAYED: u8 = 3;
 /// The sender's direct addresses, for the peer to challenge (design step 4).
 const CANDIDATES: u8 = 4;
+/// The sender's direct path to us stalled ([`Paths::evidence`]): it is the
+/// same network path as ours to it.
+const DIRECT_STALLED: u8 = 5;
 /// The most direct addresses one announce carries.
 const CANDIDATES_MAX: usize = 8;
 const NONCE_LEN: usize = 16;
@@ -118,6 +130,12 @@ pub(crate) const PROBE_EVERY: Duration = Duration::from_secs(2);
 /// three challenges, so one lost answer or a queue that grew by a few
 /// seconds does not move the session.
 pub const TRUST_FOR: Duration = Duration::from_millis(6_500);
+/// A challenge unanswered for this many of its path's windowed minimum round
+/// trips makes the path suspect ([`Trust::path_state`]). The queue bound
+/// keeps a link's own queue within one base round trip (`queue_bound`,
+/// `allowed_queue`, never under the delay an end adds before it answers),
+/// so an answer comes within two; the third is to spare.
+const SUSPECT_RTTS: u32 = 3;
 /// Challenges a path remembers, so an answer that comes late (a slow path,
 /// not a dead one) still counts: [`TRUST_FOR`] and more of [`PROBE_EVERY`]s.
 const ASKED_MAX: usize = 8;
@@ -147,21 +165,37 @@ const PRIMARY: Slot = 0;
 pub(crate) enum Route {
     Direct,
     Relay,
-    /// Neither is trusted: both carry them.
+    /// The direct path is suspect, or neither is trusted: both carry them.
     Both,
 }
 
+/// What a path is to the session now ([`Trust::path_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathState {
+    /// Answering: trusted, and nothing says it stopped.
+    Trusted,
+    /// Still trusted, but a sign says it may have stopped carrying: a
+    /// challenge unanswered for [`SUSPECT_RTTS`] times its lowest recent
+    /// round trip, or the connection's data on it overdue for 1 PTO. Until
+    /// it answers a challenge asked since.
+    Suspect,
+    /// Not trusted: silent for [`TRUST_FOR`], never validated, or its data
+    /// stalled for 3 PTO.
+    Failed,
+}
+
 /// THE decision of which path carries a session's datagrams: the direct
-/// path while it is trusted (validated and answering), the relay path when
-/// only the relay is, both when neither is (as Tailscale's
-/// `addrForSendLocked` sends to the UDP address and DERP both). `relay` is
-/// the relay path's trust, `None` without one.
-pub(crate) fn best_path(direct: bool, relay: Option<bool>) -> Route {
-    match relay {
-        None => Route::Direct,
-        Some(_) if direct => Route::Direct,
-        Some(true) => Route::Relay,
-        Some(false) => Route::Both,
+/// path while it is trusted and answering; both while it is suspect, so the
+/// session is carried whether or not it stopped, and a merely slow path
+/// loses nothing; the relay path when the direct one failed and the relay
+/// answers; both when neither is trusted (as Tailscale's `addrForSendLocked`
+/// sends to the UDP address and DERP both). `relay` is the relay path's
+/// state, `None` without one.
+pub(crate) fn best_path(direct: PathState, relay: Option<PathState>) -> Route {
+    match (direct, relay) {
+        (_, None) | (PathState::Trusted, _) => Route::Direct,
+        (PathState::Failed, Some(PathState::Trusted)) => Route::Relay,
+        (PathState::Suspect, _) | (PathState::Failed, Some(_)) => Route::Both,
     }
 }
 
@@ -173,37 +207,82 @@ pub(crate) fn proving_len(session: u16) -> usize {
     (session as usize).max(PROBE_LEN)
 }
 
-/// A path's trust: the challenges out on it and until when its last answer
-/// vouches for it.
+/// A path's trust: the challenges out on it, until when its last answer
+/// vouches for it, and how long its answers take.
 #[derive(Default)]
 struct Trust {
     until: Option<Instant>,
-    asked: VecDeque<[u8; NONCE_LEN]>,
+    /// Each challenge out on the path and when it was asked.
+    asked: VecDeque<([u8; NONCE_LEN], Instant)>,
+    /// The round trips of its answers, for their windowed minimum.
+    rtts: RecentMin,
+    /// The lowest round trip of the answers within [`TRUST_FOR`] of the
+    /// last one (the answers that vouch for the path now).
+    min_rtt: Option<Duration>,
+    /// When the newest challenge answered so far was asked: a challenge
+    /// asked later and still unanswered is the one the path owes.
+    answered_asked: Option<Instant>,
+    /// When the connection said the path's data was overdue ([`Paths::evidence`]),
+    /// until the path answers a challenge asked since.
+    overdue: Option<Instant>,
 }
 
 impl Trust {
-    /// THE decision whether a path is trusted: an answer to one of our
-    /// challenges on it arrived within [`TRUST_FOR`]. A slow path's late
-    /// answer counts as much as a fast one's; only silence lets trust lapse.
+    /// Whether a path is trusted: an answer to one of our challenges on it
+    /// arrived within [`TRUST_FOR`], and its data did not stall since. A
+    /// slow path's late answer counts as much as a fast one's.
     fn path_trusted(&self, now: Instant) -> bool {
         self.until.is_some_and(|u| now < u)
     }
 
-    /// A new challenge for the path.
-    fn ask(&mut self) -> [u8; NONCE_LEN] {
+    /// THE decision of what a path is to its session now: failed when it
+    /// is not trusted ([`Trust::path_trusted`]); suspect when the
+    /// connection's data on it is overdue, or when the oldest challenge
+    /// asked since its last answered one is unanswered for [`SUSPECT_RTTS`]
+    /// times its windowed minimum round trip ([`Trust::suspect_at`]; the
+    /// queue bound keeps the link's own queue near one base round trip, so
+    /// that minimum is the path's, not its queue's); trusted otherwise.
+    fn path_state(&self, now: Instant) -> PathState {
+        if !self.path_trusted(now) {
+            return PathState::Failed;
+        }
+        if self.overdue.is_some() || self.suspect_at().is_some_and(|at| at <= now) {
+            return PathState::Suspect;
+        }
+        PathState::Trusted
+    }
+
+    /// When the challenge the path owes makes it suspect: asked
+    /// [`SUSPECT_RTTS`] windowed minimum round trips ago, each at least
+    /// the delay an end may add before it answers (`allowed_queue`).
+    fn suspect_at(&self) -> Option<Instant> {
+        let min = self.min_rtt?;
+        let (_, asked) = self.asked.iter().find(|(_, at)| self.answered_asked.is_none_or(|a| *at > a))?;
+        Some(*asked + allowed_queue(min) * SUSPECT_RTTS)
+    }
+
+    /// A new challenge for the path, asked at `now`.
+    fn ask(&mut self, now: Instant) -> [u8; NONCE_LEN] {
         let nonce = fresh_nonce();
         if self.asked.len() >= ASKED_MAX {
             self.asked.pop_front();
         }
-        self.asked.push_back(nonce);
+        self.asked.push_back((nonce, now));
         nonce
     }
 
     /// The answer to `nonce` arrived on the path: trusted from now, if it
-    /// was one of ours.
+    /// was one of ours, its round trip noted, and the path no longer owes
+    /// it or any challenge asked before it.
     fn answered(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> bool {
-        let Some(i) = self.asked.iter().position(|n| n == nonce) else { return false };
-        self.asked.remove(i);
+        let Some(i) = self.asked.iter().position(|(n, _)| n == nonce) else { return false };
+        let (_, asked) = self.asked.remove(i).expect("found above");
+        self.rtts.push(now, now.saturating_duration_since(asked));
+        self.min_rtt = self.rtts.min(now, TRUST_FOR);
+        self.answered_asked = Some(self.answered_asked.map_or(asked, |a| a.max(asked)));
+        if self.overdue.is_some_and(|o| asked >= o) {
+            self.overdue = None;
+        }
         self.proven(now);
         true
     }
@@ -211,6 +290,19 @@ impl Trust {
     /// The path proved itself now (an answer, or the handshake on it).
     fn proven(&mut self, now: Instant) {
         self.until = Some(now + TRUST_FOR);
+    }
+
+    /// The connection's data on the path is overdue ([`Paths::evidence`]):
+    /// suspect until it answers a challenge asked from `now` on.
+    fn suspected(&mut self, now: Instant) {
+        self.overdue.get_or_insert(now);
+    }
+
+    /// The path's data stalled ([`Paths::evidence`]): trusted again only by
+    /// a new answer.
+    fn failed(&mut self) {
+        self.until = None;
+        self.overdue = None;
     }
 }
 
@@ -266,8 +358,9 @@ type NetworkPaths = [Option<(Slot, IpAddr)>; 2];
 
 impl Peer {
     fn route_now(&self, now: Instant) -> Route {
-        let relay = self.relay.as_ref().filter(|r| r.view.is_some()).map(|r| r.trust.path_trusted(now));
-        best_path(self.current.is_some() && self.direct.path_trusted(now), relay)
+        let relay = self.relay.as_ref().filter(|r| r.view.is_some()).map(|r| r.trust.path_state(now));
+        let direct = if self.current.is_some() { self.direct.path_state(now) } else { PathState::Failed };
+        best_path(direct, relay)
     }
 
     /// The relay path's slot and address, once it has a view.
@@ -316,6 +409,17 @@ enum Owner {
     Moved(usize),
     /// Not a peer of this socket (a new connection, or unknown).
     Stranger,
+}
+
+/// The connection's evidence about the path its data rides ([`Paths::evidence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Evidence {
+    /// In-flight data with no ack progress for 1 PTO: the path is suspect.
+    Overdue,
+    /// In-flight data with no ack progress for 3 PTO: the path failed.
+    Stalled,
+    /// The peer's direct path to us stalled, told under the session key.
+    PeersDirectStalled,
 }
 
 /// A probe to write once the table's lock is released.
@@ -701,6 +805,12 @@ impl Paths {
             }
             RELAYED => (Vec::new(), self.announced(nonce, body, mac)),
             CANDIDATES => (self.learn_direct(nonce, body, mac, now), false),
+            DIRECT_STALLED => {
+                let i = self.peers.iter().position(|p| {
+                    p.key.is_some_and(|k| super::ct_eq(&probe_mac(&k, DIRECT_STALLED, nonce), mac))
+                });
+                (i.map(|i| self.evidence(i, Evidence::PeersDirectStalled, now)).unwrap_or_default(), false)
+            }
             _ => (Vec::new(), false),
         }
     }
@@ -813,12 +923,78 @@ impl Paths {
         }
     }
 
-    /// The next moment a trusted path of a session stops being trusted.
+    /// What the connection's evidence about the path its data rides does
+    /// to that path, for peer `i`: the record [`Trust::path_state`] decides
+    /// from. The socket cannot read acknowledgements (they are encrypted);
+    /// the connection can (quinn's `Connection::ack_overdue` and
+    /// `ack_stalled`, RFC 9002 6.2).
+    ///
+    /// - Data overdue for 1 PTO: each path of the route is suspect, and is
+    ///   challenged now, so the answer that ends the suspicion comes one
+    ///   round trip later when the path still carries. A slow path gives
+    ///   this sign too, so it costs the path nothing: the session sends on
+    ///   both paths meanwhile.
+    /// - Data stalled for 3 PTO: each path of the route fails now, not when
+    ///   its trust window runs out. A direct path is one network path both
+    ///   ways, so its failure is told to the peer over the relay path in a
+    ///   probe MACed under the session key, and the peer's direct path fails
+    ///   on it (`Evidence::PeersDirectStalled`): both ends move at once, not
+    ///   the other one a trust window later. (A relay path is each end's own
+    ///   allocation, a different path each way.)
+    ///
+    /// With both paths carrying there is nothing better to move to. An idle
+    /// session has nothing in flight, so neither sign comes: its paths are
+    /// judged by their challenges alone.
+    fn evidence(&mut self, i: usize, evidence: Evidence, now: Instant) -> Vec<Out> {
+        let peer = &mut self.peers[i];
+        let route = peer.route_now(now);
+        crate::hooks::debug(&format!("tunlion: path: peer {} {evidence:?} on {route:?}", peer.stable));
+        let mut out = Vec::new();
+        let len = proving_len(peer.size);
+        match (evidence, route) {
+            (Evidence::Overdue, Route::Direct) => {
+                if let (Some(key), Some(to)) = (peer.key, peer.current) {
+                    peer.direct.suspected(now);
+                    let nonce = peer.direct.ask(now);
+                    out.push(Out { slot: PRIMARY, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
+                }
+            }
+            (Evidence::Overdue, Route::Relay) => {
+                if let (Some(key), Some((slot, to)), Some(r)) = (peer.key, peer.relay_path(), peer.relay.as_mut()) {
+                    r.trust.suspected(now);
+                    let nonce = r.trust.ask(now);
+                    out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
+                }
+            }
+            (Evidence::Stalled, Route::Direct) => {
+                peer.direct.failed();
+                if let (Some(key), Some((slot, to))) = (peer.key, peer.relay_path()) {
+                    out.push(Out { slot, to, from: None, bytes: probe(DIRECT_STALLED, &fresh_nonce(), &key, 0) });
+                }
+            }
+            (Evidence::Stalled, Route::Relay) => {
+                if let Some(r) = peer.relay.as_mut() {
+                    r.trust.failed();
+                }
+            }
+            (Evidence::PeersDirectStalled, _) => peer.direct.failed(),
+            (Evidence::Overdue | Evidence::Stalled, Route::Both) => {}
+        }
+        self.rerouted(i, now);
+        out
+    }
+
+    /// The next moment a path of a session changes state by time alone: a
+    /// trust lapses, or a challenge goes unanswered long enough to make its
+    /// path suspect ([`Trust::path_state`]).
     fn next_lapse(&self, now: Instant) -> Option<Instant> {
         self.peers
             .iter()
             .filter(|p| p.key.is_some())
-            .flat_map(|p| [p.direct.until, p.relay.as_ref().filter(|r| r.view.is_some()).and_then(|r| r.trust.until)])
+            .flat_map(|p| {
+                let relay = p.relay.as_ref().filter(|r| r.view.is_some()).map(|r| &r.trust);
+                [Some(&p.direct), relay].into_iter().flatten().flat_map(|t| [t.until, t.suspect_at()])
+            })
             .flatten()
             .filter(|u| *u > now)
             .min()
@@ -835,12 +1011,12 @@ impl Paths {
             let direct = peer.current;
             let len = proving_len(peer.size);
             if let Some(to) = direct {
-                let nonce = peer.direct.ask();
+                let nonce = peer.direct.ask(now);
                 out.push(Out { slot: PRIMARY, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
             let relay = peer.relay_path();
             if let (Some((slot, to)), Some(r)) = (relay, peer.relay.as_mut()) {
-                let nonce = r.trust.ask();
+                let nonce = r.trust.ask(now);
                 out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
             if let Some(ours) = ours {
@@ -1125,6 +1301,21 @@ impl PathSocket {
             tokio::spawn(prober(Arc::downgrade(self)));
         }
         changed
+    }
+
+    /// The connection of the session with the peer quinn knows at `stable`
+    /// gave `evidence` about the path its data rides ([`Paths::evidence`]).
+    pub(crate) fn evidence_of(&self, stable: SocketAddr, evidence: Evidence) {
+        let outs = {
+            let mut paths = self.paths.lock().expect("paths");
+            match paths.index_of(stable) {
+                Some(i) => paths.evidence(i, evidence, Instant::now()),
+                None => Vec::new(),
+            }
+        };
+        for out in outs {
+            self.send_probe(out);
+        }
     }
 
     /// That session ended: its key no longer answers, its relay path goes.

@@ -1764,12 +1764,31 @@ fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
     let conn = conn.clone();
     tokio::spawn(async move {
         // A switch of the session's route is a new path to the connection
-        // (`path_socket::Paths::rerouted`, RFC 9000 9.4). Told from here, off
-        // the socket's own calls, which quinn makes holding the connection.
+        // (`path_socket::Paths::rerouted`, RFC 9000 9.4), and the
+        // connection's evidence about the path its data rides (in-flight
+        // data with no ack progress for 1 PTO, then for 3) is the path
+        // socket's to act on (`path_socket::Paths::evidence`). Told from
+        // here, off the socket's own calls, which quinn makes holding the
+        // connection.
+        let (mut overdue, mut stalled) = (conn.ack_overdues(), conn.ack_stalls());
         loop {
             tokio::select! {
                 _ = conn.closed() => break,
                 _ = changed.notified() => conn.path_changed(),
+                n = conn.ack_overdue(overdue) => match n {
+                    Ok(n) => {
+                        overdue = n;
+                        socket.evidence_of(stable, path_socket::Evidence::Overdue);
+                    }
+                    Err(_) => break,
+                },
+                n = conn.ack_stalled(stalled) => match n {
+                    Ok(n) => {
+                        stalled = n;
+                        socket.evidence_of(stable, path_socket::Evidence::Stalled);
+                    }
+                    Err(_) => break,
+                },
             }
         }
         socket.disarm(stable, key);

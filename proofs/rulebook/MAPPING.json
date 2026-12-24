@@ -958,7 +958,7 @@
       ]
     },
     "path_route": {
-      "says": "Which path carries a session datagrams: the direct path while it is trusted (validated and answering), the warm relay path under the same QUIC connection when only the relay is, both when neither is. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses, and the switch (Paths::rerouted) is the one place the connection is told its path changed (quinn Connection::path_changed on the Abdk4Moura/quinn fork, RFC 9000 9.4): a fresh congestion controller and RTT estimator for the new path, and what the old path swallowed declared lost and sent again at once without counting as congestion (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
+      "says": "Which path carries a session datagrams, from each path state (path_state): the direct path while it is trusted; both while it is suspect (it keeps its trust, so a merely slow path loses nothing); the warm relay path under the same QUIC connection when the direct path failed and the relay is trusted; both when neither is trusted. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses, and the switch (Paths::rerouted) is the one place the connection is told its path changed (quinn Connection::path_changed on the Abdk4Moura/quinn fork, RFC 9000 9.4): a fresh congestion controller and RTT estimator for the new path, and what the old path swallowed declared lost and sent again at once without counting as congestion (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
       "model": null,
       "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again and direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down",
       "code": [
@@ -1058,6 +1058,35 @@
             "crates/filament-transport/src/direct/path_socket.rs"
           ],
           "why": "a direct address taken from somewhere other than the peer's MACed announce"
+        }
+      ]
+    },
+    "path_state": {
+      "says": "What a session path is now: trusted, suspect or failed, decided in one function (Trust::path_state). Failed: not trusted (no answer within the 6.5 s trust window, never validated), or the connection's in-flight data on it had no acknowledgement progress for 3 PTO (quinn Connection::ack_stalled on the Abdk4Moura/quinn fork, RFC 9002 6.2); a failed direct path is told to the peer over the relay path in a probe MACed under the session key, and the peer's direct path fails on it. Suspect: still trusted, but the connection's in-flight data on it had no acknowledgement progress for 1 PTO (Connection::ack_overdue), or the oldest challenge asked since its last answered one is unanswered for 3 times its windowed minimum round trip (each at least the queue bound's allowance, queue_bound::allowed_queue; the queue bound keeps the link's own queue near one base round trip, so that minimum is the path's); the session routes on both paths and the path loses nothing, and the suspicion ends when it answers a challenge asked since. Trusted otherwise. The path socket cannot read acknowledgements (they are encrypted), so the connection's evidence comes through the session task (direct::arm_path_probes) to Paths::evidence (docs/design/durable-peer-session.md 6.3, 6.4).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs (a_path_is_suspect_on_the_first_sign_and_failed_only_on_a_stall_or_silence, a_challenge_unanswered_for_three_round_trips_sends_on_both_paths_until_the_path_answers, overdue_data_sends_on_both_paths_and_stalled_data_fails_the_path), direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down, and the quinn fork tests in quinn-proto/src/tests/mod.rs (in_flight_data_with_no_ack_progress_for_1_pto_is_overdue_once_before_it_stalls, in_flight_data_with_no_ack_progress_for_3_pto_signals_a_stall_once and their siblings)",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::path_state",
+        "crates/filament-transport/src/direct/path_socket.rs::evidence"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.ack_stalled\\(|\\.ack_stalls\\(|\\.ack_overdue\\(|\\.ack_overdues\\(",
+          "allow": [
+            "crates/filament-transport/src/direct.rs"
+          ],
+          "why": "the connection's path evidence read outside the session task that hands it to the path socket"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\bpath_state\\(|\\bsuspect_at\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a path judged suspect or failed outside the path socket: a second answer to which path carries"
         }
       ]
     },

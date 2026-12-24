@@ -190,12 +190,64 @@ fn a_new_address_gets_the_newest_small_datagrams_the_old_path_swallowed() {
 
 #[test]
 fn the_direct_path_carries_while_trusted_then_the_relay_then_both() {
-    assert_eq!(best_path(true, None), Route::Direct);
-    assert_eq!(best_path(false, None), Route::Direct, "with no relay path the direct one is all there is");
-    assert_eq!(best_path(true, Some(true)), Route::Direct, "a trusted direct path wins over a trusted relay");
-    assert_eq!(best_path(true, Some(false)), Route::Direct);
-    assert_eq!(best_path(false, Some(true)), Route::Relay, "a silent direct path fails over to the trusted relay");
-    assert_eq!(best_path(false, Some(false)), Route::Both, "with nothing trusted both paths carry");
+    use PathState::{Failed, Suspect, Trusted};
+    assert_eq!(best_path(Trusted, None), Route::Direct);
+    assert_eq!(best_path(Failed, None), Route::Direct, "with no relay path the direct one is all there is");
+    assert_eq!(best_path(Suspect, None), Route::Direct);
+    assert_eq!(best_path(Trusted, Some(Trusted)), Route::Direct, "a trusted direct path wins over a trusted relay");
+    assert_eq!(best_path(Trusted, Some(Failed)), Route::Direct);
+    assert_eq!(best_path(Trusted, Some(Suspect)), Route::Direct);
+    assert_eq!(best_path(Failed, Some(Trusted)), Route::Relay, "a silent direct path fails over to the trusted relay");
+    assert_eq!(best_path(Failed, Some(Failed)), Route::Both, "with nothing trusted both paths carry");
+    assert_eq!(best_path(Failed, Some(Suspect)), Route::Both, "a failed direct path and a suspect relay: both carry");
+    assert_eq!(best_path(Suspect, Some(Trusted)), Route::Both, "a suspect direct path: both carry, and it keeps its trust");
+    assert_eq!(best_path(Suspect, Some(Failed)), Route::Both);
+}
+
+/// A path's state from its own record: failed with no answer within the
+/// trust window or once its data stalled, suspect once its data is overdue
+/// or a challenge goes unanswered for three of its lowest recent round
+/// trips, trusted again by an answer to a challenge asked since.
+#[test]
+fn a_path_is_suspect_on_the_first_sign_and_failed_only_on_a_stall_or_silence() {
+    let t0 = Instant::now();
+    let rtt = Duration::from_millis(200);
+    let mut trust = Trust::default();
+    assert_eq!(trust.path_state(t0), PathState::Failed, "never answered");
+    let nonce = trust.ask(t0);
+    assert!(trust.answered(&nonce, t0 + rtt));
+    let t1 = t0 + rtt;
+    assert_eq!(trust.path_state(t1), PathState::Trusted);
+    // The connection's data on it is overdue: suspect until an answer to a
+    // challenge asked since.
+    let stale = trust.ask(t1);
+    let overdue = t1 + Duration::from_millis(10);
+    trust.suspected(overdue);
+    assert_eq!(trust.path_state(overdue), PathState::Suspect);
+    let fresh = trust.ask(overdue);
+    assert!(trust.answered(&stale, overdue + rtt));
+    assert_eq!(trust.path_state(overdue + rtt), PathState::Suspect, "an answer to a challenge from before the sign does not end it");
+    assert!(trust.answered(&fresh, overdue + rtt * 2));
+    assert_eq!(trust.path_state(overdue + rtt * 2), PathState::Trusted, "the path answered again");
+    // A challenge owed for three round trips (the queue bound's allowance,
+    // never under its floor) makes it suspect, by time alone.
+    let t2 = overdue + rtt * 2;
+    let owed = trust.ask(t2);
+    let at = t2 + allowed_queue(rtt) * SUSPECT_RTTS;
+    assert_eq!(trust.suspect_at(), Some(at));
+    assert_eq!(trust.path_state(at - Duration::from_millis(1)), PathState::Trusted);
+    assert_eq!(trust.path_state(at), PathState::Suspect);
+    assert!(trust.path_trusted(at), "a suspect path keeps its trust");
+    assert!(trust.answered(&owed, at + rtt));
+    assert_eq!(trust.path_state(at + rtt), PathState::Trusted, "a late answer: slow, not gone");
+    // A stall fails it at once; only a new answer trusts it again.
+    trust.failed();
+    assert_eq!(trust.path_state(at + rtt), PathState::Failed);
+    let again = trust.ask(at + rtt);
+    assert!(trust.answered(&again, at + rtt * 2));
+    assert_eq!(trust.path_state(at + rtt * 2), PathState::Trusted);
+    // Silence for the trust window fails it too.
+    assert_eq!(trust.path_state(at + rtt * 2 + TRUST_FOR), PathState::Failed);
 }
 
 #[test]
@@ -203,9 +255,9 @@ fn a_late_answer_still_trusts_its_path_and_only_silence_lets_it_lapse() {
     let t0 = Instant::now();
     let mut trust = Trust::default();
     assert!(!trust.path_trusted(t0), "a path no answer vouched for is not trusted");
-    let first = trust.ask();
+    let first = trust.ask(t0);
     for _ in 0..3 {
-        trust.ask();
+        trust.ask(t0);
     }
     // The first challenge's answer comes four challenges late (a queue of
     // seconds in front of the path): slow, not dead.
@@ -255,17 +307,17 @@ fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answe
     let to = |p: &mut Paths, at: Instant| p.send_to(direct, &[0u8; 1200], 1200, at).to.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)]);
     // The relay answers a challenge; the direct path says nothing more.
-    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask(t0);
     let mac = probe_mac(&KEY, ANSWER, &nonce);
     p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &mac, t0);
     assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)], "a trusted direct path keeps the bulk");
     let lapsed = t0 + TRUST_FOR;
     assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct), (1, theirs)], "nothing trusted: both carry");
-    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask(lapsed);
     p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert_eq!(to(&mut p, lapsed), vec![(1, theirs)], "a silent direct path: the relay alone");
     // An answer from the relay address on the direct socket proves nothing.
-    let nonce = p.peers[0].direct.ask();
+    let nonce = p.peers[0].direct.ask(lapsed);
     p.probed(PRIMARY, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert_eq!(to(&mut p, lapsed), vec![(1, theirs)]);
     // The direct path answers again: back to it.
@@ -338,7 +390,7 @@ fn a_switch_of_route_tells_the_connection_once() {
     let t0 = Instant::now();
     p.send_to(direct, &[0u8; 1200], 1200, t0);
     assert!(changed.notified().now_or_never().is_none(), "no switch, no path change");
-    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask(t0);
     let lapsed = t0 + TRUST_FOR;
     p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert!(changed.notified().now_or_never().is_some(), "the switch to the relay is a path change");
@@ -355,8 +407,51 @@ fn the_prober_wakes_when_a_trust_lapses() {
     let until = p.peers[0].direct.until.expect("the direct path is trusted");
     assert_eq!(p.next_lapse(t0), Some(until));
     assert_eq!(p.next_lapse(until), None, "nothing more lapses");
+    // A challenge the direct path owes makes it suspect by time alone: the
+    // prober wakes for that too.
+    let nonce = p.peers[0].direct.ask(t0);
+    assert!(p.peers[0].direct.answered(&nonce, t0 + Duration::from_millis(100)));
+    p.peers[0].direct.ask(t0 + Duration::from_millis(100));
+    let suspect = p.peers[0].direct.suspect_at().expect("a challenge is owed");
+    assert_eq!(p.next_lapse(t0), Some(suspect));
     p.peers[0].key = None;
     assert_eq!(p.next_lapse(t0), None, "a session that ended has nothing to switch");
+}
+
+/// The connection's evidence moves the session: data overdue on the direct
+/// path sends on both and challenges it at once; the answer brings the
+/// session back to it alone; data stalled on it fails it, the session goes
+/// to the relay, and the peer hears so over the relay under the session key
+/// and fails its own direct path to us.
+#[test]
+fn overdue_data_sends_on_both_paths_and_stalled_data_fails_the_path() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let t0 = Instant::now();
+    let outs = p.round(None, t0);
+    answer_path(&mut p, &outs, 1, t0);
+    assert_eq!(route_at(&mut p, direct, t0), vec![(PRIMARY, direct)]);
+    let outs = p.evidence(0, Evidence::Overdue, t0);
+    assert_eq!(route_at(&mut p, direct, t0), vec![(PRIMARY, direct), (1, theirs)], "overdue: both carry");
+    assert!(p.peers[0].direct.path_trusted(t0), "and the direct path keeps its trust");
+    assert_eq!(challenge(&outs).to, direct, "the suspect path is challenged at once");
+    assert!(p.evidence(0, Evidence::Overdue, t0).is_empty(), "with both carrying there is nothing to move");
+    answer_path(&mut p, &outs, PRIMARY, t0 + Duration::from_millis(50));
+    assert_eq!(route_at(&mut p, direct, t0 + Duration::from_millis(50)), vec![(PRIMARY, direct)], "it answered: back to it alone");
+    let outs = p.evidence(0, Evidence::Stalled, t0 + Duration::from_millis(60));
+    assert_eq!(route_at(&mut p, direct, t0 + Duration::from_millis(60)), vec![(1, theirs)], "stalled: the relay alone");
+    assert!(!p.peers[0].direct.path_trusted(t0 + Duration::from_millis(60)), "a stalled path loses its trust");
+    let told = outs.iter().find(|o| parse_probe(&o.bytes).is_some_and(|(k, _, _)| k == DIRECT_STALLED)).expect("the peer is told");
+    assert_eq!((told.slot, told.to), (1, theirs), "over the relay path");
+    // The peer's socket fails its direct path on the notice, and only under
+    // the session's key.
+    let mut peer = with_relay(addr("10.77.1.2:6000"), addr("192.0.2.8:49153"));
+    let (kind, nonce, mac) = parse_probe(&told.bytes).expect("a probe");
+    let forged = probe_mac(&[1; 32], DIRECT_STALLED, &nonce);
+    peer.probed(1, addr("192.0.2.8:49153"), None, told.bytes.len(), kind, &nonce, &[], &forged, t0);
+    assert!(peer.peers[0].direct.path_trusted(t0), "a notice under another key fails nothing");
+    peer.probed(1, addr("192.0.2.8:49153"), None, told.bytes.len(), kind, &nonce, &[], mac, t0);
+    assert!(!peer.peers[0].direct.path_trusted(t0), "the peer's direct path failed on the notice");
 }
 
 #[test]
