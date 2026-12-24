@@ -443,14 +443,6 @@ pub fn warm_decide(
 }
 
 // ============================================================================
-// UPGRADE: has a direct standby earned the cutover from relay?
-// ============================================================================
-
-/// The verify decision lives in filament-proto (`link_verify`) so the
-/// tunlion-simulator replays the production rule; re-exported for callers.
-pub use filament_proto::link_verify::{decide_upgrade_verify, VerifyAction, MIN_VERIFY_BEATS};
-
-// ============================================================================
 // DIRECT FLAP MEMORY: which transport a device's next link is chosen on.
 // ============================================================================
 //
@@ -460,11 +452,11 @@ pub use filament_proto::link_verify::{decide_upgrade_verify, VerifyAction, MIN_V
 // device held for 12+ minutes. Nothing remembered it, so every re-dial raced
 // direct first and won again. This is the memory: per device, early losses of
 // the direct path count strikes, enough strikes put the device in a cooldown
-// in which its links are built on WebRTC (`Conn::start_direct_inner` treats it
-// like `relay_committed`), and the only way back to direct is the existing
-// relay->direct upgrade prober and its verify window ([`decide_upgrade_verify`]),
-// which first fires when the cooldown ends. A device whose direct path holds
-// never gets a strike, so its selection is unchanged.
+// in which its links were built on WebRTC. Nothing reads the memory since a
+// CLI peer's link became its durable session (owner decisions 1 and 7): a
+// session's direct path is not lost to an idle timeout, and no link is moved
+// to WebRTC beside one. The memory is removed with the link models (design
+// step 7).
 
 /// A direct path to a device's daemon that is lost to the network before this
 /// long is an early death (a strike).
@@ -1399,21 +1391,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn upgrade_verify_window() {
-        const IDLE: u64 = 2_000;
-        const HOLD: u64 = 3_000;
-        // First look always starts the window, even if this look looks bad.
-        assert_eq!(decide_upgrade_verify(None, false, u64::MAX, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::StartWindow);
-        assert_eq!(decide_upgrade_verify(Some(0), true, 0, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::Wait);
-        // Elapsed time alone no longer upgrades: the sustained-beat floor must hold too.
-        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS - 1, MIN_VERIFY_BEATS), VerifyAction::Wait);
-        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Upgrade);
-        // Any regression discards, however long it held.
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Wait);
-    }
 }
 
 #[cfg(test)]

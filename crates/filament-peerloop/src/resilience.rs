@@ -8,52 +8,92 @@
 //! and is unit-tested directly. Mirrors `frontend/src/net/resilience/stall.js`
 //! (`nextStallRung`) + `net/app/recovery.js` (`decideStallEscalation`).
 
+/// What a link toward a peer is, for the decisions that may build or move a
+/// link. A CLI peer's direct link is its session (design 6.1, a durable QUIC
+/// session); a CLI peer may still be on a WebRTC link (born over WebRTC, or a
+/// pairing ceremony); a browser only ever has a WebRTC link (`webrtc_only`,
+/// design 6.8).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum LinkKind {
+    Session,
+    CliWebRtc,
+    Browser,
+}
+
+/// Why this end would build a link toward a peer.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum BuildIntent {
+    /// Any dial, establish, repair or rebuild.
+    Establish,
+    /// The post-PAKE promotion of a pairing ceremony's WebRTC link to direct
+    /// QUIC (`Conn::start_direct_promote`): the one build beside a live link
+    /// toward a CLI peer, until design step 6 removes WebRTC for CLI peers.
+    Promote,
+}
+
+/// Whether this end may start building a link toward a peer. `held` is the
+/// kind of the live link this end already holds with it, if any.
+///
+/// The rule (owner decisions 1 and 7): a CLI peer has one link, its session;
+/// no relayed link, no upgrade probe and no repair dial is built beside a
+/// live one. The session's paths (direct and the warm relay, design 6.2)
+/// change under it instead. A browser keeps its own repair (design 6.8).
+pub fn may_build_link(peer_is_browser: bool, held: Option<LinkKind>, intent: BuildIntent) -> bool {
+    match held {
+        None => true,
+        Some(_) if peer_is_browser => true,
+        Some(LinkKind::CliWebRtc) => intent == BuildIntent::Promote,
+        Some(LinkKind::Session) | Some(LinkKind::Browser) => false,
+    }
+}
+
 /// Which correction action the stall ladder should take this tick. Pure
 /// classification of `Conn::correct_stall`'s nested branches; the caller performs
 /// the matching side effect and maps it to the public `Rung`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum StallAction {
-    /// attempt 0 + a warm relay standby is eligible → instant relay failover.
-    WarmCutover,
-    /// attempt 0 → re-offer unfinished transfers on the SAME transport (rung a).
+    /// re-offer unfinished transfers on the SAME transport (rung a).
     Resume,
     /// 0 < attempt < max → repair the transport IN PLACE (rung c).
     Repair,
-    /// attempt >= max, relay permitted → re-establish over the TURN relay (rung d).
+    /// attempt >= max, relay permitted, a browser's link → re-establish over
+    /// the TURN relay (rung d).
     RelayEscalate,
     /// attempt >= max but `--no-relay` → fail clean (partial kept).
     ExhaustedRelayForbidden,
-    /// attempt >= max and already on relay → fail clean (no harder rung).
+    /// attempt >= max and already on relay, or a CLI peer's WebRTC link (its
+    /// ICE already holds the relay's candidates) → fail clean.
     ExhaustedAlreadyRelay,
 }
 
 /// Decide the stall-correction action for this attempt. Pure.
 ///
-/// `attempt` is the 0-based count BEFORE this one (rung a is attempt 0). The
-/// warm-cutover early-return guard (an episode already cut over) is handled by the
-/// caller before this is reached.
+/// `attempt` is the 0-based count BEFORE this one (rung a is attempt 0).
 ///
 ///   attempt          0-based correction attempt for this episode
 ///   max_repairs      STALL_MAX_REPAIRS (the in-place-repair ceiling)
-///   warm_eligible    a warm relay standby exists and may be used (long-lived
-///                    session, relay permitted, not already on relay, not yet cut over)
+///   link             what carries the stalled transfer
 ///   relay_forbidden  the `--no-relay` hard direct-only promise
 ///   already_relayed  this link is ALREADY the relay (relay_only)
+///
+/// A session is never repaired, rebuilt or moved to a second link: its
+/// paths change under it and silence pauses it (owner decision 1), so a
+/// stalled transfer on it resumes on it, every time.
 pub fn decide_stall_action(
     attempt: u32,
     max_repairs: u32,
-    warm_eligible: bool,
+    link: LinkKind,
     relay_forbidden: bool,
     already_relayed: bool,
 ) -> StallAction {
-    if attempt == 0 {
-        return if warm_eligible { StallAction::WarmCutover } else { StallAction::Resume };
+    if link == LinkKind::Session || attempt == 0 {
+        return StallAction::Resume;
     }
     if attempt >= max_repairs {
         if relay_forbidden {
             return StallAction::ExhaustedRelayForbidden;
         }
-        if already_relayed {
+        if already_relayed || link == LinkKind::CliWebRtc {
             return StallAction::ExhaustedAlreadyRelay;
         }
         return StallAction::RelayEscalate;
@@ -202,50 +242,82 @@ mod tests {
     use super::*;
     const MAX: u32 = 5;
 
-    #[test]
-    fn attempt0_warm_eligible_cuts_over() {
-        assert_eq!(decide_stall_action(0, MAX, true, false, false), StallAction::WarmCutover);
-    }
+    use LinkKind::{Browser, CliWebRtc, Session};
 
     #[test]
-    fn attempt0_not_warm_resumes() {
-        assert_eq!(decide_stall_action(0, MAX, false, false, false), StallAction::Resume);
+    fn attempt0_resumes() {
+        for link in [Session, CliWebRtc, Browser] {
+            assert_eq!(decide_stall_action(0, MAX, link, false, false), StallAction::Resume);
+        }
     }
 
     #[test]
     fn middle_attempts_repair_in_place() {
         for a in 1..MAX {
-            assert_eq!(decide_stall_action(a, MAX, false, false, false), StallAction::Repair);
+            assert_eq!(decide_stall_action(a, MAX, Browser, false, false), StallAction::Repair);
+            assert_eq!(decide_stall_action(a, MAX, CliWebRtc, false, false), StallAction::Repair);
         }
     }
 
     #[test]
-    fn exhausted_escalates_to_relay_when_permitted() {
-        assert_eq!(decide_stall_action(MAX, MAX, false, false, false), StallAction::RelayEscalate);
-        assert_eq!(decide_stall_action(MAX + 3, MAX, false, false, false), StallAction::RelayEscalate);
+    fn a_session_always_resumes_on_itself() {
+        for a in 0..MAX + 3 {
+            for (forbidden, relayed) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(decide_stall_action(a, MAX, Session, forbidden, relayed), StallAction::Resume);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_browser_escalates_to_a_relay_link() {
+        assert_eq!(decide_stall_action(MAX, MAX, Browser, false, false), StallAction::RelayEscalate);
+        assert_eq!(decide_stall_action(MAX + 3, MAX, Browser, false, false), StallAction::RelayEscalate);
+        assert_eq!(decide_stall_action(MAX, MAX, CliWebRtc, false, false), StallAction::ExhaustedAlreadyRelay);
     }
 
     #[test]
     fn exhausted_with_no_relay_fails_clean() {
-        assert_eq!(decide_stall_action(MAX, MAX, false, true, false), StallAction::ExhaustedRelayForbidden);
+        assert_eq!(decide_stall_action(MAX, MAX, Browser, true, false), StallAction::ExhaustedRelayForbidden);
     }
 
     #[test]
     fn exhausted_already_on_relay_fails_clean() {
-        assert_eq!(decide_stall_action(MAX, MAX, false, false, true), StallAction::ExhaustedAlreadyRelay);
+        assert_eq!(decide_stall_action(MAX, MAX, Browser, false, true), StallAction::ExhaustedAlreadyRelay);
     }
 
     #[test]
     fn no_relay_takes_priority_over_already_relayed_at_exhaustion() {
         // Mirrors correct_stall: the relay_forbidden branch is checked first.
-        assert_eq!(decide_stall_action(MAX, MAX, false, true, true), StallAction::ExhaustedRelayForbidden);
+        assert_eq!(decide_stall_action(MAX, MAX, Browser, true, true), StallAction::ExhaustedRelayForbidden);
     }
 
     #[test]
-    fn warm_cutover_only_on_first_attempt() {
-        // A warm-eligible link past attempt 0 repairs/escalates, never re-cuts-over.
-        assert_eq!(decide_stall_action(1, MAX, true, false, false), StallAction::Repair);
-        assert_eq!(decide_stall_action(MAX, MAX, true, false, false), StallAction::RelayEscalate);
+    fn nothing_is_built_beside_a_cli_peers_session() {
+        for intent in [BuildIntent::Establish, BuildIntent::Promote] {
+            assert!(!may_build_link(false, Some(Session), intent), "{intent:?} beside a session");
+        }
+    }
+
+    #[test]
+    fn beside_a_cli_peers_webrtc_link_only_the_pairing_promotion_builds() {
+        assert!(!may_build_link(false, Some(CliWebRtc), BuildIntent::Establish));
+        assert!(may_build_link(false, Some(CliWebRtc), BuildIntent::Promote));
+    }
+
+    #[test]
+    fn a_peer_with_no_live_link_may_be_dialled() {
+        for browser in [false, true] {
+            for intent in [BuildIntent::Establish, BuildIntent::Promote] {
+                assert!(may_build_link(browser, None, intent));
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_keeps_its_own_repair() {
+        for held in [Session, CliWebRtc, Browser] {
+            assert!(may_build_link(true, Some(held), BuildIntent::Establish));
+        }
     }
 
     // ---- LIVENESS state machine -------------------------------------------

@@ -234,7 +234,7 @@ mod file_io;
 pub(crate) use file_io::{parse_invitation, parse_mint_ttl, pidfile, read_owner_only_fd, write_owner_only_fd, write_owner_only_file, write_pidfile};
 /// Shared limits, wire constants and small types.
 mod shared_defs;
-pub(crate) use shared_defs::{DEFAULT_SERVER, DeadlineClock, FLEET_LINK_NAME, FORCE_INTERACTIVE, MAX_ATTEMPTS, MAX_PENDING, MAX_VERIFY_FAILS, MountPlan, NO_INTERACTIVE, NO_RELAY, PRINCIPAL_STATE_LAPSED, PRINCIPAL_STATE_REVOKED, PartMeta, PendingRequest, REJOIN_WINDOW, REPO, REQUEST_TTL_SECS, RecvState, STALL_MAX_REPAIRS, SendOutcome, ServiceManager, TtyGuard, VERIFY_PROBE_SID};
+pub(crate) use shared_defs::{DEFAULT_SERVER, DeadlineClock, FLEET_LINK_NAME, FORCE_INTERACTIVE, MAX_ATTEMPTS, MAX_PENDING, MAX_VERIFY_FAILS, MountPlan, NO_INTERACTIVE, NO_RELAY, PRINCIPAL_STATE_LAPSED, PRINCIPAL_STATE_REVOKED, PartMeta, PendingRequest, REJOIN_WINDOW, REPO, REQUEST_TTL_SECS, RecvState, STALL_MAX_REPAIRS, SendOutcome, ServiceManager, TtyGuard};
 #[cfg(test)]
 pub(crate) use shared_defs::HEAD_BYTES;
 /// Shell authority helpers and daemon/service probes.
@@ -303,10 +303,7 @@ use conn::{AdoptSource, Presence, Rung};
 /// These names' last non-test user was the `impl Conn` that moved into `conn.rs`;
 /// this file's own tests still exercise them, so import them for test builds only.
 #[cfg(test)]
-use conn::{
-    active_binding_matches, link_dead_for, link_has_live_for, match_adoption_source,
-    upgrade_principal,
-};
+use conn::{active_binding_matches, link_dead_for, link_has_live_for, match_adoption_source};
 mod set_menu;
 mod settings;
 mod transport_context;

@@ -1,0 +1,120 @@
+//! A CLI peer has one link, its session (owner decisions 1 and 7,
+//! docs/design/durable-peer-session.md 6.1, 6.2, 6.5): nothing builds a
+//! relayed link, an upgrade probe or a repair dial beside a live one. Whether
+//! a build may start is decided in one function,
+//! `resilience::may_build_link`, asked through `Conn::may_build_link` by the
+//! two places every link starts: `prepare_build` (a WebRTC build) and
+//! `start_direct_inner` (a direct dial). The mechanisms that built a second
+//! link toward a peer this end holds one with are gone, and stay gone.
+
+const RESILIENCE: &str = "crates/filament-peerloop/src/resilience.rs";
+const STALL: &str = "crates/filament-peerloop/src/conn/stall.rs";
+const BUILDS: &str = "crates/filament-peerloop/src/conn/builds.rs";
+const DIRECT: &str = "crates/filament-peerloop/src/conn/direct.rs";
+
+/// Lines of `text` that contain `needle` outside the functions `allowed`.
+fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String> {
+    let body = tunlion_source_scan::production_keeping_lines(text);
+    let spans = tunlion_source_scan::fn_spans(&body);
+    body.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim_start().starts_with("//") && l.contains(needle))
+        .filter(|(i, _)| {
+            !tunlion_source_scan::enclosing_fn(&spans, *i).is_some_and(|f| allowed.contains(&f.name.as_str()))
+        })
+        .map(|(i, l)| format!("{rel}:{}: {}", i + 1, l.trim()))
+        .collect()
+}
+
+/// The production body of the function `name` in `text`.
+fn body(text: &str, name: &str) -> String {
+    let prod = tunlion_source_scan::production_keeping_lines(text);
+    let spans = tunlion_source_scan::fn_spans(&prod);
+    let lines: Vec<&str> = prod.lines().collect();
+    let span = spans.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no fn {name}"));
+    lines[span.head..=span.end].join("\n")
+}
+
+/// Both places a link starts ask the one decision before building anything.
+#[test]
+fn every_build_asks_the_one_decision() {
+    let builds = tunlion_source_scan::workspace_read(BUILDS);
+    let direct = tunlion_source_scan::workspace_read(DIRECT);
+    assert!(
+        body(&builds, "prepare_build").contains("self.may_build_link("),
+        "prepare_build must ask `may_build_link` before a WebRTC build"
+    );
+    assert!(
+        body(&direct, "start_direct_inner").contains("self.may_build_link("),
+        "start_direct_inner must ask `may_build_link` before a direct dial"
+    );
+    // A WebRTC build starts only from a plan `prepare_build` made.
+    let mut hits = outside(BUILDS, &builds, "self.prepare_build(", &["establish_as_inner"]);
+    hits.extend(outside(BUILDS, &builds, "self.start_build(", &["establish_as_inner"]));
+    // A direct dial is armed only by `start_direct_inner`, or as a LAN
+    // reservation (`lan_glue`, keyed by its own local id).
+    hits.extend(outside(DIRECT, &direct, "self.direct_pending.insert(", &["start_direct_inner"]));
+    assert!(hits.is_empty(), "a link started outside the decision's two entry points: {hits:#?}");
+}
+
+/// The decision is made once: `resilience::may_build_link` is read only by
+/// `Conn::may_build_link`, and the stall ladder's choice of a rung only by
+/// `correct_stall`.
+#[test]
+fn the_decision_is_made_once() {
+    let mut hits = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel == RESILIENCE {
+            continue;
+        }
+        let allowed_build: &[&str] = if rel == STALL { &["may_build_link"] } else { &[] };
+        hits.extend(outside(&rel, &text, "resilience::may_build_link(", allowed_build));
+        let allowed_rung: &[&str] = if rel == STALL { &["correct_stall"] } else { &[] };
+        hits.extend(outside(&rel, &text, "decide_stall_action(", allowed_rung));
+    }
+    assert!(hits.is_empty(), "the build or stall decision read outside its one caller: {hits:#?}");
+}
+
+/// The relay as a second link, the upgrade prober and the relay handoff are
+/// deleted, not disabled: none of their names may come back.
+#[test]
+fn the_second_link_mechanisms_are_gone() {
+    const GONE: &[&str] = &[
+        "upgrade_probe",
+        "UpgradeProbe",
+        "relay_committed",
+        "warm_standby",
+        "warm_cutover",
+        "WarmCutover",
+        "DirectUpgradeReady",
+        "escalate_to_quic_relay",
+        "arm_relay_rescue",
+        "rescue_hold",
+        "rescue_parked",
+        "RescueParked",
+        "TUNLION_UPGRADE_PROBE",
+        "TUNLION_WARM_STANDBY",
+        "hand_off_sessions",
+        "answer_upgrade_handoff",
+        "on_upgrade_path_promote",
+        "flap_committed",
+        "commit_flap_cooldown",
+        "cooldown_hinted",
+        "judge_upgrade_standby",
+        "perform_upgrade",
+        "finish_upgrade_switch",
+        "RELAY-OFFER-BESIDE-DIRECT",
+    ];
+    let mut hits = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {
+        if rel.ends_with("second_link_guard.rs") {
+            continue;
+        }
+        for (i, l) in text.lines().enumerate() {
+            if let Some(name) = GONE.iter().find(|n| l.contains(*n)) {
+                hits.push(format!("{rel}:{}: {name}", i + 1));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "a deleted second-link mechanism is back: {hits:#?}");
+}

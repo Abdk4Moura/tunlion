@@ -493,10 +493,6 @@ impl RecvLoop<'_> {
         if let Some(id) = v["id"].as_str() {
             conn.my_id = id.to_string();
         }
-        // P5 (GAP-6): a fresh welcome (signaling reconnect) may mean the
-        // network just changed under us, re-probe relay-committed peers for
-        // a direct path immediately instead of waiting out the backoff.
-        conn.reprobe_on_network_event();
         if let Some(peers) = v["peers"].as_array() {
             for p in peers {
                 let r = conn.maybe_adopt(p, true).await;
@@ -928,10 +924,6 @@ impl RecvLoop<'_> {
                     .insert(from.clone(), (cands, srflx, peer_server_public, peer_proto));
                 log.debug(&format!("buffering pre-auth transport-offer from {from}"));
                 return Ok(Step::NextPass);
-            }
-            if data["probe"].as_bool() == Some(true) {
-                let relay_only = data["relay_only"].as_bool() == Some(true);
-                conn.answer_upgrade_probe(&from, ports.identity.fleet_rv().as_deref(), relay_only).await;
             }
             // A dial on the meeting place of a device forgotten here: it
             // can never be matched, so refuse it now, by name.

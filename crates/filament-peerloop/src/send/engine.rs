@@ -401,7 +401,6 @@ pub async fn drive(
         request.uid.clone(),
         request.relay,
         None,
-        false,
         direct::direct_enabled(),
         ports.log.clone(),
         ports.host.clone(),
@@ -1051,8 +1050,8 @@ async fn drive_over(
             Ev::DirectWorkersReady(pid, workers, primary_source) => {
                 conn.accept_workers_ready(&pid, workers, primary_source);
             }
-            Ev::DirectUpgradeReady(pid, t, route) => {
-                conn.stash_upgrade_standby(&pid, t, route);
+            Ev::DirectPromoteReady(pid, t, route) => {
+                conn.stash_promote_standby(&pid, t, route);
             }
             Ev::ChannelReady(pid, t) => {
                 conn.mark_ready(&pid, &t, false);

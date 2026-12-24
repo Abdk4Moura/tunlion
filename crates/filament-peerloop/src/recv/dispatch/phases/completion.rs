@@ -161,8 +161,8 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// The transport upgrade prober (budget phase `upgrade-prober`).
-    pub(in crate::recv::dispatch) async fn upgrade_prober(&mut self) {
+    /// The per-tick link upkeep (budget phase `link-upkeep`).
+    pub(in crate::recv::dispatch) async fn link_upkeep(&mut self) {
         let RecvLoop {
             ref mut conn,
             ref mut loop_budget,
@@ -170,12 +170,8 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        // P5 (GAP-6): relay->direct upgrade prober (receive side). The `up` daemon
-        // acceptor is the canonical long-lived session, so the prober defaults ON
-        // here. Probe for a direct path while serving on relay; verify-before-
-        // upgrade cuts over only on a confirmed-stable direct standby.
-        loop_budget.enter("upgrade-prober");
-        if conn.tick_upgrade_prober().await {
+        loop_budget.enter("link-upkeep");
+        if conn.tick_links().await {
             if let Some(m) = l3.as_ref() {
                 m.check_overlay();
             }

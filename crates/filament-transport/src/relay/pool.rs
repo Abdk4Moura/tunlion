@@ -205,10 +205,8 @@ async fn keeper(
                         // allowance: time (rotation is due at a time, the credential's 80 %)
                         _ = tokio::time::sleep_until(rotate_at) => {
                             // Make before break: the next allocation is made and
-                            // published while this one still carries; the links
-                            // on this one move to it (each a relay-only re-race,
-                            // `Conn::tick_upgrade_prober`), and this one is
-                            // released once none rides it.
+                            // published while this one still carries, and this
+                            // one is released once none rides it.
                             match allocate_fresh(&context, &server, None).await {
                                 Some(fresh) => {
                                     crate::hooks::debug(&format!(

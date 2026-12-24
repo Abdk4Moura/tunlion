@@ -1022,7 +1022,6 @@ async fn run_redeem(
         my_uid.clone(),
         relay_only_over.unwrap_or_else(|| settings.relay_only()),
         None,
-        false,
         filament_transport::direct::direct_enabled(),
         log,
         host,

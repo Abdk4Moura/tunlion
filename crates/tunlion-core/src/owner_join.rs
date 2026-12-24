@@ -490,7 +490,6 @@ async fn run_owner_join(
         my_uid.clone(),
         settings.relay_only(),
         None,
-        false,
         filament_transport::direct::direct_enabled(),
         crate::engine_log::engine_log(&dir),
         host,

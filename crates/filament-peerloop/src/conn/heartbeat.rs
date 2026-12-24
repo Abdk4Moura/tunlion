@@ -197,9 +197,8 @@ impl Conn {
     }
 
     /// Act on one redial intent, revalidated against the current
-    /// generation at dispatch: Suspect builds a direct candidate alongside
-    /// the incumbent (never the generic rebuild, never a teardown);
-    /// Down may retire the incumbent first, then dials direct. A peer with
+    /// generation at dispatch: Down retires a link whose transport ended,
+    /// then dials direct; nothing is built beside a live link. A peer with
     /// no pair binding gets no dial from here: roster and warm-hold events
     /// own its return, and no fallback may target a retired generation.
     pub(crate) async fn act_on_redial(&mut self, intent: &RedialIntent) {
@@ -235,32 +234,18 @@ impl Conn {
                     .find(|(n, _)| n.eq_ignore_ascii_case(&name))
             });
         match verdict {
-            // A link that stops answering keeps its transport: a candidate is
-            // built beside it, at Suspect and again at Down while the
-            // transport is open (`down_retires_link`).
-            Liveness::Suspect | Liveness::Down
-                if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
-            {
-                if let Some((name, secret)) = binding {
-                    self.log.debug(&format!(
-                        "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
-                    ));
-                    self.start_upgrade_probe(pid, &secret).await;
-                }
-            }
-            Liveness::Down => {
+            // A link that stops answering keeps its transport while it is
+            // open (`down_retires_link`): nothing is built beside it
+            // (`resilience::may_build_link`).
+            Liveness::Down if self.down_retires_link(pid) => {
                 self.log.debug(&format!(
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
-                // The Suspect verdict's probe for direct was built alongside
-                // this link and has nothing left to upgrade. Kept, it held
-                // the peer's pending: the redial below started nothing, the
-                // peer's re-dial offers fed the probe, and the link came back
-                // only after the probe ran out its budget (gate L1). A
-                // relay-only probe (rung d) stays: it is the dial that
-                // replaces a link on a lost allocation (gate R5).
-                if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
+                // A path probe in flight for the dropped link has nothing
+                // left to serve; kept, it would hold the peer's pending and
+                // the redial below would start nothing.
+                if self.direct_pending.get(pid).is_some_and(|p| p.probe) {
                     let _ = self.take_direct_pending(pid);
                 }
                 if let Some(binding) = binding {

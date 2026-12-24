@@ -327,11 +327,7 @@ impl RecvLoop<'_> {
                 "  dropping chunk for unknown sid {sid} from {pid} ({} bytes)",
                 data.len()
             ));
-            // The upgrade-verify probe is a reserved sid whose contract is
-            // "dropped harmlessly, activity stamped" (see judge_upgrade_standby):
-            // answering it with a close would punish the prober for probing.
-            if sid != crate::limits::VERIFY_PROBE_SID
-                && !st.completing.contains_key(&(pid.clone(), sid))
+            if !st.completing.contains_key(&(pid.clone(), sid))
             {
                 let now = Instant::now();
                 let due = st
@@ -370,6 +366,16 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
+        let had_inbound = st.by_sid.keys().any(|(p, _)| *p == pid);
+        // A session is paused by silence, never ended (owner decision 1): its
+        // streams wait on it and move again with the next byte, so nothing
+        // is parked and nothing is re-offered (design 6.4).
+        if had_inbound && conn.inbound_waits_on_session(&pid) {
+            log.debug(&format!(
+                "  inbound stall: {idle_ms}ms with no data from peer; its session is paused, the stream waits on it"
+            ));
+            return;
+        }
         // DEBUG, resilience internal (inbound stall detection).
         log.debug(&log.paint(
             Tone::Warn,
@@ -382,7 +388,6 @@ impl RecvLoop<'_> {
         // stay on disk; the resume re-opens them from the saved offset
         // (no restart-from-zero). Only this peer's streams are dropped,
         // other links keep flowing.
-        let had_inbound = st.by_sid.keys().any(|(p, _)| *p == pid);
         let stale: Vec<(String, u32)> = st
             .by_sid
             .keys()

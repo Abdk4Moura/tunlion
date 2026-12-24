@@ -68,8 +68,7 @@ const LINK_FRAMES: [&str; 4] = ["state", "link-revoked", "brb", "back"];
 
 /// The first sid a warm send may use, and the bound of the range. The low half
 /// of the sid space is file streams (`l2::is_l2_sid` is the high bit); a cold
-/// sender numbers its files from 1, and `limits::VERIFY_PROBE_SID` sits at the
-/// very top of the low half, so warm ranges live well clear of both.
+/// sender numbers its files from 1, so warm ranges live well clear of both.
 const SID_FIRST: u32 = 0x4000_0000;
 const SID_LIMIT: u32 = 0x7000_0000;
 
@@ -222,130 +221,6 @@ pub fn copy_link_frame(pid: &str, v: &Value) {
 }
 
 
-// ---- the frame gates of the sessions riding each link ----------------------
-//
-// A session's frames go through a `HandoffTransport` around the daemon's
-// transport, registered by link (pid). When the link's path is replaced (a
-// relayed link upgrading to direct, or a cold direct adoption replacing a
-// WebRTC path), every session on it is moved at a frame boundary by the same
-// barrier a post-PAKE promotion uses (`crate::handoff`): its gate closes,
-// `path-promote` goes out on the old path after the last frame, and once the
-// peer answers `path-promoted` (it has processed every frame the old path
-// carried and reads the new one) the frames continue on the new path from the
-// next chunk. Nothing is resent and the send is never cut.
-
-type Answer = tokio::sync::oneshot::Sender<Option<std::sync::Arc<dyn filament_transport::net::Transport>>>;
-
-#[derive(Default)]
-struct Gates {
-    by_pid: HashMap<String, Vec<std::sync::Weak<crate::handoff::HandoffTransport>>>,
-    /// The one barrier waiting for the peer's answer, per link.
-    waiting: HashMap<String, Answer>,
-}
-
-#[cfg(not(feature = "sim"))]
-fn gates() -> &'static Mutex<Gates> {
-    static G: std::sync::OnceLock<Mutex<Gates>> = std::sync::OnceLock::new();
-    G.get_or_init(|| Mutex::new(Gates::default()))
-}
-
-#[cfg(feature = "sim")]
-fn gates() -> &'static Mutex<Gates> {
-    thread_local! {
-        static G: &'static Mutex<Gates> = Box::leak(Box::new(Mutex::new(Gates::default())));
-    }
-    G.with(|g| *g)
-}
-
-/// Wrap the transport a session rides on link `pid` in a frame gate and
-/// register it, so a path replacement can move the session (see above). The
-/// registration lasts as long as the session holds the gate.
-pub fn gate_for(
-    pid: &str,
-    t: std::sync::Arc<dyn filament_transport::net::Transport>,
-) -> std::sync::Arc<crate::handoff::HandoffTransport> {
-    let gate = crate::handoff::HandoffTransport::wrap(t);
-    let mut g = gates().lock().unwrap_or_else(|e| e.into_inner());
-    let list = g.by_pid.entry(pid.to_string()).or_default();
-    list.retain(|w| w.strong_count() > 0);
-    list.push(std::sync::Arc::downgrade(&gate));
-    gate
-}
-
-/// How a session's move went, for the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandOffs {
-    pub moved: usize,
-    pub stayed: usize,
-}
-
-/// Move every session riding link `pid` that is not on `next` yet onto it,
-/// one at a time, each at a frame boundary: the ask goes out on the session's
-/// current path, and the peer's `path-promoted` (or `path-declined`) for this
-/// link resolves it (`answer_handoff`). A session whose peer does not answer
-/// within `backstop` sends `path-stay` and stays on its path.
-pub async fn hand_off_sessions(
-    pid: &str,
-    next: &std::sync::Arc<dyn filament_transport::net::Transport>,
-    backstop: std::time::Duration,
-    log: &dyn crate::host::LogSink,
-) -> HandOffs {
-    let live: Vec<std::sync::Arc<crate::handoff::HandoffTransport>> = {
-        let mut g = gates().lock().unwrap_or_else(|e| e.into_inner());
-        let list = g.by_pid.entry(pid.to_string()).or_default();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(std::sync::Weak::upgrade).collect()
-    };
-    let mut out = HandOffs { moved: 0, stayed: 0 };
-    log.debug(&format!("tunlion: WARM-HANDOFF peer={pid}: {} session(s) on the link", live.len()));
-    let ask = crate::handoff::message(crate::handoff::PATH_PROMOTE);
-    let stay = crate::handoff::message(crate::handoff::PATH_STAY);
-    for gate in live {
-        if gate.serves_on(next) {
-            continue;
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        gates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiting
-            .insert(pid.to_string(), tx);
-        let outcome = gate.hand_off(&ask, &stay, rx, backstop).await;
-        gates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiting
-            .remove(pid);
-        log.debug(&format!("tunlion: WARM-HANDOFF peer={pid} outcome={outcome:?}"));
-        if outcome == crate::handoff::Handoff::Moved {
-            out.moved += 1;
-        } else {
-            out.stayed += 1;
-        }
-    }
-    out
-}
-
-/// The peer answered a session's `path-promote` on link `pid`: `Some(next)`
-/// (it moved; `next` is this end's transport on the new path) or `None` (it
-/// declined). False when no session was waiting.
-pub fn answer_handoff(
-    pid: &str,
-    next: Option<std::sync::Arc<dyn filament_transport::net::Transport>>,
-) -> bool {
-    let tx = gates()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .waiting
-        .remove(pid);
-    match tx {
-        Some(tx) => {
-            let _ = tx.send(next);
-            true
-        }
-        None => false,
-    }
-}
 /// Tell the receiver this sender stopped streaming `id` on this link and will
 /// resume it elsewhere: keep the partial, release the stream.
 pub fn park_msg(id: &str) -> Value {
@@ -474,9 +349,8 @@ mod imp {
             // Up verdict (the peer daemon answered a heartbeat within the
             // window; its transport acks only while its loop makes passes).
             let route = crate::daemon_ctl::link_route(route).await;
-            // Through a frame gate, so a path replacement moves this send at
-            // a frame boundary instead of cutting it (`hand_off_sessions`).
-            let t: Arc<dyn Transport> = super::gate_for(&pid, t);
+            // The session's own transport: its paths change under it
+            // (design 6.2), so the send never moves to another link.
             run(t, pid, peer, ids, route, log, req).await;
         });
     }

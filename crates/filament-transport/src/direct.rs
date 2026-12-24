@@ -1620,7 +1620,7 @@ fn reader_task(
 /// An authenticated direct link whose read loop has NOT started yet.
 ///
 /// The primary link is announced to the event loop with `Ev::DirectReady` (or
-/// `DirectUpgradeReady`), and the consumer attaches the transport to its link
+/// `DirectPromoteReady`), and the consumer attaches the transport to its link
 /// while handling that event. Its reader feeds the same FIFO. When the reader
 /// started inside `make_transport`, a frame the peer sent the moment ITS side
 /// was up could be queued as `Ev::Control` before the caller had sent

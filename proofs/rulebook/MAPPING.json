@@ -1064,6 +1064,25 @@
       ],
       "guard": "crates/filament-peerloop/src/conn/heartbeat.rs::only_a_browser_link_is_redialled_for_its_verdict",
       "second_sources": []
+    },
+    "second_link": {
+      "says": "Whether this end may start building a link toward a peer, given the live link it holds with it: toward a CLI peer nothing is built beside a live link, no relayed link (QUIC over TURN or WebRTC-TURN), no upgrade probe and no repair dial; the session's direct and warm relay paths change under its one QUIC connection instead (owner decisions 1 and 7; docs/design/durable-peer-session.md 6.1, 6.2, 6.5). The one build beside a live link toward a CLI peer is the post-PAKE promotion of a pairing ceremony's WebRTC link, until design step 6. A browser keeps its own repair (6.8). A peer with no live link is dialled as before; a session born over the relay stays relayed until design step 4 (probe-learned direct addresses).",
+      "model": null,
+      "model_gap": "design step 7 replaces the link models with a session and path model; held by crates/filament-peerloop/src/resilience.rs::nothing_is_built_beside_a_cli_peers_session and ::a_session_always_resumes_on_itself, and the restated worlds crates/filament-peerloop/tests/dst_sim.rs::test_relay_establishes_under_direct_churn and ::test_a_mesh_members_dropped_link_is_redialled_within_the_bound",
+      "code": [
+        "crates/filament-peerloop/src/resilience.rs::may_build_link"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/second_link_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "resilience::may_build_link\\(",
+          "allow": [
+            "crates/filament-peerloop/src/conn/stall.rs"
+          ],
+          "why": "a build gated outside the one decision's caller: a second answer to whether a link may be built beside a live one"
+        }
+      ]
     }
   },
   "observations": {

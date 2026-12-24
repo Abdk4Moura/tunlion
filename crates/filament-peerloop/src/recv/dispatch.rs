@@ -812,11 +812,7 @@ async fn recv_run(
             tx.clone(),
             my_uid.clone(),
             relay, // relay_only
-            to,    // to_filter
-            // P3 (GAP-3): the `up`/`up --shell` daemon acceptor is the canonical
-            // long-lived / interactive session, so warm redundancy defaults ON for it
-            // (a one-shot `recv` keeps daemon=false -> OFF).
-            daemon, // warm_standby default
+            to,
             // rung-1 direct-QUIC: take it when the env gate is set, when this is an
             // L2/ssh acceptor, OR when this is the long-lived `up` daemon. Any acceptor
             // MUST answer the initiator's transport-offer (direct-QUIC over the
@@ -2345,7 +2341,6 @@ mod member_presence_tests {
             false,
             None,
             false,
-            false,
             std::sync::Arc::new(crate::host::NoLog),
             std::sync::Arc::new(crate::host::NoHost),
         );
@@ -2392,7 +2387,6 @@ mod member_presence_tests {
             "zz-me".to_string(),
             false,
             None,
-            false,
             false,
             std::sync::Arc::new(crate::host::NoLog),
             std::sync::Arc::new(crate::host::NoHost),

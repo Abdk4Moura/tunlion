@@ -601,8 +601,8 @@ mod overlay_check_tests {
         let wake = ctl.split_once("ReqKind::Wake").unwrap().1.split_once("ReqKind::L3State").unwrap().0;
         assert!(wake.contains(".check_overlay()"), "Wake checks the overlay");
         let completion = source!("recv/dispatch/phases/completion.rs");
-        let prober = completion.split_once("fn upgrade_prober").unwrap().1;
-        assert!(prober.contains("tick_upgrade_prober().await") && prober.contains(".check_overlay()"), "network change checks");
+        let upkeep = completion.split_once("fn link_upkeep").unwrap().1;
+        assert!(upkeep.contains("tick_links().await") && upkeep.contains(".check_overlay()"), "network change checks");
         let prelude = source!("recv/dispatch/phases/prelude.rs");
         let prelude = prelude.split_once("fn prelude").unwrap().1;
         assert!(prelude.contains("take_wake()") && prelude.contains(".check_overlay()"), "pause/wake checks");

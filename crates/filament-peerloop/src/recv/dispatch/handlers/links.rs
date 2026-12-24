@@ -382,8 +382,8 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Ev::DirectUpgradeReady(pid, t, route)`.
-    pub(in crate::recv::dispatch) fn on_direct_upgrade_ready(
+    /// `Ev::DirectPromoteReady(pid, t, route)`.
+    pub(in crate::recv::dispatch) fn on_direct_promote_ready(
         &mut self,
         pid: String,
         t: Arc<dyn Transport>,
@@ -394,7 +394,7 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        conn.stash_upgrade_standby(&pid, t, route);
+        conn.stash_promote_standby(&pid, t, route);
     }
 
     /// `Ev::Stuck(pid, generation)`.
