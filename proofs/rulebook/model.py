@@ -26,9 +26,12 @@ A device's HISTORY is how it got where it is:
   revoked    removed by the owner
 
 A device also has a build: `head` (the build under test) or `previous` (the
-last release, or the parent commit). A fleet mid-upgrade has both; the rules
-below do not depend on the build, which is the point: a member is a member to
-every purpose whichever build answers.
+last release, or the parent commit). A fleet mid-upgrade has both. Two devices
+on different builds hold no link (owner decision, 2026-12-24: no backwards
+compatibility, the owner's devices are migrated, not mixed): each refuses the
+other at the link handshake with a version reason (`same_build`). Every other
+rule does not depend on the build: a member is a member to every purpose
+whichever build answers.
 
 Membership is ONE notion: a device is a member iff its history is code, group,
 ownedkey or primary. Every purpose (L3 route, name, exec, send) asks it.
@@ -121,6 +124,13 @@ def primaries_online(s: State, but=None):
 
 def separated(s: State, a, b) -> bool:
     return (a in s.partition) != (b in s.partition)
+
+
+def same_build(s: State, a, b) -> bool:
+    """Whether a and b run the same build, the one condition for a link
+    between them beyond being online, members and not cut apart: a link
+    between builds is refused at its handshake, with a version reason. Pure."""
+    return s.d(a).version == s.d(b).version
 
 
 def told_of_removal(s: State, remover, d) -> bool:
@@ -349,7 +359,7 @@ def apply(s: State, name: str, args: dict) -> State:
 
 def linked(s: State, a, b) -> bool:
     """Whether a and b hold a live link: both online members, not cut apart."""
-    return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
+    return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b) and same_build(s, a, b)
 
 
 def joined_as(s: State, d) -> str:
@@ -427,7 +437,7 @@ def spread(s: State) -> State:
         for b in s.labels:
             if linked(s, a, b):
                 met.add(frozenset((a, b)))
-    near = lambda a, b: (a != b and s.d(a).online and s.d(b).online and not separated(s, a, b)
+    near = lambda a, b: (a != b and s.d(a).online and s.d(b).online and not separated(s, a, b) and same_build(s, a, b)
                          and s.d(a).hist in MEMBER | {REVOKED} and s.d(b).hist in MEMBER | {REVOKED})
     grew = True
     while grew:
@@ -500,10 +510,11 @@ def login_account(daemon, daemon_is_root, lent, covers, owner_device, requested=
 # Canonical outcome strings for `exec`, `send` and every probe. A consumer
 # maps its own refusal type onto exactly these (production `Refusal::Code`:
 # NotGranted -> "not-granted", Revoked/CertRevoked -> "revoked", an unknown or
-# non-member peer -> "not-member", no live link -> "offline"). "ok" is the only
-# success. A refusal is never silent: an outcome outside this set is a
-# divergence of its own.
-OUTCOMES = ("ok", "not-granted", "not-member", "offline", "revoked")
+# non-member peer -> "not-member", no live link -> "offline", a peer of another
+# build refused at the link handshake -> "version"). "ok" is the only success.
+# A refusal is never silent: an outcome outside this set is a divergence of
+# its own.
+OUTCOMES = ("ok", "not-granted", "not-member", "offline", "revoked", "version")
 LINK_VERDICTS = ("up", "suspect", "down", "none")
 
 # ------------------------------------------------------------- predictions
@@ -542,7 +553,7 @@ def expect(s: State) -> dict:
             # product's answer, found by the group_join journey).
             # Each end dials only a device its store counts a member: a removal
             # neither has heard of (made across a partition) leaves them linked.
-            reach = (a in viewers and b in viewers and not separated(s, a, b)
+            reach = (a in viewers and b in viewers and not separated(s, a, b) and same_build(s, a, b)
                      and counts(s, a, b) and counts(s, b, a)
                      and GROUP not in (joined_as(s, a), joined_as(s, b)))
             l3[k] = reach
@@ -555,7 +566,7 @@ def expect(s: State) -> dict:
             # A removed device serves no name once it has heard of its removal
             # (names_svc served_entries), and a viewer serves no name for a
             # device it has heard is removed.
-            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b)
+            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b) and same_build(s, a, b)
                       and GROUP not in (joined_as(s, a), joined_as(s, b))
                       and (not separated(s, a, b) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
@@ -637,6 +648,11 @@ def _why(s, a, b, need_grant):
     # gone: an action addressed to it finds no live link.
     if s.d(b).hist == FRESH and s.d(b).ghost and is_member(s, a):
         return "offline"
+    # Two joined devices of different builds, online and not cut apart: the
+    # link handshake refuses, with a version reason, before any other question.
+    if (FRESH not in (s.d(a).hist, s.d(b).hist) and s.d(a).online and s.d(b).online
+            and not separated(s, a, b) and not same_build(s, a, b)):
+        return "version"
     if not held(a, b) or not held(b, a):
         return "not-member"
     if not s.d(a).online:

@@ -240,11 +240,18 @@ class FleetHistories(unittest.TestCase):
         self.assertEqual([b["what"] for b in bad], ["owner_actions b"])
 
     def test_an_upgrade_changes_the_build_and_nothing_else(self):
+        # Owner decision 2026-12-24: two builds hold no link; each refuses the
+        # other with a version reason. Once both run one build again, what
+        # every consumer observes is what it was before either upgraded.
         s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
         t = m.apply(s, "upgrade", {"d": "b"})
         self.assertEqual(t.d("b").version, m.HEAD)
-        self.assertEqual(m.expect(t), m.expect(s), "what every consumer must observe does not depend on the build")
-        self.assertEqual(m.expect(t)["members"], ["a"], "a delegated device is still no member after the upgrade")
+        mixed = m.expect(t)
+        self.assertEqual((mixed["exec"]["a>b"], mixed["exec"]["b>a"]), ("version", "version"), "a link between builds is refused")
+        self.assertEqual((mixed["send"]["a>b"], mixed["send"]["b>a"]), ("version", "version"))
+        self.assertEqual(mixed["members"], ["a"], "a delegated device is still no member after the upgrade")
+        u = m.apply(t, "upgrade", {"d": "a"})
+        self.assertEqual(m.expect(u), m.expect(s), "on one build, what every consumer must observe does not depend on which")
         with self.assertRaises(m.Refused):
             m.apply(t, "upgrade", {"d": "b"})
 

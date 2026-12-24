@@ -644,6 +644,10 @@ class LocalMesh:
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
+        # A peer of another build, refused at the link handshake (the channel
+        # key exchange's or the direct protocol's version refusal).
+        if "of the link key exchange" in o or "another version of the direct link protocol" in o:
+            return "version"
         # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
         if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):
             return "offline"
@@ -944,7 +948,7 @@ class LocalMesh:
                 rc, out = self.run(da, ["reach", name, "--timeout", "10", "--json"], timeout=40)
                 outcome = self._probe_exec(a, b)
                 views[f"{a}>{b}"] = {"devices": self._row_online(row), "reach": rc == 0,
-                                     "exec": outcome != "offline"}
+                                     "exec": outcome not in ("offline", "version")}
         return views
 
     @staticmethod
