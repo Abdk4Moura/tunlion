@@ -129,13 +129,13 @@ fn a_challenge_is_answered_only_under_a_key_this_socket_holds() {
     p.peers[i].key = Some(KEY);
     let nonce = [7; NONCE_LEN];
     let now = Instant::now();
-    let (answers, _) = p.probed(PRIMARY, from, None, CHALLENGE, &nonce, &[], &probe_mac(&KEY, CHALLENGE, &nonce), now);
+    let (answers, _) = p.probed(PRIMARY, from, None, PROBE_LEN, CHALLENGE, &nonce, &[], &probe_mac(&KEY, CHALLENGE, &nonce), now);
     let answer = answers.first().expect("a challenge under our key is answered");
     assert_eq!(answer.to, from);
     let (kind, n, mac) = parse_probe(&answer.bytes).expect("a probe");
     assert_eq!((kind, n), (ANSWER, nonce));
     assert!(super::super::ct_eq(mac, &probe_mac(&KEY, ANSWER, &nonce)));
-    assert!(p.probed(PRIMARY, from, None, CHALLENGE, &nonce, &[], &probe_mac(&[1; 32], CHALLENGE, &nonce), now).0.is_empty());
+    assert!(p.probed(PRIMARY, from, None, PROBE_LEN, CHALLENGE, &nonce, &[], &probe_mac(&[1; 32], CHALLENGE, &nonce), now).0.is_empty());
 }
 
 /// quinn pins a server connection's sends to the local address its first
@@ -257,19 +257,19 @@ fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answe
     // The relay answers a challenge; the direct path says nothing more.
     let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
     let mac = probe_mac(&KEY, ANSWER, &nonce);
-    p.probed(1, theirs, None, ANSWER, &nonce, &[], &mac, t0);
+    p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &mac, t0);
     assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)], "a trusted direct path keeps the bulk");
     let lapsed = t0 + TRUST_FOR;
     assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct), (1, theirs)], "nothing trusted: both carry");
     let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
-    p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert_eq!(to(&mut p, lapsed), vec![(1, theirs)], "a silent direct path: the relay alone");
     // An answer from the relay address on the direct socket proves nothing.
     let nonce = p.peers[0].direct.ask();
-    p.probed(PRIMARY, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    p.probed(PRIMARY, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert_eq!(to(&mut p, lapsed), vec![(1, theirs)]);
     // The direct path answers again: back to it.
-    p.probed(PRIMARY, direct, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    p.probed(PRIMARY, direct, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct)], "the direct path answered again");
 }
 
@@ -286,7 +286,7 @@ fn a_switch_of_route_tells_the_connection_once() {
     assert!(changed.notified().now_or_never().is_none(), "no switch, no path change");
     let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
     let lapsed = t0 + TRUST_FOR;
-    p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    p.probed(1, theirs, None, PROBE_LEN, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
     assert!(changed.notified().now_or_never().is_some(), "the switch to the relay is a path change");
     p.round(None, lapsed);
     p.send_to(direct, &[0u8; 1200], 1200, lapsed);
@@ -329,7 +329,7 @@ fn only_an_initial_to_an_id_we_did_not_issue_opens_a_connection() {
     handshake[0] = 0xe3;
     assert!(!opens_connection(&handshake));
     assert!(!opens_connection(&short([1; CID_LEN])));
-    assert!(!opens_connection(&probe(CHALLENGE, &[0; NONCE_LEN], &KEY)), "a path probe opens nothing");
+    assert!(!opens_connection(&probe(CHALLENGE, &[0; NONCE_LEN], &KEY, 0)), "a path probe opens nothing");
 }
 
 /// A validated new address of the peer is a new path to the connection
@@ -352,4 +352,27 @@ fn a_new_ip_is_a_new_path_and_a_new_port_is_not() {
             "{old} -> {new}: a path change is told exactly when the IP changed"
         );
     }
+}
+
+/// A path is proven only for what it carries: every challenge of a round is
+/// as long as the session's current datagram, its answer as long as the
+/// challenge, and the padding after the MAC leaves the probe valid.
+#[test]
+fn a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("198.51.100.9:3478"));
+    let mut p = with_relay(direct, theirs);
+    p.peers[0].size = 1448;
+    let outs = p.round(None, Instant::now());
+    let challenges: Vec<&Out> = outs.iter().filter(|o| parse_probe(&o.bytes).is_some_and(|(k, _, _)| k == CHALLENGE)).collect();
+    assert_eq!(challenges.len(), 2, "one challenge on each path");
+    assert!(challenges.iter().all(|o| o.bytes.len() == 1448), "each challenge is a full-size datagram");
+    let (kind, nonce, mac) = parse_probe(&challenges[0].bytes).expect("a padded probe parses");
+    assert_eq!(kind, CHALLENGE);
+    assert!(super::super::ct_eq(&probe_mac(&KEY, CHALLENGE, &nonce), mac), "the MAC is intact under the padding");
+    let mut answerer = known(addr("10.0.0.1:4000"), [3; CID_LEN]);
+    let (answers, _) =
+        answerer.probed(PRIMARY, direct, None, 1448, CHALLENGE, &nonce, &[], &probe_mac(&KEY, CHALLENGE, &nonce), Instant::now());
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].bytes.len(), 1448, "the answer proves the way back for the same size");
+    assert_eq!(proving_len(0), PROBE_LEN, "before the session said its size a probe is bare");
 }

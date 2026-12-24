@@ -156,8 +156,10 @@ pub enum Fault {
     /// While active, data frames on the direct (UDP) transports between `a`
     /// and `b` are dropped on the wire, while heartbeats and control frames
     /// are delivered: the "open channel, zero data bytes" black hole (a NAT
-    /// rebind that strands the data 5-tuple, a frozen data path). The link's
-    /// heartbeat verdict stays Up, so only the stall ladder can see it. Other
+    /// rebind that strands the data 5-tuple, a frozen data path, an MTU black
+    /// hole). The link's heartbeat verdict stays Up; the session's full-size
+    /// path probes die in the hole, so its direct path loses trust and the
+    /// session moves to its relay path (`NetInner::data_blackholed`). Other
     /// transports (the relay) are unaffected.
     BlackholeData {
         a: String,
@@ -252,8 +254,9 @@ struct NetInner {
     impair: BTreeMap<String, ImpairConfig>,
     partitions: BTreeMap<(String, String), Proto>,
     /// Pairs whose direct (UDP) data frames are silently dropped while
-    /// heartbeats and control keep flowing (`Fault::BlackholeData`).
-    data_blackholes: BTreeSet<(String, String)>,
+    /// heartbeats and control keep flowing (`Fault::BlackholeData`), with
+    /// when the hole opened.
+    data_blackholes: BTreeMap<(String, String), u64>,
     hangs: BTreeMap<(String, HangSite), u64>,
     direct_waiters: Vec<DirectWaiter>,
     /// WebRTC peer connections made and not yet paired with the far end's.
@@ -412,16 +415,22 @@ impl NetInner {
         }
     }
 
-    /// Data frames between `a` and `b` are swallowed on this carrier. A session's
-    /// data rides its direct path while that path is up, so a black hole on
-    /// the direct path swallows it; with the direct path partitioned the
-    /// session carries over its warm relay path, which the hole does not touch.
+    /// Data frames between `a` and `b` are swallowed on this carrier. A
+    /// session's data rides its direct path while that path is trusted, so a
+    /// black hole on the direct path swallows it; with the direct path
+    /// partitioned the session carries over its warm relay path, which the
+    /// hole does not touch. A path is trusted only for what it is proven to
+    /// carry (`path_socket::proving_len`: its probes are full-size
+    /// datagrams), so the hole swallows the probes too and the direct path's
+    /// trust lapses the trust window after the hole opened; the session then
+    /// rides its relay path, unless that is partitioned as well.
     fn data_blackholed(&self, a: &str, b: &str, carrier: Carrier) -> bool {
-        let direct = match carrier {
-            Carrier::Session => !self.is_partitioned(a, b, true),
-            Carrier::Relay => false,
-        };
-        direct && self.data_blackholes.contains(&Self::pair_key(a, b))
+        if !matches!(carrier, Carrier::Session) || self.is_partitioned(a, b, true) {
+            return false;
+        }
+        let Some(opened) = self.data_blackholes.get(&Self::pair_key(a, b)) else { return false };
+        let trusted = clock::now_ms() < opened + filament_transport::direct::PATH_TRUST_FOR.as_millis() as u64;
+        trusted || self.is_partitioned(a, b, false)
     }
 
     /// Nothing crosses between `a` and `b` on this carrier: a session is
@@ -501,7 +510,7 @@ impl SimNetwork {
                 peer_left_lost: BTreeSet::new(),
                 impair: BTreeMap::new(),
                 partitions: BTreeMap::new(),
-                data_blackholes: BTreeSet::new(),
+                data_blackholes: BTreeMap::new(),
                 hangs: BTreeMap::new(),
                 direct_waiters: Vec::new(),
                 webrtc_waiters: Vec::new(),
@@ -670,7 +679,7 @@ impl SimNetwork {
                 g.record(format!("fault:blackhole_data:{a}:{b}:{active}"));
                 let key = NetInner::pair_key(&a, &b);
                 if active {
-                    g.data_blackholes.insert(key);
+                    g.data_blackholes.entry(key).or_insert_with(clock::now_ms);
                 } else {
                     g.data_blackholes.remove(&key);
                 }

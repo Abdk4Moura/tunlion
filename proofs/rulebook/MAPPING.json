@@ -1005,6 +1005,26 @@
         }
       ]
     },
+    "path_probe_size": {
+      "says": "How much a path's trust proves it carries: every path challenge is as long as the session's current datagram (quinn's path MTU), padded after its MAC as PLPMTUD probes are (RFC 8899 4.1), and its answer as long as the challenge. A path that passes small datagrams and drops full-size ones (an MTU black hole) gets no answer and loses its trust as a silent one does, so the session moves to a path that carries it (docs/design/durable-peer-session.md 6.2, 6.3).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams, the transport test direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full_size_datagrams and the DST world crates/filament-peerloop/tests/dst_sim.rs::test_relay_rescues_a_blackholed_direct_data_path",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::proving_len"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bproving_len\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a probe sized outside the path socket: a path trusted for less than the session sends"
+        }
+      ]
+    },
     "relay_view": {
       "says": "Which view of a relay allocation a datagram from a peer address goes to. One owner per (allocation, peer address): the oldest view that claims it, passed on only when that view drops. A QUIC packet goes to the view whose endpoint tag its destination connection ID carries (each path socket endpoint issues IDs with its tag under a keyed mask); a packet opening a connection goes to the newest claimant; anything else to the owner. A second claimant of an address (two links between the same pair of allocations, a warm relay path beside a second build) is reached by connection ID, never by the address alone.",
       "model": null,

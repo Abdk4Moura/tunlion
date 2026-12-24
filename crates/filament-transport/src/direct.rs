@@ -346,6 +346,8 @@ pub(crate) use handshake::{endpoint_over,
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
+/// How long an answer to a path probe trusts its path (`path_socket`).
+pub use path_socket::TRUST_FOR as PATH_TRUST_FOR;
 pub use handshake::{IDLE_TIMEOUT, bind_endpoint, bind_endpoint_with_context, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, DATAGRAM_OVERHEAD, L3_MTU, SESSION_MAX_UDP_PAYLOAD};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
@@ -1780,7 +1782,11 @@ fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
     if conn.export_keying_material(&mut key, path_socket::PROBE_KEY_LABEL, b"").is_err() {
         return;
     }
-    let changed = socket.arm(stable, key);
+    let size = {
+        let conn = conn.clone();
+        Arc::new(move || conn.stats().path.current_mtu) as path_socket::SessionSize
+    };
+    let changed = socket.arm(stable, key, size);
     let conn = conn.clone();
     tokio::spawn(async move {
         // A switch of the session's route is a new path to the connection

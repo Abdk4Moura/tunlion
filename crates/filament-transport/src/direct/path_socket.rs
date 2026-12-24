@@ -57,6 +57,12 @@
 //!   path, and what the old one swallowed sent again at once, not counted
 //!   against the new path and not a congestion signal there.
 //!
+//! - **What a path is trusted for.** A path is trusted only for what it is
+//!   proven to carry: every challenge, and its answer, is as long as the
+//!   session's current datagram ([`proving_len`]), padded as PLPMTUD probes
+//!   are (RFC 8899 4.1). An MTU black hole that passes small datagrams and
+//!   drops full-size ones then loses the path its trust, as silence does.
+//!
 //! Probes are datagrams with the QUIC fixed bit clear. The endpoint does not
 //! grease that bit (`bind_endpoint`), so no QUIC packet to it has it clear and
 //! quinn drops any probe it is handed as malformed, without an answer.
@@ -99,7 +105,7 @@ pub(crate) const PROBE_EVERY: Duration = Duration::from_secs(2);
 /// An answer trusts its path this long (Tailscale's `trustUDPAddrDuration`):
 /// three challenges, so one lost answer or a queue that grew by a few
 /// seconds does not move the session.
-pub(crate) const TRUST_FOR: Duration = Duration::from_millis(6_500);
+pub const TRUST_FOR: Duration = Duration::from_millis(6_500);
 /// Challenges a path remembers, so an answer that comes late (a slow path,
 /// not a dead one) still counts: [`TRUST_FOR`] and more of [`PROBE_EVERY`]s.
 const ASKED_MAX: usize = 8;
@@ -145,6 +151,14 @@ pub(crate) fn best_path(direct: bool, relay: Option<bool>) -> Route {
         Some(true) => Route::Relay,
         Some(false) => Route::Both,
     }
+}
+
+/// THE decision of how long a challenge (and so its answer) is: the
+/// session's current datagram size, `session` (quinn's path MTU, the UDP
+/// payload its full-size packets fill), never shorter than a bare probe. A
+/// path answering only short probes is not proven to carry the session.
+pub(crate) fn proving_len(session: u16) -> usize {
+    (session as usize).max(PROBE_LEN)
 }
 
 /// A path's trust: the challenges out on it and until when its last answer
@@ -206,6 +220,9 @@ struct Peer {
     current: SocketAddr,
     /// The probe key, once a session over this socket exported it.
     key: Option<[u8; 32]>,
+    /// The session's current datagram size, as its connection last said
+    /// ([`proving_len`]); 0 until it did.
+    size: u16,
     /// A new address the peer was heard from, until it validates.
     candidate: Option<Candidate>,
     /// The newest small datagrams quinn sent the peer, oldest first.
@@ -302,9 +319,13 @@ fn probe_mac_with(key: &[u8; 32], kind: u8, nonce: &[u8; NONCE_LEN], body: &[u8]
     super::hmac_sha256_raw(key, &msg)
 }
 
-fn probe(kind: u8, nonce: &[u8; NONCE_LEN], key: &[u8; 32]) -> [u8; PROBE_LEN] {
-    let mut b = [0u8; PROBE_LEN];
-    b.copy_from_slice(&probe_with(kind, nonce, &[], key));
+/// A probe padded with zeros to `len` bytes (a bare one when `len` is
+/// shorter): the padding follows the MAC, which covers kind, nonce and body.
+fn probe(kind: u8, nonce: &[u8; NONCE_LEN], key: &[u8; 32], len: usize) -> Vec<u8> {
+    let mut b = probe_with(kind, nonce, &[], key);
+    if b.len() < len {
+        b.resize(len, 0);
+    }
     b
 }
 
@@ -327,7 +348,7 @@ fn parse_probe(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8])> {
 }
 
 /// A probe's kind, nonce, body and MAC: the plain ones, and an announce of
-/// a relayed address.
+/// a relayed address. Whatever follows the MAC is padding ([`proving_len`]).
 fn parse_probe_with(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8], &[u8])> {
     if seg.len() < PROBE_LEN || seg[0] != PROBE_FIRST || &seg[1..5] != PROBE_MARK {
         return None;
@@ -336,12 +357,13 @@ fn parse_probe_with(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8], &[u8])> {
         RELAYED => ADDR_LEN,
         _ => 0,
     };
-    if seg.len() != PROBE_LEN + body_len {
+    if seg.len() < PROBE_LEN + body_len {
         return None;
     }
     let nonce: [u8; NONCE_LEN] = seg[6..6 + NONCE_LEN].try_into().ok()?;
     let body_at = 6 + NONCE_LEN;
-    Some((seg[5], nonce, &seg[body_at..body_at + body_len], &seg[body_at + body_len..]))
+    let mac_at = body_at + body_len;
+    Some((seg[5], nonce, &seg[body_at..mac_at], &seg[mac_at..mac_at + MAC_LEN]))
 }
 
 fn addr_bytes(a: SocketAddr) -> [u8; ADDR_LEN] {
@@ -479,6 +501,7 @@ impl Paths {
             stable,
             current: stable,
             key: None,
+            size: 0,
             candidate: None,
             recent: VecDeque::new(),
             changed: Arc::default(),
@@ -567,13 +590,15 @@ impl Paths {
                 }
                 let key = peer.key;
                 let stable = peer.stable;
+                let size = peer.size;
                 let c = peer.candidate.as_mut().expect("candidate set above");
                 c.heard = c.heard.saturating_add(len as u64);
                 let mut out = Vec::new();
                 if let Some(key) = key {
                     if c.challenged.is_none_or(|t| now.duration_since(t) >= CHALLENGE_EVERY) {
                         c.challenged = Some(now);
-                        out.push(Out { slot, to: from, from: local, bytes: probe(CHALLENGE, &c.nonce, &key).to_vec() });
+                        let bytes = probe(CHALLENGE, &c.nonce, &key, proving_len(size));
+                        out.push(Out { slot, to: from, from: local, bytes });
                     }
                 }
                 if fresh {
@@ -591,16 +616,18 @@ impl Paths {
         }
     }
 
-    /// A probe arrived from `from` on `slot` and `local`: what to send (the
-    /// answer to a challenge under one of our sessions' keys; the datagrams a
-    /// switch of route sends again), and whether a peer announced a new
-    /// relayed address (its relay path is to be made).
+    /// A probe of `len` bytes arrived from `from` on `slot` and `local`: what
+    /// to send (the answer to a challenge under one of our sessions' keys, as
+    /// long as the challenge, so it proves the way back carries that size
+    /// too), and whether a peer announced a new relayed address (its relay
+    /// path is to be made).
     #[allow(clippy::too_many_arguments)]
     fn probed(
         &mut self,
         slot: Slot,
         from: SocketAddr,
         local: Option<IpAddr>,
+        len: usize,
         kind: u8,
         nonce: &[u8; NONCE_LEN],
         body: &[u8],
@@ -614,7 +641,7 @@ impl Paths {
                     .iter()
                     .filter_map(|p| p.key)
                     .find(|k| super::ct_eq(&probe_mac(k, CHALLENGE, nonce), mac));
-                let out = key.map(|key| Out { slot, to: from, from: local, bytes: probe(ANSWER, nonce, &key).to_vec() });
+                let out = key.map(|key| Out { slot, to: from, from: local, bytes: probe(ANSWER, nonce, &key, len) });
                 (out.into_iter().collect(), false)
             }
             ANSWER => {
@@ -716,12 +743,13 @@ impl Paths {
             let peer = &mut self.peers[i];
             let Some(key) = peer.key else { continue };
             let direct = peer.current;
+            let len = proving_len(peer.size);
             let nonce = peer.direct.ask();
-            out.push(Out { slot: PRIMARY, to: direct, from: None, bytes: probe(CHALLENGE, &nonce, &key).to_vec() });
+            out.push(Out { slot: PRIMARY, to: direct, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             let relay = peer.relay_path();
             if let (Some((slot, to)), Some(r)) = (relay, peer.relay.as_mut()) {
                 let nonce = r.trust.ask();
-                out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key).to_vec() });
+                out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
             if let Some(ours) = ours {
                 let body = addr_bytes(ours);
@@ -812,7 +840,14 @@ pub(crate) struct PathSocket {
     /// The slot a receive looks at first, turn by turn.
     recv_turn: AtomicUsize,
     prober: AtomicBool,
+    /// Each armed session's current datagram size, as its connection says
+    /// it ([`proving_len`]), read outside the table's lock: quinn sends
+    /// through this socket holding the connection's.
+    sizes: Mutex<Vec<(SocketAddr, SessionSize)>>,
 }
+
+/// What reads a session's current datagram size from its connection.
+pub(crate) type SessionSize = Arc<dyn Fn() -> u16 + Send + Sync>;
 
 impl fmt::Debug for PathSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -898,6 +933,7 @@ impl PathSocket {
             recv_waker: Mutex::default(),
             recv_turn: AtomicUsize::new(0),
             prober: AtomicBool::new(false),
+            sizes: Mutex::default(),
         });
         let mut reg = registry().lock().expect("path sockets");
         reg.retain(|w| w.strong_count() > 0);
@@ -925,12 +961,21 @@ impl PathSocket {
     /// A session to the peer quinn knows at `stable` exported `key`: probes
     /// for that peer can be made and answered, and its paths are probed. Its
     /// direct path is trusted from now (the handshake ran on it).
+    /// `size` reads the session's current datagram size, the length its
+    /// probes prove a path for ([`proving_len`]).
     /// Returns what wakes at each switch of the session's route.
-    pub(crate) fn arm(self: &Arc<Self>, stable: SocketAddr, key: [u8; 32]) -> Arc<tokio::sync::Notify> {
+    pub(crate) fn arm(self: &Arc<Self>, stable: SocketAddr, key: [u8; 32], size: SessionSize) -> Arc<tokio::sync::Notify> {
+        let now_size = size();
+        {
+            let mut sizes = self.sizes.lock().expect("sizes");
+            sizes.retain(|(s, _)| *s != stable);
+            sizes.push((stable, size));
+        }
         let changed = {
             let mut paths = self.paths.lock().expect("paths");
             let i = paths.remember(stable);
             paths.peers[i].key = Some(key);
+            paths.peers[i].size = now_size;
             paths.peers[i].direct.proven(Instant::now());
             paths.peers[i].changed.clone()
         };
@@ -945,6 +990,7 @@ impl PathSocket {
         let mut paths = self.paths.lock().expect("paths");
         if let Some(i) = paths.index_of(stable) {
             if paths.peers[i].key == Some(key) {
+                self.sizes.lock().expect("sizes").retain(|(s, _)| *s != stable);
                 let peer = &mut paths.peers[i];
                 peer.key = None;
                 peer.candidate = None;
@@ -1024,11 +1070,21 @@ impl PathSocket {
         }
     }
 
-    /// One round of probing ([`Paths::round`]).
+    /// One round of probing ([`Paths::round`]), at each session's current
+    /// datagram size.
     fn probe_round(&self) {
         let ours = self.our_relay();
         self.reconcile_relays(ours.as_ref());
-        let outs = self.paths.lock().expect("paths").round(ours.map(|s| s.relayed()), Instant::now());
+        let readers: Vec<(SocketAddr, SessionSize)> = self.sizes.lock().expect("sizes").clone();
+        let sizes: Vec<(SocketAddr, u16)> = readers.into_iter().map(|(stable, size)| (stable, size())).collect();
+        let mut paths = self.paths.lock().expect("paths");
+        for (stable, size) in sizes {
+            if let Some(i) = paths.index_of(stable) {
+                paths.peers[i].size = size;
+            }
+        }
+        let outs = paths.round(ours.map(|s| s.relayed()), Instant::now());
+        drop(paths);
         for out in outs {
             self.send_probe(out);
         }
@@ -1147,7 +1203,7 @@ impl AsyncUdpSocket for PathSocket {
                 for seg in data.chunks(stride) {
                     match parse_probe_with(seg) {
                         Some((kind, nonce, body, mac)) => {
-                            let (out, new) = paths.probed(slot, m.addr, m.dst_ip, kind, &nonce, body, mac, now);
+                            let (out, new) = paths.probed(slot, m.addr, m.dst_ip, seg.len(), kind, &nonce, body, mac, now);
                             outs.extend(out);
                             announced |= new;
                         }

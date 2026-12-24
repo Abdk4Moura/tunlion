@@ -3,7 +3,9 @@
 //! which peer a datagram from an address belongs to (`datagram_peer`), when a new
 //! address becomes the peer's path (`validated`), where a send goes
 //! (`send_to`, on the route `best_path` picks from each path's trust,
-//! `path_trusted`) and the local address it leaves from (`send_source`).
+//! `path_trusted`), how long a challenge is, so what a path's trust proves
+//! it carries (`proving_len`), and the local address it leaves from
+//! (`send_source`).
 //! Nothing else moves a peer's path, and every peer-link endpoint the
 //! transport builds rides a path socket, so the peer may change address under
 //! a live link without the link noticing.
@@ -34,7 +36,8 @@ fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String>
 }
 
 /// The path decisions, each one function of the path socket.
-const DECISIONS: [&str; 6] = ["best_path", "path_trusted", "send_to", "datagram_peer", "validated", "send_source"];
+const DECISIONS: [&str; 7] =
+    ["best_path", "path_trusted", "send_to", "datagram_peer", "validated", "send_source", "proving_len"];
 
 fn path_socket() -> String {
     tunlion_source_scan::workspace_read(PATH)
@@ -96,6 +99,25 @@ fn a_relay_address_has_one_owner_and_datagrams_follow_view_for() {
         .map(|(rel, _)| rel)
         .collect::<Vec<_>>();
     assert_eq!(defs, [RELAY.to_string()], "`view_for` is defined once, in the relay socket");
+}
+
+/// A path is trusted only for what it is proven to carry: every function
+/// that makes a challenge sizes it by `proving_len`, and an answer is made
+/// only in `probed`, as long as the challenge it answers.
+#[test]
+fn every_challenge_is_sized_by_the_session() {
+    let text = path_socket();
+    let body = tunlion_source_scan::production_keeping_lines(&text);
+    let lines: Vec<&str> = body.lines().collect();
+    let mut hits = Vec::new();
+    for f in tunlion_source_scan::fn_spans(&body) {
+        let span = lines[f.head..=f.end.min(lines.len() - 1)].join("\n");
+        if span.contains("probe(CHALLENGE,") && !span.contains("proving_len(") {
+            hits.push(format!("{PATH}: `{}` makes a challenge not sized by `proving_len`", f.name));
+        }
+    }
+    hits.extend(outside(PATH, &text, "probe(ANSWER,", &["probed"]));
+    assert!(hits.is_empty(), "challenges are as long as the session's datagrams, answers as long as their challenge: {hits:#?}");
 }
 
 #[test]
