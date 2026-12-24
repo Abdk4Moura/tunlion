@@ -309,7 +309,7 @@ async fn a_streams_close_arrives_after_its_data() {
 /// the shared send lock with no timeout, so a peer that stops reading
 /// parked it forever (and every write queued behind the lock with it). It
 /// must now give up within the stall budget, mark the link dead and close
-/// it, exactly like `write_framed`.
+/// it, exactly like `write_control`.
 #[tokio::test]
 async fn a_peer_that_stops_reading_cannot_park_send_frame() {
     TEST_STALL_MS.with(|c| c.set(1000));

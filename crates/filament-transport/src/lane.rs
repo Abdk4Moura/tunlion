@@ -12,30 +12,26 @@
 pub enum Lane {
     /// Control frames, and every frame of a one-shot worker stream.
     Control,
-    /// A primary link's data frames.
-    Bulk,
+    /// The data of one L2 stream (its sid) on a primary link: a lane of its
+    /// own, so data never names a lane without naming its stream.
+    Data(u32),
 }
 
-/// The lane of a frame: data on a primary link is bulk; everything else is
-/// control. A worker carries data only, on a stream of its own.
-pub fn frame_lane(data: bool, primary: bool) -> Lane {
-    if primary && data {
-        Lane::Bulk
+/// The lane of a data frame of L2 stream `sid`: its own on a primary link;
+/// a worker carries data only, on its one stream.
+pub fn frame_lane(sid: u32, primary: bool) -> Lane {
+    if primary {
+        Lane::Data(sid)
     } else {
         Lane::Control
     }
 }
 
-/// The lane of a control message: one that ends a stream (its close, an
-/// exec's exit, a file's end) follows that stream's data on the bulk lane,
-/// because the peer drops a closed stream's pipe and data arriving after its
-/// close is lost; every other control message rides the control lane.
-pub fn control_lane(msg_type: &str, primary: bool) -> Lane {
-    frame_lane(ends_a_stream(msg_type), primary)
-}
-
 /// Does a control message of `msg_type` end a stream whose data it follows?
-fn ends_a_stream(msg_type: &str) -> bool {
+/// Such a message (a close, an exec's exit, a file's end) rides that
+/// stream's lane, after its data, because the peer drops a closed stream's
+/// pipe and data arriving after its close is lost.
+pub fn ends_a_stream(msg_type: &str) -> bool {
     matches!(msg_type, "l2-close" | "exec-close" | "pty-close" | "file-end")
 }
 
@@ -61,14 +57,12 @@ pub fn bulk_has_room(buffered: usize, len: usize) -> bool {
 #[cfg(test)]
 #[test]
 fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
-    assert_eq!(frame_lane(true, true), Lane::Bulk);
-    assert_eq!(frame_lane(false, true), Lane::Control);
-    assert_eq!(frame_lane(true, false), Lane::Control);
+    assert_eq!(frame_lane(7, true), Lane::Data(7));
+    assert_eq!(frame_lane(7, false), Lane::Control);
     assert!(bulk_has_room(0, BULK_QUEUE_SHARE));
     assert!(!bulk_has_room(1, BULK_QUEUE_SHARE));
     assert!(!bulk_has_room(BULK_QUEUE_SHARE, 1));
-    assert_eq!(control_lane("l2-close", true), Lane::Bulk, "a close follows its data");
-    assert_eq!(control_lane("exec-close", true), Lane::Bulk);
-    assert_eq!(control_lane("exec-open", true), Lane::Control);
-    assert_eq!(control_lane("l2-close", false), Lane::Control);
+    assert!(ends_a_stream("l2-close"), "a close follows its data");
+    assert!(ends_a_stream("exec-close"));
+    assert!(!ends_a_stream("exec-open"));
 }
