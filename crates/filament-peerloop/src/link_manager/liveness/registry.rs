@@ -105,7 +105,7 @@ impl Registry {
             // `down_retires_link` holds because the transport ended) instead
             // of leaving it to a replacement proving the device or to the
             // upkeep sweep.
-            let edge = !std::mem::replace(&mut entry.ended, true);
+            let edge = !std::mem::replace(&mut entry.ended, true) && !crate::test_hooks::disable_end_retire();
             return edge.then(|| RedialIntent {
                 pid: pid.to_owned(),
                 generation: current,

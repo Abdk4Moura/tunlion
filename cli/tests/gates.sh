@@ -1239,10 +1239,15 @@ modeb_depart_after_delivery() {
   kill -9 "$sender" 2>/dev/null
 }
 # The ladder's own stops (a departed sid, an answering link that heard no
-# offer) would also end this flap; the baseline turns them off too, so it
-# keeps the reconnect-always ladder the bug needs.
+# offer, the retire of a link whose transport ended) would also end this
+# flap; the baseline turns them off too, so it keeps the reconnect-always
+# ladder the bug needs. The fixed side keeps the retire of an ended transport
+# off too: it pre-empts the Mode-B drop this gate names (the churn closes the
+# PeerConnection, which ends the transport), and has its own test
+# (registry::an_ended_transport_is_a_retire_edge_once).
 TUNLION_TEST_DISABLE_MODEB_DROP=1 TUNLION_TEST_CHURN_AFTER_COMPLETE=1 \
   TUNLION_TEST_DISABLE_DEPARTED_STOP=1 TUNLION_TEST_DISABLE_NO_OFFER_STOP=1 \
+  TUNLION_TEST_DISABLE_END_RETIRE=1 \
   TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=2 \
   timeout 30 "$BIN" -v receive "$WA" -y --dir "$DA" --server "$SERVER" </dev/null >"$WORK/g18ba-recv.log" 2>&1 &
 R18A=$!; pids+=($R18A)
@@ -1265,6 +1270,7 @@ SPB=$!; pids+=($SPB)
 WB=$(wait_code "$WORK/g18bb-send.log") || { bad "gate-18b Mode B (no code minted)"; tail -n 3 "$WORK/g18bb-send.log"; }
 T0=$(date +%s)
 TUNLION_TEST_CHURN_AFTER_COMPLETE=1 TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=2 \
+  TUNLION_TEST_DISABLE_END_RETIRE=1 \
   timeout 30 "$BIN" -v receive "$WB" -y --dir "$DB" --server "$SERVER" </dev/null >"$WORK/g18bb-recv.log" 2>&1 &
 R18B=$!; pids+=($R18B)
 modeb_depart_after_delivery "$SPB" "$R18B" "$WORK/g18bb-recv.log" &
