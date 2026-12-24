@@ -1797,11 +1797,15 @@ impl Transport for SimTransport {
         !self.is_dead()
     }
 
-    /// Closed, or silent past the real transport's idle timeout: QUIC ends a
-    /// connection that heard nothing for `IDLE_TIMEOUT` for good, so a
-    /// simulated one must too, or a link kept across a Down verdict never ends.
+    /// Closed. A simulated direct link is a CLI peer's session, as the real
+    /// one is: silence pauses it and never ends it (the real one never idles
+    /// out once it is a session, `direct::make_transport_unread`). A WebRTC
+    /// channel is silent past the idle timeout for good, as its SCTP
+    /// association is.
     fn is_dead(&self) -> bool {
-        if self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64) {
+        if self.dtls.is_some()
+            && self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64)
+        {
             self.dead.store(true, Ordering::Release);
         }
         self.dead.load(Ordering::Acquire)
