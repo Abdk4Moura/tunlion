@@ -596,3 +596,28 @@ class RemovedGroupMemberUnderPartition(unittest.TestCase):
         self.assertFalse(want["l3"]["c>b"])
         self.assertNotIn("b", want["names"]["c"])
         self.assertTrue(want["listing"]["c>b"], "still listed: it has not heard")
+
+
+class ScopedKnownRed(unittest.TestCase):
+    """A `known-red-at` entry holds for its journey, lane and step only, and
+    only while the recorded previous build is the one it names."""
+
+    def test_a_scoped_known_red_matches_only_its_case_and_expires_with_the_build(self):
+        import os
+        import tempfile
+        from . import previous
+        sha = "cae57b8f4bdfad73b983ee8877a926ec136ac8ca"
+        body = f"commit {sha}\nknown-red-at fleet_mixed userspace 16 cae57b8f the old build's race\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(body)
+        try:
+            self.assertTrue(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 15}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "root", {"step": 16}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_upgrade", "userspace", {"step": 16}, path=f.name))
+            with open(f.name, "w") as g:
+                g.write(body.replace(sha, "1" * 40))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name),
+                              "the entry outlived the previous build it names")
+        finally:
+            os.unlink(f.name)
