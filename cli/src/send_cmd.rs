@@ -680,12 +680,7 @@ pub(crate) async fn send_cmd(
     // under gate L these initial emits are exactly what the shim drops.
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(room.clone());
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": room, "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    sess.join(&sio, &room).await;
 
     // C12: --to matching a remembered device switches to identity mode,
     // subscribe to its presence channel and wait for known-peer.
@@ -1683,7 +1678,7 @@ pub(crate) async fn send_cmd(
                         }
                         sess.invalidate();
                         if let Some(r) = sess.room.clone() {
-                            sess.emit(&sio, "join", json!({ "room": r, "name": display_name(), "uid": conn.my_uid })).await;
+                            sess.join(&sio, &r).await;
                         }
                         if !sess.channels.is_empty() {
                             let chans = sess.channels.clone();
@@ -1966,6 +1961,7 @@ pub(crate) async fn send_cmd(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 // P5 (GAP-6): a fresh signaling welcome (reconnect) is a moment a
                 // new direct path may have appeared, re-probe immediately for any
                 // relay-committed peer rather than waiting out the backoff.

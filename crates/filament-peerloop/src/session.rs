@@ -106,6 +106,10 @@ pub struct Session {
     /// A loud line for the host to log, set when a truncation is first seen
     /// or its numbers change (see [`Session::take_channel_warning`]).
     channel_warning: Option<String>,
+    /// The session the relay issued this process: `(token, gen)` from the
+    /// last `welcome` or `synced` that carried them (see
+    /// [`Session::note_issued`]). Every `join` and `sync` presents it.
+    issued: Option<(String, String)>,
     rng: u64, // loss-shim PRNG state (deterministic under _SEED)
     loss: f64,
 }
@@ -211,9 +215,54 @@ impl Session {
             last_sent: None,
             truncated: None,
             channel_warning: None,
+            issued: None,
             rng: seed | 1,
             loss,
         }
+    }
+
+    /// Record the session the relay issued this process, from a `welcome` or
+    /// a `synced` digest that carries `token` and `gen`. The relay mints the
+    /// token on a tokenless claim and sends it only to that socket; a later
+    /// message that carries a different pair (the relay forgot the token, so
+    /// it minted a new one) replaces it. A message without both is ignored.
+    pub fn note_issued(&mut self, v: &Value) {
+        if let (Some(token), Some(gen)) = (v["token"].as_str(), v["gen"].as_str()) {
+            if !token.is_empty() && !gen.is_empty() {
+                self.issued = Some((token.to_string(), gen.to_string()));
+            }
+        }
+    }
+
+    /// The ONE place a `join` or `sync` claims a relay session: the token and
+    /// generation this process was issued, so a socket that replaces a dead
+    /// one (a signaling reconnect) continues the SAME session. The relay then
+    /// retires the old sid at once (`claim_session`'s replace), and no roster
+    /// it sends, to us or to anyone, lists our own previous socket. Without
+    /// it a reconnect was a new independent session, the dead sid stayed
+    /// listed until its socket timed out, and this daemon built a link to its
+    /// own previous session (2026-12-24 slow-link gate, m2). Before the first
+    /// `welcome` there is nothing to claim and the relay mints the session.
+    fn claim_issued(&self, p: &mut Value) {
+        if let Some((token, gen)) = &self.issued {
+            p["token"] = json!(token);
+            p["gen"] = json!(gen);
+        }
+    }
+
+    /// The `join` payload for `room`, under this session's name and uid and
+    /// claiming its relay session.
+    pub fn join_payload(&self, room: &str) -> Value {
+        let mut p = json!({ "room": room, "name": self.name, "uid": self.uid });
+        self.claim_issued(&mut p);
+        p
+    }
+
+    /// Emit `join` for `room`: the only way a command joins a room, so every
+    /// join presents the session this process holds ([`Session::claim_issued`]).
+    pub async fn join(&mut self, sio: &Client, room: &str) {
+        let payload = self.join_payload(room);
+        self.emit(sio, "join", payload).await;
     }
 
     /// The full-desire `sync` payload. Shared by the cadence tick AND the
@@ -232,6 +281,7 @@ impl Session {
         if let Some(ref er) = self.enroll_room {
             p["enroll_room"] = json!(er);
         }
+        self.claim_issued(&mut p);
         p
     }
 
@@ -280,6 +330,7 @@ impl Session {
         if v["ok"].as_bool() != Some(true) {
             return None; // error digests carry no roster (server contract)
         }
+        self.note_issued(v);
         self.on_wire = None; // answered
         let roster = SyncedRoster {
             peers: v["peers"].as_array().cloned().unwrap_or_default(),
@@ -790,5 +841,47 @@ mod tests {
         let roster = s.on_synced(&digest).expect("successful digest has rosters");
         assert_eq!(roster.peers[0]["id"], "room-peer");
         assert_eq!(roster.channel_peers[0]["id"], "channel-peer");
+    }
+
+    /// The 2026-12-24 slow-link gate: m2's signaling reconnected and the
+    /// relay's welcome on the new socket listed m2's own previous sid, which
+    /// m2 adopted and dialled. The relay retires a previous sid only for a
+    /// claim that presents the session it issued; the daemon's `sync` sent
+    /// none, so a re-dial was a new independent session. After the relay has
+    /// issued a session, the `sync` must claim it, and a fresh socket
+    /// (`invalidate`) must keep claiming it.
+    #[test]
+    fn the_sync_claims_the_session_the_relay_issued() {
+        let mut s = Session::new("m2", "u2");
+        s.room = Some("up-solo".into());
+        assert!(s.sync_payload().get("token").is_none(), "nothing issued yet: the relay mints");
+        let _ = s.on_synced(&json!({ "ok": true, "token": "tok-1", "gen": "gen-1" }));
+        let p = s.sync_payload();
+        assert_eq!(p["token"], "tok-1");
+        assert_eq!(p["gen"], "gen-1");
+        s.invalidate();
+        let p = s.sync_payload();
+        assert_eq!(p["token"], "tok-1", "a re-dialled socket continues the session");
+        assert_eq!(p["gen"], "gen-1");
+    }
+
+    /// The `join` a reconnect re-sends claims the session a `welcome` issued,
+    /// and a later issue (the relay forgot the token and minted another)
+    /// replaces it; a message without both fields changes nothing.
+    #[test]
+    fn the_join_claims_the_session_a_welcome_issued() {
+        let mut s = Session::new("m2", "u2");
+        let p = s.join_payload("up-solo");
+        assert_eq!(p, json!({ "room": "up-solo", "name": "m2", "uid": "u2" }));
+        s.note_issued(&json!({ "id": "sid-1", "peers": [], "token": "tok-1", "gen": "gen-1" }));
+        let p = s.join_payload("up-solo");
+        assert_eq!(p["token"], "tok-1");
+        assert_eq!(p["gen"], "gen-1");
+        s.note_issued(&json!({ "id": "sid-2", "peers": [], "gen": "gen-9" }));
+        assert_eq!(s.join_payload("up-solo")["token"], "tok-1", "a partial issue is ignored");
+        s.note_issued(&json!({ "id": "sid-3", "peers": [], "token": "tok-2", "gen": "gen-2" }));
+        let p = s.join_payload("up-solo");
+        assert_eq!(p["token"], "tok-2");
+        assert_eq!(p["gen"], "gen-2");
     }
 }

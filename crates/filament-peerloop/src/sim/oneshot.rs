@@ -57,9 +57,8 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
         }
     };
     let channel = crate::recv::store::channel_of(&d.fleet_rv);
-    let _ = sig
-        .emit("join", json!({ "room": format!("solo-{}", d.uid), "uid": d.uid, "name": d.name }))
-        .await;
+    let mut sess = crate::session::Session::new(&d.name, &d.uid);
+    sess.join(sig.client(), &format!("solo-{}", d.uid)).await;
     let mut my_id: Option<String> = None;
     // The candidate: (sid, uid) and when it was dialed.
     let mut candidate: Option<(String, String, clock::Instant)> = None;
@@ -114,6 +113,7 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
         match ev {
             Ev::Welcome(v) => {
                 my_id = v["id"].as_str().map(str::to_string);
+                sess.note_issued(&v);
                 filament_transport::net::subscribe_with_ack(sig.client(), vec![channel.clone()], tx.clone()).await;
             }
             Ev::KnownPeer(v) => {

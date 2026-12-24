@@ -51,12 +51,8 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(format!("depart-{}", fresh_secret()));
     sess.channels = vec![owner_chan.clone()];
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": sess.room.as_ref().unwrap(), "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    let room = sess.room.clone().expect("room set above");
+    sess.join(&sio, &room).await;
     sess.emit(&sio, "subscribe", json!({ "channels": [owner_chan] }))
         .await;
 
@@ -115,6 +111,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, false).await?;
@@ -294,12 +291,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(solo.clone());
     sess.channels = vec![channel_of(&a_sec), channel_of(&b_sec)];
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": solo, "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    sess.join(&sio, &solo).await;
     sess.emit(
         &sio,
         "subscribe",
@@ -347,6 +339,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 // C30 (dissolves the C28 belt): fresh sid, re-assert via session.
                 sess.invalidate();
             }

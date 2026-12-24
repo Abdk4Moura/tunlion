@@ -23,13 +23,8 @@ impl RecvLoop<'_> {
     ) {
         let RecvLoop {
             ref log,
-            ref mut ports,
             ref mut sio,
             ref mut sess,
-            run: RunArgs {
-                ref my_uid,
-                ..
-            },
             claim: CodeClaim {
                 ref mut claim_in_flight,
                 ref mut claim_held_room,
@@ -46,12 +41,7 @@ impl RecvLoop<'_> {
         ));
         sess.room = Some(room.clone()); // C30: desire moves; session repairs if the join dies
         sess.touch();
-        sess.emit(
-            &sio,
-            "join",
-            json!({ "room": room, "name": ports.env.display_name, "uid": my_uid }),
-        )
-        .await;
+        sess.join(&sio, &room).await;
     }
 
     /// `Ev::Synced(v)`.
@@ -493,6 +483,7 @@ impl RecvLoop<'_> {
         if let Some(id) = v["id"].as_str() {
             conn.my_id = id.to_string();
         }
+        sess.note_issued(&v);
         // P5 (GAP-6): a fresh welcome (signaling reconnect) may mean the
         // network just changed under us, re-probe relay-committed peers for
         // a direct path immediately instead of waiting out the backoff.

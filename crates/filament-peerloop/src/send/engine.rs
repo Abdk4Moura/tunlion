@@ -386,12 +386,7 @@ pub async fn drive(
     let sio = signaling.client().clone();
     let mut sess = Session::new(&request.display_name, &request.uid);
     sess.room = Some(room.clone());
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": room, "name": request.display_name, "uid": request.uid }),
-    )
-    .await;
+    sess.join(&sio, &room).await;
 
     let mut conn = Conn::for_command(
         ports.transport_context.clone(),
@@ -775,6 +770,7 @@ async fn drive_over(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         if !code_peer_event_allowed(

@@ -25,7 +25,6 @@ impl RecvLoop<'_> {
             run: RunArgs {
                 server,
                 ref transport_context,
-                ref my_uid,
                 signaling_self_heal,
                 ..
             },
@@ -258,13 +257,11 @@ impl RecvLoop<'_> {
                         // the peer's own new sid may not have resubscribed yet.
                         *digest_epoch_fresh = true;
                         conn.reset_digest_reconcile();
+                        // The join claims the session the relay issued the
+                        // old socket, so the relay retires that sid at once
+                        // and the welcome cannot list it back to us.
                         if let Some(room) = sess.room.clone() {
-                            sess.emit(
-                                &sio,
-                                "join",
-                                json!({ "room": room, "name": ports.env.display_name, "uid": my_uid }),
-                            )
-                            .await;
+                            sess.join(&sio, &room).await;
                         }
                         if !sess.channels.is_empty() {
                             let chans = sess.channels.clone();
