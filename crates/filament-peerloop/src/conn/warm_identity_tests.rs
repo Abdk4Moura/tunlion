@@ -3180,6 +3180,8 @@ struct Rec {
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    /// It is a peer's durable session (`Transport::durable_session`).
+    durable: AtomicBool,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -3191,6 +3193,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
     fn without_source(
@@ -3206,6 +3209,7 @@ impl Rec {
             source: None,
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
     fn with_attempt(
@@ -3221,6 +3225,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
 }
@@ -3261,6 +3266,9 @@ impl Transport for Rec {
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
         self.closed.notify_one();
+    }
+    fn durable_session(&self) -> bool {
+        self.durable.load(Ordering::Relaxed)
     }
     fn sever(&self) {
         self.log.lock().unwrap().push(format!("{}:severed", self.name));
@@ -11139,3 +11147,63 @@ async fn a_link_built_on_a_secret_no_pairing_holds_is_born_a_stranger() {
     }
 }
 
+
+/// A LAN link toward a device that already holds a session is refused:
+/// the LAN link arrives under a local id of its own, so the build decision
+/// is asked by device (the key the device's paired record holds), not by
+/// that id. Before, a LAN link was seeded and adopted beside the session,
+/// a second link to one device.
+#[cfg(feature = "sim")]
+#[tokio::test]
+async fn a_lan_link_toward_a_device_that_holds_a_session_is_refused() {
+    let host = Arc::new(TestHost { devices: vec![("dev".into(), "secret".into())], ..Default::default() });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let mut link = direct_link("sid-session", "dev", "dev", session.clone());
+    link.expected_secret = Some(("dev".into(), "secret".into()));
+    conn.links.insert("sid-session".into(), link);
+
+    let lan = Rec::new("lan", &log);
+    let (tx, _ev_rx) = mpsc::unbounded_channel();
+    let sink = conn.log.clone();
+    crate::lan_glue::on_linked(
+        &mut conn,
+        &tx,
+        filament_transport::lan::LanEvent::Linked {
+            pid: "sid-lan".into(),
+            name: "dev".into(),
+            secret: "secret".into(),
+            fleet: false,
+            attempt: net::AttemptId::next(),
+            transport: filament_transport::direct::UnreadTransport::from_sim(lan.clone()),
+            remote: "192.168.1.20:4500".parse().unwrap(),
+            dialer: true,
+        },
+        sink.as_ref(),
+    );
+    assert!(lan.is_dead(), "the LAN link beside the session was not closed");
+    assert!(!conn.direct_pending.contains_key("sid-lan"), "the LAN link was seeded beside the session");
+    assert!(!session.is_dead(), "the session was touched");
+
+    // A device with no live link gets its LAN link.
+    session.force_close();
+    let lan2 = Rec::new("lan2", &log);
+    crate::lan_glue::on_linked(
+        &mut conn,
+        &tx,
+        filament_transport::lan::LanEvent::Linked {
+            pid: "sid-lan2".into(),
+            name: "dev".into(),
+            secret: "secret".into(),
+            fleet: false,
+            attempt: net::AttemptId::next(),
+            transport: filament_transport::direct::UnreadTransport::from_sim(lan2.clone()),
+            remote: "192.168.1.20:4501".parse().unwrap(),
+            dialer: true,
+        },
+        sink.as_ref(),
+    );
+    assert!(!lan2.is_dead() && conn.direct_pending.contains_key("sid-lan2"), "a device with no session lost its LAN link");
+}
