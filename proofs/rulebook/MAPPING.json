@@ -954,6 +954,25 @@
           "why": "a data stream opened outside DataStreams: data that can queue behind another stream again"
         }
       ]
+    },
+    "link_queue": {
+      "says": "How much of a bottleneck queue a direct link own traffic may hold: CUBIC window, bounded so the smoothed RTT stays within one base RTT of queueing delay (never under a delayed ACK); over it, the window drains to one bandwidth-delay product of the rate delivered over the last round trip and grows back while the queue is within. A path with no queue is CUBIC alone. So the link control and liveness never wait behind its own bulk at the bottleneck.",
+      "model": null,
+      "model_gap": "a transport property below the rule-book model; held by direct::tests::control_does_not_wait_behind_the_links_own_bulk_in_a_deep_queue, direct::tests::the_queue_bound_costs_a_fast_path_nothing, the queue_bound unit tests and the slow-link gate S1",
+      "code": [
+        "crates/filament-transport/src/direct/queue_bound.rs::queue_verdict"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/queue_bound_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "congestion_controller_factory\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/handshake.rs"
+          ],
+          "why": "a QUIC link built with a controller that is not the queue-bounded one: its bulk can fill a deep queue ahead of its control again"
+        }
+      ]
     }
   },
   "observations": {

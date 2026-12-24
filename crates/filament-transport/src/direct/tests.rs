@@ -1275,9 +1275,10 @@ async fn a_link_survives_its_accepting_end_changing_address() {
 }
 
 /// A UDP path with a bottleneck, in user space: what `near` sends to the
-/// shaper's address goes to `far` at `bytes_per_sec`, in order, the queue
-/// unbounded (the gate's tbf queue, without its drop); the reverse direction
-/// is not shaped. Like the slow-link gate's shaped member-to-member path.
+/// shaper's address goes to `far` through the bottleneck (`ShapedPath`), in
+/// order; the reverse direction only takes the delay. Like the slow-link
+/// gate's shaped member-to-member path. `start`: the bottleneck alone, its
+/// queue unbounded (the gate's tbf queue, without its drop), no delay.
 struct Shaper {
     addr: SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -1605,4 +1606,92 @@ async fn control_does_not_wait_behind_the_links_own_bulk_in_a_deep_queue() {
     })
     .await
     .expect("the deep-queue test did not finish within 90 s");
+}
+
+/// Bulk throughput of one data stream over `path` (no bottleneck: the
+/// shaper's own forwarding is the limit), the sending end's controller `cc`,
+/// in Mbit/s, and the sender's congestion state at the end.
+async fn stream_throughput(
+    path: ShapedPath,
+    cc: Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync>,
+    bytes: u64,
+) -> (f64, Box<dyn quinn_proto::congestion::Controller>) {
+    let (a_ep, _) = bind_endpoint().expect("sender endpoint");
+    let (b_ep, b_port) = bind_endpoint().expect("receiver endpoint");
+    let shaper = Shaper::with(b_port, path).await;
+    let mut client = client_config().expect("client config");
+    client.transport_config(handshake::transport_config_with(cc));
+    let dialing = a_ep.connect_with(client, shaper.addr, "filament-direct").expect("connect");
+    let (a_conn, b_conn) = tokio::join!(
+        async { dialing.await.expect("dial handshake") },
+        async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+    );
+    let tkey = transport_key("throughput-secret");
+    let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+    let (a_s, a_r) = a_auth.expect("sender auth");
+    let (b_s, b_r) = b_auth.expect("receiver auth");
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep), true, None);
+    let _b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, Some(b_ep), true, None);
+    let started = crate::clock::Instant::now();
+    let sender = tokio::spawn(async move {
+        let chunk = vec![7u8; 256 * 1024];
+        let mut off = 0u64;
+        while off < bytes {
+            a.send_frame(1, off, &chunk).await.expect("bulk frame");
+            off += chunk.len() as u64;
+        }
+        a
+    });
+    let mut got = 0u64;
+    while got < bytes {
+        let ev = b_rx.recv().await.expect("receiver events");
+        let ev = match ev {
+            crate::net::Ev::Sourced { inner, .. } => *inner,
+            other => other,
+        };
+        if let crate::net::Ev::Chunk(_, 1, _, data) = ev {
+            got += data.len() as u64;
+        }
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let _a = sender.await.expect("sender task");
+    drop(shaper);
+    (got as f64 * 8.0 / secs / 1e6, a_conn.congestion_state())
+}
+
+/// The queue bound costs a path without a bottleneck queue nothing: on a
+/// 20 ms path limited only by the shaper's own forwarding, one stream's bulk
+/// moves as fast as under CUBIC alone. Each controller runs three times,
+/// interleaved; the bound's median is within the spread CUBIC's own runs show.
+/// (Measured, `--profile ci-test`, 256 MB x 5: CUBIC 387-502 Mbit/s, bounded
+/// 434-682 Mbit/s, the bound never drained.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_bound_costs_a_fast_path_nothing() {
+    const BYTES: u64 = 64 * 1024 * 1024;
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let path = ShapedPath { rate: None, one_way: std::time::Duration::from_millis(10), queue: None };
+        let mut cubic = Vec::new();
+        let mut bounded = Vec::new();
+        let mut drains = Vec::new();
+        for _ in 0..3 {
+            cubic.push(stream_throughput(path, Arc::new(quinn_proto::congestion::CubicConfig::default()), BYTES).await.0);
+            let (mbit, state) =
+                stream_throughput(path, Arc::new(queue_bound::QueueBoundedConfig::default()), BYTES).await;
+            bounded.push(mbit);
+            let state = state.into_any().downcast::<queue_bound::QueueBounded>().expect("the bounded controller");
+            drains.push(state.drains);
+        }
+        eprintln!("fast path, 20 ms: cubic {cubic:.0?} Mbit/s, bounded {bounded:.0?} Mbit/s, drains {drains:?}");
+        bounded.sort_by(f64::total_cmp);
+        let slowest_cubic = cubic.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            bounded[1] >= slowest_cubic,
+            "the bound's median run {:.0} Mbit/s is below every CUBIC run ({cubic:.0?}): it held a fast path back",
+            bounded[1]
+        );
+    })
+    .await
+    .expect("the fast-path test did not finish within 240 s");
 }
