@@ -746,6 +746,27 @@ async fn a_fresh_proven_link_whose_caps_has_not_arrived_is_in_flight() {
     );
 }
 
+/// A link the daemon is building for a peer (no transport yet: verdict
+/// Dialing) is a link in flight: a warm request for that peer waits for the
+/// build's outcome instead of being told at once there is no live link (the
+/// relayed slow-link gate: an exec during a rebuild failed in milliseconds
+/// while the link came Up seconds later). A peer the link does not name, or
+/// one that said it is away, has nothing in flight.
+#[tokio::test]
+async fn a_link_being_built_for_the_peer_is_in_flight() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "building";
+    let mut link = relay_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.transport = None;
+    link.established_at = None;
+    link.verified_name = None;
+    conn.links.insert(pid.to_string(), link);
+    let now = Instant::now();
+    assert_eq!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Dialing);
+    assert!(crate::conn::replacement_connecting(&conn, "test-b", now), "its link is being built: in flight");
+    assert!(!crate::conn::replacement_connecting(&conn, "test-c", now), "another peer: nothing in flight");
+}
+
 /// A warm exec for a peer whose link is still in flight is held by the daemon,
 /// not bounced to the client to ask again: it comes back (`take_ready_execs`)
 /// when the link's caps arrives, and is not given back while it is still
