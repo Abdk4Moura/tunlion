@@ -176,9 +176,10 @@ opt-level = "z"
 # Spurious-loss undo and an adaptive reorder window (RFC 8985 6.2, from the
 # smoothed RTT), and a path change that starts the new path fresh (RFC 9000
 # 9.4), on quinn-proto 0.11.15.
-quinn-proto = { git = "https://github.com/Abdk4Moura/quinn", rev = "9c9cd995bd7ffb40d16d0d5c5357f97efcfcdbb1" }
-# Connection::path_changed (RFC 9000 9.4) for the path socket, on the same fork.
-quinn = { git = "https://github.com/Abdk4Moura/quinn", rev = "9c9cd995bd7ffb40d16d0d5c5357f97efcfcdbb1" }
+quinn-proto = { git = "https://github.com/Abdk4Moura/quinn", rev = "4452d7248a896092e5c570c4899bd59c986cf3a3" }
+# Connection::path_changed (RFC 9000 9.4) for the path socket and
+# Connection::never_idle_out for a session, on the same fork.
+quinn = { git = "https://github.com/Abdk4Moura/quinn", rev = "4452d7248a896092e5c570c4899bd59c986cf3a3" }
 webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
 webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }
 stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a99021bf5cc9bd01102428359dd62344d168db39" }

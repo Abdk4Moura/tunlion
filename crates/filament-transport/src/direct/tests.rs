@@ -2240,6 +2240,19 @@ async fn a_session_outlives_a_silence_longer_than_the_old_idle_timeout() {
         })
         .await
         .expect("no handshake");
+        // The two ends of a session, as the daemon makes them.
+        let tkey = transport_key("silence-secret");
+        let (a_auth, b_auth) = tokio::time::timeout(STEP, async {
+            tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false))
+        })
+        .await
+        .expect("no authentication");
+        let (a_s, a_r) = a_auth.expect("dialer auth");
+        let (b_s, b_r) = b_auth.expect("acceptor auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let _b = make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
         let (mut a_send, mut a_recv) = tokio::time::timeout(STEP, a_conn.open_bi()).await.expect("open").expect("open");
         tokio::time::timeout(STEP, a_send.write_all(b"before")).await.expect("write").expect("write");
         let (mut b_send, mut b_recv) = tokio::time::timeout(STEP, b_conn.accept_bi()).await.expect("accept").expect("accept");

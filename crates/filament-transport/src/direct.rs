@@ -1817,6 +1817,14 @@ pub fn make_transport_unread(
     let born_ms = now_ms();
     let source = SourceId::next();
     arm_path_probes(ep.as_ref(), &conn);
+    // A primary link is the peer's session: it never expires while both
+    // daemons run (owner decision 1). Silence on every path pauses it
+    // (`Liveness::Unreachable`); it ends when either end closes it, when it
+    // is cut or superseded, never by quinn's idle timer, which still bounds
+    // the handshake before this.
+    if primary {
+        conn.never_idle_out();
+    }
     #[cfg(feature = "test-hooks")]
     if primary {
         arm_test_path_drop(&conn, born_ms, &lost_at_ms);
