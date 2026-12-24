@@ -281,6 +281,11 @@ pub const DIRECT_ANSWERED_BUDGET: std::time::Duration = std::time::Duration::fro
 
 /// ALPN, distinguishes our QUIC app; both ends must agree.
 pub(crate) const ALPN: &[u8] = b"filament-direct/1";
+/// The same link from a build that reads a data lane beside the control
+/// stream (`crate::lane::has_data_lane`). Both ends offer it first and
+/// `ALPN` after it, so two such builds agree on it and a build that offers
+/// only `ALPN` gets `ALPN`, a link of one stream.
+pub(crate) const LANES_ALPN: &[u8] = b"filament-direct/2";
 /// Local pairing carrier, served on the same LAN listener. A distinct ALPN
 /// keeps the frozen direct handshake byte-for-byte unchanged: a peer that
 /// offers only `filament-direct/1` can never be mistaken for a pairing link.
@@ -545,9 +550,13 @@ pub struct DirectTransport {
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
-    /// The data lane of a primary link (`crate::lane::frame_lane`): its own
-    /// stream, opened with the first data frame.
+    /// The data lane (`crate::lane::frame_lane`): its own stream, opened with
+    /// the first data frame, on a link with `lanes` only.
     bulk: tokio::sync::OnceCell<Mutex<SendStream>>,
+    /// The link carries a data lane, decided once by
+    /// `crate::lane::has_data_lane` when the transport is made: a primary link
+    /// whose peer negotiated `LANES_ALPN`.
+    lanes: bool,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
     source: SourceId,
@@ -614,7 +623,7 @@ impl Drop for DirectTransport {
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-use crate::lane::{control_lane, frame_lane, Lane};
+use crate::lane::{control_lane, frame_lane, has_data_lane, Lane};
 
 /// The data lane's priority (quinn: higher is sent first; streams default to 0).
 const BULK_PRIORITY: i32 = -1;
@@ -653,7 +662,7 @@ impl DirectTransport {
     /// output for a reattach. A slow reader that keeps draining is NOT a stall:
     /// every write that moves bytes restarts the clock (`write_progressing`).
     async fn write_framed(&self, kind: u8, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(frame_lane(kind == KIND_DATA, self.primary), kind, payload, false).await
+        self.write_framed_inner(frame_lane(kind == KIND_DATA, self.lanes), kind, payload, false).await
     }
 
     /// A control write that waits for the shared send lock instead of failing
@@ -722,7 +731,7 @@ impl DirectTransport {
         }
     }
 
-    /// The primary link's data stream (`frame_lane`), opened on first use.
+    /// The link's data stream (`frame_lane`), opened on first use.
     async fn bulk_lane(&self) -> Result<&Mutex<SendStream>> {
         self.bulk
             .get_or_try_init(|| async {
@@ -782,7 +791,7 @@ impl DirectTransport {
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_total_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let mut s = self.lock_send(frame_lane(true, self.primary), KIND_DATA).await?;
+        let mut s = self.lock_send(frame_lane(true, self.lanes), KIND_DATA).await?;
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -820,7 +829,7 @@ impl DirectTransport {
 impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
-        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.primary);
+        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.lanes);
         self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
     }
 
@@ -1628,6 +1637,7 @@ pub fn make_transport_unread(
     let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let born_ms = now_ms();
     let source = SourceId::next();
+    let lanes = has_data_lane(primary, peer_reads_lanes(&conn));
     #[cfg(feature = "test-hooks")]
     if primary {
         arm_test_path_drop(&conn, born_ms, &lost_at_ms);
@@ -1646,15 +1656,15 @@ pub fn make_transport_unread(
         lost_at_ms.clone(),
         0,
     );
-    // The peer's data lane (`frame_lane`), on a primary link only. Its end
-    // says nothing of the link: the control stream's reader owns liveness.
+    // The peer's data lane (`frame_lane`), on a link with one (`lanes`). Its
+    // end says nothing of the link: the control stream's reader owns liveness.
     let bulk_reader = {
         let conn = conn.clone();
         let last_activity = last_activity.clone();
         let data_heard = data_heard.clone();
         let lost_at_ms = lost_at_ms.clone();
         async move {
-            if !primary {
+            if !lanes {
                 return;
             }
             let Ok(recv) = conn.accept_uni().await else { return };
@@ -1687,6 +1697,7 @@ pub fn make_transport_unread(
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
         bulk: tokio::sync::OnceCell::new(),
+        lanes,
         source,
         attempt,
         last_activity,
@@ -1706,6 +1717,20 @@ pub fn make_transport_unread(
     let reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
         Box::pin(reader);
     UnreadTransport { transport, reader: std::sync::Mutex::new(Some(reader)) }
+}
+
+/// The ALPN the peer selected, if the handshake exposed one.
+pub(crate) fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+}
+
+/// Did the peer agree to a data lane on this connection? It did when the
+/// connection negotiated `LANES_ALPN`; a build that offers only `ALPN` reads
+/// the link's first stream and nothing else.
+fn peer_reads_lanes(conn: &quinn::Connection) -> bool {
+    negotiated_alpn(conn).as_deref() == Some(LANES_ALPN)
 }
 
 /// Mesh reuse: spawn a background task that accepts new incoming QUIC streams
@@ -2821,6 +2846,8 @@ mod frozen_protocol_literals {
         for (name, bytes, digest) in [
             ("ALPN", super::ALPN,
              "195dae237f2fe31aadabf20426cc7eba0b7f31afd6fc60793fa1afbf5c3949bc"),
+            ("LANES_ALPN", super::LANES_ALPN,
+             "2e240d89c70dd3514f23600240195e30666a0caca17a59f3d8961c2799a7b50c"),
             ("TRANSPORT_KEY_INFO", super::TRANSPORT_KEY_INFO,
              "8c62d12559ddea5e15363a835dcdea0213f91a0f7c6f3101004c9da5b3e31f31"),
             ("KEYING_MATERIAL_LABEL", super::KEYING_MATERIAL_LABEL,

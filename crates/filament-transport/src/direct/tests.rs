@@ -240,6 +240,127 @@ async fn a_control_frame_is_not_queued_behind_data() {
     .expect("the control frame never arrived");
 }
 
+/// One authenticated pair as `connected_pair` makes it, from the listener and
+/// dialer configs given, so a test can stand one end in for another build.
+async fn connected_pair_with(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+) -> (
+    (quinn::Connection, SendStream, RecvStream),
+    (quinn::Connection, SendStream, RecvStream),
+) {
+    let exchange = async {
+        let acc_ep = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).expect("acceptor endpoint");
+        let addr = acc_ep.local_addr().unwrap();
+        let dial_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("dialer endpoint");
+        let dialing = dial_ep.connect_with(client, addr, "filament-direct").expect("connect");
+        let tkey = transport_key("lanes-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true),
+            authenticate(&incoming, &tkey, false),
+        );
+        let (send_d, recv_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        ((conn, send_d, recv_d), (incoming, send_a, recv_a))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("connected_pair_with: the handshake/authenticate exchange did not complete within 20s")
+}
+
+/// Read one frame `[kind][len][body]` off a raw stream, as a build that reads
+/// only the link's first stream reads it.
+async fn read_raw_frame(recv: &mut RecvStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 5];
+    recv.read_exact(&mut hdr).await.expect("a frame header on the first stream");
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.expect("a frame body on the first stream");
+    (hdr[0], body)
+}
+
+/// A peer on a build before the data lane reads only the link's first stream.
+/// Every frame this build sends it, data and the close that follows the data,
+/// must arrive there. (Mesh-matrix fleet_mixed, all three lanes: an exec from
+/// a device on the previous build to one on this build was refused, the
+/// refusal (`l2-close`) rode the data lane the old build never reads, and the
+/// exec said "offline" while the devices list and `reach` said online.)
+/// Both roles: the old build dialing, and the old build listening.
+#[tokio::test]
+async fn a_peer_that_reads_one_stream_gets_every_frame_on_it() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let old_listener = || handshake::server_config_with_alpn(&[ALPN]).unwrap();
+        let old_dialer = || handshake::client_config_with_alpn(&[ALPN]).unwrap();
+        for (role, (ours, theirs)) in [
+            ("this build dials", {
+                let (d, a) = connected_pair_with(old_listener(), client_config().unwrap()).await;
+                (d, a)
+            }),
+            ("this build listens", {
+                let (d, a) = connected_pair_with(server_config().unwrap(), old_dialer()).await;
+                (a, d)
+            }),
+        ] {
+            let (conn_o, send_o, recv_o) = ours;
+            let (_conn_t, _send_t, mut recv_t) = theirs;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
+            new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
+            new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t))
+                .await
+                .unwrap_or_else(|_| panic!("{role}: the data frame never reached the peer's only stream"));
+            assert_eq!(first.0, KIND_DATA, "{role}: the first frame on the peer's stream");
+            let close = tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t))
+                .await
+                .unwrap_or_else(|_| panic!("{role}: the close never reached the peer's only stream"));
+            assert_eq!(close.0, KIND_CONTROL, "{role}: the close is a control frame");
+            let v: serde_json::Value = serde_json::from_slice(&close.1).expect("close json");
+            assert_eq!(v["type"], "l2-close", "{role}");
+        }
+    })
+    .await
+    .expect("a peer that reads one stream: the exchange did not finish within 30s");
+}
+
+/// Two builds that read the data lane agree on it, and a build that offers
+/// only the one-stream ALPN gets that, from either role.
+#[tokio::test]
+async fn the_data_lane_is_agreed_only_between_builds_that_read_it() {
+    let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert!(peer_reads_lanes(&d) && peer_reads_lanes(&a));
+    let (d, a) = dial_once(handshake::server_config_with_alpn(&[ALPN]).unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert!(!peer_reads_lanes(&d) && !peer_reads_lanes(&a), "an old listener");
+    let (d, a) = dial_once(server_config().unwrap(), handshake::client_config_with_alpn(&[ALPN]).unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert!(!peer_reads_lanes(&d) && !peer_reads_lanes(&a), "an old dialer");
+}
+
+/// Source guard: which lane a frame rides rests on `lanes`, the one value
+/// `lane::has_data_lane` decides from what the peer agreed to. The data-lane
+/// change made it on `primary` (this end's role alone), and a peer that never
+/// reads a second stream lost every frame sent there.
+#[test]
+fn the_lane_decision_rests_on_what_the_peer_agreed_to() {
+    let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
+    for line in body.lines().filter(|l| l.contains("frame_lane(") || l.contains("control_lane(")) {
+        if line.trim_start().starts_with("//") || line.contains("use crate::lane") {
+            continue;
+        }
+        assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
+    }
+    assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
+    assert!(body.contains("let lanes = has_data_lane(primary, peer_reads_lanes(&conn));"));
+    assert!(body.contains("if !lanes {\n                return;\n            }\n            let Ok(recv) = conn.accept_uni()"),
+        "the data lane is read only on a link that has one");
+}
+
 /// Data sent on a primary link arrives at the peer's transport as chunks,
 /// whole and in order, whichever lane carried them.
 #[tokio::test]

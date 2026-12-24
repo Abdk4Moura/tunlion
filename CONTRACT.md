@@ -701,7 +701,10 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/1`, exporter MAC over the pair secret).
+  `direct.rs` (ALPN `filament-direct/2`, else `filament-direct/1`; exporter
+  MAC over the pair secret). On a primary link that negotiated `/2`, data
+  frames and the control frame that ends a stream ride a second,
+  lower-priority unidirectional stream; on `/1` every frame rides the first.
   The dialer writes its tag first; the listener finds the secret by trying
   each it holds and then answers. No identifier precedes the tag. The
   observed-address exchange of the signaled path is not run on it.

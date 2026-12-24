@@ -827,13 +827,6 @@ fn bind_with(port: u16, pair: bool) -> Result<(Endpoint, u16)> {
     Ok((ep, port))
 }
 
-/// The ALPN the peer selected, if the handshake exposed one.
-fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
-    conn.handshake_data()
-        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|h| h.protocol)
-}
-
 fn to_dial(a: SocketAddr) -> SocketAddr {
     match a.ip() {
         IpAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), a.port()),
@@ -909,7 +902,7 @@ pub fn spawn_accept(
                 }
                 let r = tokio::time::timeout(ACCEPT_AUTH_BUDGET, async {
                     let conn = incoming.await.map_err(|e| direct::handshake_error(e, "lan accept handshake"))?;
-                    let alpn = negotiated_alpn(&conn);
+                    let alpn = direct::negotiated_alpn(&conn);
                     if alpn.as_deref() == Some(direct::PAIR_ALPN) {
                         // Pairing is fail-closed until interfaces are known and
                         // the source is on an allowed interface. Direct links

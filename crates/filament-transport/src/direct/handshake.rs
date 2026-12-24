@@ -195,7 +195,7 @@ fn congestion_controller() -> Arc<dyn quinn_proto::congestion::ControllerFactory
     Arc::new(quinn_proto::congestion::CubicConfig::default())
 }
 
-fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
+pub(super) fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()])
         .context("self-signed cert")?;
     let cert_der = CertificateDer::from(ck.cert.der().clone());
@@ -216,24 +216,26 @@ fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     Ok(sc)
 }
 
+/// A direct link's listener: the data-lane ALPN first, so a peer that offers
+/// it gets it, then the one-stream ALPN for a peer that offers only that.
 pub fn server_config() -> Result<quinn::ServerConfig> {
-    server_config_with_alpn(&[ALPN])
+    server_config_with_alpn(&[LANES_ALPN, ALPN])
 }
 
-/// The LAN listener accepts both the frozen direct ALPN and the pairing
+/// The LAN listener accepts the direct ALPNs (`server_config`) and the pairing
 /// carrier. Only the LAN adapter ever uses this config.
 pub(crate) fn server_config_lan() -> Result<quinn::ServerConfig> {
-    server_config_with_alpn(&[ALPN, PAIR_ALPN])
+    server_config_with_alpn(&[LANES_ALPN, ALPN, PAIR_ALPN])
 }
 
-fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
+pub(super) fn client_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ClientConfig> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(filament_signal::hybrid_kx::PEER_VERSIONS)
         .context("client tls versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
         .with_no_client_auth();
-    crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
 
     let qcc = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .context("quic client config")?;
@@ -242,14 +244,16 @@ fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     Ok(cc)
 }
 
+/// A direct link's dialer: offers the data-lane ALPN, then the one-stream
+/// ALPN, so a listener of either build answers (`server_config`).
 pub fn client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(ALPN)
+    client_config_with_alpn(&[LANES_ALPN, ALPN])
 }
 
 /// Client config for the pairing carrier only: a pairing dial never offers
 /// `filament-direct/1`, so it can never be answered by a direct-only listener.
 pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(PAIR_ALPN)
+    client_config_with_alpn(&[PAIR_ALPN])
 }
 
 /// Bind a quinn endpoint on an EPHEMERAL UDP port that BOTH accepts and dials
