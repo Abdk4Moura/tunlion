@@ -390,3 +390,103 @@ async fn two_links_between_one_pair_of_allocations_keep_their_own_datagrams() {
     assert!(a1.close_reason().is_none() && b1.close_reason().is_none());
     srv.close().await.expect("close");
 }
+
+/// A relay path for `socket` on the in-process server at `addr`, as the
+/// pool holds one.
+fn relay_path(addr: SocketAddr, socket: Arc<RelaySocket>, creds: super::turn_client::Credentials) -> super::path::RelayPath {
+    use super::servers::{Leg, RelayName, RelayServer};
+    super::path::RelayPath {
+        socket,
+        server: RelayServer {
+            name: RelayName::of_host("127.0.0.1"),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            leg: Leg::Udp,
+            url: format!("turn:{addr}?transport=udp"),
+            creds,
+        },
+    }
+}
+
+/// A TURN allocation rotation is a path change, never a session end
+/// (docs/design/durable-peer-session.md 6.3, owner decision 3). A session
+/// born over the relay rides each end's warm allocation. The dialing end's
+/// allocation, made with a credential that expires in seconds, is rotated
+/// as the pool's keeper rotates it: a fresh allocation is published and
+/// the old one released once nothing rides it. The session moves to the
+/// new allocation and lets go of the old one, which is released, and a
+/// stream opened before the rotation carries data both ways after the old
+/// credential expired and its allocation is gone, on the same connection.
+///
+/// Before, the session's endpoint held the allocation it was born on for
+/// its whole life: the old allocation could be released only at the
+/// keeper's bound (two minutes), and the session's one path with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_born_session_rides_its_allocation_rotating() {
+    let (srv, addr) = server().await;
+    let short = creds(Duration::from_secs(4));
+    let long = creds(Duration::from_secs(3600));
+    let a = bounded("allocate a", RelaySocket::allocate(addr, short.clone())).await.expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, long.clone())).await.expect("b");
+    let (pool_a, pool_b) = (super::pool::RelayPool::default(), super::pool::RelayPool::default());
+    pool_a.set(Some(relay_path(addr, a.clone(), short.clone())));
+    pool_b.set(Some(relay_path(addr, b.clone(), long.clone())));
+    let (a_relayed, b_relayed) = (a.relayed(), b.relayed());
+    let ea = pool_a.current().expect("a's allocation").endpoint(Some(b_relayed)).expect("a endpoint");
+    let eb = pool_b.current().expect("b's allocation").endpoint(Some(a_relayed)).expect("b endpoint");
+    bounded("permit", b.permit(vec![a_relayed.ip()])).await.expect("permission");
+    let dial = async {
+        let conn = ea.connect(b_relayed, "filament-direct").expect("connect").await.expect("dial handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, true).await.expect("dialer MAC");
+        (conn, s, r)
+    };
+    let accept = async {
+        let conn = eb.accept().await.expect("incoming").await.expect("accept handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, false).await.expect("acceptor MAC");
+        (conn, s, r)
+    };
+    let ((a_conn, a_s, a_r), (b_conn, b_s, b_r)) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    let ids = (a_conn.stable_id(), b_conn.stable_id());
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _a_link = crate::direct::make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(ea.clone()), true, None);
+    let _b_link = crate::direct::make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(eb.clone()), true, None);
+    crate::direct::path_socket::of(&ea, a_conn.remote_address()).expect("a's path socket").warm_relay(pool_a.clone());
+    crate::direct::path_socket::of(&eb, b_conn.remote_address()).expect("b's path socket").warm_relay(pool_b.clone());
+
+    let (mut a_send, mut a_recv) = bounded("open", a_conn.open_bi()).await.expect("open stream");
+    bounded("hello", a_send.write_all(b"hello")).await.expect("write hello");
+    let (mut b_send, mut b_recv) = bounded("accept stream", b_conn.accept_bi()).await.expect("accept stream");
+    let mut hello = [0u8; 5];
+    bounded("read hello", b_recv.read_exact(&mut hello)).await.expect("read hello");
+    let chunk = payload(256 * 1024);
+    let mut got = vec![0u8; chunk.len()];
+    bounded("write before", b_send.write_all(&chunk)).await.expect("write before");
+    bounded("read before", a_recv.read_exact(&mut got)).await.expect("read before");
+
+    // The rotation, as the keeper makes it: a fresh allocation published,
+    // the old one released once nothing rides it.
+    let fresh = bounded("allocate a anew", RelaySocket::allocate(addr, long.clone())).await.expect("a anew");
+    let old = pool_a.current().expect("a's allocation");
+    pool_a.set(Some(relay_path(addr, fresh.clone(), long.clone())));
+    drop(a);
+    let release = tokio::spawn(super::pool::release_when_unused(old));
+    bounded("the old allocation let go of and released", release).await.expect("release task");
+
+    let (wrote, read) = tokio::join!(
+        bounded("write after the rotation", b_send.write_all(&chunk)),
+        bounded("the stream after the rotation", a_recv.read_exact(&mut got)),
+    );
+    wrote.expect("write after");
+    read.expect("read after");
+    assert_eq!(got, chunk);
+    bounded("write back", a_send.write_all(b"after")).await.expect("write back");
+    let mut back = [0u8; 5];
+    bounded("read back", b_recv.read_exact(&mut back)).await.expect("read back");
+    assert_eq!(&back, b"after");
+    assert!(a_conn.close_reason().is_none() && b_conn.close_reason().is_none(), "the session ended at the rotation");
+    assert_eq!((a_conn.stable_id(), b_conn.stable_id()), ids, "a new connection replaced the session");
+    assert_eq!((ea.open_connections(), eb.open_connections()), (1, 1), "a new link was built beside the session");
+    assert!(!fresh.lost() && !b.lost());
+    srv.close().await.expect("close");
+}
