@@ -160,8 +160,10 @@ fn census() -> (usize, usize, usize) {
 }
 
 /// The attempt a direct path beat, closed at each step of connecting: when
-/// its agent starts checking, when ICE connects (DTLS starting), and when the
-/// peer connection reports connecting. Every peer connection is freed.
+/// its agent starts checking, and when ICE connects (DTLS starting). A stop
+/// that came while the agent was connecting found no mux to close, and the
+/// mux made after it held the agent connection and its sockets. Every peer
+/// connection and ICE socket is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn peers_closed_at_each_connecting_step_release_their_agents() {
     use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState as Ice;
@@ -194,4 +196,41 @@ async fn peers_closed_at_each_connecting_step_release_their_agents() {
         }
     }
     all_released(base, "closed at a connecting step").await;
+}
+
+/// The attempt a direct path beat, closed the moment its DTLS connects. A
+/// stop the SCTP transport saw before its start waited was lost, and the
+/// start then waited on a closed DTLS connection for good; an SRTP or SRTCP
+/// session made after the stop was never closed, and its acceptor held the
+/// DTLS transport. Either held the ICE transport and every ICE socket.
+/// Every peer connection and ICE socket is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_closed_as_dtls_connects_release_their_agents() {
+    use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState as Dtls;
+    std::env::set_var("TUNLION_DIRECT_LOOPBACK_ONLY", "1");
+    let sio = filament_signal::Client::offline().await.expect("offline signaling client");
+    let (tx, _rx) = mpsc::unbounded_channel::<Ev>();
+    let base = census();
+    let mut n = 3000;
+    for _ in 0..18 {
+        n += 1;
+        let a = Peer::connect(format!("a-{n}"), format!("ua-{n}"), false, Vec::new(), false, sio.clone(), tx.clone(), n)
+            .await
+            .expect("offerer");
+        let b = Peer::connect(format!("b-{n}"), format!("ub-{n}"), true, Vec::new(), false, sio.clone(), tx.clone(), n)
+            .await
+            .expect("answerer");
+        let (state_tx, mut state) = tokio::sync::watch::channel(Dtls::New);
+        a.raw_pc().sctp().transport().on_state_change(Box::new(move |st| {
+            let _ = state_tx.send(st);
+            Box::pin(async {})
+        }));
+        b.handle_signal(description(&a, n).await).await.expect("offer applies");
+        a.handle_signal(description(&b, n).await).await.expect("answer applies");
+        let _ = tokio::time::timeout(SETTLE, state.wait_for(|st| *st == Dtls::Connected)).await;
+        a.mark_closed();
+        a.close().await;
+        b.close().await;
+    }
+    all_released(base, "closed as DTLS connects").await;
 }

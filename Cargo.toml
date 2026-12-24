@@ -186,9 +186,9 @@ opt-level = "z"
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
-webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "4c08d50c9b68d3b5f87059503c007edacc5f0c8b" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "f6d2cdbe1fe2306e251bf4455f1c7a7756881d90" }
