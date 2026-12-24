@@ -325,6 +325,8 @@ struct Paths {
     /// The relay view a session born over the relay rides, and its
     /// allocation: an endpoint made over a view (`PathSocket::over_view`).
     born: Option<(Slot, Weak<crate::relay::socket::RelaySocket>)>,
+    /// Our own direct addresses, announced to every session's peer.
+    ours: Vec<SocketAddr>,
 }
 
 fn probe_mac(key: &[u8; 32], kind: u8, nonce: &[u8; NONCE_LEN]) -> [u8; MAC_LEN] {
@@ -1009,6 +1011,12 @@ impl PathSocket {
         };
         me.paths.lock().expect("paths").born = Some((slot, alloc));
         Ok(me)
+    }
+
+    /// Our direct addresses (the endpoint's own socket's port at each of our
+    /// addresses), announced to every session's peer under its key.
+    pub(crate) fn set_direct_candidates(&self, addrs: Vec<SocketAddr>) {
+        self.paths.lock().expect("paths").ours = addrs;
     }
 
     /// The connection IDs of the endpoint over this socket.

@@ -2346,3 +2346,94 @@ async fn a_session_outlives_a_silence_longer_than_the_old_idle_timeout() {
     .await
     .expect("the silence test did not finish within 120 s");
 }
+
+/// Design step 4, probe-learned direct addresses: a session born over the
+/// relay learns the peer's direct address from a probe MACed under the
+/// session key, challenges it over the session's own UDP socket, and once
+/// the answer validates it the session carries its bulk on the direct path:
+/// the same connection and connection IDs, one connection on each endpoint,
+/// no new link and no new handshake. The accepting end's direct address is
+/// behind a user-space gate, so the bytes the gate carries are the bytes
+/// the direct path carried.
+///
+/// Before, a session born over the relay stayed relayed for its whole life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_born_over_the_relay_gains_a_direct_path_once_one_answers() {
+    use sha2::Digest;
+    const STEP: std::time::Duration = std::time::Duration::from_secs(15);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let (_turn, turn_addr) = crate::relay::tests::server().await;
+        let (pool_a, pool_b) = (warm_relay_pool(turn_addr).await, warm_relay_pool(turn_addr).await);
+        let (a_alloc, b_alloc) = (pool_a.current().expect("a's allocation"), pool_b.current().expect("b's allocation"));
+        let a_ep = a_alloc.endpoint(Some(b_alloc.relayed())).expect("a endpoint");
+        let b_ep = b_alloc.endpoint(Some(a_alloc.relayed())).expect("b endpoint");
+        tokio::time::timeout(STEP, b_alloc.socket.permit(vec![a_alloc.relayed().ip()]))
+            .await
+            .expect("no permission within the step")
+            .expect("permission");
+        let dialing = a_ep.connect(b_alloc.relayed(), "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::time::timeout(STEP, async {
+            tokio::join!(
+                async { dialing.await.expect("dial handshake") },
+                async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+            )
+        })
+        .await
+        .expect("no handshake over the relay within the step");
+        let tkey = transport_key("learned-direct-secret");
+        let (a_auth, b_auth) = tokio::time::timeout(STEP, async {
+            tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false))
+        })
+        .await
+        .expect("no authentication within the step");
+        let (a_s, a_r) = a_auth.expect("dialer auth");
+        let (b_s, b_r) = b_auth.expect("acceptor auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let _b = make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
+        let a_paths = path_socket::of(&a_ep, a_conn.remote_address()).expect("the dialer's path socket");
+        let b_paths = path_socket::of(&b_ep, b_conn.remote_address()).expect("the acceptor's path socket");
+        a_paths.warm_relay(pool_a.clone());
+        b_paths.warm_relay(pool_b.clone());
+        let ids = (a_conn.stable_id(), b_conn.stable_id());
+        let route = || (a_paths.route(a_conn.remote_address()), b_paths.route(b_conn.remote_address()));
+        assert_eq!(route(), (path_socket::Route::Relay, path_socket::Route::Relay), "a session born over the relay rides it");
+
+        // The accepting end's direct address, reachable through the gate.
+        let b_port = b_ep.local_addr().expect("b's own socket").port();
+        let gate = Gate::start(b_port).await;
+        b_paths.set_direct_candidates(vec![gate.addr]);
+        assert!(
+            within(|| route() == (path_socket::Route::Direct, path_socket::Route::Direct), STEP.as_millis() as u64).await,
+            "the session did not move to the direct path within {STEP:?} of the address being announced: {:?}",
+            route()
+        );
+
+        let data = pattern(1024 * 1024, 0x1ea2);
+        let before = gate.carried();
+        let (_, got) = tokio::time::timeout(STEP, async {
+            tokio::join!(
+                async {
+                    let (mut s, _r) = a_conn.open_bi().await.expect("open");
+                    s.write_all(&data).await.expect("write");
+                    s.finish().expect("finish");
+                },
+                async {
+                    let (_s, mut r) = b_conn.accept_bi().await.expect("accept stream");
+                    r.read_to_end(data.len() + 1).await.expect("read")
+                },
+            )
+        })
+        .await
+        .expect("a megabyte did not cross within the step");
+        assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived");
+        let carried = gate.carried() - before;
+        assert!(carried >= data.len() as u64, "the direct path carried {carried} bytes of a {} byte transfer", data.len());
+        assert!(a_conn.close_reason().is_none() && b_conn.close_reason().is_none(), "the session ended");
+        assert_eq!((a_conn.stable_id(), b_conn.stable_id()), ids, "a new connection replaced the session");
+        assert_eq!((a_ep.open_connections(), b_ep.open_connections()), (1, 1), "a new link was built beside the session");
+    })
+    .await
+    .expect("the learned direct path test did not finish within 90 s");
+}
