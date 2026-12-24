@@ -3820,10 +3820,8 @@ pub(crate) async fn send_cmd(
                             ));
                             // gate 18: vanish here, with the delivery acked and
                             // nothing closed, as a peer that loses power does.
-                            #[cfg(unix)]
                             if crate::test_hooks::silent_after_delivery() {
-                                // SAFETY: raise only signals this process.
-                                unsafe { libc::raise(libc::SIGSTOP) };
+                                crate::platform::stop_self();
                             }
                         }
                     }

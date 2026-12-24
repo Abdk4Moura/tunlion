@@ -781,3 +781,22 @@ pub fn stdout_reader_gone() -> bool {
     }
 }
 
+/// Stop this process where it stands, sending nothing and closing nothing
+/// (gate 18's vanished sender). Unix: SIGSTOP to itself, as a power loss
+/// leaves the peer.
+#[cfg(unix)]
+pub fn stop_self() {
+    // SAFETY: raise signals only this process.
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+    }
+}
+
+/// Stop this process where it stands. Without job control the calling
+/// thread parks for good, so nothing it would have sent or closed happens.
+#[cfg(not(unix))]
+pub fn stop_self() {
+    loop {
+        std::thread::park();
+    }
+}
