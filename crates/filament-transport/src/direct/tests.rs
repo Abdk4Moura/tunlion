@@ -1275,61 +1275,98 @@ async fn a_link_survives_its_accepting_end_changing_address() {
 }
 
 /// A UDP path with a bottleneck, in user space: what `near` sends to the
-/// shaper's address goes to `far` at `bytes_per_sec`, in order, the queue
-/// unbounded (the gate's tbf queue, without its drop); the reverse direction
-/// is not shaped. Like the slow-link gate's shaped member-to-member path.
+/// shaper's address goes to `far` through the bottleneck (`ShapedPath`), in
+/// order; the reverse direction only takes the delay. Like the slow-link
+/// gate's shaped member-to-member path. `start`: the bottleneck alone, its
+/// queue unbounded (the gate's tbf queue, without its drop), no delay.
 struct Shaper {
     addr: SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// The path a [`Shaper`] makes. `rate`: the bottleneck's bytes per second
+/// towards `far` (None: no bottleneck). `one_way`: the delay each way, like
+/// the gate's netem. `queue`: the bottleneck queue's depth in time, a packet
+/// arriving to a longer wait is dropped, like the gate's `tbf latency` (None:
+/// unbounded).
+#[derive(Clone, Copy)]
+struct ShapedPath {
+    rate: Option<u64>,
+    one_way: std::time::Duration,
+    queue: Option<std::time::Duration>,
+}
+
 impl Shaper {
     async fn start(far_port: u16, bytes_per_sec: u64) -> Self {
+        Self::with(far_port, ShapedPath { rate: Some(bytes_per_sec), one_way: std::time::Duration::ZERO, queue: None }).await
+    }
+
+    async fn with(far_port: u16, path: ShapedPath) -> Self {
         let far = SocketAddr::from(([127, 0, 0, 1], far_port));
         let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("shaper outside"));
         let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("shaper inside"));
         let addr = outside.local_addr().expect("shaper addr");
         let near = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
-        let (q_tx, mut q_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        // Each direction: packets with the instant they reach the far side.
+        let (fwd_tx, fwd_rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let (rev_tx, rev_rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
         let read_near = {
             let (outside, near) = (outside.clone(), near.clone());
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
+                // When the bottleneck finishes sending what it holds.
+                let mut free_at = tokio::time::Instant::now();
                 while let Ok((n, from)) = outside.recv_from(&mut buf).await {
                     *near.lock().unwrap() = Some(from);
-                    let _ = q_tx.send(buf[..n].to_vec());
+                    let now = tokio::time::Instant::now();
+                    let start = free_at.max(now);
+                    if path.queue.is_some_and(|q| start - now > q) {
+                        continue;
+                    }
+                    let tx = path
+                        .rate
+                        .map(|r| std::time::Duration::from_nanos(n as u64 * 1_000_000_000 / r))
+                        .unwrap_or_default();
+                    free_at = start + tx;
+                    let _ = fwd_tx.send((free_at + path.one_way, buf[..n].to_vec()));
                 }
             })
         };
-        let pace = {
+        let deliver_far = {
             let inside = inside.clone();
             tokio::spawn(async move {
-                let mut next = tokio::time::Instant::now();
-                while let Some(d) = q_rx.recv().await {
-                    let now = tokio::time::Instant::now();
-                    if next < now {
-                        next = now;
-                    }
-                    // allowance: time (the bottleneck's rate is the subject)
-                    tokio::time::sleep_until(next).await;
+                let mut rx = fwd_rx;
+                while let Some((at, d)) = rx.recv().await {
+                    // allowance: time (the path's rate and delay are the subject)
+                    tokio::time::sleep_until(at).await;
                     let _ = inside.send_to(&d, far).await;
-                    next += std::time::Duration::from_nanos(d.len() as u64 * 1_000_000_000 / bytes_per_sec);
                 }
             })
         };
         let read_far = {
-            let (inside, outside, near) = (inside.clone(), outside.clone(), near.clone());
+            let inside = inside.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 while let Ok((n, _)) = inside.recv_from(&mut buf).await {
+                    let _ = rev_tx.send((tokio::time::Instant::now() + path.one_way, buf[..n].to_vec()));
+                }
+            })
+        };
+        let deliver_near = {
+            let (outside, near) = (outside.clone(), near.clone());
+            tokio::spawn(async move {
+                let mut rx = rev_rx;
+                while let Some((at, d)) = rx.recv().await {
+                    // allowance: time (the path's delay is the subject)
+                    tokio::time::sleep_until(at).await;
                     let to = *near.lock().unwrap();
                     if let Some(to) = to {
-                        let _ = outside.send_to(&buf[..n], to).await;
+                        let _ = outside.send_to(&d, to).await;
                     }
                 }
             })
         };
-        Self { addr, tasks: vec![read_near, pace, read_far] }
+        Self { addr, tasks: vec![read_near, deliver_far, read_far, deliver_near] }
     }
 }
 
@@ -1457,6 +1494,210 @@ async fn input_written_before_a_pty_close_arrives_before_it() {
     })
     .await
     .expect("the pty-close test did not finish within 60 s");
+}
+
+/// A primary link through `path`, the dialing end first, its receiver's events.
+async fn shaped_link(
+    path: ShapedPath,
+    secret: &str,
+) -> (Arc<dyn Transport>, Arc<dyn Transport>, tokio::sync::mpsc::UnboundedReceiver<crate::net::Ev>, Shaper) {
+    let (a_ep, _) = bind_endpoint().expect("sender endpoint");
+    let (b_ep, b_port) = bind_endpoint().expect("receiver endpoint");
+    let shaper = Shaper::with(b_port, path).await;
+    let dialing = a_ep.connect(shaper.addr, "filament-direct").expect("connect");
+    let (a_conn, b_conn) = tokio::join!(
+        async { dialing.await.expect("dial handshake") },
+        async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+    );
+    let tkey = transport_key(secret);
+    let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+    let (a_s, a_r) = a_auth.expect("sender auth");
+    let (b_s, b_r) = b_auth.expect("receiver auth");
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_s, a_r, a_tx, false, Some(a_ep), true, None);
+    let b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, Some(b_ep), true, None);
+    (a, b, b_rx, shaper)
+}
+
+/// The slow-link gate's shaped path in user space: 1 Mbit/s with an 8 s
+/// bottleneck queue (its tbf), 100 ms each way (its netem). One stream of a
+/// link sends 4 MB as fast as the link takes it, and every 250 ms the same
+/// link sends a control message (what a liveness probe or an exec's open
+/// rides). A control message must not wait behind the link's own bulk.
+///
+/// It waited seconds. quinn sends control ahead of the data streams, but only
+/// ahead of what it has not sent yet: what the congestion window already put
+/// in flight sits in the bottleneck queue ahead of it, and CUBIC, which backs
+/// off only on loss, grows that window until the whole 8 s queue is full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_does_not_wait_behind_the_links_own_bulk_in_a_deep_queue() {
+    const PROBES: u64 = 48;
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let path = ShapedPath {
+            rate: Some(125_000),
+            one_way: std::time::Duration::from_millis(100),
+            queue: Some(std::time::Duration::from_secs(8)),
+        };
+        let (a, _b, mut b_rx, _shaper) = shaped_link(path, "deep-queue-secret").await;
+
+        let bulk = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                let chunk = vec![7u8; 16 * 1024];
+                for i in 0..256u64 {
+                    if a.send_frame(1, i * chunk.len() as u64, &chunk).await.is_err() {
+                        return;
+                    }
+                }
+            })
+        };
+        let arrivals = tokio::spawn(async move {
+            let mut at = vec![None; PROBES as usize];
+            let mut bulk_bytes = 0usize;
+            while at.iter().any(|a: &Option<crate::clock::Instant>| a.is_none()) {
+                let Some(ev) = b_rx.recv().await else { break };
+                let ev = match ev {
+                    crate::net::Ev::Sourced { inner, .. } => *inner,
+                    other => other,
+                };
+                match ev {
+                    crate::net::Ev::Control(_, v) if v["type"] == "bulk-probe" => {
+                        let n = v["n"].as_u64().expect("probe number") as usize;
+                        at[n] = Some(crate::clock::Instant::now());
+                    }
+                    crate::net::Ev::Chunk(_, 1, _, data) => bulk_bytes += data.len(),
+                    _ => {}
+                }
+            }
+            (at, bulk_bytes)
+        });
+
+        let mut sent = Vec::new();
+        let mut tick = tokio::time::interval(EVERY);
+        for n in 0..PROBES {
+            tick.tick().await;
+            sent.push(crate::clock::Instant::now());
+            a.send_control(&serde_json::json!({ "type": "bulk-probe", "n": n })).await.expect("probe");
+        }
+        let (at, bulk_bytes) = tokio::time::timeout(std::time::Duration::from_secs(30), arrivals)
+            .await
+            .expect("the probes did not all arrive within 30 s of the last")
+            .expect("receiver task");
+        bulk.abort();
+        let delays: Vec<std::time::Duration> =
+            sent.iter().zip(&at).map(|(s, a)| a.expect("every probe arrived").duration_since(*s)).collect();
+        let ms: Vec<u128> = delays.iter().map(|d| d.as_millis()).collect();
+        eprintln!("deep queue: probe one-way delays (ms) {ms:?}; bulk delivered {bulk_bytes} B meanwhile");
+        // The path's own one-way delay is 100 ms; a standing queue of about one
+        // round trip adds 200 ms more, and a control message's own frame little.
+        let worst = delays.iter().max().copied().unwrap_or_default();
+        assert!(
+            worst < std::time::Duration::from_millis(1_000),
+            "a control message took {worst:?} to cross a 100 ms path: it waited behind the link's own bulk in the bottleneck queue (delays in ms: {ms:?})"
+        );
+        // The bulk kept the bottleneck busy all the while: not a quiet link.
+        assert!(
+            bulk_bytes as u64 >= 125_000 * PROBES * EVERY.as_millis() as u64 / 1000 / 2,
+            "the bulk delivered only {bulk_bytes} B in the probes' {:?}: the link was not loaded",
+            EVERY * PROBES as u32
+        );
+    })
+    .await
+    .expect("the deep-queue test did not finish within 90 s");
+}
+
+/// Bulk throughput of one data stream over `path` (no bottleneck: the
+/// shaper's own forwarding is the limit), the sending end's controller `cc`,
+/// in Mbit/s, and the sender's congestion state at the end.
+async fn stream_throughput(
+    path: ShapedPath,
+    cc: Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync>,
+    bytes: u64,
+) -> (f64, Box<dyn quinn_proto::congestion::Controller>) {
+    let (a_ep, _) = bind_endpoint().expect("sender endpoint");
+    let (b_ep, b_port) = bind_endpoint().expect("receiver endpoint");
+    let shaper = Shaper::with(b_port, path).await;
+    let mut client = client_config().expect("client config");
+    client.transport_config(handshake::transport_config_with(cc));
+    let dialing = a_ep.connect_with(client, shaper.addr, "filament-direct").expect("connect");
+    let (a_conn, b_conn) = tokio::join!(
+        async { dialing.await.expect("dial handshake") },
+        async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+    );
+    let tkey = transport_key("throughput-secret");
+    let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+    let (a_s, a_r) = a_auth.expect("sender auth");
+    let (b_s, b_r) = b_auth.expect("receiver auth");
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep), true, None);
+    let _b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, Some(b_ep), true, None);
+    let started = crate::clock::Instant::now();
+    let sender = tokio::spawn(async move {
+        let chunk = vec![7u8; 256 * 1024];
+        let mut off = 0u64;
+        while off < bytes {
+            a.send_frame(1, off, &chunk).await.expect("bulk frame");
+            off += chunk.len() as u64;
+        }
+        a
+    });
+    let mut got = 0u64;
+    while got < bytes {
+        let ev = b_rx.recv().await.expect("receiver events");
+        let ev = match ev {
+            crate::net::Ev::Sourced { inner, .. } => *inner,
+            other => other,
+        };
+        if let crate::net::Ev::Chunk(_, 1, _, data) = ev {
+            got += data.len() as u64;
+        }
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let _a = sender.await.expect("sender task");
+    drop(shaper);
+    (got as f64 * 8.0 / secs / 1e6, a_conn.congestion_state())
+}
+
+/// The queue bound costs a path without a bottleneck queue nothing: on a
+/// 20 ms path limited only by the shaper's own forwarding, one stream's bulk
+/// moves as fast as under CUBIC alone (the line it prints; measured with
+/// `--profile ci-test`, 256 MB x 5 each: CUBIC 209-340 Mbit/s, bounded
+/// 227-392 Mbit/s, the bound never drained). What it asserts is the failure
+/// a delay bound can have there: a delay the window does not make (the
+/// shaper's or the hosts' own processing) read as queue, drained again and
+/// again until the window is two packets, about 1 Mbit/s at 20 ms. That is
+/// how the first version of the bound stalled the loopback tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_bound_costs_a_fast_path_nothing() {
+    const BYTES: u64 = 64 * 1024 * 1024;
+    /// Ten times the two-packet window's rate at 20 ms.
+    const COLLAPSED_MBIT: f64 = 10.0;
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let path = ShapedPath { rate: None, one_way: std::time::Duration::from_millis(10), queue: None };
+        let mut cubic = Vec::new();
+        let mut bounded = Vec::new();
+        let mut drains = Vec::new();
+        for _ in 0..3 {
+            cubic.push(stream_throughput(path, Arc::new(quinn_proto::congestion::CubicConfig::default()), BYTES).await.0);
+            let (mbit, state) =
+                stream_throughput(path, Arc::new(queue_bound::QueueBoundedConfig::default()), BYTES).await;
+            bounded.push(mbit);
+            let state = state.into_any().downcast::<queue_bound::QueueBounded>().expect("the bounded controller");
+            drains.push(state.drains);
+        }
+        eprintln!("fast path, 20 ms: cubic {cubic:.0?} Mbit/s, bounded {bounded:.0?} Mbit/s, drains {drains:?}");
+        for (mbit, drains) in bounded.iter().zip(&drains) {
+            assert!(
+                *mbit >= COLLAPSED_MBIT,
+                "a bounded run moved {mbit:.1} Mbit/s after {drains} drains (CUBIC alone: {cubic:.0?}): the bound collapsed the window on a path with no queue"
+            );
+        }
+    })
+    .await
+    .expect("the fast-path test did not finish within 240 s");
 }
 
 /// The direct path between two ends, in user space, with a switch: what one

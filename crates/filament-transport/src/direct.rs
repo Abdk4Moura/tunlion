@@ -333,6 +333,7 @@ mod candidates;
 mod datagrams;
 mod handshake;
 pub(crate) mod path_socket;
+mod queue_bound;
 /// The WireGuard preshared key exported from a direct link.
 pub mod wg_psk;
 use candidates::{dials_claimed, record_observed_ip};

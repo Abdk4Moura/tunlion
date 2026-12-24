@@ -157,6 +157,13 @@ pub const SESSION_MAX_UDP_PAYLOAD: u16 = 1452 - crate::relay::turn_client::CHANN
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
 
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
+    transport_config_with(congestion_controller())
+}
+
+/// The link's transport config over congestion controller `cc`.
+pub(super) fn transport_config_with(
+    cc: Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync>,
+) -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.initial_mtu(initial_mtu());
     let mut mtud = quinn::MtuDiscoveryConfig::default();
@@ -182,8 +189,10 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     // tunnel's sender is application-limited most of the time, and with no
     // estimate `get_target_cwnd` returns the initial window. Not yet confirmed
     // inside quinn; to be reported upstream with this repro, and BBR revisited
-    // on a fixed quinn.
-    tc.congestion_controller_factory(congestion_controller());
+    // on a fixed quinn. CUBIC backs off only on loss, so behind a deep queue
+    // it fills the queue and the link's own control waits behind its bulk:
+    // its window is bounded by the queue it makes (`queue_bound`).
+    tc.congestion_controller_factory(cc);
     // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
     // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
     // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.
@@ -192,18 +201,20 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-/// The link's congestion controller: CUBIC (see `direct_transport_config`).
-/// A `test-hooks` build takes `TUNLION_TEST_QUIC_CC=bbr|newreno|cubic`, so the
-/// slow-link gate can measure the controllers against one bottleneck; never a
-/// product knob.
+/// The link's congestion controller: CUBIC bounded by the queue it makes
+/// (`queue_bound`; see `direct_transport_config`).
+/// A `test-hooks` build takes `TUNLION_TEST_QUIC_CC=bbr|newreno|cubic` (cubic:
+/// CUBIC without the bound), so the slow-link gate can measure the
+/// controllers against one bottleneck; never a product knob.
 fn congestion_controller() -> Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync> {
     #[cfg(feature = "test-hooks")]
     match std::env::var("TUNLION_TEST_QUIC_CC").as_deref() {
         Ok("bbr") => return Arc::new(quinn_proto::congestion::BbrConfig::default()),
         Ok("newreno") => return Arc::new(quinn_proto::congestion::NewRenoConfig::default()),
+        Ok("cubic") => return Arc::new(quinn_proto::congestion::CubicConfig::default()),
         _ => {}
     }
-    Arc::new(quinn_proto::congestion::CubicConfig::default())
+    Arc::new(super::queue_bound::QueueBoundedConfig::default())
 }
 
 fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
