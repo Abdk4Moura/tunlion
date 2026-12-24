@@ -707,9 +707,19 @@ def check_structure():
     if cool < 0 or commit < 0 or cool > commit or "DirectIntent::Normal | DirectIntent::Fleet" not in body[:cool + 200]:
         raise SystemExit("S5: a Normal dial no longer consults the flap cooldown before the relay commitment")
     stall_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "stall.rs"), encoding="utf-8").read()
+    # The prober fires through `fire_upgrade_probe` (which arms the probe and
+    # backs off when nothing armed); the cooldown must be read before it. A
+    # missing name is its own failure, so a rename is caught as a rename, not
+    # read as an ordering. The link stack deletes the CLI upgrade prober: S5
+    # must be restated when it lands.
     prober = re.search(r"pub async fn tick_upgrade_prober\(.*?\n    }\n", stall_src, re.S)
-    if not prober or prober.group(0).find("direct_cooldown_for") < 0 or \
-            prober.group(0).find("direct_cooldown_for") > prober.group(0).find("start_upgrade_probe"):
+    if not prober:
+        raise SystemExit("S5: tick_upgrade_prober not found in conn/stall.rs")
+    # Calls, not names: a comment that names a function is not a call to it.
+    for call in (".direct_cooldown_for(", ".fire_upgrade_probe("):
+        if call not in prober.group(0):
+            raise SystemExit(f"S5: tick_upgrade_prober no longer calls {call.strip('.(')}")
+    if prober.group(0).find(".direct_cooldown_for(") > prober.group(0).find(".fire_upgrade_probe("):
         raise SystemExit("S5: the upgrade prober can fire inside a flap cooldown")
     sig = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch",
                             "handlers", "signaling.rs"), encoding="utf-8").read()
