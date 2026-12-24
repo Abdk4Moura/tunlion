@@ -6,10 +6,11 @@
 //! needs no root: a direct pair crosses one shaped leg each way, a relayed
 //! pair (relay to relay through the in-process TURN server) crosses two, as in
 //! the gate. Both move the same bytes on one stream, the gate's exec output
-//! direction. Measured at 1 Mbit/s with a leg whose jitter reorders (netem's
-//! own queue is sorted by send time): direct 23 KB/s, relayed 15.5 KB/s, both
-//! a fraction of the link, every lost packet a reordered one; at 2 Mbit/s the
-//! same, 25.7 and 15.9: the rate did not move them.
+//! direction. At 1 Mbit/s with a leg whose jitter reorders (netem's own queue
+//! is sorted by send time) direct reached 26.7 KB/s and relayed 15.8, both a
+//! fraction of the link, every lost packet a reordered one; at 2 Mbit/s the
+//! same, 25.7 and 15.9: the rate did not move them. With the leg in the order
+//! sent, as the gate now shapes it, direct 114 KB/s and relayed 105 KB/s.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -40,9 +41,11 @@ const BYTES: usize = 1_000_000;
 const BOUND: Duration = Duration::from_secs(120);
 
 /// When a packet that entered the leg at `now` and drew `delay` leaves netem,
-/// the packet before it having left at `last`.
-fn netem_departure(now: Instant, delay: Duration, _last: Instant) -> Instant {
-    now + delay
+/// the packet before it leaving at `last`: never before it, as the gate's
+/// netem (`rate` keeps its queue in the order sent; without it the jitter
+/// reorders).
+fn netem_departure(now: Instant, delay: Duration, last: Instant) -> Instant {
+    (now + delay).max(last)
 }
 
 #[derive(Default, Debug)]
