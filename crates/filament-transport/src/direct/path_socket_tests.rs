@@ -331,3 +331,25 @@ fn only_an_initial_to_an_id_we_did_not_issue_opens_a_connection() {
     assert!(!opens_connection(&short([1; CID_LEN])));
     assert!(!opens_connection(&probe(CHALLENGE, &[0; NONCE_LEN], &KEY)), "a path probe opens nothing");
 }
+
+/// A validated new address of the peer is a new path to the connection
+/// (RFC 9000 9.4) when its IP changed; a port-only change is a NAT
+/// rebinding, the same path, and quinn keeps its state for it.
+#[test]
+fn a_new_ip_is_a_new_path_and_a_new_port_is_not() {
+    use futures_util::FutureExt;
+    for (new, path_change) in [("10.77.2.3:21000", true), ("10.77.2.2:21000", false)] {
+        let (old, new) = (addr("10.77.2.2:5000"), addr(new));
+        let cid = [9; CID_LEN];
+        let mut p = known(old, cid);
+        let changed = p.peers[0].changed.clone();
+        let outs = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now()).1;
+        let (nonce, mac) = answer_to(challenge(&outs), &KEY);
+        assert!(p.validated(new, &nonce, &mac, Instant::now()).is_some());
+        assert_eq!(
+            changed.notified().now_or_never().is_some(),
+            path_change,
+            "{old} -> {new}: a path change is told exactly when the IP changed"
+        );
+    }
+}
