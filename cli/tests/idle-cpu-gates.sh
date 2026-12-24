@@ -213,8 +213,12 @@ for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink wit
 # its candidates ride. Every other ICE socket must have closed: a peer
 # connection's "freed" line says its gatherer went, an ICE socket's census
 # line says the socket did.
-peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
-  awk -v want="$3" '
+# The census rule, one program for both uses: in "wait" it exits 0 at the
+# first line where every peer connection, ICE socket and direct socket that
+# belongs to an ended attempt is freed (and want peer connections were
+# built); in "report" it reads the whole log and prints one line per one
+# still open, naming it, so the read can fail on what the census sees.
+CENSUS_AWK='
     function field(k) { if (!match($0, k "=[^ ]+")) return ""; return substr($0, RSTART + length(k) + 1, RLENGTH - length(k) - 1) }
     /tunlion: peer connection built peer=/ { built++; held[field("peer")]++ }
     /tunlion: peer connection freed peer=/ { p = field("peer"); if ((p in held) && --held[p] == 0) delete held[p] }
@@ -225,14 +229,24 @@ peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
     /tunlion: ice socket freed port=/ { p = field("port"); if ((p in ice) && --ice[p] == 0) delete ice[p] }
     /tunlion: direct link ended port=/ { owed[field("port")]++ }
     /tunlion: direct socket freed port=/ { p = field("port"); if ((p in owed) && --owed[p] == 0) delete owed[p] }
-    {
+    mode == "wait" {
       n = 0; for (k in owed) n++
       m = 0; for (k in held) if (!(k in on_webrtc)) m++
       i = 0; for (k in ice) if (!((k in rides) && (rides[k] in on_webrtc))) i++
       if (built >= want && m == 0 && n == 0 && i == 0) { released = 1; exit }
     }
-    END { exit !released }
-  ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
+    END {
+      if (mode == "wait") exit !released
+      for (k in held) if (!(k in on_webrtc)) print "peer connection of ended attempt peer=" k " still open"
+      for (k in ice) if (!((k in rides) && (rides[k] in on_webrtc))) print "ICE socket port=" k " peer=" ((k in rides) ? rides[k] : "unknown") " of ended attempt still open"
+      for (k in owed) print "direct socket port=" k " of ended link still open"
+    }
+'
+peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
+  awk -v mode=wait -v want="$3" "$CENSUS_AWK" < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
+}
+census_held() {  # $1 log, $2 its lines at the read: what the census saw open of ended attempts then, "; "-joined
+  head -n "$2" "$1" | awk -v mode=report -v want=0 "$CENSUS_AWK" | sort | paste -sd ';' | sed 's/;/; /g'
 }
 # Every direct link that ended, against the census of its socket: the close
 # set a deadline within the release rule (release_by), the endpoint then
@@ -286,11 +300,18 @@ PY
 }
 peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections or ended links' sockets 120 s after the last restart"
 s_last=$(read_daemon boxa "$a_pid" socks)
+read_at=$(wc -l < "$WORK/upA.log")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 slow=$(slow_releases "$WORK/upA.log")
+open_at_read=$(census_held "$WORK/upA.log" "$read_at")
 gone=$(gone_in "$s_first" "$s_last")
 if [ -n "$gone" ]; then
   bad "I3 churn: ${gone} gone at the read"
+elif [ -n "$open_at_read" ]; then
+  # The census covers every peer connection and every ICE and direct socket:
+  # one of an ended attempt still open at the read fails, whatever the slack.
+  # The slack below is only for sockets it does not cover (mDNS).
+  bad "I3 churn: the census still holds what ended attempts owned at the read: $open_at_read"
 elif [ -n "$slow" ]; then
   bad "I3 churn: an ended link's socket release broke its chain: $slow"
 elif [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
