@@ -92,6 +92,9 @@ class State:
     # (names_svc `remember`, `merge_known`).
     met: frozenset = frozenset()
     cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
+    # Fresh devices whose join was refused because they run another build than
+    # the owner-key device that would admit them (`cross_join`): "version".
+    cross_refused: frozenset = frozenset()
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -164,6 +167,7 @@ def _joinable(s, d, how):
     _need(s.d(d).online, f"{d} is offline")
     p = [x for x in primaries_online(s) if not separated(s, x, d)]
     _need(p, "no owner-key device is online and reachable to admit it")
+    _need(same_build(s, signer(s), d), f"{d} runs another build than the owner-key device that admits it: its join is refused (cross_join)")
     return p
 
 
@@ -183,6 +187,20 @@ def r_owned_join(s, d):
     # RULE: while a reset device's earlier self holds it, the new device is
     # listed under the suffixed name, as a code join is (ghost stays set).
     return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=host_name(d)))
+
+
+def r_cross_join(s, d):
+    """A spoken-code join of a fresh device on another build than the
+    owner-key device that admits it: the ceremony's link is refused at its
+    handshake, the owner's `add` ends with the version refusal, and the device
+    stays fresh (owner decision 2026-12-24: two builds hold no link)."""
+    _need(s.set_up, "no mesh yet")
+    _need(s.d(d).hist == FRESH, f"{d} is not fresh")
+    _need(s.d(d).online, f"{d} is offline")
+    by = signer(s)
+    _need(by is not None and not separated(s, by, d), "no owner-key device is online and reachable to admit it")
+    _need(not same_build(s, by, d), f"{d} runs the build of the owner-key device: its join is not refused")
+    return replace(s, cross_refused=s.cross_refused | {d})
 
 
 def r_legacy_join(s, d):
@@ -332,6 +350,7 @@ RULES = {
     "group_join": (("d",), r_group_join),
     "owned_join": (("d",), r_owned_join),
     "legacy_join": (("d",), r_legacy_join),
+    "cross_join": (("d",), r_cross_join),
     "upgrade": (("d",), r_upgrade),
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
@@ -620,6 +639,8 @@ def expect(s: State) -> dict:
         "names": names,
         "exec": execs, "send": sends,
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+        # A join across builds is refused with the version reason (`cross_join`).
+        "join": {l: "version" for l in s.cross_refused if s.d(l).hist == FRESH},
         # A reset device that held an owner credential says it stays listed.
         "reset_says": {l: s.d(l).reset_cred for l in ls if s.d(l).hist == FRESH},
         # A look (status, devices, id, ...) makes nothing on a fresh device.

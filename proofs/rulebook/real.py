@@ -427,6 +427,26 @@ class LocalMesh:
 
     do_code_join = lambda self, st, d: self._code_join(st, d)
 
+    def do_cross_join(self, st, d):
+        """The spoken-code ceremony with a joiner on another build than the
+        owner: no question is ever asked; the owner's `add` ends, and its
+        words are the outcome (`join`)."""
+        owner, j = self.owner_of(st), self.devs[d]
+        self.run(j, ["set", "name", m.host_name(d)])
+        pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
+        got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
+        assert got, "add did not ask for words: " + buf[-300:]
+        self._answer(fa, "")
+        got, buf = self._read_until(fa, r"or open https://tunlion\.net/j#(\S+)", 20)
+        assert got, "add showed no code: " + buf[-300:]
+        time.sleep(HUMAN_SECS)
+        pj, fj = self._pty(j, ["join", got.group(1)])
+        ended, status, text = self._finish(pa, fa, 180)
+        self._finish(pj, fj, 20)
+        for fd in (fa, fj):
+            os.close(fd)
+        self.last.setdefault("join", {})[d] = self._classify(status if ended else 124, buf + text)
+
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
@@ -735,6 +755,7 @@ class LocalMesh:
     def observe(self, st):
         obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
         obs["looks_empty"] = self._looks_leave_empty(st)
+        obs["join"] = dict(self.last.get("join", {}))
         up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND

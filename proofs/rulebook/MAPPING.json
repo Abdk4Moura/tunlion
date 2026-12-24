@@ -366,6 +366,7 @@
         "r_group_join",
         "r_owned_join",
         "r_legacy_join",
+        "r_cross_join",
         "r_upgrade",
         "r_owner_add",
         "r_rename",
