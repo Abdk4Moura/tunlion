@@ -1017,6 +1017,10 @@ mod roster_glyph_tests {
             assert!(!g.2.is_empty(), "{v:?} says nothing");
         }
         assert_eq!(presence_glyph(Presence::Away, Liveness::Up { rtt_ms: 5 }, &log).2, "away");
+        // A CLI peer's paused session says so, not that it is connecting.
+        let paused = presence_glyph(Presence::Ready, Liveness::Unreachable, &log);
+        assert_ne!(paused.0, ok.0, "an unreachable session shown as an answering link");
+        assert_eq!(paused.2, "unreachable");
     }
 }
 
