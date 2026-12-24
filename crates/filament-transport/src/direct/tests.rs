@@ -448,8 +448,9 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
         let data_bound = send_lock_budget(KIND_DATA);
         let control_bound = send_lock_budget(KIND_CONTROL);
         // Another writer holds each lane's lock for longer than either bound
-        // (data rides its own lane on a primary link, `frame_lane`).
-        let held_data = dt.bulk_lane().await.expect("data lane").lock().await;
+        // (data rides its own lane on a primary link, `frame_lane`: the
+        // stream of the sid written below, `DataStreams`).
+        let held_data = dt.data_stream(0x8000_0001).await.expect("data lane").lock_owned().await;
         let held = dt.send.lock().await;
         let t0 = crate::clock::Instant::now();
         let r = ours.send_frame(0x8000_0001, 0, b"queued").await;
@@ -1271,4 +1272,127 @@ async fn a_link_survives_its_accepting_end_changing_address() {
     })
     .await
     .expect("the rebind test did not finish within 60 s");
+}
+
+/// A UDP path with a bottleneck, in user space: what `near` sends to the
+/// shaper's address goes to `far` at `bytes_per_sec`, in order, the queue
+/// unbounded (the gate's tbf queue, without its drop); the reverse direction
+/// is not shaped. Like the slow-link gate's shaped member-to-member path.
+struct Shaper {
+    addr: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Shaper {
+    async fn start(far_port: u16, bytes_per_sec: u64) -> Self {
+        let far = SocketAddr::from(([127, 0, 0, 1], far_port));
+        let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("shaper outside"));
+        let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("shaper inside"));
+        let addr = outside.local_addr().expect("shaper addr");
+        let near = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+        let (q_tx, mut q_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let read_near = {
+            let (outside, near) = (outside.clone(), near.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, from)) = outside.recv_from(&mut buf).await {
+                    *near.lock().unwrap() = Some(from);
+                    let _ = q_tx.send(buf[..n].to_vec());
+                }
+            })
+        };
+        let pace = {
+            let inside = inside.clone();
+            tokio::spawn(async move {
+                let mut next = tokio::time::Instant::now();
+                while let Some(d) = q_rx.recv().await {
+                    let now = tokio::time::Instant::now();
+                    if next < now {
+                        next = now;
+                    }
+                    // allowance: time (the bottleneck's rate is the subject)
+                    tokio::time::sleep_until(next).await;
+                    let _ = inside.send_to(&d, far).await;
+                    next += std::time::Duration::from_nanos(d.len() as u64 * 1_000_000_000 / bytes_per_sec);
+                }
+            })
+        };
+        let read_far = {
+            let (inside, outside, near) = (inside.clone(), outside.clone(), near.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, _)) = inside.recv_from(&mut buf).await {
+                    let to = *near.lock().unwrap();
+                    if let Some(to) = to {
+                        let _ = outside.send_to(&buf[..n], to).await;
+                    }
+                }
+            })
+        };
+        Self { addr, tasks: vec![read_near, pace, read_far] }
+    }
+}
+
+impl Drop for Shaper {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// The slow-link gate's held shell beside a bulk exec, in one process: one
+/// stream of a link queues a megabyte of data, then another stream of the
+/// same link sends a few bytes (a keystroke's echo). On a 1 Mbit/s path the
+/// megabyte takes eight seconds; the few bytes must not wait for it.
+///
+/// They did: every stream's data rode one QUIC stream (the data lane), and
+/// quinn takes a megabyte into a stream's send buffer at once, so the echo
+/// queued behind all of it. A shell beside a bulk exec stopped echoing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streams_few_bytes_do_not_wait_behind_another_streams_bulk() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (a_ep, _) = bind_endpoint().expect("sender endpoint");
+        let (b_ep, b_port) = bind_endpoint().expect("receiver endpoint");
+        let shaper = Shaper::start(b_port, 125_000).await;
+        let dialing = a_ep.connect(shaper.addr, "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+        );
+        let tkey = transport_key("lanes-secret");
+        let (a_auth, b_auth) = tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false));
+        let (a_s, a_r) = a_auth.expect("sender auth");
+        let (b_s, b_r) = b_auth.expect("receiver auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = make_transport("b".into(), a_conn, a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let _b = make_transport("a".into(), b_conn, b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
+
+        // The bulk: a megabyte on stream 1, written as fast as the link takes it.
+        let chunk = vec![7u8; 16 * 1024];
+        for i in 0..64u64 {
+            a.send_frame(1, i * chunk.len() as u64, &chunk).await.expect("bulk frame");
+        }
+        // The echo, on stream 2, after the bulk is queued.
+        let sent = crate::clock::Instant::now();
+        a.send_frame(2, 0, b"echo").await.expect("echo frame");
+        let arrived = loop {
+            let ev = b_rx.recv().await.expect("receiver events");
+            let ev = match ev {
+                crate::net::Ev::Sourced { inner, .. } => *inner,
+                other => other,
+            };
+            if let crate::net::Ev::Chunk(_, 2, _, data) = ev {
+                assert_eq!(&data[..], b"echo");
+                break sent.elapsed();
+            }
+        };
+        assert!(
+            arrived < std::time::Duration::from_secs(3),
+            "stream 2's four bytes took {arrived:?}: they waited behind stream 1's megabyte (8 s at 1 Mbit/s)"
+        );
+    })
+    .await
+    .expect("the lanes test did not finish within 60 s");
 }

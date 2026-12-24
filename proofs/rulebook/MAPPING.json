@@ -934,6 +934,25 @@
           "why": "a quinn endpoint moved to another socket: a path change made outside the path socket"
         }
       ]
+    },
+    "data_stream": {
+      "says": "Which QUIC stream a direct link data-lane write rides: the stream of its own L2 stream (sid), so one stream queued bulk never delays another stream bytes (a shell echo beside an exec output). Order holds within a sid.",
+      "model": null,
+      "model_gap": "transport scheduling is below the rule-book model; held by crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk (a 1 Mbit/s user-space bottleneck) and the slow-link gate S2",
+      "code": [
+        "crates/filament-transport/src/direct.rs::stream_for"
+      ],
+      "guard": "crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "open_uni\\(",
+          "allow": [
+            "crates/filament-transport/src/direct.rs"
+          ],
+          "why": "a data stream opened outside DataStreams: data that can queue behind another stream again"
+        }
+      ]
     }
   },
   "observations": {
