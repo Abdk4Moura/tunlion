@@ -27,4 +27,4 @@ mod race_tests;
 #[cfg(test)]
 mod socket_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

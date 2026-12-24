@@ -111,6 +111,15 @@ struct Candidate {
     copied: u64,
 }
 
+/// Which path a peer's datagrams go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Direct,
+    Relay,
+    /// Neither is trusted: both carry them.
+    Both,
+}
+
 /// Where a datagram from some address belongs.
 #[derive(Debug, PartialEq, Eq)]
 enum Owner {
@@ -438,6 +447,22 @@ impl PathSocket {
     pub(crate) fn current(&self, stable: SocketAddr) -> SocketAddr {
         let paths = self.paths.lock().expect("paths");
         paths.index_of(stable).map_or(stable, |i| paths.peers[i].current)
+    }
+
+    /// Keep a relay path warm under every session of this socket, over the
+    /// allocation `pool` holds.
+    pub(crate) fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
+        let _ = pool;
+    }
+
+    /// The path the peer quinn knows at `stable` is sent on.
+    pub(crate) fn route(&self, _stable: SocketAddr) -> Route {
+        Route::Direct
+    }
+
+    /// Whether the peer's relay path is validated and answering.
+    pub(crate) fn relay_trusted(&self, _stable: SocketAddr) -> bool {
+        false
     }
 
     fn send_probe(&self, out: Out) {

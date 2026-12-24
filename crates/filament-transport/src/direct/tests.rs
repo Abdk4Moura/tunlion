@@ -1458,3 +1458,308 @@ async fn input_written_before_a_pty_close_arrives_before_it() {
     .await
     .expect("the pty-close test did not finish within 60 s");
 }
+
+/// The direct path between two ends, in user space, with a switch: what one
+/// end sends to the gate's address goes to the other end and back, until
+/// `silence` drops everything both ways (a path that stopped answering:
+/// Wi-Fi gone, a firewall, a NAT that forgot the mapping); `restore` carries
+/// it again. Counts the bytes it carried, so a test can see which path the
+/// session rides.
+struct Gate {
+    addr: SocketAddr,
+    silent: Arc<AtomicBool>,
+    carried: Arc<std::sync::atomic::AtomicU64>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Gate {
+    async fn start(far_port: u16) -> Self {
+        let far = SocketAddr::from(([127, 0, 0, 1], far_port));
+        let outside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("gate outside"));
+        let inside = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("gate inside"));
+        let addr = outside.local_addr().expect("gate addr");
+        let near = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+        let silent = Arc::new(AtomicBool::new(false));
+        let carried = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let forward = |from: Arc<tokio::net::UdpSocket>, to: Arc<tokio::net::UdpSocket>, outward: bool| {
+            let (near, silent, carried) = (near.clone(), silent.clone(), carried.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, src)) = from.recv_from(&mut buf).await {
+                    let dest = if outward {
+                        *near.lock().unwrap() = Some(src);
+                        Some(far)
+                    } else {
+                        *near.lock().unwrap()
+                    };
+                    if silent.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Some(dest) = dest {
+                        carried.fetch_add(n as u64, Ordering::Relaxed);
+                        let _ = to.send_to(&buf[..n], dest).await;
+                    }
+                }
+            })
+        };
+        let tasks = vec![forward(outside.clone(), inside.clone(), true), forward(inside, outside, false)];
+        Self { addr, silent, carried, tasks }
+    }
+
+    fn silence(&self) {
+        self.silent.store(true, Ordering::Relaxed);
+    }
+
+    fn restore(&self) {
+        self.silent.store(false, Ordering::Relaxed);
+    }
+
+    fn carried(&self) -> u64 {
+        self.carried.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// A warm relay for one end: an allocation on the in-process TURN server,
+/// held as the daemon holds its one (`RelayPool`).
+async fn warm_relay_pool(turn: SocketAddr) -> crate::relay::pool::RelayPool {
+    use crate::relay::servers::{Leg, RelayName, RelayServer};
+    let creds = crate::relay::tests::creds(std::time::Duration::from_secs(600));
+    let socket = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::relay::socket::RelaySocket::allocate(turn, creds.clone()),
+    )
+    .await
+    .expect("no allocation within 10 s")
+    .expect("allocate");
+    let pool = crate::relay::pool::RelayPool::default();
+    pool.set(Some(crate::relay::path::RelayPath {
+        socket,
+        server: RelayServer {
+            name: RelayName::of_host("127.0.0.1"),
+            host: "127.0.0.1".into(),
+            port: turn.port(),
+            leg: Leg::Udp,
+            url: format!("turn:{turn}?transport=udp"),
+            creds,
+        },
+    }));
+    pool
+}
+
+/// Two ends of one direct link through a [`Gate`], each with a warm relay
+/// path under the same connection, and a stream open from the accepting end.
+struct TwoPaths {
+    _turn: webrtc::turn::server::Server,
+    gate: Gate,
+    a_ep: quinn::Endpoint,
+    b_ep: quinn::Endpoint,
+    a_conn: quinn::Connection,
+    b_conn: quinn::Connection,
+    a_paths: Arc<path_socket::PathSocket>,
+    b_paths: Arc<path_socket::PathSocket>,
+    _transports: (Arc<dyn Transport>, Arc<dyn Transport>),
+}
+
+impl TwoPaths {
+    async fn start(secret: &str) -> Self {
+        let (turn, turn_addr) = crate::relay::tests::server().await;
+        let (a_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (b_ep, b_port) = bind_endpoint().expect("acceptor endpoint");
+        let gate = Gate::start(b_port).await;
+        let dialing = a_ep.connect(gate.addr, "filament-direct").expect("connect");
+        let (a_conn, b_conn) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                async { dialing.await.expect("dial handshake") },
+                async { b_ep.accept().await.expect("accept").await.expect("accept handshake") },
+            )
+        })
+        .await
+        .expect("no handshake within 10 s");
+        let tkey = transport_key(secret);
+        let (a_auth, b_auth) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(authenticate(&a_conn, &tkey, true), authenticate(&b_conn, &tkey, false))
+        })
+        .await
+        .expect("no authentication within 10 s");
+        let (a_s, a_r) = a_auth.expect("dialer auth");
+        let (b_s, b_r) = b_auth.expect("acceptor auth");
+        let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(a_ep.clone()), true, None);
+        let b = make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(b_ep.clone()), true, None);
+        let a_paths = path_socket::of(&a_ep, a_conn.remote_address()).expect("the dialer's path socket");
+        let b_paths = path_socket::of(&b_ep, b_conn.remote_address()).expect("the acceptor's path socket");
+        a_paths.warm_relay(warm_relay_pool(turn_addr).await);
+        b_paths.warm_relay(warm_relay_pool(turn_addr).await);
+        let me = Self { _turn: turn, gate, a_ep, b_ep, a_conn, b_conn, a_paths, b_paths, _transports: (a, b) };
+        assert!(
+            within(|| me.relay_trusted(), 10_000).await,
+            "the relay path was not warm on both ends within 10 s (a relay validated under the session)"
+        );
+        me
+    }
+
+    fn route(&self) -> (path_socket::Route, path_socket::Route) {
+        (
+            self.a_paths.route(self.a_conn.remote_address()),
+            self.b_paths.route(self.b_conn.remote_address()),
+        )
+    }
+
+    fn relay_trusted(&self) -> bool {
+        self.a_paths.relay_trusted(self.a_conn.remote_address())
+            && self.b_paths.relay_trusted(self.b_conn.remote_address())
+    }
+
+    /// One session all along: neither connection closed, each endpoint
+    /// carried exactly one connection, and the connection is the one the
+    /// handshake made.
+    fn assert_one_session(&self, a_id: usize, b_id: usize) {
+        assert!(self.a_conn.close_reason().is_none(), "the dialer's connection closed: {:?}", self.a_conn.close_reason());
+        assert!(self.b_conn.close_reason().is_none(), "the acceptor's connection closed: {:?}", self.b_conn.close_reason());
+        assert_eq!((self.a_conn.stable_id(), self.b_conn.stable_id()), (a_id, b_id), "a new connection replaced the session");
+        assert_eq!(
+            (self.a_ep.open_connections(), self.b_ep.open_connections()),
+            (1, 1),
+            "a new link was built beside the session"
+        );
+    }
+}
+
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// The durable session's step 2 (docs/design/durable-peer-session.md 6.2,
+/// 6.3): the direct path goes silent in the middle of a stream, and the
+/// stream carries on over the warm relay path under the same QUIC
+/// connection, every byte in order, with no handshake and no new link.
+///
+/// Before, a link was one path: a direct link whose path went silent idled
+/// out, and everything on it died with it; the relay was only ever a new
+/// link built after the verdict said Down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_continues_over_the_relay_when_the_direct_path_goes_silent() {
+    use sha2::Digest;
+    const STEP: std::time::Duration = std::time::Duration::from_secs(15);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let p = TwoPaths::start("failover-secret").await;
+        let ids = (p.a_conn.stable_id(), p.b_conn.stable_id());
+        assert_eq!(
+            p.route(),
+            (path_socket::Route::Direct, path_socket::Route::Direct),
+            "a validated, answering direct path carries the session"
+        );
+        let (mut a_send, mut a_recv) = tokio::time::timeout(STEP, p.a_conn.open_bi())
+            .await
+            .expect("no stream opened within the step")
+            .expect("open stream");
+        tokio::time::timeout(STEP, a_send.write_all(b"hello")).await.expect("hello not written").expect("write hello");
+        let (mut b_send, mut b_recv) = tokio::time::timeout(STEP, p.b_conn.accept_bi())
+            .await
+            .expect("no stream within the step")
+            .expect("accept stream");
+        let mut hello = [0u8; 5];
+        tokio::time::timeout(STEP, b_recv.read_exact(&mut hello)).await.expect("hello not read").expect("read hello");
+
+        let data = pattern(4 * 1024 * 1024, 0x5eed);
+        let half = data.len() / 2;
+        let mut got = vec![0u8; data.len()];
+        let (wrote, read) = tokio::join!(
+            tokio::time::timeout(STEP, b_send.write_all(&data[..half])),
+            tokio::time::timeout(STEP, a_recv.read_exact(&mut got[..half])),
+        );
+        wrote.expect("the first half was not written").expect("write first half");
+        read.expect("the first half did not arrive").expect("read first half");
+
+        p.gate.silence();
+        let (wrote, read) = tokio::join!(
+            async {
+                tokio::time::timeout(STEP, b_send.write_all(&data[half..])).await?.expect("write second half");
+                b_send.finish().expect("finish");
+                Ok::<_, tokio::time::error::Elapsed>(())
+            },
+            tokio::time::timeout(STEP, a_recv.read_exact(&mut got[half..])),
+        );
+        wrote.expect("the second half was not written after the direct path went silent");
+        read.expect("the stream delivered nothing more after the direct path went silent")
+            .expect("read second half");
+        assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived, in order");
+        assert_eq!(
+            p.route(),
+            (path_socket::Route::Relay, path_socket::Route::Relay),
+            "both ends send on the relay while the direct path is silent"
+        );
+        p.assert_one_session(ids.0, ids.1);
+    })
+    .await
+    .expect("the failover test did not finish within 90 s");
+}
+
+/// The other half of step 2: once the direct path answers again the session
+/// goes back to it, under the same connection, and bulk rides it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_returns_to_the_direct_path_when_it_answers_again() {
+    use sha2::Digest;
+    const STEP: std::time::Duration = std::time::Duration::from_secs(15);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let p = TwoPaths::start("return-secret").await;
+        let ids = (p.a_conn.stable_id(), p.b_conn.stable_id());
+        p.gate.silence();
+        assert!(
+            within(|| p.route() == (path_socket::Route::Relay, path_socket::Route::Relay), STEP.as_millis() as u64).await,
+            "both ends did not move to the relay within {STEP:?} of the direct path going silent: {:?}",
+            p.route()
+        );
+        p.gate.restore();
+        assert!(
+            within(|| p.route() == (path_socket::Route::Direct, path_socket::Route::Direct), STEP.as_millis() as u64).await,
+            "both ends did not return to the direct path within {STEP:?} of it answering again: {:?}",
+            p.route()
+        );
+
+        let data = pattern(1024 * 1024, 0xd1ec7);
+        let before = p.gate.carried();
+        let (_, got) = tokio::time::timeout(STEP, async {
+            tokio::join!(
+                async {
+                    let mut s = p.b_conn.open_uni().await.expect("open");
+                    s.write_all(&data).await.expect("write");
+                    s.finish().expect("finish");
+                },
+                async {
+                    let mut r = p.a_conn.accept_uni().await.expect("accept stream");
+                    r.read_to_end(data.len() + 1).await.expect("read")
+                },
+            )
+        })
+        .await
+        .expect("a megabyte did not cross the restored direct path within the step");
+        assert_eq!(sha2::Sha256::digest(&got), sha2::Sha256::digest(&data), "every byte arrived");
+        let carried = p.gate.carried() - before;
+        assert!(
+            carried >= data.len() as u64,
+            "the direct path carried {carried} bytes of a {} byte transfer after the return: the bulk stayed on the relay",
+            data.len()
+        );
+        p.assert_one_session(ids.0, ids.1);
+    })
+    .await
+    .expect("the return test did not finish within 90 s");
+}
