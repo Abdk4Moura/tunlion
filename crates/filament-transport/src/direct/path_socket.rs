@@ -40,6 +40,21 @@
 //!   replaced by the one the kernel routes ([`Paths::send_source`]); the peer's
 //!   socket then sees us at a new address and validates it.
 //!
+//! - **The warm relay** (design 6.2, 6.3; owner decisions 3 and 7). A
+//!   session's second path is our relay allocation to the peer's relayed
+//!   address, under the same QUIC connection: a view of the allocation is
+//!   one more socket of this path socket ([`PathSocket::warm_relay`]). Each
+//!   end announces its relayed address in a MACed probe; the other end makes
+//!   the view and challenges it. Every [`PROBE_EVERY`] each path of a session
+//!   is challenged, and an answer, however late, trusts it for [`TRUST_FOR`]
+//!   ([`Trust::path_trusted`]). [`best_path`] sends on the direct path while
+//!   it is trusted, on the relay when only the relay is, on both when
+//!   neither is. A switch is a path event: no handshake, no new link, and
+//!   the connection's liveness (its idle timer, its heartbeats) is the
+//!   session's, carried by whichever path answers. At the switch the newest
+//!   small datagrams go again on the new path, so each end hears an
+//!   acknowledgement at once instead of after quinn's backed-off probe timer.
+//!
 //! Probes are datagrams with the QUIC fixed bit clear. The endpoint does not
 //! grease that bit (`bind_endpoint`), so no QUIC packet to it has it clear and
 //! quinn drops any probe it is handed as malformed, without an answer.
@@ -49,8 +64,9 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{ready, Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
@@ -68,9 +84,23 @@ const PROBE_FIRST: u8 = 0x80;
 const PROBE_MARK: &[u8; 4] = b"tnlp";
 const CHALLENGE: u8 = 1;
 const ANSWER: u8 = 2;
+/// The sender's relayed address, for the peer's relay path to it.
+const RELAYED: u8 = 3;
 const NONCE_LEN: usize = 16;
 const MAC_LEN: usize = 32;
 const PROBE_LEN: usize = 1 + PROBE_MARK.len() + 1 + NONCE_LEN + MAC_LEN;
+/// An address in a probe: the IPv6 (or v4-mapped) address and the port.
+const ADDR_LEN: usize = 18;
+/// Every path of a session is challenged this often: the link heartbeat's
+/// beat (`filament_proto::link_liveness`).
+pub(crate) const PROBE_EVERY: Duration = Duration::from_secs(2);
+/// An answer trusts its path this long (Tailscale's `trustUDPAddrDuration`):
+/// three challenges, so one lost answer or a queue that grew by a few
+/// seconds does not move the session.
+pub(crate) const TRUST_FOR: Duration = Duration::from_millis(6_500);
+/// Challenges a path remembers, so an answer that comes late (a slow path,
+/// not a dead one) still counts: [`TRUST_FOR`] and more of [`PROBE_EVERY`]s.
+const ASKED_MAX: usize = 8;
 /// A candidate is challenged again when it is still sending and its last
 /// challenge is this old (the answer may have been lost in a full queue).
 const CHALLENGE_EVERY: Duration = Duration::from_millis(500);
@@ -87,6 +117,85 @@ const GONE_MAX: usize = 8;
 const RECENT_MAX: usize = 16;
 const RECENT_LEN: usize = 256;
 
+/// Which of the path socket's sockets a path is on.
+type Slot = usize;
+/// The endpoint's own socket: the direct path.
+const PRIMARY: Slot = 0;
+
+/// Which path a peer's datagrams go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Direct,
+    Relay,
+    /// Neither is trusted: both carry them.
+    Both,
+}
+
+/// THE decision of which path carries a session's datagrams: the direct
+/// path while it is trusted (validated and answering), the relay path when
+/// only the relay is, both when neither is (as Tailscale's
+/// `addrForSendLocked` sends to the UDP address and DERP both). `relay` is
+/// the relay path's trust, `None` without one.
+pub(crate) fn best_path(direct: bool, relay: Option<bool>) -> Route {
+    match relay {
+        None => Route::Direct,
+        Some(_) if direct => Route::Direct,
+        Some(true) => Route::Relay,
+        Some(false) => Route::Both,
+    }
+}
+
+/// A path's trust: the challenges out on it and until when its last answer
+/// vouches for it.
+#[derive(Default)]
+struct Trust {
+    until: Option<Instant>,
+    asked: VecDeque<[u8; NONCE_LEN]>,
+}
+
+impl Trust {
+    /// THE decision whether a path is trusted: an answer to one of our
+    /// challenges on it arrived within [`TRUST_FOR`]. A slow path's late
+    /// answer counts as much as a fast one's; only silence lets trust lapse.
+    fn path_trusted(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    /// A new challenge for the path.
+    fn ask(&mut self) -> [u8; NONCE_LEN] {
+        let nonce = fresh_nonce();
+        if self.asked.len() >= ASKED_MAX {
+            self.asked.pop_front();
+        }
+        self.asked.push_back(nonce);
+        nonce
+    }
+
+    /// The answer to `nonce` arrived on the path: trusted from now, if it
+    /// was one of ours.
+    fn answered(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> bool {
+        let Some(i) = self.asked.iter().position(|n| n == nonce) else { return false };
+        self.asked.remove(i);
+        self.proven(now);
+        true
+    }
+
+    /// The path proved itself now (an answer, or the handshake on it).
+    fn proven(&mut self, now: Instant) {
+        self.until = Some(now + TRUST_FOR);
+    }
+}
+
+/// A session's relay path: our allocation to the peer's relayed address.
+struct Relay {
+    /// The peer's relayed address, from its announce.
+    theirs: SocketAddr,
+    /// The slot of the view of our allocation that carries the path, the
+    /// peer address it was made for, and the allocation (its address: the
+    /// view in the slot keeps it alive, so the address names it).
+    view: Option<(Slot, SocketAddr, usize)>,
+    trust: Trust,
+}
 /// A peer as this socket knows it.
 struct Peer {
     /// The address quinn knows the peer by.
@@ -99,6 +208,34 @@ struct Peer {
     candidate: Option<Candidate>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
+    /// The direct path's (`current`) trust.
+    direct: Trust,
+    /// The warm relay path, once the peer announced its relayed address.
+    relay: Option<Relay>,
+    /// The route its datagrams took last ([`best_path`]).
+    route: Route,
+}
+
+impl Peer {
+    fn route_now(&self, now: Instant) -> Route {
+        let relay = self.relay.as_ref().filter(|r| r.view.is_some()).map(|r| r.trust.path_trusted(now));
+        best_path(self.direct.path_trusted(now), relay)
+    }
+
+    /// The relay path's slot and address, once it has a view.
+    fn relay_path(&self) -> Option<(Slot, SocketAddr)> {
+        self.relay.as_ref().and_then(|r| r.view.as_ref().map(|(slot, _, _)| (*slot, r.theirs)))
+    }
+
+    /// Where datagrams on `route` go: (slot, address).
+    fn targets(&self, route: Route) -> Vec<(Slot, SocketAddr)> {
+        let direct = (PRIMARY, self.current);
+        match (route, self.relay_path()) {
+            (Route::Direct, _) | (_, None) => vec![direct],
+            (Route::Relay, Some(r)) => vec![r],
+            (Route::Both, Some(r)) => vec![direct, r],
+        }
+    }
 }
 
 struct Candidate {
@@ -109,15 +246,6 @@ struct Candidate {
     challenged: Option<Instant>,
     heard: u64,
     copied: u64,
-}
-
-/// Which path a peer's datagrams go on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    Direct,
-    Relay,
-    /// Neither is trusted: both carry them.
-    Both,
 }
 
 /// Where a datagram from some address belongs.
@@ -133,6 +261,7 @@ enum Owner {
 
 /// A probe to write once the table's lock is released.
 struct Out {
+    slot: Slot,
     to: SocketAddr,
     from: Option<IpAddr>,
     bytes: Vec<u8>,
@@ -145,29 +274,74 @@ struct Paths {
 }
 
 fn probe_mac(key: &[u8; 32], kind: u8, nonce: &[u8; NONCE_LEN]) -> [u8; MAC_LEN] {
-    let mut msg = [0u8; 1 + NONCE_LEN];
-    msg[0] = kind;
-    msg[1..].copy_from_slice(nonce);
+    probe_mac_with(key, kind, nonce, &[])
+}
+
+fn probe_mac_with(key: &[u8; 32], kind: u8, nonce: &[u8; NONCE_LEN], body: &[u8]) -> [u8; MAC_LEN] {
+    let mut msg = Vec::with_capacity(1 + NONCE_LEN + body.len());
+    msg.push(kind);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(body);
     super::hmac_sha256_raw(key, &msg)
 }
 
 fn probe(kind: u8, nonce: &[u8; NONCE_LEN], key: &[u8; 32]) -> [u8; PROBE_LEN] {
     let mut b = [0u8; PROBE_LEN];
-    b[0] = PROBE_FIRST;
-    b[1..5].copy_from_slice(PROBE_MARK);
-    b[5] = kind;
-    b[6..6 + NONCE_LEN].copy_from_slice(nonce);
-    b[6 + NONCE_LEN..].copy_from_slice(&probe_mac(key, kind, nonce));
+    b.copy_from_slice(&probe_with(kind, nonce, &[], key));
+    b
+}
+
+/// A probe carrying `body` between its nonce and its MAC.
+fn probe_with(kind: u8, nonce: &[u8; NONCE_LEN], body: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(PROBE_LEN + body.len());
+    b.push(PROBE_FIRST);
+    b.extend_from_slice(PROBE_MARK);
+    b.push(kind);
+    b.extend_from_slice(nonce);
+    b.extend_from_slice(body);
+    b.extend_from_slice(&probe_mac_with(key, kind, nonce, body));
     b
 }
 
 /// A probe's kind, nonce and MAC, or `None` for anything else.
 fn parse_probe(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8])> {
-    if seg.len() != PROBE_LEN || seg[0] != PROBE_FIRST || &seg[1..5] != PROBE_MARK {
+    let (kind, nonce, body, mac) = parse_probe_with(seg)?;
+    body.is_empty().then_some((kind, nonce, mac))
+}
+
+/// A probe's kind, nonce, body and MAC: the plain ones, and an announce of
+/// a relayed address.
+fn parse_probe_with(seg: &[u8]) -> Option<(u8, [u8; NONCE_LEN], &[u8], &[u8])> {
+    if seg.len() < PROBE_LEN || seg[0] != PROBE_FIRST || &seg[1..5] != PROBE_MARK {
+        return None;
+    }
+    let body_len = match seg[5] {
+        RELAYED => ADDR_LEN,
+        _ => 0,
+    };
+    if seg.len() != PROBE_LEN + body_len {
         return None;
     }
     let nonce: [u8; NONCE_LEN] = seg[6..6 + NONCE_LEN].try_into().ok()?;
-    Some((seg[5], nonce, &seg[6 + NONCE_LEN..]))
+    let body_at = 6 + NONCE_LEN;
+    Some((seg[5], nonce, &seg[body_at..body_at + body_len], &seg[body_at + body_len..]))
+}
+
+fn addr_bytes(a: SocketAddr) -> [u8; ADDR_LEN] {
+    let ip = match a.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) => v6,
+    };
+    let mut b = [0u8; ADDR_LEN];
+    b[..16].copy_from_slice(&ip.octets());
+    b[16..].copy_from_slice(&a.port().to_be_bytes());
+    b
+}
+
+fn addr_from(b: &[u8]) -> Option<SocketAddr> {
+    let octets: [u8; 16] = b.get(..16)?.try_into().ok()?;
+    let port = u16::from_be_bytes(b.get(16..ADDR_LEN)?.try_into().ok()?);
+    Some(SocketAddr::new(IpAddr::V6(octets.into()).to_canonical(), port))
 }
 
 /// The destination connection ID of a QUIC packet to this endpoint.
@@ -209,14 +383,30 @@ impl Paths {
                 self.cids.retain(|(_, s)| *s != old.stable);
             }
         }
-        self.peers.push_back(Peer { stable, current: stable, key: None, candidate: None, recent: VecDeque::new() });
+        self.peers.push_back(Peer {
+            stable,
+            current: stable,
+            key: None,
+            candidate: None,
+            recent: VecDeque::new(),
+            direct: Trust::default(),
+            relay: None,
+            route: Route::Direct,
+        });
         self.peers.len() - 1
     }
 
     /// THE decision of which peer a datagram from `from` belongs to: its
     /// current path, another address of a known peer (its connection ID, or
     /// the stable address it left), or none.
-    fn datagram_peer(&self, from: SocketAddr, seg: &[u8]) -> Owner {
+    fn datagram_peer(&self, slot: Slot, from: SocketAddr, seg: &[u8]) -> Owner {
+        if slot != PRIMARY {
+            // A relay view receives only what its peer sends.
+            return match self.peers.iter().position(|p| p.relay_path().is_some_and(|(s, _)| s == slot)) {
+                Some(i) => Owner::Current(i),
+                None => Owner::Stranger,
+            };
+        }
         if let Some(i) = self.peers.iter().position(|p| p.current == from) {
             return Owner::Current(i);
         }
@@ -250,13 +440,14 @@ impl Paths {
     /// datagrams the old path swallowed, within the anti-amplification bound.
     fn arrived(
         &mut self,
+        slot: Slot,
         from: SocketAddr,
         local: Option<IpAddr>,
         seg: &[u8],
         len: usize,
         now: Instant,
     ) -> (SocketAddr, Vec<Out>) {
-        match self.datagram_peer(from, seg) {
+        match self.datagram_peer(slot, from, seg) {
             Owner::Stranger => (from, Vec::new()),
             Owner::Current(i) => {
                 let stable = self.peers[i].stable;
@@ -288,7 +479,7 @@ impl Paths {
                 if let Some(key) = key {
                     if c.challenged.is_none_or(|t| now.duration_since(t) >= CHALLENGE_EVERY) {
                         c.challenged = Some(now);
-                        out.push(Out { to: from, from: local, bytes: probe(CHALLENGE, &c.nonce, &key).to_vec() });
+                        out.push(Out { slot, to: from, from: local, bytes: probe(CHALLENGE, &c.nonce, &key).to_vec() });
                     }
                 }
                 if fresh {
@@ -298,7 +489,7 @@ impl Paths {
                             break;
                         }
                         c.copied = after;
-                        out.push(Out { to: from, from: local, bytes: bytes.clone() });
+                        out.push(Out { slot, to: from, from: local, bytes: bytes.clone() });
                     }
                 }
                 (stable, out)
@@ -306,58 +497,167 @@ impl Paths {
         }
     }
 
-    /// A probe arrived from `from` on `local`: the answer to send, for a
-    /// challenge under one of our sessions' keys.
+    /// A probe arrived from `from` on `slot` and `local`: what to send (the
+    /// answer to a challenge under one of our sessions' keys; the datagrams a
+    /// switch of route sends again), and whether a peer announced a new
+    /// relayed address (its relay path is to be made).
+    #[allow(clippy::too_many_arguments)]
     fn probed(
         &mut self,
+        slot: Slot,
         from: SocketAddr,
         local: Option<IpAddr>,
         kind: u8,
         nonce: &[u8; NONCE_LEN],
+        body: &[u8],
         mac: &[u8],
-    ) -> Option<Out> {
+        now: Instant,
+    ) -> (Vec<Out>, bool) {
         match kind {
             CHALLENGE => {
                 let key = self
                     .peers
                     .iter()
                     .filter_map(|p| p.key)
-                    .find(|k| super::ct_eq(&probe_mac(k, CHALLENGE, nonce), mac))?;
-                Some(Out { to: from, from: local, bytes: probe(ANSWER, nonce, &key).to_vec() })
+                    .find(|k| super::ct_eq(&probe_mac(k, CHALLENGE, nonce), mac));
+                let out = key.map(|key| Out { slot, to: from, from: local, bytes: probe(ANSWER, nonce, &key).to_vec() });
+                (out.into_iter().collect(), false)
             }
             ANSWER => {
-                self.validated(from, nonce, mac);
-                None
+                let i = if slot == PRIMARY { self.validated(from, nonce, mac, now) } else { None };
+                match i.or_else(|| self.answered(slot, from, nonce, mac, now)) {
+                    Some(i) => (self.rerouted(i, now), false),
+                    None => (Vec::new(), false),
+                }
             }
-            _ => None,
+            RELAYED => (Vec::new(), self.announced(nonce, body, mac)),
+            _ => (Vec::new(), false),
         }
+    }
+
+    /// An answer on a session's path (`slot`, `from`): its trust, and the
+    /// peer it is of.
+    fn answered(&mut self, slot: Slot, from: SocketAddr, nonce: &[u8; NONCE_LEN], mac: &[u8], now: Instant) -> Option<usize> {
+        let i = self.peers.iter().position(|p| {
+            p.key.is_some_and(|k| super::ct_eq(&probe_mac(&k, ANSWER, nonce), mac))
+                && ((slot == PRIMARY && p.current == from) || p.relay_path() == Some((slot, from)))
+        })?;
+        let peer = &mut self.peers[i];
+        let trust = if slot == PRIMARY { &mut peer.direct } else { &mut peer.relay.as_mut()?.trust };
+        trust.answered(nonce, now).then_some(i)
+    }
+
+    /// A peer announced its relayed address under its session's key: the
+    /// address its relay path goes to. True when that is new (a view is to
+    /// be made for it).
+    fn announced(&mut self, nonce: &[u8; NONCE_LEN], body: &[u8], mac: &[u8]) -> bool {
+        let Some(theirs) = addr_from(body) else { return false };
+        let Some(peer) = self
+            .peers
+            .iter_mut()
+            .find(|p| p.key.is_some_and(|k| super::ct_eq(&probe_mac_with(&k, RELAYED, nonce, body), mac)))
+        else {
+            return false;
+        };
+        match peer.relay.as_mut() {
+            Some(r) if r.theirs == theirs => false,
+            Some(r) => {
+                crate::hooks::debug(&format!(
+                    "tunlion: path: peer {} relayed at {theirs} (was {})",
+                    peer.stable, r.theirs
+                ));
+                r.theirs = theirs;
+                r.trust = Trust::default();
+                true
+            }
+            None => {
+                crate::hooks::debug(&format!("tunlion: path: peer {} relayed at {theirs}", peer.stable));
+                peer.relay = Some(Relay { theirs, view: None, trust: Trust::default() });
+                true
+            }
+        }
+    }
+
+    /// The route of peer `i` now, and when it changed, the newest small
+    /// datagrams sent to the peer, sent again on the new route: what the
+    /// path that stopped answering swallowed (acknowledgements, quinn's
+    /// probes), so each end hears from the other on the new path at once.
+    fn rerouted(&mut self, i: usize, now: Instant) -> Vec<Out> {
+        let peer = &mut self.peers[i];
+        let route = peer.route_now(now);
+        if route == peer.route {
+            return Vec::new();
+        }
+        crate::hooks::debug(&format!(
+            "tunlion: path: peer {} now on {route:?} (was {:?})",
+            peer.stable, peer.route
+        ));
+        let was = peer.targets(peer.route);
+        peer.route = route;
+        let mut out = Vec::new();
+        for (slot, to) in peer.targets(route).into_iter().filter(|t| !was.contains(t)) {
+            out.extend(peer.recent.iter().map(|bytes| Out { slot, to, from: None, bytes: bytes.clone() }));
+        }
+        out
+    }
+
+    /// One round of probing (every [`PROBE_EVERY`]): a challenge on each path
+    /// of every session, our relayed address `ours` announced on each, and
+    /// any route the lapse of a trust changed.
+    fn round(&mut self, ours: Option<SocketAddr>, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        for i in 0..self.peers.len() {
+            let peer = &mut self.peers[i];
+            let Some(key) = peer.key else { continue };
+            let direct = peer.current;
+            let nonce = peer.direct.ask();
+            out.push(Out { slot: PRIMARY, to: direct, from: None, bytes: probe(CHALLENGE, &nonce, &key).to_vec() });
+            let relay = peer.relay_path();
+            if let (Some((slot, to)), Some(r)) = (relay, peer.relay.as_mut()) {
+                let nonce = r.trust.ask();
+                out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key).to_vec() });
+            }
+            if let Some(ours) = ours {
+                let body = addr_bytes(ours);
+                for (slot, to) in std::iter::once((PRIMARY, direct)).chain(relay) {
+                    let bytes = probe_with(RELAYED, &fresh_nonce(), &body, &key);
+                    out.push(Out { slot, to, from: None, bytes });
+                }
+            }
+            out.extend(self.rerouted(i, now));
+        }
+        out
     }
 
     /// THE decision that a candidate becomes a peer's path: an answer from
     /// the candidate itself, to its nonce, under the session's key.
-    fn validated(&mut self, from: SocketAddr, nonce: &[u8; NONCE_LEN], mac: &[u8]) -> bool {
-        let Some(peer) = self.peers.iter_mut().find(|p| {
+    fn validated(&mut self, from: SocketAddr, nonce: &[u8; NONCE_LEN], mac: &[u8], now: Instant) -> Option<usize> {
+        let i = self.peers.iter().position(|p| {
             p.candidate.as_ref().is_some_and(|c| c.addr == from && c.nonce == *nonce)
                 && p.key.is_some_and(|k| super::ct_eq(&probe_mac(&k, ANSWER, nonce), mac))
-        }) else {
-            return false;
-        };
+        })?;
+        let peer = &mut self.peers[i];
         crate::hooks::debug(&format!(
             "tunlion: path: peer {} validated at {from} (was {})",
             peer.stable, peer.current
         ));
         peer.current = from;
         peer.candidate = None;
-        true
+        peer.direct = Trust::default();
+        peer.direct.proven(now);
+        Some(i)
     }
 
-    /// THE decision of where quinn's datagram to `dest` goes: the peer's
-    /// current (validated) path, and a copy to its unvalidated candidate
-    /// while the copies stay within the anti-amplification bound. A small
-    /// single datagram is kept for a new address's first contact.
-    fn best_path(&mut self, dest: SocketAddr, contents: &[u8], single: bool) -> (SocketAddr, Option<(SocketAddr, Option<IpAddr>)>) {
+    /// Where quinn's datagram to `dest` goes: the paths of the session's
+    /// route ([`best_path`]; the direct one is the peer's current, validated
+    /// address), and a copy to its unvalidated candidate while the copies
+    /// stay within the anti-amplification bound. A small single datagram is
+    /// kept for a new address's first contact and for a switch of route.
+    /// With them, what a switch of route sends again ([`Paths::rerouted`]).
+    fn send_to(&mut self, dest: SocketAddr, contents: &[u8], single: bool, now: Instant) -> Sends {
         let len = contents.len();
         let i = self.remember(dest);
+        let again = self.rerouted(i, now);
         let peer = &mut self.peers[i];
         if single && len <= RECENT_LEN {
             if peer.recent.len() >= RECENT_MAX {
@@ -372,22 +672,75 @@ impl Paths {
                 (c.addr, c.local)
             })
         });
-        (peer.current, copy)
+        Sends { to: peer.targets(peer.route), copy, again }
     }
+}
+
+/// Where one of quinn's datagrams goes ([`Paths::send_to`]).
+struct Sends {
+    /// The route's paths, the first one's error quinn's to see.
+    to: Vec<(Slot, SocketAddr)>,
+    /// A copy to an unvalidated candidate of the direct path.
+    copy: Option<(SocketAddr, Option<IpAddr>)>,
+    /// Datagrams a switch of route sends again.
+    again: Vec<Out>,
 }
 
 /// The socket under a direct link's quinn endpoint (see the module doc):
 /// the path table over the socket that carries the datagrams.
 pub(crate) struct PathSocket {
+    /// The endpoint's own socket ([`PRIMARY`]).
     inner: Arc<dyn AsyncUdpSocket>,
+    /// Every socket a path is on, by slot: the endpoint's own first, then
+    /// a view of our relay allocation for each relay path.
+    slots: RwLock<Vec<Option<Arc<dyn AsyncUdpSocket>>>>,
     paths: Mutex<Paths>,
     /// The address the socket had when it was made, its name in the registry.
     local: SocketAddr,
+    /// The allocation relay paths ride ([`PathSocket::warm_relay`]).
+    relay: Mutex<Option<crate::relay::pool::RelayPool>>,
+    /// The receive task's waker, for a slot added while it waits.
+    recv_waker: Mutex<Option<Waker>>,
+    /// The slot a receive looks at first, turn by turn.
+    recv_turn: AtomicUsize,
+    prober: AtomicBool,
 }
 
 impl fmt::Debug for PathSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PathSocket({:?} over {:?})", self.local, self.inner)
+    }
+}
+
+/// Names an allocation for as long as a view of it is held.
+fn allocation_id(sock: &Arc<crate::relay::socket::RelaySocket>) -> usize {
+    Arc::as_ptr(sock) as usize
+}
+
+/// Send `transmit`'s datagrams on `sock` to `to`: one at a time to a socket
+/// that takes one per send (a relay view) when quinn batched several.
+fn send_on(sock: &dyn AsyncUdpSocket, transmit: &Transmit, to: SocketAddr, src_ip: Option<IpAddr>) -> io::Result<()> {
+    let t = Transmit { destination: to, src_ip, ..*transmit };
+    match transmit.segment_size {
+        Some(size) if size < transmit.contents.len() && sock.max_transmit_segments() == 1 => {
+            for seg in transmit.contents.chunks(size) {
+                sock.try_send(&Transmit { contents: seg, segment_size: None, ..t })?;
+            }
+            Ok(())
+        }
+        _ => sock.try_send(&t),
+    }
+}
+
+/// Probe every path of the socket's sessions, every [`PROBE_EVERY`], while
+/// the socket lives.
+async fn prober(me: Weak<PathSocket>) {
+    let mut every = tokio::time::interval(PROBE_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let Some(me) = me.upgrade() else { return };
+        me.probe_round();
     }
 }
 
@@ -413,7 +766,16 @@ impl PathSocket {
     /// The path table over `inner`.
     pub(crate) fn over(inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<Self>> {
         let local = inner.local_addr()?;
-        let me = Arc::new(Self { inner, paths: Mutex::default(), local });
+        let me = Arc::new(Self {
+            slots: RwLock::new(vec![Some(inner.clone())]),
+            inner,
+            paths: Mutex::default(),
+            local,
+            relay: Mutex::default(),
+            recv_waker: Mutex::default(),
+            recv_turn: AtomicUsize::new(0),
+            prober: AtomicBool::new(false),
+        });
         let mut reg = registry().lock().expect("path sockets");
         reg.retain(|w| w.strong_count() > 0);
         reg.push(Arc::downgrade(&me));
@@ -425,22 +787,118 @@ impl PathSocket {
     }
 
     /// A session to the peer quinn knows at `stable` exported `key`: probes
-    /// for that peer can be made and answered.
-    pub(crate) fn arm(&self, stable: SocketAddr, key: [u8; 32]) {
-        let mut paths = self.paths.lock().expect("paths");
-        let i = paths.remember(stable);
-        paths.peers[i].key = Some(key);
+    /// for that peer can be made and answered, and its paths are probed. Its
+    /// direct path is trusted from now (the handshake ran on it).
+    pub(crate) fn arm(self: &Arc<Self>, stable: SocketAddr, key: [u8; 32]) {
+        {
+            let mut paths = self.paths.lock().expect("paths");
+            let i = paths.remember(stable);
+            paths.peers[i].key = Some(key);
+            paths.peers[i].direct.proven(Instant::now());
+        }
+        if !self.prober.swap(true, Ordering::Relaxed) {
+            tokio::spawn(prober(Arc::downgrade(self)));
+        }
     }
 
-    /// That session ended: its key no longer answers.
+    /// That session ended: its key no longer answers, its relay path goes.
     pub(crate) fn disarm(&self, stable: SocketAddr, key: [u8; 32]) {
         let mut paths = self.paths.lock().expect("paths");
         if let Some(i) = paths.index_of(stable) {
             if paths.peers[i].key == Some(key) {
-                paths.peers[i].key = None;
-                paths.peers[i].candidate = None;
+                let peer = &mut paths.peers[i];
+                peer.key = None;
+                peer.candidate = None;
+                peer.direct = Trust::default();
+                if let Some((slot, _, _)) = peer.relay.take().and_then(|r| r.view) {
+                    self.slots.write().expect("slots")[slot] = None;
+                }
             }
         }
+    }
+
+    /// Keep a relay path warm under every session of this socket, over the
+    /// allocation `pool` holds now (design 6.3: one refreshed allocation, a
+    /// new one added as a path and the old one removed).
+    pub(crate) fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
+        *self.relay.lock().expect("relay") = Some(pool);
+        self.probe_round();
+    }
+
+    /// Our allocation now, if a relay is kept warm and one is ready.
+    fn our_relay(&self) -> Option<Arc<crate::relay::socket::RelaySocket>> {
+        self.relay.lock().expect("relay").as_ref().and_then(|p| p.current()).map(|p| p.socket)
+    }
+
+    /// Give each session whose peer announced a relayed address a view of
+    /// our allocation to it: made when there is none, made anew when the
+    /// peer's address or our allocation changed, dropped when we have no
+    /// allocation.
+    fn reconcile_relays(&self, ours: Option<&Arc<crate::relay::socket::RelaySocket>>) {
+        let mut added = false;
+        {
+            let mut paths = self.paths.lock().expect("paths");
+            let mut slots = self.slots.write().expect("slots");
+            for peer in paths.peers.iter_mut().filter(|p| p.key.is_some()) {
+                let Some(relay) = peer.relay.as_mut() else { continue };
+                let current = match (&relay.view, ours) {
+                    (Some((_, theirs, alloc)), Some(ours)) => *alloc == allocation_id(ours) && *theirs == relay.theirs,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if current {
+                    continue;
+                }
+                if let Some((slot, _, _)) = relay.view.take() {
+                    slots[slot] = None;
+                }
+                relay.trust = Trust::default();
+                if let Some(ours) = ours {
+                    let view = ours.view(Some(relay.theirs));
+                    let slot = match slots.iter().position(Option::is_none) {
+                        Some(free) => free,
+                        None => {
+                            slots.push(None);
+                            slots.len() - 1
+                        }
+                    };
+                    slots[slot] = Some(view);
+                    relay.view = Some((slot, relay.theirs, allocation_id(ours)));
+                    added = true;
+                }
+            }
+        }
+        if added {
+            if let Some(w) = self.recv_waker.lock().expect("recv waker").as_ref() {
+                w.wake_by_ref();
+            }
+        }
+    }
+
+    /// One round of probing ([`Paths::round`]).
+    fn probe_round(&self) {
+        let ours = self.our_relay();
+        self.reconcile_relays(ours.as_ref());
+        let outs = self.paths.lock().expect("paths").round(ours.map(|s| s.relayed()), Instant::now());
+        for out in outs {
+            self.send_probe(out);
+        }
+    }
+
+    /// The route the peer quinn knows at `stable` is sent on.
+    #[cfg(test)]
+    pub(crate) fn route(&self, stable: SocketAddr) -> Route {
+        let paths = self.paths.lock().expect("paths");
+        paths.index_of(stable).map_or(Route::Direct, |i| paths.peers[i].route)
+    }
+
+    /// Whether the peer's relay path is validated and answering.
+    #[cfg(test)]
+    pub(crate) fn relay_trusted(&self, stable: SocketAddr) -> bool {
+        let paths = self.paths.lock().expect("paths");
+        paths.index_of(stable).is_some_and(|i| {
+            paths.peers[i].relay.as_ref().is_some_and(|r| r.view.is_some() && r.trust.path_trusted(Instant::now()))
+        })
     }
 
     /// The address datagrams to the peer quinn knows at `stable` go to.
@@ -449,25 +907,44 @@ impl PathSocket {
         paths.index_of(stable).map_or(stable, |i| paths.peers[i].current)
     }
 
-    /// Keep a relay path warm under every session of this socket, over the
-    /// allocation `pool` holds.
-    pub(crate) fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
-        let _ = pool;
-    }
-
-    /// The path the peer quinn knows at `stable` is sent on.
-    pub(crate) fn route(&self, _stable: SocketAddr) -> Route {
-        Route::Direct
-    }
-
-    /// Whether the peer's relay path is validated and answering.
-    pub(crate) fn relay_trusted(&self, _stable: SocketAddr) -> bool {
-        false
-    }
-
     fn send_probe(&self, out: Out) {
+        let Some(sock) = self.slot(out.slot) else { return };
         let t = Transmit { destination: out.to, ecn: None, contents: &out.bytes, segment_size: None, src_ip: out.from };
-        let _ = self.inner.try_send(&t);
+        let _ = sock.try_send(&t);
+    }
+
+    fn slot(&self, slot: Slot) -> Option<Arc<dyn AsyncUdpSocket>> {
+        self.slots.read().expect("slots").get(slot).cloned().flatten()
+    }
+}
+
+impl PathSocket {
+    /// Receive from any slot, each in turn first, so a busy direct socket
+    /// never starves the relay's: the slot and the datagram count.
+    fn poll_slots(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<(Slot, usize)>> {
+        {
+            // Before the slots are read: a slot added after it is woken for.
+            let mut w = self.recv_waker.lock().expect("recv waker");
+            if !w.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *w = Some(cx.waker().clone());
+            }
+        }
+        let slots = self.slots.read().expect("slots").clone();
+        let first = self.recv_turn.fetch_add(1, Ordering::Relaxed);
+        for k in 0..slots.len() {
+            let slot = (first + k) % slots.len();
+            if let Some(sock) = &slots[slot] {
+                if let Poll::Ready(r) = sock.poll_recv(cx, bufs, meta) {
+                    return Poll::Ready(r.map(|n| (slot, n)));
+                }
+            }
+        }
+        Poll::Pending
     }
 }
 
@@ -476,18 +953,27 @@ impl AsyncUdpSocket for PathSocket {
         self.inner.clone().create_io_poller()
     }
 
+    /// quinn's datagram to the session's route. Only the direct socket's
+    /// error is quinn's: its poller is the direct socket's, so a relay view
+    /// that cannot take a datagram now loses it, as UDP would.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let (to, copy) = self
-            .paths
-            .lock()
-            .expect("paths")
-            .best_path(
-                transmit.destination,
-                transmit.contents,
-                transmit.segment_size.is_none_or(|s| s >= transmit.contents.len()),
-            );
-        self.inner.try_send(&Transmit { destination: to, ..*transmit })?;
-        if let Some((addr, local)) = copy {
+        let sends = self.paths.lock().expect("paths").send_to(
+            transmit.destination,
+            transmit.contents,
+            transmit.segment_size.is_none_or(|s| s >= transmit.contents.len()),
+            Instant::now(),
+        );
+        for out in sends.again {
+            self.send_probe(out);
+        }
+        for (slot, to) in sends.to {
+            if slot == PRIMARY {
+                self.inner.try_send(&Transmit { destination: to, ..*transmit })?;
+            } else if let Some(sock) = self.slot(slot) {
+                let _ = send_on(sock.as_ref(), transmit, to, None);
+            }
+        }
+        if let Some((addr, local)) = sends.copy {
             let _ = self.inner.try_send(&Transmit { destination: addr, src_ip: local, ..*transmit });
         }
         Ok(())
@@ -499,9 +985,10 @@ impl AsyncUdpSocket for PathSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+        let (slot, n) = ready!(self.poll_slots(cx, bufs, meta))?;
         let now = Instant::now();
         let mut outs = Vec::new();
+        let mut announced = false;
         {
             let mut paths = self.paths.lock().expect("paths");
             for (buf, m) in bufs.iter().zip(meta.iter_mut()).take(n) {
@@ -509,20 +996,25 @@ impl AsyncUdpSocket for PathSocket {
                 let stride = m.stride.max(1);
                 let mut quic = None;
                 for seg in data.chunks(stride) {
-                    match parse_probe(seg) {
-                        Some((kind, nonce, mac)) => {
-                            outs.extend(paths.probed(m.addr, m.dst_ip, kind, &nonce, mac));
+                    match parse_probe_with(seg) {
+                        Some((kind, nonce, body, mac)) => {
+                            let (out, new) = paths.probed(slot, m.addr, m.dst_ip, kind, &nonce, body, mac, now);
+                            outs.extend(out);
+                            announced |= new;
                         }
                         None if quic.is_none() => quic = Some(seg),
                         None => {}
                     }
                 }
                 if let Some(seg) = quic {
-                    let (seen_from, out) = paths.arrived(m.addr, m.dst_ip, seg, m.len, now);
+                    let (seen_from, out) = paths.arrived(slot, m.addr, m.dst_ip, seg, m.len, now);
                     m.addr = seen_from;
                     outs.extend(out);
                 }
             }
+        }
+        if announced {
+            self.reconcile_relays(self.our_relay().as_ref());
         }
         for out in outs {
             self.send_probe(out);

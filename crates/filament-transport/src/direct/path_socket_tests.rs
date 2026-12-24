@@ -8,6 +8,13 @@ fn addr(s: &str) -> SocketAddr {
 
 const KEY: [u8; 32] = [9; 32];
 
+/// Where quinn's datagram to `dest` goes: the route's first path, and the
+/// copy to a candidate.
+fn sent(p: &mut Paths, dest: SocketAddr, contents: &[u8], single: bool) -> (SocketAddr, Option<(SocketAddr, Option<IpAddr>)>) {
+    let s = p.send_to(dest, contents, single, Instant::now());
+    (s.to[0].1, s.copy)
+}
+
 /// A short-header QUIC packet to us carrying `cid`.
 fn short(cid: [u8; CID_LEN]) -> Vec<u8> {
     let mut p = vec![0x40];
@@ -19,11 +26,11 @@ fn short(cid: [u8; CID_LEN]) -> Vec<u8> {
 /// A table that knows one peer at `old`, armed, whose packets carried `cid`.
 fn known(old: SocketAddr, cid: [u8; CID_LEN]) -> Paths {
     let mut p = Paths::default();
-    let (to, copy) = p.best_path(old, &[0u8; 100], true);
+    let (to, copy) = sent(&mut p, old, &[0u8; 100], true);
     assert_eq!((to, copy), (old, None));
     let i = p.remember(old);
     p.peers[i].key = Some(KEY);
-    assert_eq!(p.arrived(old, None, &short(cid), 60, Instant::now()).0, old);
+    assert_eq!(p.arrived(PRIMARY, old, None, &short(cid), 60, Instant::now()).0, old);
     p
 }
 
@@ -47,7 +54,7 @@ fn a_datagram_from_a_new_address_of_a_peer_is_delivered_at_once_as_that_peer() {
     let (old, new) = (addr("10.77.2.2:5000"), addr("10.77.2.3:21000"));
     let cid = [1; CID_LEN];
     let mut p = known(old, cid);
-    let (seen, out) = p.arrived(new, None, &short(cid), 1200, Instant::now());
+    let (seen, out) = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now());
     assert_eq!(seen, old, "quinn must see the peer's packet from the address it knows");
     let out = challenge(&out);
     assert_eq!(out.to, new);
@@ -58,13 +65,13 @@ fn bulk_goes_to_a_new_address_only_once_its_answer_validates_it() {
     let (old, new) = (addr("10.77.2.2:5000"), addr("10.77.2.3:21000"));
     let cid = [2; CID_LEN];
     let mut p = known(old, cid);
-    let outs = p.arrived(new, None, &short(cid), 1200, Instant::now()).1;
+    let outs = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now()).1;
     let out = challenge(&outs);
-    let (to, _) = p.best_path(old, &[0u8; 1200], false);
+    let (to, _) = sent(&mut p, old, &[0u8; 1200], false);
     assert_eq!(to, old, "an unvalidated address carried the send itself");
     let (nonce, mac) = answer_to(out, &KEY);
-    assert!(p.validated(new, &nonce, &mac));
-    assert_eq!(p.best_path(old, &[0u8; 1200], false), (new, None), "a validated address is the path, with no copy");
+    assert!(p.validated(new, &nonce, &mac, Instant::now()).is_some());
+    assert_eq!(sent(&mut p, old, &[0u8; 1200], false), (new, None), "a validated address is the path, with no copy");
 }
 
 #[test]
@@ -73,7 +80,7 @@ fn copies_to_an_unvalidated_address_stay_within_three_times_what_it_sent() {
     let cid = [3; CID_LEN];
     let mut p = known(old, cid);
     let replayed: usize = p
-        .arrived(new, None, &short(cid), 100, Instant::now())
+        .arrived(PRIMARY, new, None, &short(cid), 100, Instant::now())
         .1
         .iter()
         .filter(|o| parse_probe(&o.bytes).is_none())
@@ -81,7 +88,7 @@ fn copies_to_an_unvalidated_address_stay_within_three_times_what_it_sent() {
         .sum();
     let mut copied = 0;
     for _ in 0..10 {
-        if p.best_path(old, &[0u8; 50], false).1 == Some((new, None)) {
+        if sent(&mut p, old, &[0u8; 50], false).1 == Some((new, None)) {
             copied += 50;
         }
     }
@@ -93,21 +100,21 @@ fn an_answer_from_elsewhere_or_under_another_key_validates_nothing() {
     let (old, new, other) = (addr("10.77.2.2:5000"), addr("10.77.2.3:21000"), addr("10.77.9.9:1"));
     let cid = [4; CID_LEN];
     let mut p = known(old, cid);
-    let outs = p.arrived(new, None, &short(cid), 1200, Instant::now()).1;
+    let outs = p.arrived(PRIMARY, new, None, &short(cid), 1200, Instant::now()).1;
     let out = challenge(&outs);
     let (nonce, mac) = answer_to(out, &KEY);
-    assert!(!p.validated(other, &nonce, &mac), "an answer from another address validated the candidate");
+    assert!(p.validated(other, &nonce, &mac, Instant::now()).is_none(), "an answer from another address validated the candidate");
     let (_, forged) = answer_to(out, &[1; 32]);
-    assert!(!p.validated(new, &nonce, &forged), "an answer under another key validated the candidate");
-    assert!(!p.validated(new, &[0; NONCE_LEN], &probe_mac(&KEY, ANSWER, &[0; NONCE_LEN])), "a stale nonce validated it");
-    assert_eq!(p.best_path(old, &[0u8; 10], true).0, old);
+    assert!(p.validated(new, &nonce, &forged, Instant::now()).is_none(), "an answer under another key validated the candidate");
+    assert!(p.validated(new, &[0; NONCE_LEN], &probe_mac(&KEY, ANSWER, &[0; NONCE_LEN]), Instant::now()).is_none(), "a stale nonce validated it");
+    assert_eq!(sent(&mut p, old, &[0u8; 10], true).0, old);
 }
 
 #[test]
 fn a_stranger_is_passed_through_untouched() {
     let (old, stranger) = (addr("10.77.2.2:5000"), addr("10.77.5.5:7000"));
     let mut p = known(old, [5; CID_LEN]);
-    let (seen, out) = p.arrived(stranger, None, &short([6; CID_LEN]), 1200, Instant::now());
+    let (seen, out) = p.arrived(PRIMARY, stranger, None, &short([6; CID_LEN]), 1200, Instant::now());
     assert_eq!(seen, stranger);
     assert!(out.is_empty());
     assert!(p.peers.iter().all(|peer| peer.candidate.is_none()));
@@ -120,14 +127,14 @@ fn a_challenge_is_answered_only_under_a_key_this_socket_holds() {
     let i = p.remember(peer);
     p.peers[i].key = Some(KEY);
     let nonce = [7; NONCE_LEN];
-    let answer = p
-        .probed(from, None, CHALLENGE, &nonce, &probe_mac(&KEY, CHALLENGE, &nonce))
-        .expect("a challenge under our key is answered");
+    let now = Instant::now();
+    let (answers, _) = p.probed(PRIMARY, from, None, CHALLENGE, &nonce, &[], &probe_mac(&KEY, CHALLENGE, &nonce), now);
+    let answer = answers.first().expect("a challenge under our key is answered");
     assert_eq!(answer.to, from);
     let (kind, n, mac) = parse_probe(&answer.bytes).expect("a probe");
     assert_eq!((kind, n), (ANSWER, nonce));
     assert!(super::super::ct_eq(mac, &probe_mac(&KEY, ANSWER, &nonce)));
-    assert!(p.probed(from, None, CHALLENGE, &nonce, &probe_mac(&[1; 32], CHALLENGE, &nonce)).is_none());
+    assert!(p.probed(PRIMARY, from, None, CHALLENGE, &nonce, &[], &probe_mac(&[1; 32], CHALLENGE, &nonce), now).0.is_empty());
 }
 
 /// quinn pins a server connection's sends to the local address its first
@@ -166,16 +173,121 @@ fn a_new_address_gets_the_newest_small_datagrams_the_old_path_swallowed() {
     let (old, new) = (addr("10.77.2.2:5000"), addr("10.77.2.3:21000"));
     let cid = [8; CID_LEN];
     let mut p = known(old, cid);
-    p.best_path(old, &[0xbb; 1200], false);
+    sent(&mut p, old, &[0xbb; 1200], false);
     for n in 1..=4u8 {
-        p.best_path(old, &[n; 60], true);
+        sent(&mut p, old, &[n; 60], true);
     }
     // The first datagram from the new address is 100 bytes: 300 may go back.
-    let outs = p.arrived(new, None, &short(cid)[..49], 100, Instant::now()).1;
+    let outs = p.arrived(PRIMARY, new, None, &short(cid)[..49], 100, Instant::now()).1;
     let replayed: Vec<u8> = outs.iter().filter(|o| parse_probe(&o.bytes).is_none()).map(|o| o.bytes[0]).collect();
     assert_eq!(replayed, [4, 3, 2, 1], "the newest small datagrams, newest first, within 3x 100 bytes");
     assert!(outs.iter().all(|o| o.to == new));
     // A second datagram from the same address replays nothing again.
-    let again = p.arrived(new, None, &short(cid), 100, Instant::now()).1;
+    let again = p.arrived(PRIMARY, new, None, &short(cid), 100, Instant::now()).1;
     assert!(again.iter().all(|o| parse_probe(&o.bytes).is_some()));
+}
+
+#[test]
+fn the_direct_path_carries_while_trusted_then_the_relay_then_both() {
+    assert_eq!(best_path(true, None), Route::Direct);
+    assert_eq!(best_path(false, None), Route::Direct, "with no relay path the direct one is all there is");
+    assert_eq!(best_path(true, Some(true)), Route::Direct, "a trusted direct path wins over a trusted relay");
+    assert_eq!(best_path(true, Some(false)), Route::Direct);
+    assert_eq!(best_path(false, Some(true)), Route::Relay, "a silent direct path fails over to the trusted relay");
+    assert_eq!(best_path(false, Some(false)), Route::Both, "with nothing trusted both paths carry");
+}
+
+#[test]
+fn a_late_answer_still_trusts_its_path_and_only_silence_lets_it_lapse() {
+    let t0 = Instant::now();
+    let mut trust = Trust::default();
+    assert!(!trust.path_trusted(t0), "a path no answer vouched for is not trusted");
+    let first = trust.ask();
+    for _ in 0..3 {
+        trust.ask();
+    }
+    // The first challenge's answer comes four challenges late (a queue of
+    // seconds in front of the path): slow, not dead.
+    let late = t0 + PROBE_EVERY * 4;
+    assert!(trust.answered(&first, late), "a late answer to one of our challenges counts");
+    assert!(trust.path_trusted(late + TRUST_FOR - Duration::from_millis(1)));
+    assert!(!trust.path_trusted(late + TRUST_FOR), "trust lapses with no answer for the whole window");
+    assert!(!trust.answered(&first, late), "an answer counts once");
+    assert!(!trust.answered(&[0xee; NONCE_LEN], late), "an answer to no challenge of ours counts for nothing");
+}
+
+/// A table with one armed peer at `direct` whose relay path to `theirs`
+/// has a view in slot 1.
+fn with_relay(direct: SocketAddr, theirs: SocketAddr) -> Paths {
+    let mut p = Paths::default();
+    let i = p.remember(direct);
+    p.peers[i].key = Some(KEY);
+    p.peers[i].direct.proven(Instant::now());
+    p.peers[i].relay = Some(Relay { theirs, view: Some((1, theirs, 0)), trust: Trust::default() });
+    p
+}
+
+#[test]
+fn a_relayed_address_announced_under_the_session_key_and_only_that_makes_a_relay_path() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = Paths::default();
+    let i = p.remember(direct);
+    p.peers[i].key = Some(KEY);
+    let nonce = [3; NONCE_LEN];
+    let body = addr_bytes(theirs);
+    let forged = probe_mac_with(&[1; 32], RELAYED, &nonce, &body);
+    assert!(!p.announced(&nonce, &body, &forged), "an announce under another key made a relay path");
+    assert!(p.peers[i].relay.is_none());
+    let mac = probe_mac_with(&KEY, RELAYED, &nonce, &body);
+    let probe = probe_with(RELAYED, &nonce, &body, &KEY);
+    assert_eq!(parse_probe_with(&probe), Some((RELAYED, nonce, &body[..], &mac[..])));
+    assert!(p.announced(&nonce, &body, &mac), "the announce is the relay path's address");
+    assert_eq!(p.peers[i].relay.as_ref().map(|r| r.theirs), Some(theirs));
+    assert!(!p.announced(&nonce, &body, &mac), "the same address again changes nothing");
+}
+
+#[test]
+fn bulk_rides_the_relay_only_while_the_direct_path_is_silent_and_the_relay_answers() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let t0 = Instant::now();
+    let to = |p: &mut Paths, at: Instant| p.send_to(direct, &[0u8; 1200], false, at).to;
+    assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)]);
+    // The relay answers a challenge; the direct path says nothing more.
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    let mac = probe_mac(&KEY, ANSWER, &nonce);
+    p.probed(1, theirs, None, ANSWER, &nonce, &[], &mac, t0);
+    assert_eq!(to(&mut p, t0), vec![(PRIMARY, direct)], "a trusted direct path keeps the bulk");
+    let lapsed = t0 + TRUST_FOR;
+    assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct), (1, theirs)], "nothing trusted: both carry");
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    assert_eq!(to(&mut p, lapsed), vec![(1, theirs)], "a silent direct path: the relay alone");
+    // An answer from the relay address on the direct socket proves nothing.
+    let nonce = p.peers[0].direct.ask();
+    p.probed(PRIMARY, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    assert_eq!(to(&mut p, lapsed), vec![(1, theirs)]);
+    // The direct path answers again: back to it.
+    p.probed(PRIMARY, direct, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    assert_eq!(to(&mut p, lapsed), vec![(PRIMARY, direct)], "the direct path answered again");
+}
+
+/// At a switch the path that stopped answering had swallowed the newest
+/// acknowledgements and quinn's probes; they go again on the new path at
+/// once, so neither end waits out quinn's backed-off probe timer.
+#[test]
+fn a_switch_of_route_sends_the_newest_small_datagrams_again_on_the_new_path() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let t0 = Instant::now();
+    p.send_to(direct, &[0xbb; 1200], false, t0);
+    for n in 1..=3u8 {
+        p.send_to(direct, &[n; 60], true, t0);
+    }
+    let nonce = p.peers[0].relay.as_mut().unwrap().trust.ask();
+    let lapsed = t0 + TRUST_FOR;
+    let (again, _) = p.probed(1, theirs, None, ANSWER, &nonce, &[], &probe_mac(&KEY, ANSWER, &nonce), lapsed);
+    let sent: Vec<(Slot, SocketAddr, u8)> = again.iter().map(|o| (o.slot, o.to, o.bytes[0])).collect();
+    assert_eq!(sent, [(1, theirs, 1), (1, theirs, 2), (1, theirs, 3)], "the small datagrams, again, on the relay; bulk never");
+    assert!(p.round(None, lapsed).iter().all(|o| parse_probe(&o.bytes).is_some()), "no second replay without a second switch");
 }

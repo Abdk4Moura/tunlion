@@ -1739,12 +1739,14 @@ async fn the_session_returns_to_the_direct_path_when_it_answers_again() {
         let (_, got) = tokio::time::timeout(STEP, async {
             tokio::join!(
                 async {
-                    let mut s = p.b_conn.open_uni().await.expect("open");
+                    // A bidirectional stream: the link's own reader takes
+                    // every unidirectional one (its data lane).
+                    let (mut s, _r) = p.b_conn.open_bi().await.expect("open");
                     s.write_all(&data).await.expect("write");
                     s.finish().expect("finish");
                 },
                 async {
-                    let mut r = p.a_conn.accept_uni().await.expect("accept stream");
+                    let (_s, mut r) = p.a_conn.accept_bi().await.expect("accept stream");
                     r.read_to_end(data.len() + 1).await.expect("read")
                 },
             )
