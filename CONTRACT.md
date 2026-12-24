@@ -408,6 +408,19 @@ This changed what a `fleet-hello` / `l3-announce` signs on WebRTC links (it was
 the bare nonce). Pre-launch, so a mixed-version pair over WebRTC simply fails
 fleet verification until both ends upgrade; direct-QUIC links are unaffected.
 
+### Link protocol version
+
+Two builds link only when they run the same link protocol, on every path:
+direct QUIC (ALPN `filament-direct/2`, one value offered and accepted) and
+WebRTC (the channel key exchange, `filament_pair::channel::VERSION` 2, one
+value accepted). There is no compatibility mode (owner decision 2026-12-24:
+the fleet is migrated, not mixed). A peer of another version is refused at the
+handshake, visibly: the direct handshake fails with `no_application_protocol`
+(`DIRECT-VERSION-REFUSED`, said on the end that detects it), and the end of
+the channel key exchange that reads the other version's message refuses with
+"the other device runs version N of the link key exchange, this one runs 2;
+update both devices" and holds that refusal under the peer's name.
+
 ### Transport eligibility and first contact
 
 Direct QUIC is an authenticated transport, not discovery or trust bootstrap.
@@ -701,7 +714,12 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/1`, exporter MAC over the pair secret).
+  `direct.rs` (ALPN `filament-direct/2` only; exporter MAC over the pair
+  secret). On a primary link, data frames and the control frame that ends a
+  stream ride a second, lower-priority unidirectional stream. There is no
+  one-stream mode: a build of `filament-direct/1` offers no ALPN in common and
+  fails the handshake (`no_application_protocol`), said as a version refusal
+  on this end (see "Link protocol version").
   The dialer writes its tag first; the listener finds the secret by trying
   each it holds and then answers. No identifier precedes the tag. The
   observed-address exchange of the signaled path is not run on it.

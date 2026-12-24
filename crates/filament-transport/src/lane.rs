@@ -2,7 +2,8 @@
 //! acks, closes, hellos, the key exchange) is never queued behind bulk data.
 //!
 //! A direct QUIC link gives data a stream of its own below the control stream
-//! (quinn sends a lower-priority stream only when no higher one has bytes).
+//! (quinn sends a lower-priority stream only when no higher one has bytes):
+//! every primary link has one (`has_data_lane`).
 //! A WebRTC link's channels all share one SCTP association send queue, so
 //! there bulk data is held to a share of that queue (`bulk_has_room`) and
 //! control and the heartbeat lane always find room in it.
@@ -12,14 +13,26 @@
 pub enum Lane {
     /// Control frames, and every frame of a one-shot worker stream.
     Control,
-    /// A primary link's data frames.
+    /// The data frames of a link with a data lane (`has_data_lane`).
     Bulk,
 }
 
-/// The lane of a frame: data on a primary link is bulk; everything else is
-/// control. A worker carries data only, on a stream of its own.
-pub fn frame_lane(data: bool, primary: bool) -> Lane {
-    if primary && data {
+/// Does a link carry a data lane beside its control stream? Every primary
+/// link does: the direct protocol (`filament-direct/2`) has no one-stream
+/// mode, and a build of the one-stream protocol is refused at the handshake
+/// (`direct::version_refusal`), never linked. (Linked, it read only the first
+/// stream and lost every frame sent on the second: in the mixed fleet the
+/// refusal of an exec rode the data lane, never arrived, and the exec said
+/// the peer was offline while the devices list and `reach` said online.)
+/// A worker carries data only, on a stream of its own. Pure.
+pub fn has_data_lane(primary: bool) -> bool {
+    primary
+}
+
+/// The lane of a frame: data on a link with a data lane (`has_data_lane`) is
+/// bulk; everything else is control.
+pub fn frame_lane(data: bool, data_lane: bool) -> Lane {
+    if data_lane && data {
         Lane::Bulk
     } else {
         Lane::Control
@@ -30,8 +43,8 @@ pub fn frame_lane(data: bool, primary: bool) -> Lane {
 /// exec's exit, a file's end) follows that stream's data on the bulk lane,
 /// because the peer drops a closed stream's pipe and data arriving after its
 /// close is lost; every other control message rides the control lane.
-pub fn control_lane(msg_type: &str, primary: bool) -> Lane {
-    frame_lane(ends_a_stream(msg_type), primary)
+pub fn control_lane(msg_type: &str, data_lane: bool) -> Lane {
+    frame_lane(ends_a_stream(msg_type), data_lane)
 }
 
 /// Does a control message of `msg_type` end a stream whose data it follows?
@@ -71,4 +84,11 @@ fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
     assert_eq!(control_lane("exec-close", true), Lane::Bulk);
     assert_eq!(control_lane("exec-open", true), Lane::Control);
     assert_eq!(control_lane("l2-close", false), Lane::Control);
+}
+
+#[cfg(test)]
+#[test]
+fn every_primary_link_has_a_data_lane_and_a_worker_none() {
+    assert!(has_data_lane(true));
+    assert!(!has_data_lane(false), "a worker has one stream");
 }

@@ -10,7 +10,7 @@ import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../channelKex.js'
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url))
 await initPake({ module_or_path: readFileSync(here('../../../pake/filament_pake_bg.wasm')) })
-const V = JSON.parse(readFileSync(here('../../../../../crates/filament-pair/vectors/channel_v1.json'), 'utf8'))
+const V = JSON.parse(readFileSync(here('../../../../../crates/filament-pair/vectors/channel_v2.json'), 'utf8'))
 
 let ok = true
 const check = (label, cond, detail = '') => {
@@ -121,9 +121,9 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   const L = link()
   L.o.start()
   const offer = L.wire.toA.shift()
-  const v2 = new Uint8Array(offer); v2[4] = 2
-  L.a.start(); L.a.onMessage(v2.buffer)
-  check('another version is refused and named', /version 2/.test(L.out.a.refused || ''))
+  const v1 = new Uint8Array(offer); v1[4] = 1
+  L.a.start(); L.a.onMessage(v1.buffer)
+  check('another version is refused and named', /version 1 of the link key exchange, this one runs 2/.test(L.out.a.refused || ''))
 }
 
 // A browser's setTimeout throws "Illegal invocation" when called as a method

@@ -92,22 +92,54 @@ pub fn kx_refusal(e: &quinn::ConnectionError) -> bool {
     }
 }
 
-/// The error for a failed QUIC handshake. A refusal over the key exchange
-/// group is said to the person (at most once every 30 s: a race dials every
-/// candidate, and each one fails the same way) and carries the
-/// `DIRECT-KX-REFUSED` marker for the gates; anything else keeps its context.
-pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
-    if !kx_refusal(&e) {
-        return anyhow::Error::new(e).context(what.to_string());
+/// Is this failed QUIC handshake the two ends offering no direct protocol in
+/// common, that is, a peer of another build (`ALPN`, one protocol, no
+/// compatibility)? Locally rustls reports `NoApplicationProtocol`; the far
+/// end's refusal arrives as a TLS `no_application_protocol` alert carried in
+/// a QUIC CONNECTION_CLOSE (crypto error 0x100 + 120).
+pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
+    let no_application_protocol = u64::from(quinn::TransportErrorCode::crypto(120));
+    match e {
+        quinn::ConnectionError::TransportError(t) => u64::from(t.code) == no_application_protocol,
+        quinn::ConnectionError::ConnectionClosed(c) => u64::from(c.error_code) == no_application_protocol,
+        _ => false,
     }
+}
+
+/// What a peer of another direct link protocol is told it was refused for.
+pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
+     (this one runs filament-direct/2); update both devices";
+
+/// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
+/// said to the person), or None when it was not one. The one decision
+/// `handshake_error` rests on. Pure.
+pub(crate) fn handshake_refusal(e: &quinn::ConnectionError) -> Option<(&'static str, &'static str)> {
+    if kx_refusal(e) {
+        Some(("DIRECT-KX-REFUSED", filament_signal::hybrid_kx::KX_REFUSAL_LINE))
+    } else if version_refusal(e) {
+        Some(("DIRECT-VERSION-REFUSED", VERSION_REFUSAL_LINE))
+    } else {
+        None
+    }
+}
+
+/// The error for a failed QUIC handshake. A refusal (`handshake_refusal`: no
+/// key exchange group or no direct protocol in common) is said to the person
+/// (at most once every 30 s: a race dials every candidate, and each one fails
+/// the same way) and carries its marker for the gates; anything else keeps
+/// its context.
+pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
+    let Some((marker, line)) = handshake_refusal(&e) else {
+        return anyhow::Error::new(e).context(what.to_string());
+    };
     static LAST_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms().max(1);
     let last = LAST_SAID.load(std::sync::atomic::Ordering::Relaxed);
     if (last == 0 || now.saturating_sub(last) >= 30_000) && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-        crate::hooks::say(&format!("tunlion: a direct link was refused: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE));
+        crate::hooks::say(&format!("tunlion: a direct link was refused: {line}"));
     }
-    crate::hooks::trace(&format!("tunlion: DIRECT-KX-REFUSED ({what}: {e})"));
-    anyhow!("DIRECT-KX-REFUSED: {what}: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE)
+    crate::hooks::trace(&format!("tunlion: {marker} ({what}: {e})"));
+    anyhow!("{marker}: {what}: {line}")
 }
 
 /// rung-2 reuses these QUIC configs verbatim, same ALPN, same accept-any-cert +
@@ -241,7 +273,7 @@ fn congestion_controller() -> Arc<dyn quinn_proto::congestion::ControllerFactory
     Arc::new(quinn_proto::congestion::CubicConfig::default())
 }
 
-fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
+pub(super) fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()])
         .context("self-signed cert")?;
     let cert_der = CertificateDer::from(ck.cert.der().clone());
@@ -262,24 +294,26 @@ fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     Ok(sc)
 }
 
+/// A direct link's listener: the one direct ALPN. A dialer that offers
+/// another (an older build) fails the handshake (`version_refusal`).
 pub fn server_config() -> Result<quinn::ServerConfig> {
     server_config_with_alpn(&[ALPN])
 }
 
-/// The LAN listener accepts both the frozen direct ALPN and the pairing
+/// The LAN listener accepts the direct ALPN (`server_config`) and the pairing
 /// carrier. Only the LAN adapter ever uses this config.
 pub(crate) fn server_config_lan() -> Result<quinn::ServerConfig> {
     server_config_with_alpn(&[ALPN, PAIR_ALPN])
 }
 
-fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
+pub(super) fn client_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ClientConfig> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(filament_signal::hybrid_kx::PEER_VERSIONS)
         .context("client tls versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
         .with_no_client_auth();
-    crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
 
     let qcc = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .context("quic client config")?;
@@ -288,14 +322,16 @@ fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     Ok(cc)
 }
 
+/// A direct link's dialer: offers the one direct ALPN. A listener that
+/// accepts another (an older build) fails the handshake (`version_refusal`).
 pub fn client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(ALPN)
+    client_config_with_alpn(&[ALPN])
 }
 
 /// Client config for the pairing carrier only: a pairing dial never offers
-/// `filament-direct/1`, so it can never be answered by a direct-only listener.
+/// the direct ALPN, so it can never be answered by a direct-only listener.
 pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(PAIR_ALPN)
+    client_config_with_alpn(&[PAIR_ALPN])
 }
 
 /// Bind a quinn endpoint on an EPHEMERAL UDP port that BOTH accepts and dials
