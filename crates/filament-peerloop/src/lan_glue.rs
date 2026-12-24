@@ -86,6 +86,7 @@ impl Conn {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             },

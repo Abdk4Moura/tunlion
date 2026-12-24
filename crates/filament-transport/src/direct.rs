@@ -348,7 +348,7 @@ pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -2210,6 +2210,7 @@ pub async fn race_connect_answered(
         peer_claimed,
         server_public_dialed,
         answered,
+        RefusalSlot::default(),
         Vec::new(),
     )
     .await
@@ -2222,6 +2223,11 @@ pub async fn race_connect_answered(
 /// both ends take the same one. Returns the winner and its route label: the
 /// shared endpoint's `route`, or the label of the leg path that won.
 #[allow(clippy::too_many_arguments)]
+/// Where a race leaves the sentence of a handshake the peer refused (a peer of
+/// another link protocol version, or without the hybrid key exchange), for
+/// the caller to hold as that peer's refusal: the race itself only loses.
+pub type RefusalSlot = Arc<std::sync::Mutex<Option<String>>>;
+
 pub async fn race_connect_legs(
     context: &crate::TransportContext,
     endpoint: BoundEndpoint,
@@ -2238,6 +2244,7 @@ pub async fn race_connect_legs(
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
+    refused: RefusalSlot,
     legs: Vec<RaceLeg>,
 ) -> Option<(UnreadTransport, &'static str)> {
     #[cfg(feature = "sim")]
@@ -2560,7 +2567,13 @@ pub async fn race_connect_legs(
     }
 
     let race = async {
-        let mut set = stream::select_all(streams);
+        // A refused handshake loses its leg like any failure; its sentence is
+        // kept for the caller, which holds it as the peer's refusal.
+        let mut set = stream::select_all(streams).inspect(|r: &Result<Authed>| {
+            if let Some(why) = r.as_ref().err().and_then(|e| e.downcast_ref::<handshake::HandshakeRefused>()) {
+                *refused.lock().expect("refusal slot") = Some(why.line.to_string());
+            }
+        });
         // Prefer the better path, then the connection dialed by the
         // non-answerer (`race_rank`). If both directions authenticate, both
         // ends see and choose that same connection. If only one exists, both

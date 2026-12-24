@@ -123,11 +123,28 @@ pub(crate) fn handshake_refusal(e: &quinn::ConnectionError) -> Option<(&'static 
     }
 }
 
+/// A failed QUIC handshake that was a refusal (`handshake_refusal`), typed so
+/// a race can hold the sentence as the peer's refusal (`RefusalSlot`).
+#[derive(Debug)]
+pub struct HandshakeRefused {
+    pub marker: &'static str,
+    pub line: &'static str,
+    pub what: String,
+}
+
+impl std::fmt::Display for HandshakeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: {}", self.marker, self.what, self.line)
+    }
+}
+
+impl std::error::Error for HandshakeRefused {}
+
 /// The error for a failed QUIC handshake. A refusal (`handshake_refusal`: no
 /// key exchange group or no direct protocol in common) is said to the person
 /// (at most once every 30 s: a race dials every candidate, and each one fails
-/// the same way) and carries its marker for the gates; anything else keeps
-/// its context.
+/// the same way) and is a `HandshakeRefused` carrying its marker for the
+/// gates; anything else keeps its context.
 pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
     let Some((marker, line)) = handshake_refusal(&e) else {
         return anyhow::Error::new(e).context(what.to_string());
@@ -139,7 +156,7 @@ pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::
         crate::hooks::say(&format!("tunlion: a direct link was refused: {line}"));
     }
     crate::hooks::trace(&format!("tunlion: {marker} ({what}: {e})"));
-    anyhow!("{marker}: {what}: {line}")
+    anyhow::Error::new(HandshakeRefused { marker, line, what: what.to_string() })
 }
 
 /// rung-2 reuses these QUIC configs verbatim, same ALPN, same accept-any-cert +

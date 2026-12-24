@@ -345,6 +345,55 @@ async fn read_raw_frame(recv: &mut RecvStream) -> (u8, Vec<u8>) {
     (hdr[0], body)
 }
 
+/// A race that dials a peer of another direct protocol loses, and keeps the
+/// version sentence for its caller to hold as that peer's refusal: the new
+/// end that offered the WebRTC key exchange to an old answerer sees only a
+/// closed channel, and without this its `exec` said "offline".
+#[tokio::test]
+async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
+    let old = Endpoint::server(handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap(), "127.0.0.1:0".parse().unwrap())
+        .expect("old listener");
+    let addr = old.local_addr().unwrap();
+    let listening = tokio::spawn(async move {
+        while let Some(incoming) = old.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let (ep, _) = bind_endpoint().expect("our endpoint");
+    #[cfg(feature = "sim")]
+    let ep = BoundEndpoint::Real(ep);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let refused = RefusalSlot::default();
+    let ctx = crate::TransportContext::default();
+    let won = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        race_connect_legs(
+            &ctx,
+            ep,
+            vec![addr.to_string()],
+            "secret",
+            "pid-old".to_string(),
+            AttemptId::next(),
+            "uid-new".to_string(),
+            "uid-old".to_string(),
+            "id-new".to_string(),
+            tx,
+            "direct-quic",
+            true,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            refused.clone(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the race ends at its budget");
+    assert!(won.is_none(), "no link with a peer of another version");
+    assert_eq!(refused.lock().unwrap().as_deref(), Some(handshake::VERSION_REFUSAL_LINE));
+    listening.abort();
+}
+
 /// Both ends of a direct link offer and accept one ALPN: there is no other
 /// protocol to fall back to, so no build of another protocol can link.
 #[tokio::test]

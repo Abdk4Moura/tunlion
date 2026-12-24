@@ -1917,6 +1917,7 @@ fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPe
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
         answered: Arc::new(AtomicBool::new(false)),
+        refused: Default::default(),
         probe: false,
         cancel: Arc::new(AtomicBool::new(false)),
     }
@@ -2896,6 +2897,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: cancel.clone(),
         },
@@ -2989,6 +2991,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel,
         },
@@ -3044,6 +3047,7 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             },
@@ -3126,6 +3130,7 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: cancel.clone(),
         },
@@ -3329,6 +3334,7 @@ fn armed_promotion(
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -3369,6 +3375,7 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -3890,6 +3897,24 @@ async fn a_lost_race_leaves_webrtc_serving_with_nothing_to_rebuild() {
 /// Cold sends on send-slow-lossy-link: the reaper retired the attempt at
 /// its deadline while the race (started later, when the peer's offer came
 /// over a slow signaling path) was still authenticating, or had just won
+/// A direct race the peer refused at the handshake (a peer of another link
+/// protocol version) leaves the sentence in its pending; the reaper holds it
+/// as that peer's refusal, under the name its binding dialed, so `exec` and
+/// the other commands addressed to it say why instead of "offline" (the
+/// WebRTC end that offered the key exchange sees only a closed channel).
+#[tokio::test]
+async fn a_refused_direct_handshake_is_held_as_the_peers_refusal() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-old-build";
+    expired_direct_pending(&mut conn, pid, soon());
+    let line = filament_transport::direct::VERSION_REFUSAL_LINE;
+    *conn.direct_pending[pid].refused.lock().unwrap() = Some(line.to_string());
+    let _ = conn.expired_direct();
+    let held = conn.refused.get(pid).expect("the refusal is held under the name the binding dialed");
+    assert_eq!(held.why, line);
+    assert!(conn.direct_pending[pid].refused.lock().unwrap().is_none(), "held once, not on every tick");
+}
+
 /// with its DirectReady still queued. A running race, or a won one, is
 /// owed until the backstop; a lost one falls back at once.
 #[tokio::test]
@@ -4178,6 +4203,7 @@ fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectP
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
         answered: Arc::new(AtomicBool::new(false)),
+        refused: Default::default(),
         probe: false,
         cancel: Arc::new(AtomicBool::new(false)),
     }

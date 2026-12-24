@@ -269,6 +269,11 @@ pub struct DirectPending {
     /// loses. Set with the race task finished means it won and its
     /// `DirectReady` is queued. See `direct_race_still_owed`.
     pub answered: Arc<AtomicBool>,
+    /// Set by the rung-1 race when the peer refused a handshake (another link
+    /// protocol version, no hybrid key exchange): the sentence, held as that
+    /// peer's refusal by `hold_direct_refusals`, so a command addressed to it
+    /// says why instead of "offline".
+    pub refused: direct::RefusalSlot,
     /// P5 (GAP-6): this is a relay->direct UPGRADE probe, a direct dial run
     /// ALONGSIDE a live relay link (not the cold establishment path). When the
     /// race wins, `on_transport_offer` posts `Ev::DirectUpgradeReady` (verify-
@@ -1770,6 +1775,7 @@ impl Conn {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe,
                 cancel: cancel_emitter.clone(),
                 peer_relay: Default::default(),
@@ -1909,6 +1915,7 @@ impl Conn {
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
         let server_public_dialed = p.server_public_dialed.clone();
         let answered = p.answered.clone();
+        let refused = p.refused.clone();
         p.peer_server_public = peer_server_public;
         // #237 (mixed-fleet): a peer running an older build (no `proto` >= 2 in
         // its offer) gets a clear sentence instead of a hang or a mismatch. The
@@ -2041,6 +2048,7 @@ impl Conn {
                 peer_claimed,
                 server_public_dialed.clone(),
                 answered.clone(),
+                refused.clone(),
                 legs,
             )
             .await
@@ -2812,7 +2820,36 @@ impl Conn {
     /// attempts stay pending and are returned by the next call. Also drops any
     /// pending whose Link already exists. LAN reservations are the exception:
     /// they have no signaling peer, so expiry retires them without a fallback.
+    /// Hold each refusal a direct race met (`DirectPending::refused`) as the
+    /// peer's, under the name its link or roster entry gives it, else the name
+    /// its binding dialed. A refused handshake meets the same peer on every
+    /// attempt, so it is held, like a refused link key exchange (`on_pc_state`).
+    fn hold_direct_refusals(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let refused: Vec<(String, String, String)> = self
+            .direct_pending
+            .iter()
+            .filter_map(|(pid, p)| {
+                let why = p.refused.lock().expect("refusal slot").take()?;
+                Some((pid.clone(), why, p.secret.0.clone()))
+            })
+            .collect();
+        for (pid, why, dialed) in refused {
+            let link = self.links.get(&pid);
+            let name = link
+                .map(|l| crate::conn::refused_name(l, &pid))
+                .or_else(|| self.roster.get(&pid).and_then(|v| v["name"].as_str()).map(str::to_string))
+                .unwrap_or(dialed);
+            let key = link.and_then(crate::access_gate::peer_device_key).map(hex::encode);
+            crate::conn::record_refusal(&mut self.refused, name, crate::conn::HeldRefusal { why, at: now, code: None, key });
+        }
+    }
+
     pub fn expired_direct(&mut self) -> Vec<(String, Value, (String, String))> {
+        self.hold_direct_refusals();
         let now = Instant::now();
         // A hold outlives its direct pending only until the build that takes
         // it. One whose pending ended (fallback, retirement, revocation) with no
