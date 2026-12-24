@@ -46,6 +46,12 @@ fn ends_a_stream(msg_type: &str) -> bool {
 /// every channel waited behind it.
 pub const BULK_QUEUE_SHARE: usize = 64 * 1024;
 
+/// The largest data frame a link whose lanes share one association queue
+/// carries, sealed: a quarter of the bulk share, so four pipeline within it.
+/// A frame nearly the size of the share could go only once the previous was
+/// almost acknowledged, one frame per round trip.
+pub const BULK_FRAME: usize = BULK_QUEUE_SHARE / 4;
+
 /// May a bulk write of `len` bytes go now, with `buffered` bytes of this
 /// channel still unacknowledged? Pure.
 pub fn bulk_has_room(buffered: usize, len: usize) -> bool {

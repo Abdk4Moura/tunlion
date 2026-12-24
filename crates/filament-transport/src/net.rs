@@ -55,11 +55,12 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
 
-/// SCTP default max message size is 65535; keep payload + 4-byte header under it.
-pub const MAX_DC_PAYLOAD: usize = 60 * 1024;
+/// The largest payload of one data channel message: a sealed data frame (its
+/// 12-byte sid and offset header plus the seal) is at most `lane::BULK_FRAME`.
+pub const MAX_DC_PAYLOAD: usize = crate::lane::BULK_FRAME - 12 - kex::SEAL_OVERHEAD;
 /// Where a parked bulk writer is woken: a channel's unacknowledged bytes
 /// falling under this leave room for a whole frame (`lane::bulk_has_room`).
-const BULK_LOW_WATER: usize = crate::lane::BULK_QUEUE_SHARE - MAX_DC_PAYLOAD - 64;
+const BULK_LOW_WATER: usize = crate::lane::BULK_QUEUE_SHARE - crate::lane::BULK_FRAME;
 pub const WATCHDOG_SECS: u64 = 15;
 /// How long `DataChannelTransport::flush` waits with bytes still buffered and
 /// NOT ONE of them acknowledged before it declares the peer gone. Progress, not
