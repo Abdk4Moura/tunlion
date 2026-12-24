@@ -7440,6 +7440,8 @@ async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
             .insert(net::AttemptId::next(), RetiredAttempt::new("sid-other"));
     }
     let pid = "sid-relay";
+    // Present: a rebuild is made only from a roster entry.
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "peer", "uid": "uid-relay" }));
     conn.resil.relay_committed.insert(pid.into());
     conn.start_direct(pid, "pair-secret").await;
     assert!(
@@ -12880,4 +12882,46 @@ async fn a_replaced_path_a_session_still_rides_is_kept() {
     drop(session);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the session ended");
+}
+
+/// A relay-committed peer's sid leaves while its redial is on the way: the
+/// redial builds nothing. Its link was gone when the leave came, so nothing
+/// marked the departure, and the rebuild from a bare `{id, name}` built a
+/// WebRTC link toward a sid that could never answer; the link held its peer
+/// connection for the life of the daemon (I3 on build-1, run 12). A build is
+/// made only from a roster entry (`roster_info_to_build`).
+#[tokio::test]
+async fn a_relay_committed_redial_builds_nothing_for_a_sid_that_left() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    })).await;
+    conn.direct_ok = true;
+    let pid = "sid-left-before-redial";
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "user@x", "uid": "uid-x", "channel": "ch-x" }));
+    conn.resil.relay_committed.insert(pid.into());
+    assert!(conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" })), "premise: the entry went");
+    conn.start_direct(pid, "pair-secret").await;
+    assert!(!conn.links.contains_key(pid), "a link was built toward a sid that left");
+    assert!(!conn.builds.builds.contains_key(pid), "a build is in flight toward a sid that left");
+}
+
+/// A stuck link whose rebuild is declined (a relay-committed peer's link
+/// exists, so `prepare_build` refuses) ends its ladder: the rung either
+/// rebuilds or ends, never neither. The declined rung used to leave the
+/// link with its watchdog spent and no retry scheduled, so a link that never
+/// proved its peer held its peer connection until shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn a_declined_rebuild_ends_the_stuck_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-stuck-committed";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "premise: a retry is scheduled");
+    conn.resil.relay_committed.insert(pid.into());
+    conn.on_retry_due(pid, g).await.unwrap();
+    assert!(!conn.builds.builds.contains_key(pid), "premise: the rebuild was declined");
+    assert!(!conn.links.contains_key(pid), "the stuck link outlived its declined rebuild");
+    assert!(!conn.builds.stuck_retry.contains_key(pid), "the ladder is still scheduled");
 }

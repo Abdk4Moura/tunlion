@@ -1722,7 +1722,13 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
     let held_out = hold_until.is_some_and(|u| now >= u);
     if !held_out {
         if let Some(f) = link_in_flight(conn, &peer, now) {
-            conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({f:?})"));
+            // Relative to now: an absolute Instant in the trace differs from
+            // run to run, so a simulated world logging one never replays.
+            let held_for = match f {
+                InFlight::Build => "until its build ends".to_string(),
+                InFlight::Until(at) => format!("for {} ms", at.saturating_duration_since(now).as_millis()),
+            };
+            conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({held_for})"));
             crate::control::send_reply(&mut req.sock, &serde_json::json!({ "held": "its link is in flight" })).await;
             conn.hold_request(req);
             return;
@@ -3765,7 +3771,7 @@ impl Conn {
             self.log.debug(&format!(
                 "warm-hold: will establish '{peer}' via {pid} (no live link to it)"
             ));
-            let Some(info) = self.roster.get(&pid).cloned() else {
+            let Some(info) = self.roster_info_to_build(&pid) else {
                 continue;
             };
             dial_attempted = true;
@@ -3824,6 +3830,19 @@ impl Conn {
     /// past one-shot CLI and old daemon instance of a paired device stayed in
     /// it forever under the same display name, and warm-hold dialled those
     /// ghosts, each with its own retry ladder. Returns true if an entry went.
+    /// The entry a link this loop builds on its own toward `pid` (a redial,
+    /// a warm-hold dial) is made from: the roster's, or none, and then no
+    /// build. The entry carries the peer's uid, which the pair-proof MAC is
+    /// keyed on, so a link built from a bare `{id, name}` fails that proof on
+    /// both ends and can never verify (#892 gate). And a sid with no entry is
+    /// one that left (`on_known_peer_left`, the digest prune) or was never
+    /// announced: a link toward it could only wait for an answer that never
+    /// comes. Builds that answer the peer itself (its offer, its transport
+    /// hint) are not made here: the peer is there by what it just sent.
+    pub(crate) fn roster_info_to_build(&self, pid: &str) -> Option<Value> {
+        self.roster.get(pid).cloned()
+    }
+
     pub fn on_known_peer_left(&mut self, v: &Value) -> bool {
         let Some(pid) = v["id"].as_str() else {
             return false;
