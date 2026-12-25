@@ -1,0 +1,715 @@
+//! Rules and groups in the app window (the access brief, section 7): the
+//! Rules page, the composer, the Groups page and a device's groups. It reads
+//! `rules --json` and `groups --json`, asks `--preview --json` before every
+//! change, and runs one CLI verb per change: `grant`/`never` (Save),
+//! `revoke`, `pending confirm|discard NAME`, `group NAME add|remove DEVICE`.
+//! The words and argv come from tunlion_desktop_common::access; nothing here
+//! works out who a rule reaches.
+
+use super::{Ctx, State};
+use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RuleRow};
+use serde_json::Value;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::time::Duration;
+use tunlion_desktop_common as common;
+use tunlion_desktop_common::access as ax;
+
+/// A membership change waiting for Save: where it shows, and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Move {
+    pub at: &'static str,
+    pub group: String,
+    pub device: String,
+    pub add: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AccessState {
+    /// None: the CLI has no `rules`/`groups` (or did not answer).
+    pub rules: Option<Vec<ax::Rule>>,
+    pub groups: Option<Vec<ax::Group>>,
+    pub composing: bool,
+    pub never: bool,
+    pub who: Option<ax::Sel>,
+    pub verb: usize,
+    pub on: Option<ax::Sel>,
+    pub until: usize,
+    pub patterning: bool,
+    pub pattern: String,
+    /// The effect before saving: (0 none, 1 working, 2 ready, 3 refused,
+    /// its words), and the argv it is the effect of: Save runs only that.
+    pub effect: (i32, String),
+    pub effect_for: Option<Vec<String>>,
+    pub matches: String,
+    /// Previews are numbered: an answer for an older draft is dropped.
+    pub asked: u64,
+    /// The group on show on the Groups page.
+    pub group: String,
+    pub creating: bool,
+    pub new_name: String,
+    pub new_device: Option<String>,
+    pub change: Option<Move>,
+    pub change_effect: (i32, String),
+    pub change_for: Option<Vec<String>>,
+    pub busy: bool,
+    pub said: (i32, String),
+}
+
+impl AccessState {
+    fn known(&self) -> Vec<String> {
+        ax::known_devices(self.groups.as_deref().unwrap_or_default(), self.rules.as_deref().unwrap_or_default())
+    }
+
+    fn who_list(&self) -> Vec<ax::Sel> {
+        ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), true)
+    }
+
+    fn on_list(&self) -> Vec<ax::Sel> {
+        ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), false)
+    }
+
+    /// Named groups first, then @default and @all.
+    fn tabs(&self) -> Vec<&ax::Group> {
+        let g = self.groups.as_deref().unwrap_or_default();
+        g.iter().filter(|x| !x.computed).chain(g.iter().filter(|x| x.computed)).collect()
+    }
+
+    fn shown_group(&self) -> Option<&ax::Group> {
+        let tabs = self.tabs();
+        tabs.iter().find(|g| g.name == self.group).or(tabs.first()).copied()
+    }
+
+    pub fn draft(&self, now: u64) -> Option<ax::Draft> {
+        let who = self.who.clone().filter(|w| w.kind != "pattern" || !w.name.trim().is_empty())?;
+        let d = ax::Draft { never: self.never, who, verb: ax::VERBS.get(self.verb)?.to_string(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
+        d.complete().then_some(d)
+    }
+}
+
+/// The CLI read for these pages: `rules --json` and `groups --json`.
+pub(super) fn read() -> (Option<Value>, Option<Value>) {
+    (common::run_json(&["rules", "--json"], super::READ), common::run_json(&["groups", "--json"], super::READ))
+}
+
+/// The contract's own examples (docs/access-contract), for preview renders
+/// and the tests until the CLI's `rules` and `groups` land.
+pub(super) fn contract() -> (Value, Value) {
+    let p = |t: &str| serde_json::from_str(t).expect("docs/access-contract");
+    (p(include_str!("../../../docs/access-contract/rules.json")), p(include_str!("../../../docs/access-contract/groups.json")))
+}
+
+pub(super) fn apply(s: &mut State, rules: Option<Value>, groups: Option<Value>) {
+    s.access.rules = rules.as_ref().and_then(ax::rules);
+    s.access.groups = groups.as_ref().and_then(ax::groups);
+}
+
+fn choices(v: impl IntoIterator<Item = (String, String)>) -> ModelRc<Choice> {
+    ModelRc::new(VecModel::from(v.into_iter().map(|(value, label)| Choice { value: value.into(), label: label.into() }).collect::<Vec<_>>()))
+}
+
+fn sel_choices(v: &[ax::Sel]) -> ModelRc<Choice> {
+    choices(v.iter().map(|s| (format!("{}:{}", s.kind, s.name), ax::choice_label(s))))
+}
+
+fn names(v: &[String]) -> ModelRc<Choice> {
+    choices(v.iter().map(|n| (n.clone(), n.clone())))
+}
+
+fn rule_row(r: ax::RuleRow) -> RuleRow {
+    RuleRow {
+        key: r.key.into(),
+        who: r.who.into(),
+        never: r.never,
+        middle: r.middle.into(),
+        on: r.on.into(),
+        except: r.except.into(),
+        until: r.until.into(),
+        reach: r.reach.into(),
+        queued: r.queued,
+        ends: r.ends,
+        detail: ModelRc::new(VecModel::from(r.detail.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        spoken: r.spoken.into(),
+        who_names: ModelRc::new(VecModel::from(r.who_names.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        on_names: ModelRc::new(VecModel::from(r.on_names.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        cut: ModelRc::new(VecModel::from(r.cut.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        cut_by: r.cut_by.into(),
+        cuts: ModelRc::new(VecModel::from(r.cuts.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        cuts_words: r.cuts_words.into(),
+        who_head: r.who_head.into(),
+        on_head: r.on_head.into(),
+        signed_by: r.signed_by.into(),
+        left: r.left.into(),
+    }
+}
+
+fn rows(v: Vec<ax::RuleRow>) -> ModelRc<RuleRow> {
+    ModelRc::new(VecModel::from(v.into_iter().map(rule_row).collect::<Vec<_>>()))
+}
+
+/// The device whose groups and access the page shows: this device on its
+/// own page, else the device on show.
+fn device_shown(s: &State) -> Option<String> {
+    if s.sel == "this" {
+        Some(s.me.clone())
+    } else if s.is_device() {
+        s.device(&s.sel).map(|d| d.name.clone()).or_else(|| Some(s.sel.clone()))
+    } else {
+        None
+    }
+}
+
+pub(super) fn render(ui: &AppWindow, s: &State) {
+    let g = ui.global::<Access>();
+    let a = &s.access;
+    let live = a.rules.is_some() && a.groups.is_some();
+    g.set_live(live);
+    g.set_missing("Rules and groups need a newer tunlion: this one has no `tunlion rules` yet.".into());
+    let rules = a.rules.clone().unwrap_or_default();
+    let groups = a.groups.clone().unwrap_or_default();
+    g.set_rules(rows(ax::rule_rows(&rules, s.now)));
+    g.set_group_count(groups.iter().filter(|x| !x.computed).count() as i32);
+    g.set_busy(a.busy);
+    g.set_said_kind(a.said.0);
+    g.set_said(a.said.1.clone().into());
+
+    // The composer.
+    g.set_composing(a.composing);
+    let who = a.who_list();
+    let on = a.on_list();
+    g.set_who_choices(sel_choices(&who));
+    g.set_on_choices(sel_choices(&on));
+    g.set_verb_choices(choices(ax::VERBS.iter().map(|v| (v.to_string(), ax::verb_phrase(v)))));
+    g.set_until_choices(choices(ax::UNTILS.iter().map(|u| (String::new(), u.label(s.now)))));
+    let at = |list: &[ax::Sel], x: &Option<ax::Sel>| x.as_ref().and_then(|x| list.iter().position(|c| c == x || (c.kind == "pattern" && x.kind == "pattern"))).map_or(-1, |i| i as i32);
+    g.set_who(at(&who, &a.who));
+    g.set_on(at(&on, &a.on));
+    g.set_never(a.never);
+    g.set_verb(a.verb as i32);
+    g.set_until(a.until as i32);
+    let verb = ax::VERBS.get(a.verb).copied().unwrap_or("shell");
+    g.set_verb_word(ax::verb_phrase(verb).into());
+    g.set_prep(ax::prep(verb).into());
+    g.set_who_word(a.who.as_ref().map(|w| if w.kind == "pattern" && w.name.is_empty() { "a pattern…".to_string() } else { w.word() }).unwrap_or_else(|| "pick who".into()).into());
+    g.set_on_word(a.on.as_ref().map(ax::Sel::word).unwrap_or_else(|| "pick where".into()).into());
+    g.set_until_word(ax::UNTILS.get(a.until).map(|u| u.label(s.now)).unwrap_or_default().into());
+    g.set_patterning(a.patterning);
+    if g.get_pattern().as_str() != a.pattern {
+        g.set_pattern(a.pattern.clone().into());
+    }
+    g.set_effect_state(a.effect.0);
+    g.set_effect(a.effect.1.clone().into());
+    g.set_matches(a.matches.clone().into());
+
+    // The Groups page.
+    let tabs = a.tabs();
+    let shown = a.shown_group();
+    g.set_group_tabs(names(&tabs.iter().map(|t| t.name.clone()).collect::<Vec<_>>()));
+    g.set_group(shown.and_then(|x| tabs.iter().position(|t| t.name == x.name)).map_or(-1, |i| i as i32));
+    if let Some(sg) = shown {
+        g.set_group_name(sg.name.clone().into());
+        g.set_group_line(ax::group_line(sg).into());
+        g.set_group_fixed(sg.computed);
+        g.set_members(ModelRc::new(VecModel::from(ax::member_rows(sg).into_iter().map(|m| MemberRow { name: m.name.into(), removable: m.removable }).collect::<Vec<_>>())));
+        g.set_group_rules(rows(ax::group_rule_rows(sg, &rules, s.now)));
+        g.set_add_choices(names(&add_list(a, sg)));
+    }
+    g.set_creating(a.creating);
+    let problem = if a.new_name.is_empty() { String::new() } else { ax::group_name_problem(&a.new_name, &groups).unwrap_or_default() };
+    g.set_new_problem(problem.into());
+    let known = a.known();
+    g.set_new_choices(names(&known));
+    g.set_new_pick(a.new_device.as_ref().and_then(|d| known.iter().position(|k| k == d)).map_or(-1, |i| i as i32));
+
+    // A change waiting for Save.
+    g.set_change_at(a.change.as_ref().map_or("", |m| m.at).into());
+    g.set_change_group(a.change.as_ref().map(|m| m.group.clone()).unwrap_or_default().into());
+    g.set_change_state(a.change_effect.0);
+    g.set_change_effect(a.change_effect.1.clone().into());
+
+    // A device's groups and what others can do on it.
+    if let Some(d) = device_shown(s) {
+        g.set_dev_name(d.clone().into());
+        let mine = ax::groups_of(&groups, &d);
+        g.set_dev_groups(ModelRc::new(VecModel::from(mine.iter().map(|x| SharedString::from(x.as_str())).collect::<Vec<_>>())));
+        g.set_join_choices(names(&join_list(a, &d)));
+        g.set_others(ModelRc::new(VecModel::from(
+            ax::other_rows(&rules, &d).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
+        )));
+    }
+}
+
+fn add_list(a: &AccessState, g: &ax::Group) -> Vec<String> {
+    a.known().into_iter().filter(|d| !g.members.contains(d)).collect()
+}
+
+fn join_list(a: &AccessState, device: &str) -> Vec<String> {
+    a.groups.as_deref().unwrap_or_default().iter().filter(|g| !g.computed && !g.members.iter().any(|m| m == device)).map(|g| g.name.clone()).collect()
+}
+
+fn redraw(c: &Ctx) {
+    if let Some(ui) = c.ui.upgrade() {
+        render(&ui, &c.st.borrow());
+    }
+}
+
+/// Work out the effect of the composer's sentence, unless it is not whole.
+fn ask_effect(c: &Ctx) {
+    let argv = {
+        let mut s = c.st.borrow_mut();
+        let now = s.now;
+        s.access.asked += 1;
+        match s.access.draft(now) {
+            Some(d) => {
+                s.access.effect = (1, String::new());
+                Some(ax::draft_args(&d, true))
+            }
+            None => {
+                s.access.effect = (0, String::new());
+                s.access.effect_for = None;
+                s.access.matches.clear();
+                None
+            }
+        }
+    };
+    redraw(c);
+    let Some(argv) = argv else { return };
+    let asked = c.st.borrow().access.asked;
+    let c2 = c.clone();
+    crate::off_thread(
+        {
+            let argv = argv.clone();
+            move || common::run_json(&argv.iter().map(String::as_str).collect::<Vec<_>>(), super::READ)
+        },
+        move |v| {
+            let mut s = c2.st.borrow_mut();
+            if s.access.asked != asked {
+                return;
+            }
+            let pattern = s.access.who.clone().filter(|w| w.kind == "pattern").map(|w| w.name);
+            match v.flatten().map(|v| ax::preview(&v)) {
+                Some(Ok(p)) => {
+                    s.access.effect = (2, ax::effect_words(&p));
+                    let mut save = argv.clone();
+                    save.retain(|a| a != "--preview");
+                    s.access.effect_for = Some(save);
+                    s.access.matches = match (pattern, &p.who_matches) {
+                        (Some(pat), Some(m)) => format!("Pattern {pat} matches {} now ({}).", if m.len() == 1 { "1 device".to_string() } else { format!("{} devices", m.len()) }, m.join(", ")),
+                        _ => String::new(),
+                    };
+                }
+                Some(Err(why)) => {
+                    s.access.effect = (3, why);
+                    s.access.effect_for = None;
+                }
+                None => {
+                    s.access.effect = (3, "tunlion did not answer; nothing was worked out.".into());
+                    s.access.effect_for = None;
+                }
+            }
+            drop(s);
+            redraw(&c2);
+        },
+    );
+}
+
+/// Work out the effect of a membership change, before Save.
+fn ask_change(c: &Ctx, m: Move) {
+    let argv = ax::group_args(&m.group, m.add, &m.device, true);
+    {
+        let mut s = c.st.borrow_mut();
+        s.access.asked += 1;
+        s.access.change = Some(m.clone());
+        s.access.change_effect = (1, String::new());
+        s.access.change_for = None;
+    }
+    redraw(c);
+    let asked = c.st.borrow().access.asked;
+    let c2 = c.clone();
+    crate::off_thread(
+        {
+            let argv = argv.clone();
+            move || common::run_json(&argv.iter().map(String::as_str).collect::<Vec<_>>(), super::READ)
+        },
+        move |v| {
+            let mut s = c2.st.borrow_mut();
+            if s.access.asked != asked {
+                return;
+            }
+            let now = s.now;
+            let rules = s.access.rules.clone().unwrap_or_default();
+            let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &m.device);
+            match v.flatten().map(|v| ax::preview(&v)) {
+                Some(Ok(p)) => {
+                    s.access.change_effect = (2, ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now));
+                    s.access.change_for = Some(ax::group_args(&m.group, m.add, &m.device, false));
+                }
+                Some(Err(why)) => s.access.change_effect = (3, why),
+                None => s.access.change_effect = (3, "tunlion did not answer; nothing was worked out.".into()),
+            }
+            drop(s);
+            redraw(&c2);
+        },
+    );
+}
+
+/// Run steps in order, stopping at the first that did not happen; then read
+/// the rules and groups again and say what happened. One at a time.
+fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+    {
+        let mut s = c.st.borrow_mut();
+        if s.access.busy {
+            return;
+        }
+        s.access.busy = true;
+        s.access.said = (3, "Working…".into());
+    }
+    redraw(c);
+    let c2 = c.clone();
+    crate::off_thread(
+        move || {
+            let mut last = common::grants::Outcome::Signed;
+            for a in &steps {
+                let argv: Vec<&str> = a.iter().map(String::as_str).collect();
+                let r = common::run_cli_said(&argv, Duration::from_secs(60));
+                last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
+                if last != common::grants::Outcome::Signed {
+                    break;
+                }
+            }
+            (last, read())
+        },
+        move |out| {
+            c2.st.borrow_mut().access.busy = false;
+            match out {
+                Some((r, (rules, groups))) => {
+                    apply(&mut c2.st.borrow_mut(), rules, groups);
+                    done(&c2, r);
+                }
+                None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
+            }
+            redraw(&c2);
+        },
+    );
+}
+
+fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {
+    let mut s = c.st.borrow_mut();
+    s.access.said = match r {
+        common::grants::Outcome::Signed => (1, done),
+        common::grants::Outcome::Queued => (3, common::grants::QUEUED_LINE.into()),
+        common::grants::Outcome::Refused(why) => (2, why.clone()),
+    };
+    !matches!(r, common::grants::Outcome::Refused(_))
+}
+
+fn rule(c: &Ctx, key: &str) -> Option<ax::Rule> {
+    c.st.borrow().access.rules.as_ref()?.iter().find(|r| r.name == key).cloned()
+}
+
+pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
+    let g = ui.global::<Access>();
+    {
+        let c = c.clone();
+        g.on_compose(move |open| {
+            {
+                let mut s = c.st.borrow_mut();
+                s.access.composing = open;
+                s.access.said = (0, String::new());
+                if !open {
+                    s.access.asked += 1;
+                    s.access.effect = (0, String::new());
+                    s.access.effect_for = None;
+                }
+            }
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_slot(if open { 0 } else { -1 });
+            }
+            redraw(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_pick(move |slot, i| {
+            let i = i.max(0) as usize;
+            {
+                let mut s = c.st.borrow_mut();
+                let a = &mut s.access;
+                match slot {
+                    0 => {
+                        if let Some(w) = a.who_list().get(i).cloned() {
+                            a.patterning = w.kind == "pattern";
+                            a.who = Some(if a.patterning { ax::Sel::named("pattern", a.pattern.trim()) } else { w });
+                        }
+                    }
+                    1 => a.never = i == 1,
+                    2 => a.verb = i.min(ax::VERBS.len() - 1),
+                    3 => a.on = a.on_list().get(i).cloned(),
+                    _ => a.until = i.min(ax::UNTILS.len() - 1),
+                }
+            }
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_slot(-1);
+            }
+            ask_effect(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_pattern_edited(move |t| {
+            {
+                let mut s = c.st.borrow_mut();
+                s.access.pattern = t.to_string();
+                s.access.who = Some(ax::Sel::named("pattern", t.trim()));
+                s.access.asked += 1;
+            }
+            // Asked a moment after the last key, not on every key.
+            let asked = c.st.borrow().access.asked;
+            let c2 = c.clone();
+            slint::Timer::single_shot(Duration::from_millis(250), move || {
+                if c2.st.borrow().access.asked == asked {
+                    ask_effect(&c2);
+                }
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_save(move || {
+            // Only the sentence whose effect is shown is saved.
+            let Some(argv) = c.st.borrow().access.effect_for.clone() else { return };
+            let words = c.st.borrow().access.draft(c.st.borrow().now).map(|d| d.sentence()).unwrap_or_default();
+            run_steps(&c, vec![argv], move |c, r| {
+                if said(c, &r, format!("Saved: {words}.")) {
+                    let mut s = c.st.borrow_mut();
+                    s.access.composing = false;
+                    s.access.effect = (0, String::new());
+                    s.access.effect_for = None;
+                }
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_revoke(move |key| {
+            let Some(r) = rule(&c, &key) else { return };
+            let words = ax::sentence(&r);
+            run_steps(&c, vec![ax::revoke_args(&r.name)], move |c, o| {
+                said(c, &o, format!("Revoked: {words}."));
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_end_now(move |key| {
+            let Some(r) = rule(&c, &key) else { return };
+            let words = ax::sentence(&r);
+            run_steps(&c, vec![ax::revoke_args(&r.name)], move |c, o| {
+                said(c, &o, format!("Ended now: {words}."));
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_extend(move |key| {
+            let Some(r) = rule(&c, &key) else { return };
+            let now = c.st.borrow().now;
+            let words = ax::sentence(&r);
+            run_steps(&c, ax::extend_args(&r, now), move |c, o| {
+                said(c, &o, format!("Extended by 1 hour: {words}."));
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_confirm(move |key| {
+            let Some(r) = rule(&c, &key) else { return };
+            let words = ax::sentence(&r);
+            run_steps(&c, vec![ax::pending_args(true, &r.name)], move |c, o| {
+                said(c, &o, format!("Confirmed: {words}."));
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_discard(move |key| {
+            let Some(r) = rule(&c, &key) else { return };
+            let words = ax::sentence(&r);
+            run_steps(&c, vec![ax::pending_args(false, &r.name)], move |c, o| {
+                said(c, &o, format!("Discarded: {words}."));
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_pick_group(move |i| {
+            {
+                let mut s = c.st.borrow_mut();
+                let name = s.access.tabs().get(i.max(0) as usize).map(|g| g.name.clone());
+                if let Some(n) = name {
+                    s.access.group = n;
+                }
+                s.access.change = None;
+                s.access.asked += 1;
+            }
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_adding(false);
+            }
+            redraw(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_add_member(move |i| {
+            let m = {
+                let s = c.st.borrow();
+                let Some(g) = s.access.shown_group() else { return };
+                let Some(d) = add_list(&s.access, g).get(i.max(0) as usize).cloned() else { return };
+                Move { at: "group", group: g.name.clone(), device: d, add: true }
+            };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_adding(false);
+            }
+            ask_change(&c, m);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_remove_member(move |d| {
+            let Some(group) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| g.name.clone()) else { return };
+            ask_change(&c, Move { at: "group", group, device: d.to_string(), add: false });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_new_edited(move |t| {
+            {
+                let mut s = c.st.borrow_mut();
+                s.access.new_name = t.trim().to_string();
+                s.access.change = None;
+                s.access.asked += 1;
+            }
+            ask_create(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_new_device(move |i| {
+            {
+                let mut s = c.st.borrow_mut();
+                s.access.new_device = s.access.known().get(i.max(0) as usize).cloned();
+            }
+            ask_create(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_save_change(move || {
+            let (Some(argv), Some(m)) = (c.st.borrow().access.change_for.clone(), c.st.borrow().access.change.clone()) else { return };
+            run_steps(&c, vec![argv], move |c, o| {
+                let done = if m.add { format!("{} joined {}.", m.device, m.group) } else { format!("{} left {}.", m.device, m.group) };
+                if said(c, &o, done) {
+                    let mut s = c.st.borrow_mut();
+                    s.access.change = None;
+                    s.access.change_for = None;
+                    if m.at == "create" {
+                        s.access.creating = false;
+                        s.access.group = m.group.clone();
+                        s.access.new_name.clear();
+                        s.access.new_device = None;
+                    }
+                }
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_cancel_change(move || {
+            {
+                let mut s = c.st.borrow_mut();
+                s.access.change = None;
+                s.access.change_for = None;
+                s.access.asked += 1;
+                if !c.ui.upgrade().is_some_and(|u| u.global::<Access>().get_creating()) {
+                    s.access.creating = false;
+                }
+            }
+            redraw(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_join(move |i| {
+            let m = {
+                let s = c.st.borrow();
+                let Some(d) = device_shown(&s) else { return };
+                let Some(group) = join_list(&s.access, &d).get(i.max(0) as usize).cloned() else { return };
+                Move { at: "device", group, device: d, add: true }
+            };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_joining(false);
+            }
+            ask_change(&c, m);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_leave(move |group| {
+            let Some(d) = device_shown(&c.st.borrow()) else { return };
+            ask_change(&c, Move { at: "device", group: group.to_string(), device: d, add: false });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_reload(move || {
+            c.st.borrow_mut().access.said = (3, "Reading the rules again…".into());
+            redraw(&c);
+            let c2 = c.clone();
+            crate::off_thread(read, move |r| {
+                if let Some((rules, groups)) = r {
+                    let mut s = c2.st.borrow_mut();
+                    apply(&mut s, rules, groups);
+                    s.access.said = (0, String::new());
+                }
+                redraw(&c2);
+            });
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_open_device(move |name| {
+            // A device's page is addressed by its key; a member is named by
+            // the rules' device name, which is the same in a mesh.
+            let key = c.st.borrow().devices.iter().find(|d| d.name == name.as_str()).map(|d| d.name.clone()).unwrap_or_else(|| name.to_string());
+            c.select(&key);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_show_rule(move |key| {
+            c.select("rules");
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_open_rule(key);
+            }
+        });
+    }
+}
+
+/// Create a group: once the name is good and a first device is picked, the
+/// effect of adding it.
+fn ask_create(c: &Ctx) {
+    let m = {
+        let s = c.st.borrow();
+        let groups = s.access.groups.clone().unwrap_or_default();
+        match (&s.access.new_device, ax::group_name_problem(&s.access.new_name, &groups)) {
+            (Some(d), None) => Some(Move { at: "create", group: s.access.new_name.clone(), device: d.clone(), add: true }),
+            _ => None,
+        }
+    };
+    match m {
+        Some(m) => ask_change(c, m),
+        None => {
+            c.st.borrow_mut().access.change = None;
+            redraw(c);
+        }
+    }
+}

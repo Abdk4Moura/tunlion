@@ -494,8 +494,15 @@ pub fn effect_words(p: &Preview) -> String {
 /// A group change's effect, as the device view says it: "If added to
 /// laptops: build-1 gains open folders on dovm (until Fri 18:00)." The end
 /// is the rule's that names the group, when exactly one says it.
-pub fn group_effect(p: &Preview, group: &str, add: bool, rules: &[Rule], now: u64) -> String {
+pub fn group_effect(p: &Preview, group: &str, add: bool, device: &str, current: &[String], rules: &[Rule], now: u64) -> String {
     let mut words = effect_words(p);
+    // Its move between @default and the named groups, said first (brief 7.3).
+    let named: Vec<&String> = current.iter().filter(|g| !g.starts_with('@')).collect();
+    if add && named.is_empty() {
+        words = format!("{device} leaves @default. {words}");
+    } else if !add && named.len() == 1 && named[0] == group {
+        words = format!("{device} joins @default. {words}");
+    }
     let ends: Vec<u64> = rules
         .iter()
         .filter(|r| !r.never && r.state == "counts" && r.who.kind == "group" && r.who.name == group)
@@ -529,7 +536,10 @@ pub fn others_can(all: &[Rule], device: &str) -> Vec<Other> {
     all.iter()
         .filter(|r| r.state == "counts" && r.on_matches.iter().any(|d| d == device))
         .map(|r| {
-            let n = plural(r.who_matches.len());
+            // A grant's reach leaves out the devices a never cuts, so the line
+            // never says more than holds.
+            let cut = if r.never { 0 } else { overridden_for(r, all).len() };
+            let n = plural(r.who_matches.len() - cut);
             Other {
                 what: if r.never { format!("never {}", verb_phrase(&r.verb)) } else { verb_phrase(&r.verb) },
                 who: if r.never || matches!(r.who.kind.as_str(), "group" | "pattern") { format!("{} ({n})", r.who.word()) } else { n },
@@ -549,8 +559,8 @@ pub fn groups_of(all: &[Group], device: &str) -> Vec<String> {
 /// How a computed set is made, for its read-only view.
 pub fn computed_line(name: &str) -> &'static str {
     match name {
-        "@default" => "Computed: devices in no named group. It changes by itself as devices join or leave groups.",
-        "@all" => "Computed: every live member of your mesh, @default plus every named group.",
+        "@default" => "@default: devices in no named group. Computed from membership, so it is read-only.",
+        "@all" => "@all: every live member of the mesh, @default plus every named group. Computed, so it is read-only.",
         _ => "Computed by tunlion.",
     }
 }
@@ -579,6 +589,63 @@ pub struct RuleRow {
     /// The expanded lines: exactly who and what it matches now.
     pub detail: Vec<String>,
     pub spoken: String,
+    /// The matches as names, each side.
+    pub who_names: Vec<String>,
+    pub on_names: Vec<String>,
+    /// The devices on the who side a never cuts now.
+    pub cut: Vec<String>,
+    /// The first never-rule that cuts it ("" none), by key.
+    pub cut_by: String,
+    /// A never's grants it cuts now, by key, and in words.
+    pub cuts: Vec<String>,
+    pub cuts_words: String,
+    /// The head of each side's list: "Who", "Pattern web-*", "@all", "@default"; "On" likewise.
+    pub who_head: String,
+    pub on_head: String,
+    pub signed_by: String,
+    /// "2 h 15 min left" for a rule with an end, else "".
+    pub left: String,
+}
+
+fn head(s: &Sel, plain: &str) -> String {
+    match s.kind.as_str() {
+        "pattern" => format!("Pattern {}", s.name),
+        "all" => "@all".into(),
+        "default" => "@default".into(),
+        _ => plain.into(),
+    }
+}
+
+/// "2 h 15 min left", "45 min left", "3 d left".
+pub fn left_words(until: u64, now: u64) -> String {
+    if until <= now {
+        return String::new();
+    }
+    let m = (until - now).div_ceil(60);
+    if m < 60 {
+        format!("{m} min left")
+    } else if m < 24 * 60 {
+        if m % 60 == 0 { format!("{} h left", m / 60) } else { format!("{} h {} min left", m / 60, m % 60) }
+    } else {
+        format!("{} d left", m / (24 * 60))
+    }
+}
+
+/// A never's grants it cuts now, and the words: "Cuts: @all may open a
+/// shell on servers, for guest-ipad".
+pub fn cuts_of(n: &Rule, all: &[Rule]) -> (Vec<String>, String) {
+    if !n.never {
+        return (vec![], String::new());
+    }
+    let mut keys = vec![];
+    let mut words = vec![];
+    for g in all.iter().filter(|g| g.overridden_by.contains(&n.name)) {
+        keys.push(g.name.clone());
+        let who: Vec<&String> = n.who_matches.iter().filter(|d| g.who_matches.contains(d)).collect();
+        words.push(if who.is_empty() { sentence(g) } else { format!("{}, for {}", sentence(g), who.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ")) });
+    }
+    let w = if words.is_empty() { String::new() } else { format!("Cuts: {}", words.join("; ")) };
+    (keys, w)
 }
 
 pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
@@ -609,6 +676,16 @@ pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
         queued: r.state == "queued",
         detail: detail(r, all),
         spoken,
+        who_names: r.who_matches.clone(),
+        on_names: r.on_matches.clone(),
+        cut: overridden_for(r, all),
+        cut_by: r.overridden_by.iter().find(|n| all.iter().any(|x| &x.name == *n)).cloned().unwrap_or_default(),
+        cuts: cuts_of(r, all).0,
+        cuts_words: cuts_of(r, all).1,
+        who_head: head(&r.who, "Who"),
+        on_head: head(&r.on, "On"),
+        signed_by: r.signed_by.clone(),
+        left: r.until.filter(|_| !r.never).map(|t| left_words(t, now)).unwrap_or_default(),
     }
 }
 
@@ -779,14 +856,17 @@ mod tests {
         assert_eq!(preview(&serde_json::from_str(ERROR).unwrap()).unwrap_err(), "refused: that rule was signed by another device and needs owner proof (tunlion pending confirm)");
         assert_eq!(effect_words(&Preview::default()), "No device gains or loses access.");
         let add = preview(&serde_json::from_str(ADD).unwrap()).unwrap();
-        assert_eq!(group_effect(&add, "laptops", true, &all(), 1796394900).split(" (until").next().unwrap(), "If added to laptops: build-1 gains open folders on dovm");
-        assert!(group_effect(&add, "laptops", true, &all(), 1796394900).ends_with(").") );
+        let b1 = ["servers".to_string()];
+        assert_eq!(group_effect(&add, "laptops", true, "build-1", &b1, &all(), 1796394900).split(" (until").next().unwrap(), "If added to laptops: build-1 gains open folders on dovm");
+        assert!(group_effect(&add, "laptops", true, "build-1", &b1, &all(), 1796394900).ends_with(").") );
+        assert!(group_effect(&add, "laptops", true, "pop-os", &[], &all(), 1796394900).starts_with("If added to laptops: pop-os leaves @default. "));
+        assert!(group_effect(&Preview::default(), "servers", false, "build-1", &b1, &all(), 1796394900).starts_with("If removed from servers: build-1 joins @default. "));
     }
 
     #[test]
     fn on_this_device_others_can_names_the_rule_it_comes_from() {
         let o = others_can(&all(), "build-1");
-        assert_eq!((o[0].what.as_str(), o[0].who.as_str(), o[0].from.as_str()), ("open a shell", "10 devices", "From rule: @all may open a shell on servers"));
+        assert_eq!((o[0].what.as_str(), o[0].who.as_str(), o[0].from.as_str()), ("open a shell", "9 devices", "From rule: @all may open a shell on servers"), "guest-ipad is cut by the never");
         assert_eq!((o[1].what.as_str(), o[1].who.as_str()), ("never open a shell", "guests (1 device)"));
         assert!(o.iter().all(|x| !x.from.contains("sam")), "a queued rule is not access yet");
     }
@@ -818,6 +898,12 @@ mod tests {
         let all_set = g.iter().find(|x| x.name == "@all").unwrap();
         assert!(member_rows(all_set).iter().all(|m| !m.removable), "@all is read-only");
         assert_eq!(group_rule_rows(all_set, &r, 1796394900).len(), 1, "the rule that names @all");
+        assert_eq!(rows[1].cuts_words, "Cuts: @all may open a shell on servers, for guest-ipad");
+        assert_eq!(rows[1].cuts, [r[0].name.clone()]);
+        assert_eq!(rows[0].cut_by, r[1].name);
+        assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("Pattern web-*", "@default"));
+        assert_eq!(rows[3].left, "3 h 25 min left");
+        assert_eq!(left_words(1000 + 45 * 60, 1000), "45 min left");
         let j = serde_json::to_value(&rows[0]).unwrap();
         assert!(j.get("never").is_some() && j.get("detail").is_some());
     }

@@ -26,6 +26,22 @@ export struct RuleRow {
     // Expanded: exactly who and what it matches now.
     detail: [string],
     spoken: string,
+    // The matches as names, each side.
+    who-names: [string],
+    on-names: [string],
+    // The devices on the who side a never cuts now.
+    cut: [string],
+    // The first never-rule that cuts it ("" none), by key.
+    cut-by: string,
+    // A never's grants it cuts now, by key, and in words.
+    cuts: [string],
+    cuts-words: string,
+    // "Who", "Pattern web-*", "@all", "@default"; "On" likewise.
+    who-head: string,
+    on-head: string,
+    signed-by: string,
+    // "2 h 15 min left" for a rule with an end.
+    left: string,
 }
 
 // "On this device, others can": one line and the rule it comes from.
@@ -48,8 +64,11 @@ export global Access {
     in property <string> missing;
     in property <[RuleRow]> rules;
     in property <int> group-count;
-    // The row shown expanded, by its key.
+    // The row shown expanded, by its key; the keyboard's row on the list.
     in-out property <string> open-rule;
+    in-out property <string> focus-rule;
+    // Read the rules and groups again (Try again).
+    callback reload();
     // A change is with the CLI: buttons wait.
     in property <bool> busy;
     // The last action's outcome: 1 done, 2 not done, 3 plain.
@@ -125,6 +144,8 @@ export global Access {
     // "device", "create"; "" none), its effect, and 1 working, 2 ready,
     // 3 refused.
     in property <string> change-at;
+    // The group a waiting move names ("+ group (laptops)").
+    in property <string> change-group;
     in property <string> change-effect;
     in property <int> change-state;
     callback save-change();
@@ -141,4 +162,6 @@ export global Access {
     callback leave(string);
     // Show a rule on the Rules page, expanded.
     callback show-rule(string);
+    // Open a device's page (a member row on the Groups page).
+    callback open-device(string);
 }

@@ -28,7 +28,7 @@ impl Platform for Headless {
 const W: f32 = 1040.0;
 const H: f32 = 900.0;
 const NOW: u64 = 1796394900;
-pub const STATES: &[&str] = &["rules", "rule-open", "composer", "composer-pattern", "queued", "group", "group-default", "group-create", "device", "this"];
+pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "queued", "group", "group-default", "group-create", "device", "this"];
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
@@ -112,6 +112,20 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
     };
     match name {
         "rules" => p.push(("", "sel", json!("rules"))),
+        "rules-empty" => {
+            p.push(("", "sel", json!("rules")));
+            p.push(("Access", "rules", json!([])));
+        }
+        "rules-error" => {
+            p.push(("", "sel", json!("rules")));
+            p.push(("Access", "live", json!(false)));
+            p.push(("Access", "missing", json!("Could not read the rules: the tunlion daemon is not running. Nothing was changed.")));
+        }
+        "rules-keys" => {
+            p.push(("", "sel", json!("rules")));
+            p.push(("Access", "focus-rule", json!(rows[1].key)));
+            p.push(("Access", "open-rule", json!(rows[1].key)));
+        }
         "rule-open" => {
             p.push(("", "sel", json!("rules")));
             p.push(("Access", "open-rule", json!(rows[0].key)));
@@ -166,7 +180,7 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
             let pv = ax::preview(&read(c, "preview-group-add.json")).unwrap();
             p.push(("Access", "change-at", json!("device")));
             p.push(("Access", "change-state", json!(2)));
-            p.push(("Access", "change-effect", json!(ax::group_effect(&pv, "laptops", true, &rules, NOW))));
+            p.push(("Access", "change-effect", json!(ax::group_effect(&pv, "laptops", true, "build-1", &ax::groups_of(&groups, "build-1"), &rules, NOW))));
         }
         "this" => {
             p.push(("", "sel", json!("this")));

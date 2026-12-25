@@ -14,6 +14,9 @@
 //! system terminal running `tl shell NAME` (Q4). No daemon API, no second
 //! reader of tunlion's files, no second signer.
 
+#[path = "access_ui.rs"]
+mod access_ui;
+
 use crate::bridge;
 use crate::window_model as wm;
 use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
@@ -145,6 +148,9 @@ pub struct State {
     home: Option<String>,
     /// Make a code's `tunlion add`, while it runs.
     code: Option<CodeJob>,
+    /// Rules and groups (`rules --json`, `groups --json`), the composer and
+    /// a membership change waiting for Save.
+    access: access_ui::AccessState,
     /// A fresh read moved a card: a press before this does nothing.
     guard_until: Instant,
 }
@@ -272,6 +278,7 @@ impl State {
             preview: None,
             home: home(),
             code: None,
+            access: Default::default(),
             guard_until: Instant::now(),
         }
     }
@@ -297,7 +304,7 @@ impl State {
     }
 
     fn is_device(&self) -> bool {
-        !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+        !matches!(self.sel.as_str(), "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
     /// The device or group on show is gone from the list (removed or revoked
@@ -327,7 +334,7 @@ impl State {
     /// The sidebar's order, for Up and Down: what is shown, folds included
     /// only when open (a filter opens them).
     fn order(&self) -> Vec<String> {
-        let mut o: Vec<String> = ["requests", "activity", "this"].map(String::from).to_vec();
+        let mut o: Vec<String> = ["requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
         let all = !self.filter.is_empty();
         o.extend(self.sidebar().order(self.off_open || all, self.temp_open || all));
         if self.fleet.here {
@@ -968,6 +975,7 @@ fn render(ui: &AppWindow, s: &State) {
     ui.set_proof(wm::proof_word().into());
     ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
+    access_ui::render(ui, s);
 }
 
 /// One read of what the window shows (None: that verb did not answer).
@@ -984,6 +992,8 @@ struct Read {
     /// such command.
     grants: Option<Option<Value>>,
     view: Option<(String, Option<Value>)>,
+    /// `rules --json` and `groups --json`, when asked.
+    access: Option<(Option<Value>, Option<Value>)>,
 }
 
 struct Want {
@@ -992,6 +1002,7 @@ struct Want {
     fleet: bool,
     grants: bool,
     view: Option<String>,
+    access: bool,
 }
 
 fn read(w: Want) -> Read {
@@ -1012,6 +1023,7 @@ fn read(w: Want) -> Read {
             let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
             (n, v)
         }),
+        access: w.access.then(access_ui::read),
     }
 }
 
@@ -1094,6 +1106,9 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(g) = r.grants {
         s.grants = g.as_ref().and_then(common::grants::parse);
     }
+    if let Some((rules, groups)) = r.access {
+        access_ui::apply(&mut s, rules, groups);
+    }
     // A read that moved a card holds presses briefly, so a click aimed at
     // the row that was there never answers the one that replaced it.
     if changed && !first {
@@ -1112,7 +1127,7 @@ struct Ctx {
 impl Ctx {
     fn load(&self, me: bool, settings: bool, fleet: bool) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let (generation, view, grants) = {
+        let (generation, view, grants, access) = {
             let mut s = self.st.borrow_mut();
             s.loading = true;
             // A device page reads that device's own view; This Mac its own.
@@ -1124,14 +1139,15 @@ impl Ctx {
                 None
             };
             let grants = s.is_device() || s.sel == "requests";
-            (s.begin(), view, grants)
+            let access = s.is_device() || matches!(s.sel.as_str(), "rules" | "groups" | "this");
+            (s.begin(), view, grants, access)
         };
         // This Mac shows its own lockdown, from `set --json`.
         let settings = settings || ui.get_sel() == "settings" || ui.get_sel() == "this";
         let fleet = fleet || ui.get_sel() == "fleet";
         let c = self.clone();
         crate::off_thread(
-            move || read(Want { me, settings, fleet, grants, view }),
+            move || read(Want { me, settings, fleet, grants, view, access }),
             move |r| {
                 c.st.borrow_mut().loading = false;
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1177,7 +1193,7 @@ impl Ctx {
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, limit);
-                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None }))
+                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None, access: false }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1220,7 +1236,7 @@ impl Ctx {
                         break;
                     }
                 }
-                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
             },
             move |out| {
                 c.st.borrow_mut().grant_busy = false;
@@ -1257,7 +1273,7 @@ impl Ctx {
         render(&ui, &self.st.borrow());
         // A device page reads its own view; Settings and Fleet theirs.
         let s = self.st.borrow();
-        let need = s.is_device() || sel == "settings" || sel == "fleet";
+        let need = s.is_device() || matches!(sel, "settings" | "fleet" | "rules" | "groups" | "this");
         drop(s);
         if need && self.st.borrow().preview.is_none() {
             self.load(false, false, false);
@@ -1592,7 +1608,7 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
                 Err(r) => r,
             };
             let ok = matches!(r.outcome, Outcome::Applied | Outcome::Declined);
-            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
         },
         move |out| {
             let Some(ui) = c2.ui.upgrade() else { return };
@@ -1981,6 +1997,7 @@ fn lockdown_off_in_terminal(c: &Ctx, device: Option<&str>) {
 
 fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     let c = Ctx { ui: ui.as_weak(), st: st.clone() };
+    access_ui::wire(ui, &c);
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
     {
         let c = c.clone();
@@ -2813,6 +2830,7 @@ pub fn route(r: &str) -> (String, Option<i32>) {
     match r {
         "requests" | "asks" => ("requests".into(), None),
         "activity" | "history" => ("activity".into(), None),
+        "rules" | "groups" => (r.to_string(), None),
         "settings" | "fleet" | "this" => (r.to_string(), None),
         // Make a code (the tray's menu, the popover) is This Mac's sheet.
         "code" => ("this".into(), None),
@@ -2920,7 +2938,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         let generation = st.borrow_mut().begin();
         let st2 = st.clone();
         crate::off_thread(
-            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None }),
+            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None, access: false }),
             move |r| {
                 let Some(ui) = c.ui.upgrade() else { return };
                 if let Some(r) = r {
@@ -3050,6 +3068,14 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/cancelled", false),
     ("A/join", false),
     ("A/rename", false),
+    // Rules and groups (the access brief, 7), from docs/access-contract:
+    // `rules`, `groups` and `--preview` have not landed in the CLI.
+    ("R/rules", true),
+    ("R/open", true),
+    ("R/compose", true),
+    ("R/groups", true),
+    ("R/default", true),
+    ("R/device", true),
 ];
 
 #[cfg(feature = "renders")]
@@ -3071,7 +3097,7 @@ pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<Sta
     }
     let generation = st.borrow_mut().begin();
     let view = (!matches!(sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !sel.starts_with("group:")).then(|| sel.clone());
-    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view });
+    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view, access: true });
     apply(ui, &st, generation, r);
     ui.set_addrs_open(open.contains("addrs"));
     ui.set_group_open(open.contains("group"));
@@ -3219,6 +3245,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             keys: Some(v["keys"].clone()),
             grants: Some(grants),
             view: None,
+            access: None,
         },
     );
     {
@@ -3362,7 +3389,18 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "this", false);
             ui.set_lock_confirm(key == "thisconfirm");
         }
+        "rules" | "open" | "compose" => sel(&c, "rules", false),
+        "groups" => sel(&c, "groups", false),
+        "default" => {
+            sel(&c, "groups", false);
+            c.st.borrow_mut().access.group = "@default".into();
+        }
+        "device" => sel(&c, "studio", true),
         _ => {}
+    }
+    if preview {
+        let (rules, groups) = access_ui::contract();
+        access_ui::apply(&mut c.st.borrow_mut(), Some(rules), Some(groups));
     }
     match key {
         "choosing" => {
