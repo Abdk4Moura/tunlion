@@ -1074,4 +1074,12 @@ mod tests {
         assert_eq!(draft_args(&d, false), ["grant", &format!("group:{id}"), "shell", "--on", &format!("group:{id}"), "--json"]);
         assert_eq!(Sel::of(&serde_json::json!({"type": "group", "name": "x", "id": "nothex"})).id, "", "a malformed id is not used");
     }
+
+    #[test]
+    fn a_rename_says_what_patterns_lose_when_the_name_moves() {
+        let p = Preview { loses: vec![Change { device: "dovm".into(), on: "build-1".into(), verb: "shell".into() }], ..Preview::default() };
+        assert_eq!(rename_effect(&p, "servers", "hosts"), "servers becomes hosts. dovm loses open a shell on build-1.");
+        assert_eq!(rename_effect(&Preview::default(), "servers", "hosts"), "servers becomes hosts. No device gains or loses access; rules that name it follow the new name.");
+        assert_eq!(rename_args("0123", "hosts", true), ["group", "0123", "rename", "hosts", "--preview", "--json"]);
+    }
 }
