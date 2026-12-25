@@ -117,6 +117,21 @@ pub(crate) fn devices_touch_at(
     crate::devices_store::store().devices_touch_at(name, v6, v4, now)
 }
 
+/// When a device was last seen, in the words every surface says it ("just
+/// now", "5m ago"): `devices` and `addr` read this one sentence. Pure.
+pub(crate) fn seen_ago(last_seen: u64, now: u64) -> String {
+    let ago = now.saturating_sub(last_seen);
+    if ago < 60 {
+        "just now".to_string()
+    } else if ago < 3600 {
+        format!("{}m ago", ago / 60)
+    } else if ago < 86400 {
+        format!("{}h ago", ago / 3600)
+    } else {
+        format!("{}d ago", ago / 86400)
+    }
+}
+
 /// Read the `lastSeen` timestamp and overlay addresses for a known device.
 pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<String>)> {
     if let Some(record) = crate::listing_snapshot::record(name) {
@@ -486,18 +501,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
             let online = presence(warm, device_key);
-            let last_seen = (last_seen > 0).then(|| {
-                let ago = now.saturating_sub(last_seen);
-                if ago < 60 {
-                    "just now".to_string()
-                } else if ago < 3600 {
-                    format!("{}m ago", ago / 60)
-                } else if ago < 86400 {
-                    format!("{}h ago", ago / 3600)
-                } else {
-                    format!("{}d ago", ago / 86400)
-                }
-            });
+            let last_seen = (last_seen > 0).then(|| seen_ago(last_seen, now));
             // #240: this tier is reached whenever a device has no stored
             // certificate, which every code-flow pairing does. The row used to
             // say "promote to continue" and print `tunlion devices promote

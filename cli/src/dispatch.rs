@@ -930,10 +930,11 @@ pub(crate) async fn async_main() -> Result<()> {
             let s = |k: &str| a[k].as_str().map(str::to_string);
             let shown = s("name").unwrap_or_default();
             if device.is_some() {
-                let channel = s("channel").unwrap_or_default();
+                // How it is reached now, in the words `devices` uses.
+                let channel = s("channel").unwrap_or_else(|| "not linked now".to_string());
                 let caps: Vec<String> = a["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
-                crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
+                crate::outln!("  channel:  {channel}");
                 // Show overlay addresses if we have them.
                 if let Some(v6) = s("overlayV6") {
                     let v4_str = s("overlayV4").map(|a| format!(" / {a}")).unwrap_or_default();

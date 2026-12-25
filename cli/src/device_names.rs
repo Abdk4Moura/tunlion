@@ -1378,21 +1378,17 @@ mod tests {
     }
 }
 
-/// The overlay addresses and last-seen `addr` shows for a device: derived
-/// from its key when the resolver knows one (an address is the hash of the
-/// key, so no pairing record is needed), else the record's stored ones. Pure.
-pub(crate) fn addr_facts(
-    key: Option<[u8; 32]>,
-    record: Option<(u64, Option<String>, Option<String>)>,
-) -> (u64, Option<String>, Option<String>) {
-    let (seen, v6, v4) = record.unwrap_or((0, None, None));
+/// The overlay addresses `addr` shows for a device: derived from its key when
+/// the resolver knows one (an address is the hash of the key, so no pairing
+/// record is needed), else the record's stored ones. When it was last seen and
+/// how it is reached are not here: they are the `devices` row's. Pure.
+pub(crate) fn addr_facts(key: Option<[u8; 32]>, stored: Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
     match key {
         Some(k) => (
-            seen,
             Some(filament_overlay::addr_from_pubkey(&k).to_string()),
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
-        None => (seen, v6, v4),
+        None => stored.unwrap_or((None, None)),
     }
 }
 
@@ -1489,8 +1485,7 @@ mod addr_tests {
     #[test]
     fn a_device_known_only_by_key_has_an_address() {
         let key = [9u8; 32];
-        let (seen, v6, v4) = addr_facts(Some(key), None);
-        assert_eq!(seen, 0);
+        let (v6, v4) = addr_facts(Some(key), None);
         assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
         assert!(v4.is_some());
         // And the name it is asked by resolves to that key: its signed name,
