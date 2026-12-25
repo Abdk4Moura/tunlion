@@ -181,6 +181,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref tx,
             ref sync_tasks,
+            ref l2_muxes,
             run: RunArgs {
                 daemon,
                 ref fleet_trace,
@@ -472,8 +473,10 @@ impl RecvLoop<'_> {
                         // Admission carries no capability: what the
                         // sibling may do here is the access engine's
                         // decision, keyed by the proven device key.
+                        let ridden = ridden_links(l2_muxes).await;
                         let admitted = admit_verified_fleet_hello(
                             &mut *conn,
+                            &ridden,
                             &mut *fleet_standing,
                             &mut *fleet_verified,
                             &pid,

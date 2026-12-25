@@ -115,7 +115,7 @@ use tasks::*;
 pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
-    retire_superseded_daemon_links, OwedArm, OwedStep,
+    retire_quiet_superseded, retire_superseded_daemon_links, ridden_links, OwedArm, OwedStep,
     fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, redial_offer_binding, LinkedFleetOffer,
 };
 pub(crate) use gates::{consented_identity_peer, file_offer_gate};

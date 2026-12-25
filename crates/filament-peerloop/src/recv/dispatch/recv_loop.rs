@@ -501,9 +501,37 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// A superseded daemon link nothing rides any more is retired, and its
+    /// per-link state goes with it, as at the proof that superseded it
+    /// (`fleet_link::retire_quiet_superseded`).
+    async fn retire_quiet_superseded(&mut self) {
+        if self.conn.resil.superseded.is_empty() {
+            return;
+        }
+        let ridden = crate::recv::dispatch::ridden_links(&self.l2_muxes).await;
+        for old in crate::recv::dispatch::retire_quiet_superseded(&mut self.conn, &ridden) {
+            crate::recv::dispatch::forget_dropped_fleet_link(
+                &old,
+                &mut self.fleet.fleet_pending,
+                &mut self.fleet.fleet_verified,
+                &mut self.fleet.fleet_standing,
+                &mut self.fleet.fleet_deferred_offers,
+                &mut self.fleet.fleet_unlisted_hellos,
+                None::<&mut HashMap<String, ()>>,
+                None::<&mut HashMap<String, ()>>,
+            );
+            #[cfg(feature = "mesh")]
+            if let Some(m) = self.mesh.l3.as_ref() {
+                m.end_link_pump(&old).await;
+            }
+            self.sync_tasks.cancel_sync_for_pid(&old, self.log.as_ref()).await;
+        }
+    }
+
     /// The periodic upkeep, in its order (phases/upkeep.rs).
     async fn upkeep(&mut self) -> Result<()> {
         self.link_health().await;
+        self.retire_quiet_superseded().await;
         self.liveness().await;
         self.sweep().await;
         self.wg_reconcile().await;

@@ -453,10 +453,12 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
+                        let ridden = crate::recv::dispatch::ridden_links(l2_muxes).await;
                         for old in crate::recv::dispatch::retire_superseded_daemon_links(
                             &mut *conn,
                             &pid,
                             &cert.device_pub,
+                            &ridden,
                         ) {
                             forget_dropped_fleet_link(
                                 &old,

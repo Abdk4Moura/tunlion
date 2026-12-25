@@ -2162,6 +2162,7 @@ impl Conn {
                 stall_repairs: SimHashMap::default(),
                 rescue_hold: SimHashMap::default(),
                 rescue_parked: SimHashMap::default(),
+                superseded: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
                 draining: SimHashMap::default(),
                 deferred_handoff: SimHashSet::default(),

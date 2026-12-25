@@ -3675,7 +3675,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // 1. FleetSibling: the hello verified on the WebRTC binding.
     let old = link_epoch(&conn, pid).expect("installed");
     assert!(admit_verified_fleet_hello(
-        &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
+        &mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
     ).expect("the sibling is admitted").0);
     standing.greeted(pid, old);
     assert!(conn.link(pid).unwrap().is_sibling_link(), "the hello did not admit a sibling");
@@ -3710,7 +3710,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // stamped with the new epoch, so the same rotation event replayed
     // does not drop it.
     assert!(admit_verified_fleet_hello(
-        &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
+        &mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
     ).expect("the sibling is admitted").0);
     let l = conn.link(pid).unwrap();
     assert!(matches!(l.principal_kind, PrincipalKind::FleetSibling));
@@ -3746,7 +3746,7 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
     let (_, retired) = admit_verified_fleet_hello(
-        &mut conn,
+        &mut conn, &Default::default(),
         &mut standing,
         &mut verified,
         pid,
@@ -11539,13 +11539,13 @@ async fn a_fleet_hello_binds_a_paired_link_only_to_its_records_device() {
     assert_ne!(record_key, other, "fixture: two devices");
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, other, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, other, u64::MAX);
     assert_ne!(
         crate::access_gate::peer_device_key(&conn.links[pid]),
         Some(other),
         "the paired link was bound to another device's key"
     );
-    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, record_key, u64::MAX)
+    admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, record_key, u64::MAX)
         .expect("the record's own device is admitted");
     assert_eq!(crate::access_gate::peer_device_key(&conn.links[pid]), Some(record_key));
 }
@@ -11574,7 +11574,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     assert!(warm_link_for(&conn, "mac").is_none(), "placed before any proof");
 
     // The hello verified on the WebRTC binding: placed.
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     let before = conn.transport_epoch(pid);
@@ -11597,7 +11597,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     );
 
     // The hello verifies on the new transport: placed again.
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
@@ -13388,4 +13388,74 @@ async fn a_slow_link_that_keeps_moving_is_never_displaced() {
         assert!(conn.links[pid].direct, "pass {pass}: the parked relay displaced a slow, moving link");
     }
     assert!(conn.resil.rescue_parked.contains_key(pid), "the standby was dropped before its bound");
+}
+
+/// Make before break for a superseded daemon link: a proven replacement
+/// retires the earlier link of that device only once no session rides it. A
+/// session already on it (here a warm send; an L2 stream is the same,
+/// `ridden`) finishes on it; the link is retired when the session ends, and a
+/// link whose replacement left is the device's link again. Retiring it at
+/// the proof cut a warm exec mid-stream (gate exec-stream W3: "link to
+/// 'boxa' died during exec", `link closed (ReplacementProven)`).
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
+    use crate::recv::dispatch::{admit_verified_fleet_hello, retire_quiet_superseded};
+    use crate::recv::fleet_bind::Standing;
+    let link = |pid: &str, key: Option<[u8; 32]>| {
+        let mut l = linked_direct(pid, "mac", "uid-mac", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = key;
+        l.trusted = false;
+        l.expected_secret = None;
+        l
+    };
+    let key = [3u8; 32];
+    let none = std::collections::HashSet::new();
+
+    // A warm send rides the earlier link.
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (old_pid, pid) = ("sid-old-ridden", "sid-new-ridden");
+    conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
+    conn.links.insert(pid.into(), link(pid, None));
+    let (tx, _answers) = tokio::sync::mpsc::unbounded_channel();
+    let session = crate::l2::warm_send::register(old_pid, &["t1".to_string()], tx);
+    let (_, retired) = admit_verified_fleet_hello(&mut conn, &none, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+        .expect("the replacement is admitted");
+    assert!(retired.is_empty(), "a link a session rides was retired at the proof: {retired:?}");
+    assert!(conn.links.contains_key(old_pid), "the session's link was cut by the replacement's proof");
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty(), "retired while the session lasts");
+    drop(session);
+    assert_eq!(retire_quiet_superseded(&mut conn, &none), [old_pid], "the session ended: the link is retired");
+    assert!(!conn.links.contains_key(old_pid));
+    assert!(conn.links.contains_key(pid), "the replacement stays");
+
+    // An L2 stream (a warm exec) rides the earlier link.
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (old_pid, pid) = ("sid-old-exec", "sid-new-exec");
+    conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
+    conn.links.insert(pid.into(), link(pid, None));
+    let exec: std::collections::HashSet<String> = [old_pid.to_string()].into_iter().collect();
+    let (_, retired) = admit_verified_fleet_hello(&mut conn, &exec, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+        .expect("the replacement is admitted");
+    assert!(retired.is_empty() && conn.links.contains_key(old_pid), "a link a stream rides was retired at the proof");
+    // The replacement leaves first: the earlier link is the device's link again.
+    conn.links.remove(pid);
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty());
+    assert!(conn.links.contains_key(old_pid), "the device's only link was retired");
+    assert!(conn.resil.superseded.is_empty(), "a link whose replacement left stayed superseded");
+}
+
+/// Guard: a superseded daemon link ends in ONE place,
+/// `retire_quiet_superseded`, which keeps a link a session rides; the proof
+/// only records what it superseded.
+#[test]
+fn a_superseded_link_ends_only_where_its_sessions_are_read() {
+    let src = tunlion_source_scan::source!("../recv/dispatch/fleet_link.rs");
+    assert_eq!(src.matches("DropReason::ReplacementProven").count(), 1, "a second path retires a superseded link");
+    let at = src.find("pub fn retire_quiet_superseded(").expect("the one decision");
+    let body = &src[at..];
+    let end = body.find("\n}\n").expect("its body");
+    assert!(body[..end].contains("DropReason::ReplacementProven"), "the retirement moved out of retire_quiet_superseded");
+    assert!(body[..end].contains("ridden.contains(") && body[..end].contains("has_live_session("), "the session check left the decision");
 }

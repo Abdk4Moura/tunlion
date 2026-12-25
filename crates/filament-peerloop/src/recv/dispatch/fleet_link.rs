@@ -237,13 +237,17 @@ pub fn link_epoch(conn: &Conn, pid: &str) -> Option<fleet_bind::Epoch> {
     })
 }
 
-/// Retire every earlier daemon link a proof of `device_pub` on `proven`
-/// supersedes. Returns the retired sids so the receive loop can drop their L3
-/// pump and per-link state with them.
+/// Record every earlier daemon link a proof of `device_pub` on `proven`
+/// supersedes, and retire the ones no session rides now
+/// ([`retire_quiet_superseded`]). Returns the retired sids so the receive
+/// loop can drop their L3 pump and per-link state with them. `ridden`: the
+/// links an L2 stream (exec, shell, forward, mount) rides now
+/// ([`ridden_links`]).
 pub fn retire_superseded_daemon_links(
     conn: &mut Conn,
     proven: &str,
     device_pub: &[u8; 32],
+    ridden: &HashSet<String>,
 ) -> Vec<String> {
     let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
         .links
@@ -257,14 +261,53 @@ pub fn retire_superseded_daemon_links(
             )
         })
         .collect();
-    let retired = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub);
-    for old in &retired {
+    for old in crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub) {
+        conn.resil.superseded.insert(old, proven.to_string());
+    }
+    retire_quiet_superseded(conn, ridden)
+}
+
+/// Retire each superseded daemon link that no session rides: make before
+/// break. The replacement already carries every new placement; a session
+/// already riding the earlier link (a warm exec streaming its output, a
+/// shell, a warm send) finishes on it, and the link is retired once it ends.
+/// Retiring it at the proof cut such a session mid-stream ("link to 'boxa'
+/// died during exec", gate exec-stream W3). A superseded link whose
+/// replacement left is no longer superseded: it is the device's link again.
+/// The one decision for when a superseded link ends; called at every proof
+/// and on every upkeep pass. Returns the retired sids.
+pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec<String> {
+    let mut entries: Vec<(String, String)> =
+        conn.resil.superseded.iter().map(|(old, by)| (old.clone(), by.clone())).collect();
+    entries.sort();
+    let mut retired = Vec::new();
+    for (old, by) in entries {
+        if !conn.links.contains_key(&old) || !conn.links.contains_key(&by) {
+            conn.resil.superseded.remove(&old);
+            continue;
+        }
+        if ridden.contains(&old) || crate::l2::warm_send::has_live_session(&old) {
+            continue;
+        }
+        conn.resil.superseded.remove(&old);
         conn.log.debug(&format!(
-            "  {proven} proved the device {old} was: retiring the earlier daemon link"
+            "  {by} proved the device {old} was: retiring the earlier daemon link"
         ));
-        conn.retire_link(old, crate::conn::DropReason::ReplacementProven);
+        conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+        retired.push(old);
     }
     retired
+}
+
+/// The links an L2 stream rides now: each mux with a live stream.
+pub async fn ridden_links(muxes: &HashMap<String, std::sync::Arc<crate::l2::Mux>>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (pid, mux) in muxes {
+        if mux.live_streams().await > 0 {
+            out.insert(pid.clone());
+        }
+    }
+    out
 }
 
 /// Record a verified fleet hello: the verdict, stamped with the binding epoch
@@ -275,6 +318,7 @@ pub fn retire_superseded_daemon_links(
 #[allow(clippy::too_many_arguments)]
 pub fn admit_verified_fleet_hello(
     conn: &mut Conn,
+    ridden: &HashSet<String>,
     standing: &mut fleet_bind::Standing,
     verified: &mut std::collections::HashSet<String>,
     pid: &str,
@@ -295,7 +339,7 @@ pub fn admit_verified_fleet_hello(
         l.verified_name = verified_name;
         l.admit_fleet(owner_pub, device_pub, cert_expires);
     }
-    let retired = retire_superseded_daemon_links(conn, pid, &device_pub);
+    let retired = retire_superseded_daemon_links(conn, pid, &device_pub, ridden);
     Ok((fresh, retired))
 }
 
