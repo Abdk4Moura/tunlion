@@ -131,13 +131,7 @@ pub(crate) struct BatchPlan {
 /// <name>` and a queued row of `tunlion rules` call it. The hash of its kind
 /// and body, so it is the same on every listing until it is signed. Pure.
 pub(crate) fn pending_name(e: &PendingEntry) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"tunlion/pending/v1\0");
-    h.update(e.kind.as_bytes());
-    h.update(b"\0");
-    h.update(e.body_cbor_hex.to_ascii_lowercase().as_bytes());
-    hex::encode(h.finalize())
+    filament_peerloop::access_contract::pending_name(&e.kind, &e.body_cbor_hex)
 }
 
 /// The one queued change `name` (or its first characters, at least 6)

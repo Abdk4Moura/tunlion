@@ -31,9 +31,9 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("crates/filament-peerloop/src/rules_view.rs", "device_groups", "asks the engine's Membership for each live member"),
     ("crates/filament-peerloop/src/rules_view.rs", "preview", "which devices a group change moves (the pairs to decide)"),
     ("cli/src/access_target.rs", "store_devices", "every device key the store mentions, for name resolution"),
-    ("cli/src/rules_cmd.rs", "member_plan", "makes the Tags and Untags it signs (an Untag names what Membership::because says)"),
     ("cli/src/pair_cmd.rs", "group_records", "makes the Tags an enrolment signs"),
-    ("cli/src/rules_cmd.rs", "rules_naming", "which rules' patterns name a group's name (rules, not devices)"),
+    ("crates/filament-peerloop/src/access_contract.rs", "rules_naming", "which rules' patterns name a group's name (rules, not devices)"),
+    ("crates/filament-peerloop/src/access_contract.rs", "plan_members", "makes the Tags and Untags it signs (an Untag names what Membership::because says)"),
 ];
 
 const NEEDLES: &[&str] = &["Object::Tag {", "Object::Untag {", "pattern_matches(", "Membership::new(", ".groups_of("];

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use filament_peerloop::access_store::{hash_id, now_utc_secs, PersistentAccessStore};
+use filament_peerloop::access_contract::Labels;
 use filament_peerloop::rules_view::{self, Change, RuleKind, RuleRow};
 use serde_json::{json, Value};
 use tunlion_objects::{DeviceKey, Grant, Grantee, Hash, Object, PublicKey, Target, Verb};
@@ -19,87 +20,28 @@ use crate::owner_proof::open_initialized_store;
 use crate::{bail_usage, ui};
 
 /// Grant or never, for a sentence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Grant,
-    Never,
+pub(crate) use filament_peerloop::rules_view::RuleKind as Kind;
+
+/// How this command names devices and groups.
+fn labels() -> Labels<'static> {
+    Labels { device: &label, groups: crate::access_target::group_labels() }
 }
 
-/// A selector in a sentence: `everyone`, a group's name, `@default`, a
-/// pattern, a device's name.
-pub(crate) fn who_words(g: &Grantee) -> String {
-    match g {
-        Grantee::Device(d) => label(d),
-        Grantee::Group(n) => crate::access_target::group_label(n),
-        Grantee::All => "everyone".into(),
-        Grantee::Default => "@default".into(),
-        Grantee::Pattern(p) => p.clone(),
-        Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
-    }
-}
-
-pub(crate) fn on_words(t: &Target) -> String {
-    match t {
-        Target::Device(d) => label(d),
-        Target::Group(n) => crate::access_target::group_label(n),
-        Target::All => "every device".into(),
-        Target::Default => "@default".into(),
-        Target::Pattern(p) => p.clone(),
-        Target::Service(d, s) => format!("{s} on {}", label(d)),
-        Target::ServiceGroup(n) => format!("services in {}", crate::access_target::group_label(n)),
-    }
-}
-
-/// "everyone may open a shell on servers", "guests never open a shell on
-/// servers". `verb` is as `grant` takes it. Pure but for device names.
+/// "everyone may open a shell on servers": the contract's sentence.
 pub(crate) fn rule_sentence(kind: Kind, who: &Grantee, verb: &str, on: &Target) -> String {
-    let phrase = match (kind, verb) {
-        (Kind::Grant, "files") => "may send files to".to_string(),
-        (Kind::Grant, "folders") => "may open folders on".into(),
-        (Kind::Grant, "shell") => "may open a shell on".into(),
-        (Kind::Grant, "connect") => "may connect to".into(),
-        (Kind::Grant, v) => format!("may {} through", v.replacen(':', " ", 1)),
-        (Kind::Never, "files") => "never send files to".into(),
-        (Kind::Never, "folders") => "never open folders on".into(),
-        (Kind::Never, _) => "never open a shell on".into(),
-    };
-    shown(&format!("{} {phrase} {}", who_words(who), on_words(on)))
+    filament_peerloop::access_contract::rule_sentence(kind, who, verb, on, &labels())
 }
 
 pub(crate) fn grant_sentence(g: &Grant) -> String {
-    rule_sentence(Kind::Grant, &g.from, &filament_peerloop::owner_words::grant_verb_name(&g.verb), &g.target)
+    filament_peerloop::access_contract::grant_sentence(g, &labels())
 }
 
-/// A selector as the JSON contract writes it.
 pub(crate) fn who_json(g: &Grantee) -> Value {
-    match g {
-        Grantee::Device(d) => json!({"type": "device", "name": label(d), "key": filament_peerloop::access_store::device_id(d)}),
-        Grantee::Group(n) => group_json(n),
-        Grantee::All => json!({"type": "all"}),
-        Grantee::Default => json!({"type": "default"}),
-        Grantee::Pattern(p) => json!({"type": "pattern", "name": p}),
-        Grantee::Mesh(m) => json!({"type": "mesh", "name": hash_id(m)}),
-    }
+    filament_peerloop::access_contract::who_json(g, &labels())
 }
 
 pub(crate) fn on_json(t: &Target) -> Value {
-    use filament_peerloop::access_store::device_id;
-    match t {
-        Target::Device(d) => json!({"type": "device", "name": label(d), "key": device_id(d)}),
-        Target::Group(n) => group_json(n),
-        Target::All => json!({"type": "all"}),
-        Target::Default => json!({"type": "default"}),
-        Target::Pattern(p) => json!({"type": "pattern", "name": p}),
-        Target::Service(d, s) => json!({"type": "service", "name": label(d), "key": device_id(d), "service": s}),
-        Target::ServiceGroup(n) => {
-            json!({"type": "service_group", "name": crate::access_target::group_label(n), "id": filament_peerloop::access_store::group_id(n)})
-        }
-    }
-}
-
-/// A group selector: its id, and its name now (the names in dispute joined).
-fn group_json(g: &tunlion_objects::GroupId) -> Value {
-    json!({"type": "group", "name": crate::access_target::group_label(g), "id": filament_peerloop::access_store::group_id(g)})
+    filament_peerloop::access_contract::on_json(t, &labels())
 }
 
 /// Device names, sorted.
@@ -237,20 +179,7 @@ fn row_kind(r: &RuleRow) -> Kind {
 }
 
 fn rule_json(ps: &PersistentAccessStore, r: &RuleRow) -> Value {
-    json!({
-        "name": hash_id(&r.name),
-        "kind": r.kind.word(),
-        "who": who_json(&r.who),
-        "verb": r.verb,
-        "on": on_json(&r.on),
-        "until": r.until,
-        "who_matches": names(&r.who_matches),
-        "on_matches": names(&r.on_matches),
-        "overridden_by": r.overridden_by.iter().map(hash_id).collect::<Vec<_>>(),
-        "sentence": rule_sentence(row_kind(r), &r.who, &r.verb, &r.on),
-        "signed_by": signed_by(ps, &r.signer),
-        "state": r.state,
-    })
+    filament_peerloop::access_contract::rule_json(r, &signed_by(ps, &r.signer), &labels())
 }
 
 /// `tunlion rules [--json]`: every grant and never, with its reach now.
@@ -296,21 +225,6 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// The names of the rules that name group `g`: by its id, or by a pattern
-/// its settled name (`name`) matches.
-fn rules_naming(rows: &[RuleRow], g: &tunlion_objects::GroupId, name: Option<&str>) -> Vec<String> {
-    let by_pattern = |p: &str| name.is_some_and(|n| tunlion_access::selector::pattern_matches(p, n));
-    let names_it = |who: Option<&Grantee>, on: Option<&Target>| {
-        matches!(who, Some(Grantee::Group(n)) if n == g)
-            || matches!(on, Some(Target::Group(n) | Target::ServiceGroup(n)) if n == g)
-            || matches!(who, Some(Grantee::Pattern(p)) if by_pattern(p))
-            || matches!(on, Some(Target::Pattern(p)) if by_pattern(p))
-    };
-    rows.iter()
-        .filter(|r| r.state != "revoked" && (names_it(Some(&r.who), None) || names_it(None, Some(&r.on))))
-        .map(|r| hash_id(&r.name))
-        .collect()
-}
 
 /// `tunlion groups [--json]`: every group, its kind, its members and the
 /// rules that name it, then the computed @default and @all.
@@ -337,30 +251,12 @@ pub(crate) fn groups_cmd(json_out: bool) -> Result<()> {
         _ => None,
     };
     if json_out {
-        let mut out: Vec<Value> = groups
-            .iter()
-            .map(|g| {
-                let mut v = json!({
-                    "id": filament_peerloop::access_store::group_id(&g.id),
-                    "name": settled(g),
-                    "kind": g.kind,
-                    "members": member_names(g),
-                    "rules": rules_naming(&rules, &g.id, settled(g).as_deref()),
-                });
-                if let Some(GroupLabel::Disputed(ns)) = &g.label {
-                    v["names"] = json!(ns);
-                }
-                v
-            })
-            .collect();
-        out.push(json!({"name": "@default", "kind": "devices", "computed": true, "members": names(&default)}));
-        out.push(json!({"name": "@all", "kind": "devices", "computed": true, "members": names(&all)}));
-        ui::json_out(&json!({ "ok": true, "groups": out }));
+        ui::json_out(&filament_peerloop::access_contract::groups_json(ps.store(), Some(&me), ps.local_state(), now, &labels()));
         return Ok(());
     }
     for g in &groups {
         let kind = if g.kind == "services" { " (services)" } else { "" };
-        let n = rules_naming(&rules, &g.id, settled(g).as_deref()).len();
+        let n = filament_peerloop::access_contract::rules_naming(&rules, &g.id, settled(g).as_deref()).len();
         let rules_line = match n {
             0 => String::new(),
             1 => "; 1 rule names it".into(),
@@ -457,46 +353,29 @@ fn member_plan(
             },
         }
     };
-    let gname = match words.makes.borrow().first() {
+    let make = words.makes.take().into_iter().next();
+    let gname = match &make {
         Some(Object::GroupMake { name, .. }) => name.clone(),
         _ => crate::access_target::group_label(&gid),
     };
-    let current = rules_view::device_groups(ps.store(), Some(me), ps.local_state(), now);
-    let mut objects = words.makes.take();
-    let mut keys: Vec<DeviceKey> = Vec::new();
+    let mut keys = Vec::new();
     for d in devices {
-        let k = crate::access_target::resolve_device(d, ps.store())?;
-        if keys.contains(&k) {
-            continue;
-        }
-        let inside = current.get(&k).is_some_and(|g| g.contains(&gid));
-        if add {
-            if inside {
-                bail_usage!("{} is already in {}", label(&k), shown(&gname));
-            }
-            objects.push(Object::Tag { device: k, group: gid, nonce: crate::access_target::new_nonce() });
-        } else {
-            if !inside {
-                bail_usage!("{} is not in {}", label(&k), shown(&gname));
-            }
-            let (tags, key) = rules_view::because(ps.store(), Some(me), ps.local_state(), now, &k, &gid);
-            for n in tags {
-                objects.push(Object::Untag { device: k, group: gid, of: tunlion_objects::Ends::Tag(n) });
-            }
-            if key {
-                objects.push(Object::Untag { device: k, group: gid, of: tunlion_objects::Ends::Key });
-            }
-        }
-        keys.push(k);
+        keys.push(crate::access_target::resolve_device(d, ps.store())?);
     }
-    let who: Vec<String> = keys.iter().map(label).collect();
-    let verb = match (add, keys.len()) {
-        (true, 1) => "joins",
-        (true, _) => "join",
-        (false, 1) => "leaves",
-        (false, _) => "leave",
-    };
-    Ok((objects, shown(&format!("{} {verb} {gname}", who.join(", ")))))
+    filament_peerloop::access_contract::plan_members(
+        ps.store(),
+        Some(me),
+        ps.local_state(),
+        now,
+        gid,
+        &gname,
+        make,
+        add,
+        &keys,
+        &mut crate::access_target::new_nonce,
+        &labels(),
+    )
+    .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e))
 }
 
 /// The rename of `group` to the one new name in `args`: one `GroupRename`
@@ -520,17 +399,8 @@ fn rename_plan(
             _ => bail_usage!("no group named {} here (`tunlion groups` lists them)", shown(group)),
         },
     };
-    if words.device_groups.get(&new).or_else(|| words.service_groups.get(&new)).is_some_and(|ids| ids.iter().any(|g| *g != gid)) {
-        bail_usage!("another group is already named {}: pick a name no group has", shown(&new));
-    }
-    let book = rules_view::group_book(ps.store(), Some(me), ps.local_state(), now);
-    let Some((_, heads)) = book.get(&gid) else {
-        bail_usage!("{} has no name record to rename yet: a group is named when its first device is added to it", shown(group));
-    };
-    let mut prev = heads.clone();
-    prev.sort();
-    let old = crate::access_target::group_label(&gid);
-    Ok((vec![Object::GroupRename { group: gid, prev, name: new.clone() }], shown(&format!("{old} is renamed {new}"))))
+    filament_peerloop::access_contract::plan_rename(ps.store(), Some(me), ps.local_state(), now, gid, &new, &labels())
+        .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e))
 }
 
 /// The held never `name` (its name, or at least its first 6 characters)

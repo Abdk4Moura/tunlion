@@ -862,28 +862,28 @@ pub(crate) fn enrol_device_checked(
 pub(crate) type SharedSigner = Arc<dyn OwnerSigner>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use std::sync::Mutex;
 
     /// A software P-256 key standing in for the Keystore key.
-    struct SoftChip {
+    pub(crate) struct SoftChip {
         key: SigningKey,
-        prompts: Mutex<Vec<OwnerPrompt>>,
+        pub(crate) prompts: Mutex<Vec<OwnerPrompt>>,
         answer: Mutex<Option<OwnerSignError>>,
     }
 
     impl SoftChip {
-        fn new(seed: u8) -> SoftChip {
+        pub(crate) fn new(seed: u8) -> SoftChip {
             SoftChip {
                 key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(),
                 prompts: Mutex::new(Vec::new()),
                 answer: Mutex::new(None),
             }
         }
-        fn public(&self) -> [u8; 33] {
+        pub(crate) fn public(&self) -> [u8; 33] {
             self.key.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
         }
     }
@@ -900,7 +900,7 @@ mod tests {
     }
 
     /// A phone joined to a mesh rooted at `phrase`, enrolled by it.
-    fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
+    pub(crate) fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
         let dir = tempfile::tempdir().unwrap();
         let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
@@ -920,7 +920,7 @@ mod tests {
         (dir, me)
     }
 
-    fn words(p: &RecoveryPhrase) -> String {
+    pub(crate) fn words(p: &RecoveryPhrase) -> String {
         p.words().join(" ")
     }
 

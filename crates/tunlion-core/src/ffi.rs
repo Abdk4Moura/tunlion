@@ -202,6 +202,42 @@ impl CoreSession {
         crate::owner_ask::freeze_device(self.inner.config_dir(), &device_key, signer.as_ref())
     }
 
+    /// Every grant and never with its reach now, as `tunlion rules --json`.
+    pub fn access_rules(&self) -> Result<String, CoreError> {
+        crate::access_rules::rules(self.inner.config_dir())
+    }
+
+    /// Every group, its members and the rules that name it, then @default
+    /// and @all, as `tunlion groups --json`.
+    pub fn access_groups(&self) -> Result<String, CoreError> {
+        crate::access_rules::groups(self.inner.config_dir())
+    }
+
+    /// What a change would give and take, as `--preview --json`. Signs
+    /// nothing. `request`: `{"op":"grant"|"never"|"group_add"|"group_remove"|
+    /// "group_rename", ..}` (access_rules.rs names each shape).
+    pub fn access_preview(&self, request: String) -> Result<String, CoreError> {
+        crate::access_rules::preview(self.inner.config_dir(), &request)
+    }
+
+    /// Make that change: the chip key signs it after its prompt (the change's
+    /// sentence). Blocking: call it off the UI thread.
+    pub fn access_apply(&self, request: String) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        crate::access_rules::apply(self.inner.config_dir(), &request, signer.as_ref())
+    }
+
+    /// Confirm one queued change by its name (the chip key signs it).
+    pub fn access_pending_confirm(&self, name: String) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        crate::access_rules::pending_confirm(self.inner.config_dir(), &name, signer.as_ref())
+    }
+
+    /// Discard one queued change by its name.
+    pub fn access_pending_discard(&self, name: String) -> Result<String, CoreError> {
+        crate::access_rules::pending_discard(self.inner.config_dir(), &name)
+    }
+
     pub fn status(&self) -> Result<Status, CoreError> {
         self.inner.status()
     }
