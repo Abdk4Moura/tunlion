@@ -50,6 +50,7 @@ internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> L
     val scope = rememberCoroutineScope()
     var change by remember { mutableStateOf<AccessChange?>(null) }
     var picking by remember { mutableStateOf(false) }
+    var creating by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     if (!data.loaded || data.problem != null) return
     val mine = AccessWords.groupsOf(device, data.groups)
@@ -82,7 +83,8 @@ internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> L
         }
     }
     if (picking) DevicePickSheet("Add $device to a group", data.groups.filter { !it.computed && it.name !in mine }.map { it.name },
-        onDismiss = { picking = false }) { g -> picking = false; change = AccessChange.GroupAdd(g, device) }
+        onDismiss = { picking = false }, newGroup = { picking = false; creating = true }, what = "group") { g -> picking = false; change = AccessChange.GroupAdd(g, device) }
+    if (creating) CreateGroupSheet(data, onDismiss = { creating = false }, fixedFirst = device) { g, dev -> creating = false; change = AccessChange.GroupAdd(g, dev) }
     change?.let { c ->
         GroupChangeSheet(core, data, c, now(), onDismiss = { change = null }) { line -> change = null; notice = line; scope.launch { data.load() } }
     }

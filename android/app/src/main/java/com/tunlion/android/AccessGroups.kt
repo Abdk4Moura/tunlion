@@ -118,29 +118,34 @@ private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onAdd: () -> 
 }
 
 @Composable
-internal fun DevicePickSheet(title: String, devices: List<String>, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+internal fun DevicePickSheet(title: String, devices: List<String>, onDismiss: () -> Unit, newGroup: (() -> Unit)? = null, what: String = "device", onPick: (String) -> Unit) {
     val tl = LocalTl.current
     TlSheet(onDismiss) {
         Text(title, style = TlType.title, color = tl.ink, modifier = Modifier.padding(Sp.s16).semantics { heading() })
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = Sp.s16)) {
-            PickList("device", devices.map { Pick(it, it) }, false, emptyList()) { d, _ -> if (d != null) onPick(d) }
+            // The empty value is "New group…": a name, then the same preview.
+            val choices = devices.map { Pick(it, it) } + listOfNotNull(newGroup?.let { Pick("New group…", "") })
+            PickList(what, choices, false, emptyList()) { d, _ ->
+                when { d == "" -> newGroup?.invoke(); d != null -> onPick(d) }
+            }
         }
     }
 }
 
 /** Create a group: a name and its first device (groups are made on first use). */
 @Composable
-private fun CreateGroupSheet(data: AccessData, onDismiss: () -> Unit, onNext: (String, String) -> Unit) {
+internal fun CreateGroupSheet(data: AccessData, onDismiss: () -> Unit, fixedFirst: String? = null, onNext: (String, String) -> Unit) {
     val tl = LocalTl.current
     var name by rememberSaveable { mutableStateOf("") }
-    var first by remember { mutableStateOf<String?>(null) }
+    var first by remember { mutableStateOf(fixedFirst) }
     val problem = AccessWords.groupNameProblem(name.trim(), data.groups.map { it.name })
     TlSheet(onDismiss, tall = true) {
         Text("Create a group", style = TlType.title, color = tl.ink, modifier = Modifier.padding(Sp.s16).semantics { heading() })
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = Sp.s16), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             TlField(name, { name = it.take(40) }, "Group name", error = if (name.isNotEmpty()) problem else null, placeholder = "laptops")
-            SecondaryText("A group is made when its first device goes in. Pick that device.")
-            Column(Modifier.fillMaxWidth().panel()) {
+            if (fixedFirst != null) SecondaryText("A group is made when its first device goes in: $fixedFirst.")
+            else SecondaryText("A group is made when its first device goes in. Pick that device.")
+            if (fixedFirst == null) Column(Modifier.fillMaxWidth().panel()) {
                 data.deviceNames().forEachIndexed { i, dev ->
                     if (i > 0) Hairline()
                     Row(Modifier.fillMaxWidth().clickable(role = Role.RadioButton) { first = dev }
