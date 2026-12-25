@@ -24,7 +24,7 @@ c="$CONTRACT_DIR"
 echo "$*" >> "$d/argv.log"
 case " $* " in *" --preview "*)
   case "$1" in
-    group) cat "$c/preview-group-add.json" ;;
+    group) case " $* " in *" rename "*) echo '{"ok":true,"gains":[],"loses":[],"sentence":"servers is renamed hosts"}' ;; *) cat "$c/preview-group-add.json" ;; esac ;;
     *) [ "$(cat "$d/preview")" = refused ] && { cat "$c/error.json"; exit 4; }; cat "$c/preview-grant.json" ;;
   esac; exit 0 ;;
 esac
@@ -238,6 +238,35 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     until("the move", || g.get_said_kind() == 1);
     assert_eq!(changes(&fake.dir).last().unwrap(), &format!("group {} add build-1 --json", gid("laptops")));
     assert_eq!(g.get_said().as_str(), "build-1 joined laptops.");
+
+    // Rename: the effect first, then one rename by the group's id; a
+    // queued rename is not done; a name that is taken is said before asking.
+    fake.arm("signed", "ok");
+    let ui = page("R/groups");
+    let g = ui.global::<pop::Access>();
+    g.invoke_pick_group(2);
+    assert_eq!(g.get_group_name().as_str(), "servers");
+    btn(&ui, "Rename servers").invoke_accessible_default_action();
+    g.invoke_rename_edited("laptops".into());
+    assert_eq!(g.get_rename_problem().as_str(), "laptops already exists: open it to add devices.");
+    assert_eq!(g.get_change_at().as_str(), "", "no effect is asked for a taken name");
+    g.invoke_rename_edited("hosts".into());
+    until("the rename's effect", || g.get_change_state() == 2);
+    assert_eq!(g.get_change_at().as_str(), "rename");
+    assert_eq!(changes(&fake.dir).last().unwrap(), &format!("group {} rename hosts --preview --json", gid("servers")));
+    btn(&ui, &format!("Save with {}", proof(&ui))).invoke_accessible_default_action();
+    until("the rename", || g.get_said_kind() == 1);
+    assert_eq!(changes(&fake.dir).last().unwrap(), &format!("group {} rename hosts --json", gid("servers")));
+    assert_eq!(g.get_said().as_str(), "servers is now hosts.");
+    fake.arm("queued", "ok");
+    let ui = page("R/groups");
+    let g = ui.global::<pop::Access>();
+    g.invoke_pick_group(2);
+    btn(&ui, "Rename servers").invoke_accessible_default_action();
+    g.invoke_rename_edited("hosts".into());
+    until("the rename's effect", || g.get_change_state() == 2);
+    btn(&ui, &format!("Save with {}", proof(&ui))).invoke_accessible_default_action();
+    until("the queued line", || g.get_said().starts_with("Waiting for your primary device to confirm"));
 
     // @default and @all are read-only.
     let ui = page("R/default");

@@ -155,6 +155,11 @@ export global Access {
     in property <[Choice]> new-choices;
     in property <int> new-pick: -1;
     callback new-edited(string);
+
+    // Rename the group on show (a disputed name too: the rename settles it).
+    in-out property <bool> renaming;
+    in property <string> rename-problem;
+    callback rename-edited(string);
     callback new-device(int);
 
     // A membership change waiting for Save: where it shows ("group",

@@ -473,6 +473,24 @@ pub fn group_args(group: &str, add: bool, device: &str, preview: bool) -> Vec<St
     a
 }
 
+/// `group ID rename NEW [--preview] --json`: one owner-proof record; in a
+/// dispute the same rename settles the name.
+pub fn rename_args(group: &str, to: &str, preview: bool) -> Vec<String> {
+    let mut a = vec!["group".into(), group.into(), "rename".into(), to.into()];
+    if preview {
+        a.push("--preview".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// A rename's effect: who reaches what does not change, only the name.
+pub fn rename_effect(p: &Preview, from: &str, to: &str) -> String {
+    let moved = !(p.gains.is_empty() && p.loses.is_empty());
+    let rest = if moved { effect_words(p) } else { "No device gains or loses access; rules that name it follow the new name.".into() };
+    format!("{from} becomes {to}. {rest}")
+}
+
 /// A new group's name: why it cannot be one, or None. Names people make
 /// never start with @ (that mark is for sets tunlion computes).
 pub fn group_name_problem(name: &str, taken: &[Group]) -> Option<String> {

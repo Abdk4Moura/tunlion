@@ -18,6 +18,8 @@ use tunlion_desktop_common::access as ax;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     pub at: &'static str,
+    /// A rename's new name ("" for a membership move).
+    pub rename: String,
     /// The group as shown, and as the group verb names it (its id).
     pub group: String,
     pub group_ref: String,
@@ -48,6 +50,7 @@ pub(super) struct AccessState {
     /// The group on show on the Groups page.
     pub group: String,
     pub creating: bool,
+    pub rename_problem: String,
     pub new_name: String,
     pub new_device: Option<String>,
     pub change: Option<Move>,
@@ -276,6 +279,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_creating(a.creating);
     let problem = if a.new_name.is_empty() { String::new() } else { ax::group_name_problem(&a.new_name, &groups).unwrap_or_default() };
     g.set_new_problem(problem.into());
+    g.set_rename_problem(a.rename_problem.clone().into());
     let known = a.known();
     g.set_new_choices(names(&known));
     g.set_new_pick(a.new_device.as_ref().and_then(|d| known.iter().position(|k| k == d)).map_or(-1, |i| i as i32));
@@ -388,8 +392,12 @@ fn ask_effect(c: &Ctx) {
 }
 
 /// Work out the effect of a membership change, before Save.
+fn change_args(m: &Move, preview: bool) -> Vec<String> {
+    if m.rename.is_empty() { ax::group_args(&m.group_ref, m.add, &m.device, preview) } else { ax::rename_args(&m.group_ref, &m.rename, preview) }
+}
+
 fn ask_change(c: &Ctx, m: Move) {
-    let argv = ax::group_args(&m.group_ref, m.add, &m.device, true);
+    let argv = change_args(&m, true);
     {
         let mut s = c.st.borrow_mut();
         s.access.asked += 1;
@@ -415,8 +423,8 @@ fn ask_change(c: &Ctx, m: Move) {
             let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &m.device);
             match v.flatten().map(|v| ax::preview(&v)) {
                 Some(Ok(p)) => {
-                    s.access.change_effect = (2, ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now));
-                    s.access.change_for = Some(ax::group_args(&m.group_ref, m.add, &m.device, false));
+                    s.access.change_effect = (2, if m.rename.is_empty() { ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now) } else { ax::rename_effect(&p, &m.group, &m.rename) });
+                    s.access.change_for = Some(change_args(&m, false));
                 }
                 Some(Err(why)) => s.access.change_effect = (3, why),
                 None => s.access.change_effect = (3, "tunlion did not answer; nothing was worked out.".into()),
@@ -643,7 +651,9 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             }
             if let Some(ui) = c.ui.upgrade() {
                 ui.global::<Access>().set_adding(false);
+                ui.global::<Access>().set_renaming(false);
             }
+            c.st.borrow_mut().access.rename_problem.clear();
             redraw(&c);
         });
     }
@@ -654,7 +664,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 let s = c.st.borrow();
                 let Some(g) = s.access.shown_group() else { return };
                 let Some(d) = add_list(&s.access, g).get(i.max(0) as usize).cloned() else { return };
-                Move { at: "group", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
+                Move { rename: String::new(), at: "group", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
                 ui.global::<Access>().set_adding(false);
@@ -666,7 +676,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_remove_member(move |d| {
             let Some((group, group_ref)) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| (g.name.clone(), ax::group_ref(g))) else { return };
-            ask_change(&c, Move { at: "group", group, group_ref, device: d.to_string(), add: false });
+            ask_change(&c, Move { rename: String::new(), at: "group", group, group_ref, device: d.to_string(), add: false });
         });
     }
     {
@@ -679,6 +689,35 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 s.access.asked += 1;
             }
             ask_create(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_rename_edited(move |t| {
+            let m = {
+                let mut s = c.st.borrow_mut();
+                let to = t.trim().to_string();
+                let groups = s.access.groups.clone().unwrap_or_default();
+                let Some(g) = s.access.shown_group().filter(|g| !g.computed).cloned() else { return };
+                s.access.change = None;
+                s.access.asked += 1;
+                s.access.rename_problem = if to.is_empty() || to == g.name { String::new() } else { ax::group_name_problem(&to, &groups).unwrap_or_default() };
+                (!to.is_empty() && to != g.name && s.access.rename_problem.is_empty())
+                    .then(|| Move { rename: to, at: "rename", group: g.name.clone(), group_ref: ax::group_ref(&g), device: String::new(), add: false })
+            };
+            match m {
+                // Asked a moment after the last key, not on every key.
+                Some(m) => {
+                    let asked = c.st.borrow().access.asked;
+                    let c2 = c.clone();
+                    slint::Timer::single_shot(Duration::from_millis(250), move || {
+                        if c2.st.borrow().access.asked == asked {
+                            ask_change(&c2, m);
+                        }
+                    });
+                }
+                None => redraw(&c),
+            }
         });
     }
     {
@@ -696,11 +735,23 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_save_change(move || {
             let (Some(argv), Some(m)) = (c.st.borrow().access.change_for.clone(), c.st.borrow().access.change.clone()) else { return };
             run_steps(&c, vec![argv], move |c, o| {
-                let done = if m.add { format!("{} joined {}.", m.device, m.group) } else { format!("{} left {}.", m.device, m.group) };
+                let done = if !m.rename.is_empty() {
+                    format!("{} is now {}.", m.group, m.rename)
+                } else if m.add {
+                    format!("{} joined {}.", m.device, m.group)
+                } else {
+                    format!("{} left {}.", m.device, m.group)
+                };
                 if said(c, &o, done) {
                     let mut s = c.st.borrow_mut();
                     s.access.change = None;
                     s.access.change_for = None;
+                    if m.at == "rename" {
+                        s.access.group = m.rename.clone();
+                        if let Some(ui) = c.ui.upgrade() {
+                            ui.global::<Access>().set_renaming(false);
+                        }
+                    }
                     if m.at == "create" {
                         s.access.creating = false;
                         s.access.group = m.group.clone();
@@ -733,7 +784,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 let s = c.st.borrow();
                 let Some(d) = device_shown(&s) else { return };
                 let Some(g) = join_groups(&s.access, &d).get(i.max(0) as usize).copied() else { return };
-                Move { at: "device", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
+                Move { rename: String::new(), at: "device", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
                 ui.global::<Access>().set_joining(false);
@@ -746,7 +797,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_leave(move |group| {
             let Some(d) = device_shown(&c.st.borrow()) else { return };
             let group_ref = group_ref_of(&c.st.borrow().access, &group);
-            ask_change(&c, Move { at: "device", group: group.to_string(), group_ref, device: d, add: false });
+            ask_change(&c, Move { rename: String::new(), at: "device", group: group.to_string(), group_ref, device: d, add: false });
         });
     }
     {
@@ -794,7 +845,7 @@ fn ask_create(c: &Ctx) {
         let s = c.st.borrow();
         let groups = s.access.groups.clone().unwrap_or_default();
         match (&s.access.new_device, ax::group_name_problem(&s.access.new_name, &groups)) {
-            (Some(d), None) => Some(Move { at: "create", group: s.access.new_name.clone(), group_ref: s.access.new_name.clone(), device: d.clone(), add: true }),
+            (Some(d), None) => Some(Move { rename: String::new(), at: "create", group: s.access.new_name.clone(), group_ref: s.access.new_name.clone(), device: d.clone(), add: true }),
             _ => None,
         }
     };

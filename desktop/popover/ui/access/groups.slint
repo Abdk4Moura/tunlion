@@ -257,6 +257,48 @@ export component GroupsPage inherits VerticalLayout {
                 }
             }
         }
+        // Rename: a name you make, by the group's id; a disputed name
+        // ("alpha / beta") is settled by the same rename.
+        if !Access.group-fixed && !Access.renaming: HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Rename";
+                kind: ButtonKind.quiet;
+                spoken: "Rename " + Access.group-name;
+                clicked => {
+                    Access.renaming = true;
+                }
+            }
+        }
+        if !Access.group-fixed && Access.renaming: VerticalLayout {
+            spacing: Space.s4;
+            HorizontalLayout {
+                spacing: Space.s8;
+                TextField {
+                    placeholder: "New name for " + Access.group-name;
+                    spoken: "New name for " + Access.group-name;
+                    edited(t) => {
+                        Access.rename-edited(t);
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    kind: ButtonKind.quiet;
+                    spoken: "Cancel renaming " + Access.group-name;
+                    clicked => {
+                        Access.renaming = false;
+                        Access.cancel-change();
+                    }
+                }
+            }
+            if Access.rename-problem != "": Text {
+                text: Access.rename-problem;
+                font-size: TypeSize.small;
+                color: Theme.bad;
+                accessible-role: AccessibleRole.text;
+            }
+            if Access.change-at == "rename": ChangeBox { }
+        }
         Text {
             text: Access.group-line;
             font-size: TypeSize.small;
