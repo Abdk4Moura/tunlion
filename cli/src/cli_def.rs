@@ -773,7 +773,8 @@ pub(crate) enum Cmd {
         /// `<device>:<port>` to tunnel to (e.g. laptop:5432); the local port is
         /// the same as the remote one unless --lport says otherwise.
         target: String,
-        /// Override the local listen port.
+        /// Override the local listen port (0: any free port; the forward
+        /// prints the one it took).
         #[arg(long)]
         lport: Option<u16>,
         /// Run a local SOCKS5 proxy for mesh access from any app.

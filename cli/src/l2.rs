@@ -2608,6 +2608,9 @@ pub async fn forward_cmd(
             )));
         }
     };
+    // The port the listener holds: `--lport 0` asks the kernel for a free one,
+    // and everything this forward says names the port it actually took.
+    let lport = anyhow::Context::context(listener.local_addr(), "tunlion: the forward's local listener has no address")?.port();
 
     // How this forward reports itself: a live panel at an interactive
     // terminal it owns the foreground of, plain collapsed lines anywhere else

@@ -72,8 +72,6 @@ EXP=40
 # store scan every 2 s; 15 s is that cadence with room for a loaded runner.
 BOUND=15
 COUNTER_PORT=9171
-FWD_LPORT=9172
-FWD2_LPORT=9173
 
 source "$HERE/lib/fixture.sh"
 trap fixture_cleanup EXIT
@@ -225,11 +223,14 @@ FIX_PIDS+=($HELD_EXEC)
     </dev/null >"$WORK/steady-exec.out" 2>"$WORK/steady-exec.err"; echo $? >"$WORK/steady-exec.rc" ) &
 HELD_STEADY=$!
 FIX_PIDS+=($HELD_STEADY)
-"${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport "$FWD_LPORT" \
+"${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport 0 \
   >"$WORK/held-fwd.log" 2>&1 &
 HELD_FWD=$!
 FIX_PIDS+=($HELD_FWD)
-sleep 3
+# The forward's local port is the kernel's (`--lport 0`), read back from what
+# the forward says: no other gate or outgoing connection can hold it.
+FWD_LPORT=$(listen_port "$WORK/held-fwd.log" "invite-expiry held forward") \
+  || fixture_die "the held forward never said which local port it listens on: $(tail -3 "$WORK/held-fwd.log" | tr '\n' ' ')"
 ( timeout $((EXP + 120)) nc 127.0.0.1 "$FWD_LPORT" </dev/null >"$WORK/held-nc.out" 2>/dev/null ) &
 HELD_NC=$!
 FIX_PIDS+=($HELD_NC)
@@ -306,12 +307,14 @@ fi
 
 # ==================================================================== GATE X4 ==
 say "X4: a new forward is refused, exit 4, saying it expired"
-"${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport "$FWD2_LPORT" \
+"${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport 0 \
   >"$WORK/X4.log" 2>&1 &
 X4_PID=$!
 FIX_PIDS+=($X4_PID)
-sleep 3
-( timeout 5 nc 127.0.0.1 "$FWD2_LPORT" </dev/null >/dev/null 2>&1 ) || true
+# Refused at startup it names no port and the client below has nothing to
+# reach, which is the case under test; listening, it names the kernel's port.
+FWD2_LPORT=$(listen_port "$WORK/X4.log" "invite-expiry gate X4") || FWD2_LPORT=""
+[ -n "$FWD2_LPORT" ] && { ( timeout 5 nc 127.0.0.1 "$FWD2_LPORT" </dev/null >/dev/null 2>&1 ) || true; }
 for _ in $(seq 1 "$BOUND"); do kill -0 "$X4_PID" 2>/dev/null || break; sleep 1; done
 if kill -0 "$X4_PID" 2>/dev/null; then
   tail -5 "$WORK/X4.log"
