@@ -102,6 +102,8 @@ class DemoAccess {
     fun groups(): String = JSONObject().put("ok", true).put("groups", groups).toString()
 
     fun preview(c: AccessChange): String {
+        // The fixtures' stored matches, re-resolved the way change() will: the diff is the change alone.
+        recompute()
         val saved = snapshot()
         val before = access()
         change(c)
