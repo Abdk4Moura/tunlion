@@ -578,12 +578,13 @@ pub(crate) fn known_shown() -> Vec<Known> {
 /// refused this one: this device may have been removed, which is not the same
 /// as a typo. Another device's refusal says nothing about `name`. Pure; empty
 /// when there is nothing to say.
-pub(crate) fn refusal_note(name: &str, refused: Option<&filament_peerloop::refusal::Refused>) -> String {
+pub(crate) fn refusal_note(name: &str, refused: Option<&crate::daemon_health::Held>) -> String {
     match refused {
         None => String::new(),
-        Some(r) => format!(
-            "\n  '{name}' refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)",
-            why = r.reason
+        Some(h) => format!(
+            "\n  {who} refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)",
+            who = crate::daemon_health::refused_by(&DeviceAddr::new(name), h.claimed),
+            why = h.refused.reason
         ),
     }
 }
@@ -1240,7 +1241,7 @@ mod tests {
     #[test]
     fn an_unknown_device_says_so_when_this_device_was_refused() {
         assert_eq!(refusal_note("dovm", None), "");
-        let revoked = filament_peerloop::refusal::Refused { reason: "device revoked".into(), code: None, as_name: None };
+        let revoked = crate::daemon_health::Held { refused: filament_peerloop::refusal::Refused::plain("device revoked"), claimed: false };
         let said = refusal_note("dovm", Some(&revoked));
         assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
     }

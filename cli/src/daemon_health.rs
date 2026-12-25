@@ -138,13 +138,14 @@ pub(crate) fn refusal_from(
     warm: Option<&Value>,
     peer: &crate::device_names::DeviceAddr,
     key: Option<&[u8; 32]>,
-) -> Option<filament_peerloop::refusal::Refused> {
+) -> Option<Held> {
     let r = warm?["refused"].as_array()?.iter().find(|r| refusal_is_from(r, peer, key))?;
-    Some(filament_peerloop::refusal::Refused {
+    let claimed = r["by"].as_str() == Some("claimed");
+    Some(Held { claimed, refused: filament_peerloop::refusal::Refused {
         reason: r["reason"].as_str()?.to_string(),
         code: r["code"].as_str().and_then(filament_peerloop::refusal::Code::from_wire),
         as_name: None,
-    })
+    } })
 }
 
 /// Is the held refusal `r` (a `list-warm` entry) one that the device a verb
@@ -155,7 +156,34 @@ pub(crate) fn refusal_from(
 fn refusal_is_from(r: &Value, peer: &crate::device_names::DeviceAddr, key: Option<&[u8; 32]>) -> bool {
     match (r["key"].as_str(), key) {
         (Some(held), Some(k)) => held.eq_ignore_ascii_case(&hex::encode(k)),
+        // A peer on the owner's fleet channel that proved nothing is held under
+        // the name it claims there: it matches the target's exact name only,
+        // the name this device gives the target (a verb resolves a member to
+        // its key address and says it by that name) or the address itself.
+        _ if r["by"].as_str() == Some("claimed") => {
+            r["claimed"].as_str().is_some_and(|c| c == peer.address_form() || c == peer.shown())
+        }
         _ => r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer.address_form())),
+    }
+}
+
+/// A held refusal as a verb reads it: the refusal, and whether the device it
+/// is from only CLAIMED the target's name (on the owner's fleet channel)
+/// rather than proving it or being the record this end dialed.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub refused: filament_peerloop::refusal::Refused,
+    pub claimed: bool,
+}
+
+/// Who refused, as a verb says it: the target by name, or, for a claimed
+/// refusal, a device that says it is the target. Pure.
+pub(crate) fn refused_by(peer: &crate::device_names::DeviceAddr, claimed: bool) -> String {
+    let peer = peer.shown();
+    if claimed {
+        format!("A device that says it is '{peer}' (on this owner's fleet channel)")
+    } else {
+        format!("'{peer}'")
     }
 }
 
@@ -471,6 +499,28 @@ mod tests {
         assert_eq!(refused_links(None), None, "no daemon answered: unknown, not none");
     }
 
+    /// A refusal held as CLAIMED (a peer on the owner's fleet channel that
+    /// proved nothing, under the name it says it has) is an answer about that
+    /// exact name only, and is said as a claim. An unattributed one is still
+    /// no device's answer (`tunlion ssh dovm` and another device's refusal).
+    #[test]
+    fn a_claimed_refusal_answers_only_the_name_claimed_and_says_so() {
+        let why = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "cli-r-023dbbdc-1 (unverified)", "reason": why, "at": 3, "by": "unknown" },
+            { "name": "cli-r-0c0c0c0c-1 (unverified)", "reason": why, "at": 4, "by": "claimed", "claimed": "dev-c" },
+        ] });
+        let addr = crate::device_names::DeviceAddr::new;
+        let held = refusal_from(Some(&warm), &addr("dev-c"), Some(&[0x11; 32])).expect("dev-c's claimed refusal");
+        assert!(held.claimed);
+        assert_eq!(held.refused.reason, why);
+        assert!(refusal_from(Some(&warm), &addr("dovm"), Some(&[0x22; 32])).is_none(), "nobody claimed dovm");
+        assert!(refusal_from(Some(&warm), &addr("dev-c2"), None).is_none(), "exact name only");
+        assert!(refusal_from(Some(&warm), &addr("cli-r-0c0c0c0c-1 (unverified)"), None).is_none(), "a claim matches by its claim");
+        let said = crate::l2::key_member_unreachable(&addr("dev-c"), Some(&held), "x");
+        assert!(said.starts_with("A device that says it is 'dev-c'"), "{said}");
+    }
+
     #[test]
     fn a_peer_s_held_refusal_is_found_by_its_name_or_its_key_with_its_code() {
         use filament_peerloop::refusal::Code;
@@ -479,11 +529,11 @@ mod tests {
             { "name": "old-laptop", "reason": "the other device did not run the ML-KEM-768 link key exchange", "at": 5 },
             { "name": "alpha", "reason": "device revoked", "at": 6, "code": "cert-revoked", "key": hex::encode(key) },
         ] });
-        let by_key = refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("abababababababababab"), Some(&key)).unwrap();
+        let by_key = refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("abababababababababab"), Some(&key)).unwrap().refused;
         assert_eq!((by_key.reason.as_str(), by_key.code), ("device revoked", Some(Code::CertRevoked)));
-        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("ALPHA"), None).unwrap().code, Some(Code::CertRevoked));
+        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("ALPHA"), None).unwrap().refused.code, Some(Code::CertRevoked));
         // A refused key exchange carries no code: never mistaken for policy.
-        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("old-laptop"), None).unwrap().code, None);
+        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("old-laptop"), None).unwrap().refused.code, None);
         // Another peer's refusal is not this peer's.
         assert!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("bravo"), Some(&[0xcd; 32])).is_none());
         // A device that goes by the refusing device's name but holds another key

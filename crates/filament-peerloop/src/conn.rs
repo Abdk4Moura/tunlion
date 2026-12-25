@@ -2221,6 +2221,44 @@ impl Conn {
         supersede_refusals(&mut self.refused, &linked);
     }
 
+    /// Which device a refusal on `pid`'s link belongs to: THE decision, for
+    /// every refusal held. A link that proved a key names it; else the store's
+    /// pairing record the link was made for (`binding`, else the link's
+    /// expected secret) gives that record's key; else a fleet link's peer is
+    /// only the name it claims on this owner's fleet channel; else nothing.
+    /// A refusal decides nothing about access: it is the answer a verb shows.
+    pub fn refusal_owner(&self, pid: &str, binding: Option<&(String, String)>) -> RefusalOwner {
+        let link = self.links.get(pid);
+        if link.and_then(crate::access_gate::peer_device_key).is_some() {
+            return RefusalOwner::Proved;
+        }
+        let binding = binding.cloned().or_else(|| link.and_then(|l| l.expected_secret.clone()));
+        let fleet = binding.as_ref().map_or_else(
+            || link.is_some_and(|l| crate::conn::direct::is_fleet_binding(&l.name)),
+            |(name, _)| crate::conn::direct::is_fleet_binding(name),
+        );
+        if fleet {
+            return self
+                .roster
+                .get(pid)
+                .and_then(|v| v["name"].as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| RefusalOwner::Claimed(n.to_string()))
+                .unwrap_or(RefusalOwner::Unknown);
+        }
+        match binding {
+            Some((_, secret)) => self
+                .host
+                .pairings()
+                .into_iter()
+                .find(|p| p.secret == secret)
+                .map(|p| RefusalOwner::Dialed(p.key()))
+                .unwrap_or(RefusalOwner::Unknown),
+            None => RefusalOwner::Unknown,
+        }
+    }
+
     /// Why `pid`'s link was refused, while the link is held: its key exchange's
     /// refusal (another version, a peer without the exchange).
     pub fn link_refusal(&self, pid: &str) -> Option<String> {
@@ -3951,6 +3989,7 @@ impl Conn {
     /// scary message.
     pub async fn on_pc_state(&mut self, pid: &str, s: &str) {
         let away = self.is_away(pid);
+        let owner = (s == "closed" || s == "failed").then(|| self.refusal_owner(pid, None));
         let Some(l) = self.links.get_mut(pid) else {
             return;
         };
@@ -3968,7 +4007,8 @@ impl Conn {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                record_refusal(&mut self.refused, name, HeldRefusal::on(Some(l), None, why, now, None));
+                let held = HeldRefusal::on(Some(l), None, why, now, None).owned_by(owner.clone().unwrap_or(RefusalOwner::Unknown));
+                record_refusal(&mut self.refused, name, held);
             }
         }
         // C26: collect the announcement, print after the borrow ends so the
@@ -4975,9 +5015,45 @@ pub struct HeldRefusal {
     pub code: Option<crate::refusal::Code>,
     pub key: Option<String>,
     pub install: Option<String>,
+    /// `key` is the store's record of the device this end's link was made
+    /// for (a pair binding), not one the peer proved ([`RefusalOwner::Dialed`]).
+    pub dialed: bool,
+    /// The name the refusing peer claims on this owner's fleet channel, when
+    /// nothing better says who it is ([`RefusalOwner::Claimed`]): a claim,
+    /// never an identity.
+    pub claimed: Option<String>,
+}
+
+/// Which device a refusal belongs to, as [`Conn::refusal_owner`] decides it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefusalOwner {
+    /// The link proved a device key ([`HeldRefusal::on`] reads it).
+    Proved,
+    /// No proof (a refusal comes before it), but the link was made for one of
+    /// the store's pairing records: that record's key.
+    Dialed([u8; 32]),
+    /// A fleet link (no record to dial): the name the peer claims on this
+    /// owner's fleet channel.
+    Claimed(String),
+    /// Nothing says who refused.
+    Unknown,
 }
 
 impl HeldRefusal {
+    /// This refusal, held for `owner` ([`Conn::refusal_owner`]).
+    pub fn owned_by(mut self, owner: RefusalOwner) -> Self {
+        match owner {
+            RefusalOwner::Proved | RefusalOwner::Unknown => {}
+            RefusalOwner::Dialed(key) if self.key.is_none() => {
+                self.key = Some(hex::encode(key));
+                self.dialed = true;
+            }
+            RefusalOwner::Dialed(_) => {}
+            RefusalOwner::Claimed(name) => self.claimed = Some(name),
+        }
+        self
+    }
+
     /// The refusal `why` given on `link` (None: the link is gone and only the
     /// name it dialed is known), with the refusing device's key and install as
     /// that link knows them. Every refusal is recorded through here.
@@ -4988,6 +5064,8 @@ impl HeldRefusal {
             code,
             key: link.and_then(crate::access_gate::peer_device_key).map(hex::encode),
             install: link.and_then(|l| l.uid.as_deref()).or(uid).and_then(install_of_uid).map(str::to_string),
+            dialed: false,
+            claimed: None,
         }
     }
 }
@@ -5020,6 +5098,7 @@ pub fn refusal_is_current(name: &str, held: &HeldRefusal, linked: &[ProvenPeer])
         p.name == name
             || (held.key.is_some() && held.key == p.key)
             || (held.install.is_some() && held.install == p.install)
+            || held.claimed.as_deref() == Some(p.name.as_str())
     })
 }
 

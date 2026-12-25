@@ -546,14 +546,14 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
 /// is never this one's cause. Pure.
 pub(crate) fn key_member_unreachable(
     peer: &crate::device_names::DeviceAddr,
-    refused: Option<&filament_peerloop::refusal::Refused>,
+    refused: Option<&crate::daemon_health::Held>,
     cause: &str,
 ) -> String {
-    if let Some(r) = refused {
+    if let Some(h) = refused {
         return format!(
-            "'{peer}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device)",
-            peer = peer.shown(),
-            why = r.reason
+            "{who} refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device)",
+            who = crate::daemon_health::refused_by(peer, h.claimed),
+            why = h.refused.reason
         );
     }
     format!(
@@ -581,14 +581,14 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
 /// that connects to a device (shell, exec, ssh, send, the proxy) reads held
 /// refusals only through here; a refusal from any other device is not an
 /// answer about this one. Pure over `warm`.
-pub(crate) fn refusal_of(warm: Option<&serde_json::Value>, peer: &crate::device_names::DeviceAddr) -> Option<filament_peerloop::refusal::Refused> {
+pub(crate) fn refusal_of(warm: Option<&serde_json::Value>, peer: &crate::device_names::DeviceAddr) -> Option<crate::daemon_health::Held> {
     crate::daemon_health::refusal_from(warm, peer, crate::device_names::key_called(peer.address_form()).as_ref())
 }
 
 /// The refusal `peer` gave this device that the daemon holds: the peer's last
 /// word once it cut this device (a revoke, a freeze, a removal), which no cold
 /// attempt could hear again. None when the daemon holds none for it.
-pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Option<filament_peerloop::refusal::Refused> {
+pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Option<crate::daemon_health::Held> {
     let warm = crate::ctl::try_list_warm().await;
     refusal_of(warm.as_ref(), peer)
 }
@@ -619,7 +619,7 @@ pub(crate) fn key_member_answer(
 ) -> (crate::exit_codes::ExitKind, String) {
     let cause = member_unreachable_cause(warm.is_some(), daemon_said);
     let refused = refusal_of(warm, peer);
-    (key_member_error_kind(refused.as_ref()), key_member_unreachable(peer, refused.as_ref(), &cause))
+    (key_member_error_kind(refused.as_ref().map(|h| &h.refused)), key_member_unreachable(peer, refused.as_ref(), &cause))
 }
 
 /// Denied when the daemon holds a refusal from the peer, else unreachable.
@@ -2872,7 +2872,7 @@ pub async fn forward_cmd(
                     // connection does. The cold fallback below cannot hear it
                     // again: a device the owner made has no pairing to dial with,
                     // and the peer refuses this device on any link.
-                    if let Some(refused) = held_refusal(&peer).await.filter(|r| r.code.is_some()) {
+                    if let Some(refused) = held_refusal(&peer).await.map(|h| h.refused).filter(|r| r.code.is_some()) {
                         activity.view.conn_tried();
                         activity.refused_once(&refused);
                         drop(sock);
@@ -3174,7 +3174,11 @@ mod key_member_unreachable_tests {
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
         assert_eq!(key_member_error_kind(Some(&revoked())), ExitKind::Denied);
         assert_eq!(key_member_error_kind(None), ExitKind::Unreachable);
-        let said = key_member_unreachable(&DeviceAddr::new("mac"), Some(&revoked()), "the daemon holds no link to it");
+        let said = key_member_unreachable(
+            &DeviceAddr::new("mac"),
+            Some(&crate::daemon_health::Held { refused: revoked(), claimed: false }),
+            "the daemon holds no link to it",
+        );
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
     }

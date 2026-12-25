@@ -1298,6 +1298,20 @@ pub fn refused_json(
                 if let Some(key) = &h.key {
                     v["key"] = json!(key);
                 }
+                // Who the refusal is held as from: a proved key, the record
+                // this end dialed, or only a name claimed on the fleet channel.
+                v["by"] = json!(if h.dialed {
+                    "dialed"
+                } else if h.key.is_some() {
+                    "proved"
+                } else if h.claimed.is_some() {
+                    "claimed"
+                } else {
+                    "unknown"
+                });
+                if let Some(claimed) = &h.claimed {
+                    v["claimed"] = json!(claimed);
+                }
                 v
             })
             .collect(),
@@ -1325,8 +1339,8 @@ mod refused_tests {
         assert_eq!(
             v,
             json!([
-                { "name": "old-laptop", "reason": "the other device did not run it", "at": 7 },
-                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12" },
+                { "name": "old-laptop", "reason": "the other device did not run it", "at": 7, "by": "unknown" },
+                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12", "by": "proved" },
             ])
         );
         let v = refused_json(&refused, &linked("phone"));
