@@ -3070,7 +3070,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/cancelled", false),
     ("A/join", false),
     ("A/rename", false),
-    // Rules and groups (the access brief, 7), from docs/access-contract:
+    // Rules and groups (the access brief, 7), from desktop/common/access-contract:
     // `rules`, `groups` and `--preview` have not landed in the CLI.
     ("R/rules", true),
     ("R/open", true),

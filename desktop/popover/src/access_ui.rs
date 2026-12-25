@@ -102,11 +102,11 @@ pub(super) fn read() -> (Option<Value>, Option<Value>) {
     (common::run_json(&["rules", "--json"], super::READ), common::run_json(&["groups", "--json"], super::READ))
 }
 
-/// The contract's own examples (docs/access-contract), for preview renders
+/// The contract's own examples (desktop/common/access-contract), for preview renders
 /// and the tests until the CLI's `rules` and `groups` land.
 pub(super) fn contract() -> (Value, Value) {
-    let p = |t: &str| serde_json::from_str(t).expect("docs/access-contract");
-    (p(include_str!("../../../docs/access-contract/rules.json")), p(include_str!("../../../docs/access-contract/groups.json")))
+    let p = |t: &str| serde_json::from_str(t).expect("desktop/common/access-contract");
+    (p(include_str!("../../common/access-contract/rules.json")), p(include_str!("../../common/access-contract/groups.json")))
 }
 
 /// A preview render's state on these pages: "open" shows the first rule
@@ -125,7 +125,7 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             a.who = Some(ax::Sel::all());
             a.verb = 0;
             a.on = Some(ax::Sel::named("group", "servers"));
-            let p = ax::preview(&serde_json::from_str(include_str!("../../../docs/access-contract/preview-grant.json")).expect("docs/access-contract")).expect("an effect");
+            let p = ax::preview(&serde_json::from_str(include_str!("../../common/access-contract/preview-grant.json")).expect("desktop/common/access-contract")).expect("an effect");
             a.effect = (2, ax::effect_words(&p));
             (a.gains, a.loses) = ax::effect_parts(&p);
         }

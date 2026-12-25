@@ -5,7 +5,7 @@
 //!
 //! Each state is `<state>-<theme>.png` in OUT, plus `timing.json` (compile
 //! and render milliseconds) and `diagnostics.txt` when the .slint does not
-//! compile. The data is docs/access-contract, turned into rows by
+//! compile. The data is desktop/common/access-contract, turned into rows by
 //! tunlion_desktop_common::access, the same functions the window uses.
 
 use serde_json::{json, Value as J};
@@ -304,7 +304,7 @@ fn main() {
         std::process::exit(1);
     };
     let _ = std::fs::remove_file(out.join("diagnostics.txt"));
-    let contract = repo.join("docs/access-contract");
+    let contract = repo.join("desktop/common/access-contract");
     let mut errors = vec![];
     for theme in &themes {
         for st in &states {

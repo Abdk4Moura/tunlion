@@ -1,6 +1,6 @@
 //! Rules and groups in the window (the access brief, 7) against a fake
 //! `tunlion` that answers `rules`, `groups` and `--preview` from
-//! docs/access-contract, and each change the way the CLI can: signed,
+//! desktop/common/access-contract, and each change the way the CLI can: signed,
 //! queued for owner proof (exit 17), refused (exit 4). The window must show
 //! the effect before Save, save exactly the sentence whose effect it showed,
 //! never call a queued change done, and say a refusal in full.
@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tunlion_popover as pop;
 
-const CONTRACT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/access-contract");
+const CONTRACT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../common/access-contract");
 
 const FAKE: &str = r#"#!/bin/sh
 d="$FAKE_DIR"

@@ -1,7 +1,7 @@
 # The live preview of the app window's access screens (dev only, never
 # shipped): it loads desktop/popover/ui/*.slint at run time with the Slint
 # interpreter, so a .slint edit needs no build, fills the screens from
-# docs/access-contract, and renders each state to PNG with the software
+# desktop/common/access-contract, and renders each state to PNG with the software
 # renderer. Its own workspace and lock: nothing here reaches a release.
 [package]
 name = "access-live"

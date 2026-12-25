@@ -7,10 +7,10 @@ import org.junit.Test
 import java.io.File
 import java.util.TimeZone
 
-/** The access contract (docs/access-contract, the brief's section 6) read by the one parser, and its words. */
+/** The access contract (desktop/common/access-contract, the brief's section 6) read by the one parser, and its words. */
 class AccessJsonTest {
     companion object {
-        fun fixture(name: String): String = listOf("../../docs/access-contract", "../docs/access-contract", "docs/access-contract")
+        fun fixture(name: String): String = listOf("../../desktop/common/access-contract", "../desktop/common/access-contract", "desktop/common/access-contract")
             .map { File(it, name) }.first { it.isFile }.readText()
         const val NOW = 1796394900L
         val UTC: TimeZone = TimeZone.getTimeZone("UTC")
@@ -80,11 +80,11 @@ class AccessJsonTest {
     }
 
     /** The verb decides the preposition, from the one table the desktop reads too
-     *  (docs/access-contract/verbs.json): "send files to", never "send files on". */
+     *  (desktop/common/access-contract/verbs.json): "send files to", never "send files on". */
     @Test fun theEffectSaysEachVerbWithItsOwnPreposition() {
         val p = AccessPreview(listOf(AccessGain("web-1", "pop-os", "files"), AccessGain("mac", "dovm", "shell")), emptyList(), "")
         assertEquals(listOf("mac gains open a shell on dovm.", "web-1 gains send files to pop-os."), AccessWords.effect(p).sorted())
-        val table = File("../../docs/access-contract/verbs.json").readText()
+        val table = File("../../desktop/common/access-contract/verbs.json").readText()
         for (v in listOf("shell", "files", "folders", "connect")) {
             assertTrue("$v is worded from verbs.json", table.contains("\"verb\": \"$v\", \"phrase\": \"${AccessWords.verb(v)}\", \"prep\": \"${AccessWords.prep(v)}\""))
         }

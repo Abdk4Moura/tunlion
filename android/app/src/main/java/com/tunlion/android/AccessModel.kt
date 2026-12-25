@@ -191,7 +191,7 @@ object AccessWords {
     val VERBS = listOf("shell", "files", "folders", "connect")
 
     /** "open a shell", "send files", "open folders", "connect", "route 10.0.0.0/8": the one verb table
-     *  (docs/access-contract/verbs.json), which the desktop reads too. */
+     *  (desktop/common/access-contract/verbs.json), which the desktop reads too. */
     fun verb(v: String): String = AccessVerbs.TABLE[v]?.first
         ?: AccessVerbs.TABLE["route:"]?.takeIf { v.startsWith("route:") }?.first?.replace("{cidr}", v.removePrefix("route:"))
         ?: v

@@ -9,7 +9,7 @@ its own worktree without a restart:
    {"name": "desktop", "dir": "/work/builder/work/access-ui", "platforms": ["desktop"]}]
 
 For each source and platform, what a change costs:
-  .slint or docs/access-contract  -> the interpreter re-renders the desktop states (about 1 s, no build)
+  .slint or desktop/common/access-contract  -> the interpreter re-renders the desktop states (about 1 s, no build)
   desktop/common/src/access.rs, desktop/live-preview/src -> rebuild access-live, then render
   android Kotlin or the contract   -> android/scripts/access-shots.sh (Robolectric, warm Gradle, about 20 s)
 Renders land in $ACCESS_LIVE/out/<source>/<platform>/ (written whole, then swapped in), and one
@@ -30,11 +30,11 @@ DEFAULT_SOURCES = [
 # What each platform watches, and which files need a build first.
 WATCH = {
     "desktop": {
-        "roots": ["desktop/popover/ui", "desktop/ui-slint", "docs/access-contract", "desktop/common/src", "desktop/live-preview/src", "desktop/live-preview/Cargo.toml"],
+        "roots": ["desktop/popover/ui", "desktop/ui-slint", "desktop/common/access-contract", "docs/access-contract", "desktop/common/src", "desktop/live-preview/src", "desktop/live-preview/Cargo.toml"],
         "build": ["desktop/common/src/*", "desktop/live-preview/src/*", "desktop/live-preview/Cargo.toml"],
     },
     "android": {
-        "roots": ["android/app/src/main/java/com/tunlion/android", "android/app/src/debug", "android/app/src/test/java/com/tunlion/android", "docs/access-contract", "android/app/src/main/res"],
+        "roots": ["android/app/src/main/java/com/tunlion/android", "android/app/src/debug", "android/app/src/test/java/com/tunlion/android", "desktop/common/access-contract", "docs/access-contract", "android/app/src/main/res"],
         "build": [],
     },
 }

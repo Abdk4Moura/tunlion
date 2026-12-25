@@ -1,6 +1,6 @@
 //! Rules and groups as the window shows them, read from the CLI's
 //! `rules --json`, `groups --json` and `--preview --json` (the access brief,
-//! section 6; fixtures in docs/access-contract). Nothing here works out who a
+//! section 6; fixtures in desktop/common/access-contract). Nothing here works out who a
 //! selector matches: every match list is the CLI's, computed by the one
 //! membership function in the core. This only turns those lists into words
 //! and builds the argv the window runs.
@@ -206,12 +206,12 @@ pub fn preview(v: &Value) -> Result<Preview, String> {
 }
 
 /// The one verb table both apps word rules with: (verb, phrase, preposition),
-/// from docs/access-contract/verbs.json, which Android generates its table
+/// from desktop/common/access-contract/verbs.json, which Android generates its table
 /// from too. "route:" stands for every route, its phrase with `{cidr}`.
 fn verb_table() -> &'static [(String, String, String)] {
     static T: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let v: Value = serde_json::from_str(include_str!("../../../docs/access-contract/verbs.json")).expect("verbs.json");
+        let v: Value = serde_json::from_str(include_str!("../access-contract/verbs.json")).expect("verbs.json");
         v["verbs"]
             .as_array()
             .into_iter()
@@ -869,11 +869,11 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 mod tests {
     use super::*;
 
-    const RULES: &str = include_str!("../../../docs/access-contract/rules.json");
-    const GROUPS: &str = include_str!("../../../docs/access-contract/groups.json");
-    const PREVIEW: &str = include_str!("../../../docs/access-contract/preview-grant.json");
-    const ADD: &str = include_str!("../../../docs/access-contract/preview-group-add.json");
-    const ERROR: &str = include_str!("../../../docs/access-contract/error.json");
+    const RULES: &str = include_str!("../access-contract/rules.json");
+    const GROUPS: &str = include_str!("../access-contract/groups.json");
+    const PREVIEW: &str = include_str!("../access-contract/preview-grant.json");
+    const ADD: &str = include_str!("../access-contract/preview-group-add.json");
+    const ERROR: &str = include_str!("../access-contract/error.json");
 
     fn all() -> Vec<Rule> {
         rules(&serde_json::from_str(RULES).unwrap()).unwrap()
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(choice_note(&Sel::default_set(), &g), "pixel, pop-os");
         assert_eq!(choice_note(&Sel::all(), &g), "10 devices");
         assert_eq!(choice_note(&Sel::named("device", "dovm"), &g), "");
-        let p = preview(&serde_json::from_str(include_str!("../../../docs/access-contract/preview-never.json")).unwrap()).unwrap();
+        let p = preview(&serde_json::from_str(include_str!("../access-contract/preview-never.json")).unwrap()).unwrap();
         assert_eq!(effect_parts(&p), (String::new(), "guest-ipad loses open a shell on build-1, dovm.".to_string()));
     }
 

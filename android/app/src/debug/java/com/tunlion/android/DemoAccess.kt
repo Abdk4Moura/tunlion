@@ -5,7 +5,7 @@ import org.json.JSONObject
 
 /**
  * Design-loop demo of groups and rules, debug builds only: the access contract's fixtures
- * (docs/access-contract), changed in memory as the screens ask. Its sets and previews are a
+ * (desktop/common/access-contract), changed in memory as the screens ask. Its sets and previews are a
  * small stand-in so every screen can be walked; the core's own function decides for real.
  */
 class DemoAccess {
