@@ -275,4 +275,46 @@ mod tests {
             assert!(body.contains("daemon_health::check().await"), "{what} does not ask daemon_health::check");
         }
     }
+
+    /// `addr` says how a device is reached and when it was last seen from the
+    /// row `devices` lists for its key, not from a copy of its own. It is
+    /// asked by the key name the resolver hands verbs; it read last seen by
+    /// record label (so a linked sibling said "never") and "channel" as a
+    /// pair secret's hash (empty for a fleet sibling, which has none).
+    #[tokio::test]
+    async fn addr_says_what_the_devices_row_says_of_a_device() {
+        let _guard = crate::tests::lock_test_config();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let dir = std::env::temp_dir().join(format!("tl-addr-row-{}-{now}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+        let key = [0x5au8; 32];
+        let seen = now - 5;
+        let record = json!([{
+            "label": "build-1",
+            "v": 2,
+            "caps": ["transfer"],
+            "deviceKey": hex::encode(key),
+            "deviceCert": {
+                "devicePub": hex::encode(key),
+                "userPub": hex::encode([0x11u8; 32]),
+                "expires": 9_999_999_999u64,
+                "issued": 1u64,
+                "sig": hex::encode([0u8; 64]),
+            },
+            "lastSeen": seen,
+        }]);
+        filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&record).unwrap()).unwrap();
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let a = build(&ReadVerb::Addr(Some(key_name.clone()))).await;
+        let rows = crate::listing_snapshot::Listing::new().run(|| crate::dispatch::devices_json_rows_from(None));
+        unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = a.unwrap();
+        let row = rows.iter().find(|r| r["key"] == json!(hex::encode(key))).unwrap_or_else(|| panic!("not listed: {rows:?}"));
+        assert_eq!(row["lastSeen"], json!(seen), "{row}");
+        assert_eq!(a["lastSeen"], row["lastSeen"], "addr {key_name}: {a}");
+        assert_eq!(a["lastSeenLabel"], json!("just now"), "addr {key_name}: {a}");
+        assert_eq!(a["channel"], row["routeShown"], "addr {key_name}: {a}");
+    }
 }
