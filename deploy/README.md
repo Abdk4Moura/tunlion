@@ -5,13 +5,13 @@ services**: nothing binds the host's public web ports, the image is built in CI
 (no build load on the droplet), every container is resource-capped, and the api
 scales up/down in seconds.
 
-- **Frontend** — static on Cloudflare Pages (`tunlion.autumated.com`).
+- **Frontend**: static, served by the Cloudflare Worker `filament` (`tunlion.autumated.com`).
 - **API** — Flask signaling, reached via a **Cloudflare Tunnel** (no open ports).
 - **Redis** — shared room registry + Socket.IO message queue (lets the api scale).
 - **coturn** — self-hosted STUN/TURN (`turn.tunlion.autumated.com:3478`).
 
 ```
-   browser ───── static SPA ─────► Cloudflare Pages (tunlion.autumated.com)
+   browser ───── static SPA ─────► Worker filament (tunlion.autumated.com)
       │
       │  REST + Socket.IO          ┌─────────── droplet (<DROPLET_IP>) ───────────┐
       │  api.filament.autumated.com│  cloudflared ──► api ×N ──► redis               │
@@ -26,7 +26,7 @@ scales up/down in seconds.
 - `api.filament.autumated.com` → **created automatically** by the tunnel. Don't make it.
 - `turn.tunlion.autumated.com` → **A record → `<DROPLET_IP>`, DNS-only (grey
   cloud)**. The only manual record (UDP can't go through the tunnel).
-- `tunlion.autumated.com` → added as a custom domain in the Pages project.
+- `tunlion.autumated.com` → a custom domain of the Worker `filament`.
 - Firewall: open **`3478/tcp+udp`**, **`443/tcp+udp`** (TURN fallback) and
   **`49152-65535/udp`** (coturn relay range; it was 49160-49200 before 0.9.0) on the
   droplet / DO cloud firewall. Nothing else.
@@ -53,13 +53,19 @@ package public first, step 4, or `docker login ghcr.io` once.) Check:
 - `curl https://api.filament.autumated.com/api/health` → `{"ok":true}`
 - `/api/config` lists your `turn:` server with a fresh `username`/`credential`.
 
-## 3. Frontend on Cloudflare Pages
-New Pages project from the repo:
-- Build command: `cd frontend && npm install && npm run build`
-- Output directory: `backend/dist`
-- Env var: `VITE_TUNLION_API = https://api.tunlion.autumated.com`
-- After first deploy, add custom domain `tunlion.autumated.com`.
-Pages rebuilds on every push; `_redirects` handles SPA deep links.
+## 3. Frontend on the Cloudflare Worker `filament`
+The site is the Worker named `filament` in `frontend/wrangler.jsonc`: it serves
+the Vite build in `frontend/dist`, with SPA fallback for deep links, and
+`tunlion.autumated.com` is its custom domain. To deploy it:
+```
+cd frontend
+VITE_TUNLION_API=https://api.tunlion.autumated.com npm run build
+npx wrangler deploy
+```
+`wrangler deploy` updates the Worker the config names. Keep that name
+`filament` (`frontend/test/wrangler-name.test.mjs` fails otherwise): any other
+name creates a separate Worker and the site stays as it was. Renaming it means
+moving the custom domain to the new Worker first.
 
 ## 4. Auto-deploy the backend (GitHub Actions)
 `.github/workflows/deploy-backend.yml` **builds the image in CI**, pushes it to
