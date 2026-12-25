@@ -23,9 +23,8 @@ import org.robolectric.shadows.ShadowLooper
 class AccessComposerTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    /** groups.json plus a group of services, as the core reports one. */
-    private val groupsWithServices = AccessJsonTest.fixture("groups.json").replaceFirst("\"groups\": [",
-        "\"groups\": [{\"name\": \"web-services\", \"kind\": \"services\", \"members\": [\"jellyfin on nas\"], \"rules\": []},")
+    /** groups.json: it has a group of services (web-services), as the core reports one. */
+    private val groupsWithServices = AccessJsonTest.fixture("groups.json")
 
     private class Core(val groupsJson: String, val applyJson: String = """{"ok":true}""", private val d: DemoCore = DemoCore()) : TunlionCore by d {
         val previews = mutableListOf<AccessChange>()
@@ -78,7 +77,8 @@ class AccessComposerTest {
         compose.onNodeWithText("dovm").assertDoesNotExist()
         compose.onNodeWithContentDescription("Find who").performTextClearance()
         compose.onNodeWithContentDescription("Find who").performTextInput("web-*"); settle()
-        compose.onNodeWithText("pattern · matches web-1, web-2, web-services").assertExists()
+        compose.onNodeWithText("pattern · matches web-1, web-2").assertExists()
+        compose.onNodeWithText("web-services").assertDoesNotExist()
         compose.onNodeWithContentDescription("Use pattern web-*").performClick(); settle()
         compose.onNodeWithText("web-*").assertExists()
     }
@@ -86,7 +86,7 @@ class AccessComposerTest {
     @Test fun aDeviceGroupAgainstServicesIsRefusedInASentenceBeforeAnyPreview() {
         val core = Core(groupsWithServices)
         show(core, RuleDraft(who = AccessSelector("group", "laptops"), verb = "shell", on = AccessSelector("group", "web-services")))
-        compose.onNodeWithTag("clash", useUnmergedTree = true).assertTextEquals("web-services is a group of services, and open a shell needs devices. Pick devices, or choose connect.")
+        compose.onNodeWithTag("clash", useUnmergedTree = true).assertTextEquals("web-services is a group of services, and open a shell needs devices. Pick a device or a device group, or choose connect.")
         compose.onNodeWithText(AccessWords.CONFIRM).assertIsNotEnabled()
         assertTrue("no preview for a rule that can't be made", core.previews.isEmpty())
         compose.onNodeWithContentDescription("What: open a shell").performClick(); settle()

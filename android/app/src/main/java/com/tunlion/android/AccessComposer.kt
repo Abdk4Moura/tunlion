@@ -109,13 +109,13 @@ internal fun AccessData.servicesKind(s: AccessSelector): Boolean = when (s.type)
 }
 
 /** The selectors a slot offers: groups, @all, @default, then devices, each with what it reaches now. */
-internal fun selectorChoices(data: AccessData): List<Pick<AccessSelector>> = buildList {
+internal fun selectorChoices(data: AccessData, who: Boolean = false): List<Pick<AccessSelector>> = buildList {
     val all = data.groups.firstOrNull { it.name == "@all" }?.members ?: data.deviceNames()
     val def = data.groups.firstOrNull { it.name == "@default" }?.members.orEmpty()
-    data.groups.filter { !it.computed }.forEach {
+    data.groups.filter { !it.computed && !(who && it.kind.startsWith("service")) }.forEach {
         val services = it.kind.startsWith("service")
         add(Pick(it.name, AccessSelector("group", it.name), if (services) "service group" else "group",
-            if (services) "${it.members.size} services" else AccessWords.devices(it.members.size), "Groups"))
+            if (services) (if (it.members.size == 1) "1 service" else "${it.members.size} services") else AccessWords.devices(it.members.size), "Groups"))
     }
     add(Pick("@all", AccessSelector.ALL, "everyone", AccessWords.devices(all.size), "Everyone"))
     add(Pick("@default", AccessSelector.DEFAULT, "in no group", def.joinToString(", ").ifEmpty { "no device now" }, "Everyone"))
@@ -136,14 +136,14 @@ internal fun kindProblem(data: AccessData, d: RuleDraft): String? {
     val who = d.who
     val on = d.on
     if (who != null && data.servicesKind(who))
-        return "${who.shown} is a group of services, and who must be devices. Pick a device, a device group, @all or @default."
+        return "${who.shown} is a group of services; who must be devices."
     if (on == null) return null
     val verb = d.verb ?: return null
     val onServices = data.servicesKind(on)
     if (onServices && verb != "connect")
-        return "${on.shown} is a group of services, and ${AccessWords.verb(verb)} needs devices. Pick devices, or choose connect."
+        return "${on.shown} is a group of services, and ${AccessWords.verb(verb)} needs devices. Pick a device or a device group, or choose connect."
     if (!onServices && verb == "connect" && on.type == "group")
-        return "${on.shown} is a group of devices, and connect needs a service. Pick a service group, or choose another verb."
+        return "${on.shown} is a group of devices; connect needs a service or a service group."
     return null
 }
 
@@ -175,7 +175,7 @@ private fun sentenceOf(d: RuleDraft, untilWord: String?): String {
 
 /** The sentence at the top of the sheet: each word a slot, the open one marked, blanks quiet. */
 @Composable
-private fun SentenceLine(d: RuleDraft, untilWord: String, open: String?, onOpen: (String) -> Unit, onKind: () -> Unit) {
+private fun SentenceLine(d: RuleDraft, untilWord: String, open: String?, warn: String?, onOpen: (String) -> Unit, onKind: () -> Unit) {
     val tl = LocalTl.current
     @Composable
     fun Word(slot: String, text: String?, blank: String) {
@@ -183,7 +183,7 @@ private fun SentenceLine(d: RuleDraft, untilWord: String, open: String?, onOpen:
         Text(text ?: blank, style = TlType.title.copy(fontWeight = if (text != null) FontWeight.SemiBold else FontWeight.Normal),
             color = if (text != null) tl.ink else tl.sub,
             modifier = Modifier.clip(Radii.sm).background(if (on) tl.soft else tl.surf)
-                .border(1.dp, if (on) tl.ink else tl.rule, Radii.sm)
+                .border(1.dp, if (on) tl.ink else if (warn == slot) tl.bad else tl.rule, Radii.sm)
                 .clickable(role = Role.Button, onClickLabel = "Choose $slot") { onOpen(slot) }
                 .semantics { contentDescription = "$slot: ${text ?: "not chosen"}" }
                 .padding(horizontal = 8.dp, vertical = 4.dp))
@@ -237,6 +237,8 @@ internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft
     val complete = d.who != null && d.verb != null && d.on != null && clash == null
     val change = if (complete) AccessChange.Rule(d.kind, d.who!!, d.verb!!, d.on!!, if (d.kind == "never") null else d.until) else null
     val names = remember(data.groups, data.rules) { (data.deviceNames() + data.groups.filter { !it.computed }.map { it.name }).distinct().sorted() }
+    // A pattern on the who side names devices and device groups only.
+    val whoNames = remember(names) { names.filter { n -> data.groups.none { it.name == n && it.kind.startsWith("service") } } }
     LaunchedEffect(change) {
         preview = null; previewProblem = null; refused = null; failed = null
         if (change == null) return@LaunchedEffect
@@ -252,14 +254,14 @@ internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft
             Text(AccessWords.NEW, style = TlType.title, color = tl.ink, modifier = Modifier.weight(1f).semantics { heading() })
             QuietLink(if (open != null) "Done" else "Close") { if (open != null) open = null else if (!saving) onDismiss() }
         }
-        SentenceLine(d, untilWord, open, onOpen = { open = if (open == it) null else it },
+        SentenceLine(d, untilWord, open, if (clash == null) null else if (d.who?.let { data.servicesKind(it) } == true) "Who" else "On", onOpen = { open = if (open == it) null else it },
             onKind = { d = d.copy(kind = if (d.kind == "never") "grant" else "never") })
         if (clash != null) Text(clash, style = TlType.small, color = tl.bad, modifier = Modifier.padding(horizontal = Sp.s16, vertical = Sp.s8)
             .testTag("clash").semantics { liveRegion = LiveRegionMode.Polite })
         Spacer(Modifier.height(Sp.s12))
         when (open) {
             "Who" -> Column(Modifier.weight(1f), verticalArrangement = Arrangement.Bottom) {
-                PickList("who", selectorChoices(data), true, names, picked = d.who) { s, p ->
+                PickList("who", selectorChoices(data, who = true), true, whoNames, picked = d.who) { s, p ->
                     picked("Who", d.copy(who = s ?: AccessSelector("pattern", p.orEmpty()))) }
             }
             "On" -> Column(Modifier.weight(1f), verticalArrangement = Arrangement.Bottom) {
