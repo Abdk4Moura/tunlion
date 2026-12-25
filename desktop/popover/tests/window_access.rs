@@ -109,6 +109,12 @@ fn page(state: &str) -> pop::AppWindow {
     ui
 }
 
+/// A group's id in the contract fixtures: rules and the group verb name it.
+fn gid(name: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{CONTRACT}/groups.json")).unwrap()).unwrap();
+    v["groups"].as_array().unwrap().iter().find(|g| g["name"] == name).and_then(|g| g["id"].as_str()).unwrap_or_else(|| panic!("no id for {name}")).to_string()
+}
+
 fn pick(ui: &pop::AppWindow, slot: i32, label: &str) {
     let g = ui.global::<pop::Access>();
     let list = match slot {
@@ -156,13 +162,13 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     pick(&ui, 3, "servers (group)");
     until("the effect", || g.get_effect_state() == 2);
     assert_eq!(g.get_effect().as_str(), "mac, pixel, pop-os gain open a shell on build-1, dovm.");
-    assert_eq!(changes(&fake.dir), ["grant @all shell --on servers --preview --json"]);
+    assert_eq!(changes(&fake.dir), [format!("grant @all shell --on group:{} --preview --json", gid("servers"))]);
     let save = btn(&ui, &format!("Confirm with {}", proof(&ui)));
     assert_eq!(save.accessible_enabled(), Some(true));
     save.invoke_accessible_default_action();
     save.invoke_accessible_default_action();
     until("the save", || g.get_said_kind() == 1);
-    assert_eq!(changes(&fake.dir)[1..], ["grant @all shell --on servers --json".to_string()], "one save for a double press");
+    assert_eq!(changes(&fake.dir)[1..], [format!("grant @all shell --on group:{} --json", gid("servers"))], "one save for a double press, the group by its id");
     assert_eq!(g.get_said().as_str(), "Saved: @all may open a shell on servers.");
     assert!(!g.get_composing(), "the composer stays open after a save");
 
@@ -177,7 +183,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     until("the effect", || g.get_effect_state() == 2);
     btn(&ui, &format!("Confirm with {}", proof(&ui))).invoke_accessible_default_action();
     until("the queued line", || g.get_said().starts_with("Waiting for your primary device to confirm"));
-    assert!(changes(&fake.dir).contains(&"never guests shell --on servers --json".to_string()), "{:?}", changes(&fake.dir));
+    assert!(changes(&fake.dir).contains(&format!("never group:{} shell --on group:{} --json", gid("guests"), gid("servers"))), "{:?}", changes(&fake.dir));
     assert!(!g.get_said().contains("Saved"));
 
     // A refused preview: said in full, and nothing can be saved.
@@ -200,7 +206,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     btn(&ui, &format!("Extend by 1 hour: {}", laptops.spoken)).invoke_accessible_default_action();
     until("the extension", || g.get_said_kind() == 1);
     let c = changes(&fake.dir);
-    assert_eq!(c[0], format!("grant laptops folders --on dovm --until {} --json", 1796407200 + 3600));
+    assert_eq!(c[0], format!("grant group:{} folders --on dovm --until {} --json", gid("laptops"), 1796407200 + 3600));
     assert!(c[1].starts_with("revoke ") && c[1].ends_with(" --json"));
     fake.arm("denied", "ok");
     let ui = page("R/rules");
@@ -223,14 +229,14 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     g.invoke_add_member(i as i32);
     until("the move's effect", || g.get_change_state() == 2);
     assert!(g.get_change_effect().starts_with("If added to laptops: build-1 gains open folders on dovm"), "{}", g.get_change_effect());
-    assert_eq!(changes(&fake.dir), ["group laptops add build-1 --preview --json"]);
+    assert_eq!(changes(&fake.dir), [format!("group {} add build-1 --preview --json", gid("laptops"))]);
     g.invoke_cancel_change();
     assert_eq!(g.get_change_at().as_str(), "");
     g.invoke_add_member(i as i32);
     until("the move's effect", || g.get_change_state() == 2);
     btn(&ui, &format!("Save with {}", proof(&ui))).invoke_accessible_default_action();
     until("the move", || g.get_said_kind() == 1);
-    assert_eq!(changes(&fake.dir).last().unwrap(), "group laptops add build-1 --json");
+    assert_eq!(changes(&fake.dir).last().unwrap(), &format!("group {} add build-1 --json", gid("laptops")));
     assert_eq!(g.get_said().as_str(), "build-1 joined laptops.");
 
     // @default and @all are read-only.

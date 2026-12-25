@@ -16,7 +16,8 @@ import java.util.TimeZone
  */
 
 /** Who or what a rule names: device, group, all, default, pattern, mesh, service, service_group. */
-data class AccessSelector(val type: String, val name: String = "", val key: String? = null, val service: String? = null) {
+/** `id`: a group's stable id (32 hex), so a rule keeps its group through a rename. */
+data class AccessSelector(val type: String, val name: String = "", val key: String? = null, val service: String? = null, val id: String? = null) {
     /** As a rule's sentence writes it: "@all", "@default", "servers", "jellyfin on nas". */
     val shown: String get() = when (type) {
         "all" -> "@all"
@@ -43,7 +44,8 @@ data class AccessSelector(val type: String, val name: String = "", val key: Stri
         fun of(o: JSONObject?): AccessSelector = if (o == null) AccessSelector("unknown") else AccessSelector(
             o.optString("type", "unknown"), o.optString("name", ""),
             o.optString("key").takeIf { it.isNotEmpty() && !o.isNull("key") },
-            o.optString("service").takeIf { it.isNotEmpty() && !o.isNull("service") })
+            o.optString("service").takeIf { it.isNotEmpty() && !o.isNull("service") },
+            o.optString("id").takeIf { it.length == 32 && !o.isNull("id") })
         /** A group page's selector: "@all" and "@default" are the computed sets. */
         fun ofGroupName(name: String): AccessSelector = when (name) {
             "@all" -> ALL
@@ -74,7 +76,8 @@ data class AccessRule(
     val counts: Boolean get() = state == "counts"
 }
 
-data class AccessGroup(val name: String, val kind: String, val members: List<String>, val rules: List<String>, val computed: Boolean)
+/** `name` is the name as shown: while two renames dispute it, both, joined with " / ". `id` is "" for @default and @all. */
+data class AccessGroup(val name: String, val kind: String, val members: List<String>, val rules: List<String>, val computed: Boolean, val id: String = "")
 
 data class AccessGain(val device: String, val on: String, val verb: String)
 
@@ -135,8 +138,9 @@ object AccessJson {
         val a = o.optJSONArray("groups") ?: JSONArray()
         return (0 until a.length()).map { i ->
             val g = a.getJSONObject(i)
-            AccessGroup(g.optString("name"), g.optString("kind", "devices"), strings(g.optJSONArray("members")),
-                strings(g.optJSONArray("rules")), g.optBoolean("computed", false))
+            val name = if (g.isNull("name") && g.has("names")) strings(g.optJSONArray("names")).joinToString(" / ") else g.optString("name")
+            AccessGroup(name, g.optString("kind", "devices"), strings(g.optJSONArray("members")),
+                strings(g.optJSONArray("rules")), g.optBoolean("computed", false), g.optString("id").takeIf { it.length == 32 && !g.isNull("id") } ?: "")
         }
     }
 

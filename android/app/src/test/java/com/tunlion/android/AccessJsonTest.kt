@@ -92,6 +92,16 @@ class AccessJsonTest {
         assertEquals("via", AccessWords.prep("route:10.0.0.0/8"))
     }
 
+    /** Groups carry a stable id; a name two renames dispute shows both, never "null". */
+    @Test fun aGroupKeepsItsIdAndADisputedNameShowsBoth() {
+        val id = "0123456789abcdef0123456789abcdef"
+        val g = AccessJson.groups("""{"ok":true,"groups":[{"id":"$id","name":null,"names":["alpha","beta"],"kind":"devices","members":["dovm"],"rules":[]}]}""")
+        assertEquals("alpha / beta", g[0].name)
+        assertEquals(id, g[0].id)
+        val sel = AccessSelector.of(org.json.JSONObject("""{"type":"group","name":"servers","id":"$id"}"""))
+        assertEquals(id, sel.id)
+    }
+
     @Test fun othersCanComeFromTheirRules() {
         val lines = AccessWords.othersCan("build-1", rules)
         assertEquals(listOf("open a shell", "never open a shell"), lines.map { it.what })

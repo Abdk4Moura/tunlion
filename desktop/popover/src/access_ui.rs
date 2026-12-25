@@ -18,7 +18,9 @@ use tunlion_desktop_common::access as ax;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     pub at: &'static str,
+    /// The group as shown, and as the group verb names it (its id).
     pub group: String,
+    pub group_ref: String,
     pub device: String,
     pub add: bool,
 }
@@ -302,7 +304,16 @@ fn add_list(a: &AccessState, g: &ax::Group) -> Vec<String> {
 }
 
 fn join_list(a: &AccessState, device: &str) -> Vec<String> {
-    a.groups.as_deref().unwrap_or_default().iter().filter(|g| !g.computed && !g.members.iter().any(|m| m == device)).map(|g| g.name.clone()).collect()
+    join_groups(a, device).iter().map(|g| g.name.clone()).collect()
+}
+
+fn join_groups<'a>(a: &'a AccessState, device: &str) -> Vec<&'a ax::Group> {
+    a.groups.as_deref().unwrap_or_default().iter().filter(|g| !g.computed && g.kind != "services" && !g.members.iter().any(|m| m == device)).collect()
+}
+
+/// The group the verb names for a group shown as `name` (its id when known).
+fn group_ref_of(a: &AccessState, name: &str) -> String {
+    a.groups.as_deref().unwrap_or_default().iter().find(|g| g.name == name).map(ax::group_ref).unwrap_or_else(|| name.to_string())
 }
 
 fn redraw(c: &Ctx) {
@@ -378,7 +389,7 @@ fn ask_effect(c: &Ctx) {
 
 /// Work out the effect of a membership change, before Save.
 fn ask_change(c: &Ctx, m: Move) {
-    let argv = ax::group_args(&m.group, m.add, &m.device, true);
+    let argv = ax::group_args(&m.group_ref, m.add, &m.device, true);
     {
         let mut s = c.st.borrow_mut();
         s.access.asked += 1;
@@ -405,7 +416,7 @@ fn ask_change(c: &Ctx, m: Move) {
             match v.flatten().map(|v| ax::preview(&v)) {
                 Some(Ok(p)) => {
                     s.access.change_effect = (2, ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now));
-                    s.access.change_for = Some(ax::group_args(&m.group, m.add, &m.device, false));
+                    s.access.change_for = Some(ax::group_args(&m.group_ref, m.add, &m.device, false));
                 }
                 Some(Err(why)) => s.access.change_effect = (3, why),
                 None => s.access.change_effect = (3, "tunlion did not answer; nothing was worked out.".into()),
@@ -643,7 +654,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 let s = c.st.borrow();
                 let Some(g) = s.access.shown_group() else { return };
                 let Some(d) = add_list(&s.access, g).get(i.max(0) as usize).cloned() else { return };
-                Move { at: "group", group: g.name.clone(), device: d, add: true }
+                Move { at: "group", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
                 ui.global::<Access>().set_adding(false);
@@ -654,8 +665,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     {
         let c = c.clone();
         g.on_remove_member(move |d| {
-            let Some(group) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| g.name.clone()) else { return };
-            ask_change(&c, Move { at: "group", group, device: d.to_string(), add: false });
+            let Some((group, group_ref)) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| (g.name.clone(), ax::group_ref(g))) else { return };
+            ask_change(&c, Move { at: "group", group, group_ref, device: d.to_string(), add: false });
         });
     }
     {
@@ -721,8 +732,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             let m = {
                 let s = c.st.borrow();
                 let Some(d) = device_shown(&s) else { return };
-                let Some(group) = join_list(&s.access, &d).get(i.max(0) as usize).cloned() else { return };
-                Move { at: "device", group, device: d, add: true }
+                let Some(g) = join_groups(&s.access, &d).get(i.max(0) as usize).copied() else { return };
+                Move { at: "device", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
                 ui.global::<Access>().set_joining(false);
@@ -734,7 +745,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_leave(move |group| {
             let Some(d) = device_shown(&c.st.borrow()) else { return };
-            ask_change(&c, Move { at: "device", group: group.to_string(), device: d, add: false });
+            let group_ref = group_ref_of(&c.st.borrow().access, &group);
+            ask_change(&c, Move { at: "device", group: group.to_string(), group_ref, device: d, add: false });
         });
     }
     {
@@ -782,7 +794,7 @@ fn ask_create(c: &Ctx) {
         let s = c.st.borrow();
         let groups = s.access.groups.clone().unwrap_or_default();
         match (&s.access.new_device, ax::group_name_problem(&s.access.new_name, &groups)) {
-            (Some(d), None) => Some(Move { at: "create", group: s.access.new_name.clone(), device: d.clone(), add: true }),
+            (Some(d), None) => Some(Move { at: "create", group: s.access.new_name.clone(), group_ref: s.access.new_name.clone(), device: d.clone(), add: true }),
             _ => None,
         }
     };

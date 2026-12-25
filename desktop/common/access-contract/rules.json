@@ -10,7 +10,8 @@
    "verb": "shell",
    "on": {
     "type": "group",
-    "name": "servers"
+    "name": "servers",
+    "id": "28ee98a5d8e08cb4de2ff6f409440c5f"
    },
    "until": null,
    "who_matches": [
@@ -41,12 +42,14 @@
    "kind": "never",
    "who": {
     "type": "group",
-    "name": "guests"
+    "name": "guests",
+    "id": "1cc1d891b5dd673f40e477a499d144ba"
    },
    "verb": "shell",
    "on": {
     "type": "group",
-    "name": "servers"
+    "name": "servers",
+    "id": "28ee98a5d8e08cb4de2ff6f409440c5f"
    },
    "until": null,
    "who_matches": [
@@ -91,7 +94,8 @@
    "kind": "grant",
    "who": {
     "type": "group",
-    "name": "laptops"
+    "name": "laptops",
+    "id": "3a9578e11039b04977cad9ce46bc7aa8"
    },
    "verb": "folders",
    "on": {

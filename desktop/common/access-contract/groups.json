@@ -2,6 +2,7 @@
  "ok": true,
  "groups": [
   {
+   "id": "1cc1d891b5dd673f40e477a499d144ba",
    "name": "guests",
    "kind": "devices",
    "members": [
@@ -12,6 +13,7 @@
    ]
   },
   {
+   "id": "3a9578e11039b04977cad9ce46bc7aa8",
    "name": "laptops",
    "kind": "devices",
    "members": [
@@ -24,6 +26,7 @@
    ]
   },
   {
+   "id": "28ee98a5d8e08cb4de2ff6f409440c5f",
    "name": "servers",
    "kind": "devices",
    "members": [
@@ -36,6 +39,7 @@
    ]
   },
   {
+   "id": "7936d631cdf8f259bea787f57780a5d4",
    "name": "web",
    "kind": "devices",
    "members": [
@@ -45,6 +49,7 @@
    "rules": []
   },
   {
+   "id": "b9a56ce77ef7bb6499e4b7d82a4c81c1",
    "name": "web-services",
    "kind": "services",
    "members": [

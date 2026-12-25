@@ -18,12 +18,15 @@ pub struct Sel {
     pub name: String,
     /// A service's name (`jellyfin`), for `service` only.
     pub service: String,
+    /// A group's stable id (32 hex), when the CLI gives one: rules and
+    /// changes name the group by it, so a rename never retargets them.
+    pub id: String,
 }
 
 impl Sel {
     pub fn of(v: &Value) -> Sel {
         let s = |k: &str| crate::safe_text(v[k].as_str().unwrap_or_default());
-        Sel { kind: s("type"), name: s("name"), service: s("service") }
+        Sel { kind: s("type"), name: s("name"), service: s("service"), id: v["id"].as_str().filter(|i| i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_default().to_string() }
     }
 
     pub fn all() -> Sel {
@@ -35,7 +38,12 @@ impl Sel {
     }
 
     pub fn named(kind: &str, name: &str) -> Sel {
-        Sel { kind: kind.into(), name: name.into(), service: String::new() }
+        Sel { kind: kind.into(), name: name.into(), ..Sel::default() }
+    }
+
+    /// A group as a side of a rule: by its id when it has one.
+    pub fn group(g: &Group) -> Sel {
+        Sel { kind: "group".into(), name: g.name.clone(), id: g.id.clone(), ..Sel::default() }
     }
 
     /// As a rule's sentence shows it: `@all`, `@default`, `servers`,
@@ -56,6 +64,7 @@ impl Sel {
             "all" => "@all".into(),
             "default" => "@default".into(),
             "service" if !self.service.is_empty() => format!("{}/{}", self.name, self.service),
+            "group" | "service_group" if !self.id.is_empty() => format!("group:{}", self.id),
             _ => self.name.clone(),
         }
     }
@@ -134,7 +143,12 @@ pub fn rules(v: &Value) -> Option<Vec<Rule>> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
+    /// Its stable id (32 hex); "" for @default and @all.
+    pub id: String,
+    /// Its name as shown; while two renames dispute it, the names joined
+    /// with " / " (`disputed`).
     pub name: String,
+    pub disputed: bool,
     pub kind: String,
     /// @default and @all: tunlion computes them; read-only.
     pub computed: bool,
@@ -153,8 +167,11 @@ pub fn groups(v: &Value) -> Option<Vec<Group>> {
             .as_array()?
             .iter()
             .filter_map(|g| {
-                let name = g["name"].as_str()?.to_string();
+                let disputed = g["name"].is_null() && g["names"].is_array();
+                let name = if disputed { names(&g["names"]).join(" / ") } else { crate::safe_text(g["name"].as_str()?) };
                 Some(Group {
+                    id: g["id"].as_str().filter(|i| i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_default().to_string(),
+                    disputed,
                     computed: g["computed"].as_bool().unwrap_or(name.starts_with('@')),
                     name,
                     kind: g["kind"].as_str().unwrap_or("devices").to_string(),
@@ -442,6 +459,11 @@ pub fn pending_args(confirm: bool, name: &str) -> Vec<String> {
 
 /// `group NAME add|remove DEVICE [--preview] --json`. Groups are made on
 /// first use, so Create a group is an add.
+/// How the group verb names a group: its id when it has one, else its name.
+pub fn group_ref(g: &Group) -> String {
+    if g.id.is_empty() { g.name.clone() } else { g.id.clone() }
+}
+
 pub fn group_args(group: &str, add: bool, device: &str, preview: bool) -> Vec<String> {
     let mut a = vec!["group".into(), group.into(), if add { "add" } else { "remove" }.into(), device.into()];
     if preview {
@@ -711,7 +733,7 @@ pub fn group_rule_rows(group: &Group, all: &[Rule], now: u64) -> Vec<RuleRow> {
     let by_sel = all.iter().filter(|r| {
         let names = |s: &Sel| match (s.kind.as_str(), group.name.as_str()) {
             ("all", "@all") | ("default", "@default") => true,
-            ("group", g) => s.name == g,
+            ("group", g) => if s.id.is_empty() || group.id.is_empty() { s.name == g } else { s.id == group.id },
             _ => false,
         };
         names(&r.who) || names(&r.on)
@@ -769,7 +791,7 @@ pub fn group_line(g: &Group) -> String {
 /// @default, then devices; the who side ends with "a pattern…".
 pub fn sel_choices(groups: &[Group], devices: &[String], who: bool) -> Vec<Sel> {
     // Who is always devices; a service group is a target only.
-    let mut v: Vec<Sel> = groups.iter().filter(|g| !g.computed && (!who || g.kind != "services")).map(|g| Sel::named("group", &g.name)).collect();
+    let mut v: Vec<Sel> = groups.iter().filter(|g| !g.computed && (!who || g.kind != "services")).map(Sel::group).collect();
     v.push(Sel::all());
     v.push(Sel::default_set());
     let mut devs: Vec<&String> = devices.iter().collect();
@@ -920,7 +942,8 @@ mod tests {
     fn extend_regrants_an_hour_past_the_end_then_revokes_the_old() {
         let r = all();
         let steps = extend_args(&r[3], 1796394900);
-        assert_eq!(steps[0], ["grant", "laptops", "folders", "--on", "dovm", "--until", &(1796407200u64 + 3600).to_string(), "--json"]);
+        assert_eq!(steps[0], ["grant", &format!("group:{}", r[3].who.id), "folders", "--on", "dovm", "--until", &(1796407200u64 + 3600).to_string(), "--json"]);
+        assert_eq!(r[3].who.id.len(), 32, "the rule names its group by id");
         assert_eq!(steps[1], ["revoke", &r[3].name, "--json"]);
     }
 
@@ -1017,5 +1040,20 @@ mod tests {
         let p = Preview { gains: vec![Change { device: "web-1".into(), on: "pop-os".into(), verb: "files".into() }], ..Preview::default() };
         assert_eq!(effect_words(&p), "web-1 gains send files to pop-os.");
         assert!(VERBS.iter().all(|v| verb_table().iter().any(|r| r.0 == *v)), "every composer verb is in verbs.json");
+    }
+
+    #[test]
+    fn groups_are_named_by_id_and_a_disputed_name_shows_both() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let g = groups(&serde_json::json!({"ok": true, "groups": [
+            {"id": id, "name": null, "names": ["alpha", "beta"], "kind": "devices", "members": ["dovm"], "rules": []},
+            {"name": "@default", "kind": "devices", "computed": true, "members": []}
+        ]})).unwrap();
+        assert_eq!((g[0].name.as_str(), g[0].disputed, g[0].id.as_str()), ("alpha / beta", true, id));
+        assert_eq!(group_ref(&g[0]), id);
+        assert_eq!(group_ref(&g[1]), "@default");
+        let d = Draft { never: false, who: Sel::group(&g[0]), verb: "shell".into(), on: Sel::group(&g[0]), until: None };
+        assert_eq!(draft_args(&d, false), ["grant", &format!("group:{id}"), "shell", "--on", &format!("group:{id}"), "--json"]);
+        assert_eq!(Sel::of(&serde_json::json!({"type": "group", "name": "x", "id": "nothex"})).id, "", "a malformed id is not used");
     }
 }
