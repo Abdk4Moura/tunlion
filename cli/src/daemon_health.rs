@@ -136,7 +136,7 @@ pub(crate) fn refused_links(warm: Option<&Value>) -> Option<Vec<(String, String,
 /// `l2::refusal_of`. Pure.
 pub(crate) fn refusal_from(
     warm: Option<&Value>,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     key: Option<&[u8; 32]>,
 ) -> Option<filament_peerloop::refusal::Refused> {
     let r = warm?["refused"].as_array()?.iter().find(|r| refusal_is_from(r, peer, key))?;
@@ -152,10 +152,10 @@ pub(crate) fn refusal_from(
 /// keys decide (one device is one key, whatever it is called); else the
 /// entry's PROVED name is the target's (an unverified entry is named by its
 /// uid, which no target is called). Pure.
-fn refusal_is_from(r: &Value, peer: &str, key: Option<&[u8; 32]>) -> bool {
+fn refusal_is_from(r: &Value, peer: &crate::device_names::DeviceAddr, key: Option<&[u8; 32]>) -> bool {
     match (r["key"].as_str(), key) {
         (Some(held), Some(k)) => held.eq_ignore_ascii_case(&hex::encode(k)),
-        _ => r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer)),
+        _ => r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer.address_form())),
     }
 }
 
@@ -479,22 +479,22 @@ mod tests {
             { "name": "old-laptop", "reason": "the other device did not run the ML-KEM-768 link key exchange", "at": 5 },
             { "name": "alpha", "reason": "device revoked", "at": 6, "code": "cert-revoked", "key": hex::encode(key) },
         ] });
-        let by_key = refusal_from(Some(&warm), "abababababababababab", Some(&key)).unwrap();
+        let by_key = refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("abababababababababab"), Some(&key)).unwrap();
         assert_eq!((by_key.reason.as_str(), by_key.code), ("device revoked", Some(Code::CertRevoked)));
-        assert_eq!(refusal_from(Some(&warm), "ALPHA", None).unwrap().code, Some(Code::CertRevoked));
+        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("ALPHA"), None).unwrap().code, Some(Code::CertRevoked));
         // A refused key exchange carries no code: never mistaken for policy.
-        assert_eq!(refusal_from(Some(&warm), "old-laptop", None).unwrap().code, None);
+        assert_eq!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("old-laptop"), None).unwrap().code, None);
         // Another peer's refusal is not this peer's.
-        assert!(refusal_from(Some(&warm), "bravo", Some(&[0xcd; 32])).is_none());
+        assert!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("bravo"), Some(&[0xcd; 32])).is_none());
         // A device that goes by the refusing device's name but holds another key
         // is another device.
-        assert!(refusal_from(Some(&warm), "alpha", Some(&[0xcd; 32])).is_none());
+        assert!(refusal_from(Some(&warm), &crate::device_names::DeviceAddr::new("alpha"), Some(&[0xcd; 32])).is_none());
         // An unverified entry names a uid, never a device a verb targets.
         let uid = json!({ "ok": true, "links": [], "refused": [
             { "name": "cli-r-023dbbdc-6595134e7dfdf (unverified)", "reason": "version 1", "at": 5 },
         ] });
-        assert!(refusal_from(Some(&uid), "dovm", None).is_none());
-        assert!(refusal_from(None, "alpha", Some(&key)).is_none(), "no daemon answered");
+        assert!(refusal_from(Some(&uid), &crate::device_names::DeviceAddr::new("dovm"), None).is_none());
+        assert!(refusal_from(None, &crate::device_names::DeviceAddr::new("alpha"), Some(&key)).is_none(), "no daemon answered");
     }
 
     #[test]

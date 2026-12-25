@@ -582,7 +582,7 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
 /// refusals only through here; a refusal from any other device is not an
 /// answer about this one. Pure over `warm`.
 pub(crate) fn refusal_of(warm: Option<&serde_json::Value>, peer: &crate::device_names::DeviceAddr) -> Option<filament_peerloop::refusal::Refused> {
-    crate::daemon_health::refusal_from(warm, peer.address_form(), crate::device_names::key_called(peer.address_form()).as_ref())
+    crate::daemon_health::refusal_from(warm, peer, crate::device_names::key_called(peer.address_form()).as_ref())
 }
 
 /// The refusal `peer` gave this device that the daemon holds: the peer's last
@@ -3215,37 +3215,18 @@ mod key_member_unreachable_tests {
     /// Source guard: a verb reads the refusals the daemon holds only through
     /// `refusal_of`, keyed by its target's identity. `refusal_from` is called
     /// from there alone and the unkeyed list (`refused_links`) only by
-    /// `status`, which lists every refusal. This module's own text is cut off
-    /// before it is scanned.
+    /// `status`, which lists every refusal. Test modules are not scanned.
     #[test]
     fn held_refusals_are_read_only_through_the_keyed_decision() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    out.push(p);
-                }
-            }
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        walk(&root, &mut files);
-        let marker = ["mod key_member_", "unreachable_tests"].concat();
         let (keyed, unkeyed) = (["refusal_", "from("].concat(), ["refused_", "links("].concat());
         let mut keyed_at = Vec::new();
         let mut unkeyed_at = Vec::new();
-        for f in &files {
-            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            let rel = rel.trim_start_matches("cli/src/").to_string();
             if rel == "daemon_health.rs" {
                 continue;
             }
-            let text = std::fs::read_to_string(f).unwrap();
-            let text = match text.find(&marker) {
-                Some(i) if rel == "l2.rs" => text[..i].to_string(),
-                _ => text,
-            };
+            let text = tunlion_source_scan::production(&text);
             keyed_at.extend(std::iter::repeat_n(rel.clone(), text.matches(&keyed).count()));
             unkeyed_at.extend(std::iter::repeat_n(rel.clone(), text.matches(&unkeyed).count()));
         }
