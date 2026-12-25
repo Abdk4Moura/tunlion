@@ -31,7 +31,7 @@ import java.io.File
 @Config(sdk = [34], qualifiers = "w411dp-h914dp-420dpi")
 class AccessShots(private val state: String, private val theme: String) {
     companion object {
-        val STATES = listOf("rules", "rule-open", "composer", "refused", "device", "group", "group-default", "group-create")
+        val STATES = listOf("rules", "rule-open", "composer", "composer-pick", "composer-clash", "refused", "device", "group", "group-default", "group-create")
         @JvmStatic
         @ParameterizedRobolectricTestRunner.Parameters(name = "{0}-{1}")
         fun params(): List<Array<Any>> = (System.getenv("ACCESS_SHOTS_ONLY")?.takeIf { it.isNotBlank() }?.split(',')?.map { it.trim() } ?: STATES)
@@ -76,6 +76,12 @@ class AccessShots(private val state: String, private val theme: String) {
                         if (data.loaded) ComposerSheet(core, data, RuleDraft(who = AccessSelector("group", "laptops"), verb = "files",
                             on = AccessSelector("group", "servers")), 1796394900L, onDismiss = {}, onSaved = {})
                     }
+                    "composer-pick", "composer-clash" -> {
+                        val data = rememberAccess(core)
+                        val start = if (state == "composer-pick") RuleDraft() else RuleDraft(who = AccessSelector("group", "laptops"),
+                            verb = "shell", on = AccessSelector("group", "web-services"))
+                        if (data.loaded) ComposerSheet(core, data, start, 1796394900L, onDismiss = {}, onSaved = {})
+                    }
                     "device" -> DeviceAccessSection(core, "build-1", now = { 1796394900L })
                     "group" -> GroupsScreen(core, "servers")
                     "group-default" -> GroupsScreen(core, "@default")
@@ -87,6 +93,10 @@ class AccessShots(private val state: String, private val theme: String) {
         when (state) {
             "rule-open" -> compose.onNodeWithText("@all may open a shell", substring = true).performClick()
             "device" -> { compose.onNodeWithText("+ group").performClick(); settle(); compose.onNodeWithText("laptops").performClick() }
+            "composer-pick" -> {
+                compose.onNodeWithContentDescription("Who: not chosen").performClick(); settle()
+                compose.onNodeWithContentDescription("Find who").performTextInput("web-*")
+            }
             "group-create" -> {
                 compose.onNodeWithText("+ Create a group").performClick(); settle()
                 compose.onNodeWithContentDescription("Group name").performTextInput("phones"); settle()

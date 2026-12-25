@@ -298,7 +298,7 @@ object AccessWords {
         }
 
     /** The named groups a device is in, and whether it is in @default (none). */
-    fun groupsOf(device: String, groups: List<AccessGroup>): List<String> = groups.filter { !it.computed && device in it.members }.map { it.name }
+    fun groupsOf(device: String, groups: List<AccessGroup>): List<String> = groups.filter { !it.computed && it.kind == "devices" && device in it.members }.map { it.name }
 
     /** How a computed set is made, on its read-only page. */
     fun computedLine(name: String): String? = when (name) {

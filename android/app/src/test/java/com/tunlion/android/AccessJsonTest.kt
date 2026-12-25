@@ -89,6 +89,13 @@ class AccessJsonTest {
         assertEquals(listOf("servers"), AccessWords.groupsOf("build-1", groups))
     }
 
+    @Test fun aServiceGroupIsReadAndIsNeverADevicesGroup() {
+        val web = groups.first { it.name == "web-services" }
+        assertEquals("services", web.kind)
+        assertEquals(listOf("jellyfin on nas"), web.members)
+        assertTrue(AccessWords.groupsOf("jellyfin on nas", groups).isEmpty())
+    }
+
     @Test fun groupNamesYouMakeNeverStartWithAt() {
         assertTrue(AccessWords.groupNameProblem("@x", emptyList()) != null)
         assertTrue(AccessWords.groupNameProblem("servers", listOf("servers")) != null)

@@ -21,7 +21,7 @@ class DemoAccess {
     private fun resolve(sel: JSONObject): List<String> = when (sel.optString("type")) {
         "all" -> all()
         "default" -> names(group("@default")?.getJSONArray("members"))
-        "group" -> names(group(sel.optString("name"))?.optJSONArray("members"))
+        "group", "service_group" -> names(group(sel.optString("name"))?.optJSONArray("members"))
         "pattern" -> AccessWords.patternMatches(sel.optString("name"), all() + list(groups).map { it.getString("name") }.filter { !it.startsWith("@") })
             .flatMap { n -> group(n)?.let { names(it.optJSONArray("members")) } ?: listOf(n) }.distinct().sorted()
         else -> listOf(sel.optString("name"))
@@ -29,7 +29,8 @@ class DemoAccess {
 
     private fun recompute() {
         val named = list(groups).filter { !it.optBoolean("computed") }
-        val grouped = named.flatMap { names(it.optJSONArray("members")) }.toSet()
+        // Service groups hold services, not devices: they never take a device out of @default.
+        val grouped = named.filter { it.optString("kind", "devices") == "devices" }.flatMap { names(it.optJSONArray("members")) }.toSet()
         group("@default")?.put("members", JSONArray(all().filter { it !in grouped }))
         for (g in named) g.put("rules", JSONArray(list(rules).filter { r ->
             listOf(r.getJSONObject("who"), r.getJSONObject("on")).any { it.optString("type") == "group" && it.optString("name") == g.getString("name") }

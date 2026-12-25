@@ -143,7 +143,7 @@ def render(source, plat, changed, t_change):
 # A Kotlin file and the screens it draws; any other change renders them all.
 ANDROID_SCREENS = {
     "AccessRules.kt": ["rules", "rule-open", "refused"],
-    "AccessComposer.kt": ["composer"],
+    "AccessComposer.kt": ["composer", "composer-pick", "composer-clash"],
     "AccessGroups.kt": ["group", "group-default", "group-create"],
     "AccessDevice.kt": ["device"],
 }
