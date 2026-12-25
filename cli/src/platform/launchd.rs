@@ -23,7 +23,9 @@ const IN_PROGRESS: i32 = 36;
 const PROBE_EVERY: Duration = Duration::from_millis(50);
 /// launchd kills a job that has not exited within its exit timeout (20 s
 /// unless the plist sets less), so a job still there after this is stuck.
-const GONE_WITHIN: Duration = Duration::from_secs(30);
+/// Also the bound on a job just loaded coming up: launchd restarts a
+/// KeepAlive job that exited at most every 10 s, so this covers two.
+pub(crate) const GONE_WITHIN: Duration = Duration::from_secs(30);
 
 /// Where an unload stands after one `print`.
 #[derive(Debug, PartialEq, Eq)]

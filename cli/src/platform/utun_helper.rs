@@ -14,6 +14,9 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
+
+use super::helper_serves::{installed_helper_serves, LoadedHelper};
 
 use filament_peerloop::l3::tun::utun_helper::{installed, launchd_sockets, BINARY, LABEL, PLIST, SOCKET};
 use tunlion_access::Prefix;
@@ -219,13 +222,63 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     // A socket a protocol 3 helper bound itself must not stand where launchd
     // binds the new one.
     let _ = std::fs::remove_file(SOCKET);
+    // Listen for the helper's word before loading it, so no post is missed.
+    let mut loaded = Loaded::expect()?;
     crate::platform::launchd::replace("system", LABEL, PLIST).map_err(anyhow::Error::msg)?;
-    // launchd creates the socket when it loads the job.
-    if !Path::new(SOCKET).exists() {
-        bail!("loaded {PLIST}, but launchd holds no {SOCKET}; see {LOG}");
-    }
+    // `bootstrap` returns before launchd creates the socket: the helper
+    // answering on it decides, within launchd's own bound.
+    let deadline = Instant::now() + crate::platform::launchd::GONE_WITHIN;
+    installed_helper_serves(&mut loaded, deadline).map_err(|why| anyhow::anyhow!("loaded {PLIST}, but {why}; see {LOG}"))?;
     crate::render::utun_helper_installed(BINARY, owner, SOCKET);
     Ok(())
+}
+
+/// The helper launchd just loaded, on this Mac: the posts of
+/// [`filament_peerloop::l3::tun::utun_helper::SERVING_NOTE`], its socket and
+/// its log.
+struct Loaded {
+    posts: std::sync::mpsc::Receiver<()>,
+    /// The log's length before the load: what the helper writes after it is
+    /// this helper's.
+    log_from: u64,
+}
+
+impl Loaded {
+    fn expect() -> Result<Self> {
+        let (tx, posts) = std::sync::mpsc::channel();
+        filament_peerloop::l3::tun::utun_helper::watch_serving(move || tx.send(()).is_ok())?;
+        let log_from = std::fs::metadata(LOG).map(|m| m.len()).unwrap_or(0);
+        Ok(Self { posts, log_from })
+    }
+}
+
+impl LoadedHelper for Loaded {
+    fn posted(&mut self, deadline: Instant) -> bool {
+        self.posts.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
+    }
+
+    fn answer(&mut self, deadline: Instant) -> std::result::Result<String, String> {
+        use std::io::BufRead;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the install bound passed".into());
+        }
+        let s = std::os::unix::net::UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
+        s.set_read_timeout(Some(left)).map_err(|e| format!("connect: {e}"))?;
+        let mut line = String::new();
+        match std::io::BufReader::new(s).read_line(&mut line) {
+            Ok(0) => Err("the connection closed without a reply".into()),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(e) => Err(format!("no reply: {e}")),
+        }
+    }
+
+    fn last_words(&mut self) -> Option<String> {
+        let text = std::fs::read(LOG).ok()?;
+        // A log shorter than before was replaced: all of it is this helper's.
+        let new = text.get(self.log_from as usize..).unwrap_or(&text[..]);
+        String::from_utf8_lossy(new).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+    }
 }
 
 /// Root: unload and delete everything `install` created.
