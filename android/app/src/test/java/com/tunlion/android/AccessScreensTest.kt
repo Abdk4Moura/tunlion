@@ -126,7 +126,7 @@ class AccessScreensTest {
         compose.onNodeWithText("From: guests never open a shell on servers").assertExists()
         compose.onNodeWithContentDescription("Remove from servers").performClick(); settle()
         compose.onNodeWithText(AccessWords.PREVIEW, ignoreCase = true).assertExists()
-        compose.onNodeWithText("If removed from servers: build-1 loses open a shell on build-1, dovm.").assertExists()
+        compose.onNodeWithText("If removed from servers: build-1 joins @default. build-1 loses open a shell on build-1, dovm.").assertExists()
         assertTrue("previewed, not made", core.applied.isEmpty())
         compose.onNodeWithText(AccessWords.SAVE).performClick(); settle()
         assertEquals(AccessChange.GroupRemove("servers", "build-1"), core.applied.single())

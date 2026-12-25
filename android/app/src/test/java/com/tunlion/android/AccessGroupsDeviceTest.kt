@@ -75,4 +75,17 @@ class AccessGroupsDeviceTest {
         compose.onNodeWithText("dovm").performClick(); settle()
         assertEquals("dovm", opened)
     }
+
+    @Test fun leavingTheLastGroupSaysTheDeviceJoinsDefault() {
+        show { DeviceAccessSection(Core(), "build-1", now = { 1796394900L }) }
+        compose.onNodeWithContentDescription("Remove from servers").performClick(); settle()
+        compose.onNodeWithText("If removed from servers: build-1 joins @default.", substring = true).assertExists()
+    }
+
+    @Test fun aDeviceInNoGroupLeavesDefaultWhenAdded() {
+        show { DeviceAccessSection(Core(), "pop-os", now = { 1796394900L }) }
+        compose.onNodeWithText("+ group").performClick(); settle()
+        compose.onNodeWithText("laptops").performClick(); settle()
+        compose.onNodeWithText("If added to laptops: pop-os leaves @default.", substring = true).assertExists()
+    }
 }

@@ -279,12 +279,24 @@ object AccessWords {
     }
 
     /** The device page's preview: "If added to laptops: build-1 gains open folders on dovm (until Fri 18:00)." */
-    fun groupEffect(add: Boolean, group: String, p: AccessPreview, rules: List<AccessRule>, now: Long, tz: TimeZone = TimeZone.getDefault()): String {
+    /**
+     * [device] and its [current] named groups, when given, put its move between @default and the named groups first
+     * (brief 7.3), as access.rs group_effect does: "build-1 leaves @default." or "build-1 joins @default."
+     */
+    fun groupEffect(add: Boolean, group: String, p: AccessPreview, rules: List<AccessRule>, now: Long, tz: TimeZone = TimeZone.getDefault(),
+        device: String = "", current: List<String>? = null): String {
         val untilFor = { g: AccessGain ->
             rules.firstOrNull { it.counts && !it.never && it.who.type == "group" && it.who.name == group && it.verb == g.verb && g.on in it.onMatches && it.until != null }
                 ?.until?.let { until(it, now, tz) }
         }
-        return (if (add) "If added to $group: " else "If removed from $group: ") + effect(p, untilFor).joinToString(" ")
+        val named = current?.filter { !it.startsWith("@") }
+        val move = when {
+            named == null -> ""
+            add && named.isEmpty() -> "$device leaves @default. "
+            !add && named == listOf(group) -> "$device joins @default. "
+            else -> ""
+        }
+        return (if (add) "If added to $group: " else "If removed from $group: ") + move + effect(p, untilFor).joinToString(" ")
     }
 
     /** "On this device, others can": each counting rule that reaches [device], with the rule it comes from. */
@@ -302,8 +314,8 @@ object AccessWords {
 
     /** How a computed set is made, on its read-only page. */
     fun computedLine(name: String): String? = when (name) {
-        "@all" -> "Every live member of the mesh. Computed, never stored, so it can't be edited."
-        "@default" -> "Devices in no named group. Computed, never stored, so it can't be edited."
+        "@all" -> "@all: every live member of the mesh, @default plus every named group. Computed, so it is read-only."
+        "@default" -> "@default: devices in no named group. Computed from membership, so it is read-only."
         else -> null
     }
 
