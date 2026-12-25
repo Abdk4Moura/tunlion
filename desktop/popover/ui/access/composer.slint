@@ -460,9 +460,8 @@ export component Composer inherits Rectangle {
                     height: flow.lh;
                     index: 0;
                     name: "Who";
-                    // Rust says "pick who" until a who is chosen.
                     word: self.blank ? "who" : Access.who-word;
-                    blank: Access.who-word == "pick who" || Access.who-word == "";
+                    blank: !Access.who-picked;
                     typed(t) => {
                         root.open-typed(0, t);
                     }
@@ -512,7 +511,7 @@ export component Composer inherits Rectangle {
                     index: 3;
                     name: "Where";
                     word: self.blank ? "where" : Access.on-word;
-                    blank: Access.on-word == "pick where" || Access.on-word == "";
+                    blank: !Access.on-picked;
                     warn: Access.pick-problem != "";
                     typed(t) => {
                         root.open-typed(3, t);
