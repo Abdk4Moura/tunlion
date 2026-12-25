@@ -124,7 +124,7 @@ internal fun DevicePickSheet(title: String, devices: List<String>, onDismiss: ()
     val tl = LocalTl.current
     TlSheet(onDismiss) {
         Text(title, style = TlType.title, color = tl.ink, modifier = Modifier.padding(Sp.s16).semantics { heading() })
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = Sp.s16)) {
+        Column(Modifier.weight(1f, fill = false)) {
             // The empty value is "New group…": a name, then the same preview.
             val choices = devices.map { Pick(it, it) } + listOfNotNull(newGroup?.let { Pick("New group…", "") })
             PickList(what, choices, false, emptyList()) { d, _ ->
@@ -180,7 +180,8 @@ internal fun GroupChangeSheet(core: TunlionCore, data: AccessData, change: Acces
         else -> Triple(true, "", "")
     }
     LaunchedEffect(change) {
-        try { line = AccessWords.groupEffect(add, group, AccessJson.preview(core.accessPreview(change)), data.rules, now) }
+        try { line = AccessWords.groupEffect(add, group, AccessJson.preview(core.accessPreview(change)), data.rules, now,
+            device = device, current = AccessWords.groupsOf(device, data.groups)) }
         catch (cancelled: CancellationException) { throw cancelled
         } catch (e: AccessJson.Failure) { problem = e.message
         } catch (_: Exception) { problem = "The preview did not come back." }
