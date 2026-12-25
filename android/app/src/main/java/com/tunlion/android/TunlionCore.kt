@@ -128,6 +128,20 @@ interface TunlionCore {
     /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
     suspend fun answerRequest(id: String, accept: Boolean): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
+
+    // Groups and rules (access brief, section 6): the same JSON the CLI's `--json` prints, read by
+    // AccessJson. Until the core exposes them over FFI each answers the error shape, and the screens
+    // say so; nothing is computed here.
+    /** `rules --json`. */
+    suspend fun accessRules(): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** `groups --json`. */
+    suspend fun accessGroups(): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** The change's `--preview --json`: who gains and who loses access. Changes nothing. */
+    suspend fun accessPreview(change: AccessChange): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** Make the change. Owner proof is the chip key's fingerprint prompt, asked by the core when it signs. */
+    suspend fun accessApply(change: AccessChange): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** The last action refused here, in the error shape (with its rule, or null when no rule allows it). */
+    suspend fun accessLastRefusal(): String? = null
 }
 
 enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }

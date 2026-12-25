@@ -62,10 +62,39 @@ android {
         compose = true
     }
 
+    // The debug demo serves the access contract's fixtures (docs/access-contract, the brief's
+    // section 6 JSON) as Kotlin strings, so the demo and the crawl need no assets or context.
+    sourceSets.getByName("debug").java.srcDir(layout.buildDirectory.dir("generated/accessFixtures"))
+
+    testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions.unitTests.all {
+        // AccessShots writes PNGs only when asked (ACCESS_SHOTS_DIR); Roborazzi records when told to.
+        it.systemProperty("roborazzi.test.record", "true")
+        it.environment("ACCESS_SHOTS_DIR", System.getenv("ACCESS_SHOTS_DIR") ?: "")
+        it.environment("ACCESS_SHOTS_ONLY", System.getenv("ACCESS_SHOTS_ONLY") ?: "")
+        it.inputs.property("accessShotsDir", System.getenv("ACCESS_SHOTS_DIR") ?: "")
+    }
+
     kotlinOptions {
         jvmTarget = "17"
     }
 }
+
+val accessFixtures = tasks.register("accessFixtures") {
+    val src = rootProject.file("../docs/access-contract")
+    val out = layout.buildDirectory.file("generated/accessFixtures/com/tunlion/android/AccessFixtures.kt")
+    inputs.dir(src)
+    outputs.file(out)
+    doLast {
+        val q = "\"\"\""
+        val body = src.listFiles { f -> f.extension == "json" }!!.sortedBy { it.name }.joinToString("\n") { f ->
+            val name = f.nameWithoutExtension.split('-').mapIndexed { i, w -> if (i == 0) w else w.replaceFirstChar(Char::uppercase) }.joinToString("")
+            "    const val $name = $q" + f.readText().replace("$", "\${'$'}") + "$q"
+        }
+        out.get().asFile.apply { parentFile.mkdirs() }.writeText("package com.tunlion.android\n\n/** Generated from docs/access-contract. */\nobject AccessFixtures {\n$body\n}\n")
+    }
+}
+tasks.matching { it.name.startsWith("compile") && it.name.contains("Debug") && it.name.contains("Kotlin") }.configureEach { dependsOn(accessFixtures) }
 
 dependencies {
     implementation("net.java.dev.jna:jna:5.17.0@aar")
@@ -90,6 +119,14 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // Compose UI tests on the JVM (the access screens): Robolectric, no device.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    // The access screens' JVM screenshots (AccessShots, scripts/access-shots.sh).
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.40.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.40.1")
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
