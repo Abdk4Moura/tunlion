@@ -18,6 +18,14 @@ export component RulesPage inherits VerticalLayout {
             return;
         }
         root.cursor = Math.max(0, Math.min(root.n - 1, to));
+        Access.focus-rule = Access.rules[root.cursor].key;
+    }
+    // Open a rule named from another (a grant's never, a never's grant)
+    // and put the cursor on it.
+    function go(key: string) {
+        Access.open-rule = key;
+        Access.focus-rule = key;
+        rows.focus();
     }
     function flip() {
         if (root.cursor < 0 || root.cursor >= root.n) {
@@ -100,6 +108,18 @@ export component RulesPage inherits VerticalLayout {
                     wrap: word-wrap;
                     accessible-role: AccessibleRole.text;
                 }
+                HorizontalLayout {
+                    padding-top: Space.s8;
+                    alignment: start;
+                    Button {
+                        text: Words.try-again;
+                        spoken: "Read the rules again";
+                        enabled: !Access.busy;
+                        clicked => {
+                            Access.reload();
+                        }
+                    }
+                }
             }
         }
     }
@@ -157,8 +177,8 @@ export component RulesPage inherits VerticalLayout {
         accessible-role: AccessibleRole.list;
         accessible-label: "Who can do what";
         focus-changed-event(why) => {
-            if (self.has-focus && root.cursor < 0) {
-                root.cursor = 0;
+            if (self.has-focus && Access.focus-rule == "") {
+                root.move(Math.max(0, root.cursor));
             }
         }
         key-pressed(e) => {
@@ -196,13 +216,24 @@ export component RulesPage inherits VerticalLayout {
             reject
         }
         VerticalLayout {
-            for r[i] in Access.rules: RuleLine {
+            // Not answered: no row that looks like a rule in force.
+            for r[i] in Access.live ? Access.rules : []: RuleLine {
                 rule: r;
                 open: Access.open-rule == r.key;
-                focused: rows.has-focus && root.cursor == i;
+                // The cursor is the shared focus-rule, so a rule opened from
+                // elsewhere (a refusal, a never's grant) lands under it too.
+                focused: Access.focus-rule == r.key;
+                changed focused => {
+                    if (self.focused) {
+                        root.cursor = i;
+                    }
+                }
                 pressed => {
-                    root.cursor = i;
+                    Access.focus-rule = r.key;
                     rows.focus();
+                }
+                go(k) => {
+                    root.go(k);
                 }
                 toggle => {
                     Access.open-rule = Access.open-rule == r.key ? "" : r.key;

@@ -82,6 +82,71 @@ export component ChangeBox inherits Rectangle {
     }
 }
 
+// One side of an open rule: its head and count, then every device it
+// matches now, in columns. A device a never cuts is drawn struck, in the
+// bad tone, so "who" is exactly who.
+component NameSide inherits HorizontalLayout {
+    in property <string> head;
+    in property <[string]> names;
+    in property <[string]> cut;
+    property <length> cell: 136px;
+    spacing: Space.s12;
+    accessible-role: AccessibleRole.text;
+    accessible-label: head + ", " + names.length + (names.length == 1 ? " device" : " devices");
+    VerticalLayout {
+        width: 112px;
+        alignment: start;
+        Text {
+            height: 18px;
+            vertical-alignment: center;
+            text: root.head + " · " + root.names.length;
+            font-size: TypeSize.small;
+            font-weight: 600;
+            color: Theme.sub;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    if root.names.length == 0: Text {
+        text: "No device now. It reaches any that comes to match.";
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+    if root.names.length > 0: grid := Rectangle {
+        horizontal-stretch: 1;
+        property <int> cols: Math.max(1, Math.floor(self.width / root.cell));
+        min-height: Math.ceil(root.names.length / Math.max(1, Math.floor(self.width / root.cell))) * 18px;
+        for n[i] in root.names: Rectangle {
+            property <bool> gone: root.cut.length > 0 && (n == root.cut[0] || (root.cut.length > 1 && n == root.cut[1]) || (root.cut.length > 2 && n == root.cut[2]));
+            x: Math.mod(i, grid.cols) * root.cell;
+            y: Math.floor(i / grid.cols) * 18px;
+            width: root.cell - Space.s8;
+            height: 18px;
+            accessible-role: none;
+            t := Text {
+                x: 0px;
+                width: Math.min(self.preferred-width, parent.width);
+                text: n;
+                font-family: Words.mono;
+                font-size: TypeSize.small;
+                color: gone ? Theme.bad : Theme.ink;
+                overflow: elide;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if gone: Rectangle {
+                x: 0px;
+                y: parent.height / 2;
+                width: t.width;
+                height: 1px;
+                background: Theme.bad;
+            }
+        }
+    }
+}
+
 // One rule as a sentence: who in bold, the verb, the target in bold, a
 // never as its own tag; on the right its live counts. Pressing it opens
 // exactly who and what it matches now. A rule with an end carries Extend
@@ -96,6 +161,8 @@ export component RuleLine inherits Rectangle {
     callback toggle();
     // A press on the row (not on a button): the list moves its cursor here.
     callback pressed();
+    // Open another rule (a never from its grant, a grant from its never).
+    callback go(string);
     property <bool> notes: !compact && (rule.never || rule.until != "" || rule.queued || rule.except != "");
     min-height: compact ? 36px : 40px;
     background: focused ? Theme.soft : (ta.has-hover && !compact) ? Theme.soft.transparentize(40%) : transparent;
@@ -266,19 +333,63 @@ export component RuleLine inherits Rectangle {
             border-color: Theme.rule;
             VerticalLayout {
                 padding: Space.s12;
-                spacing: Space.s4;
-                for l in root.rule.detail: Text {
-                    text: l;
-                    font-size: TypeSize.small;
-                    color: Theme.ink;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
+                spacing: Space.s8;
+                NameSide {
+                    head: root.rule.who-head;
+                    names: root.rule.who-names;
+                    cut: root.rule.cut;
+                }
+                NameSide {
+                    head: root.rule.on-head;
+                    names: root.rule.on-names;
+                }
+                // A grant cut by a never: for whom, and the rule that does it.
+                if root.rule.cut-by != "": HorizontalLayout {
+                    spacing: Space.s8;
+                    Text {
+                        text: "Cut for " + (root.rule.cut.length == 1 ? root.rule.cut[0] : root.rule.cut.length == 2 ? root.rule.cut[0] + " and " + root.rule.cut[1] : root.rule.cut.length + " devices") + ": a never rule wins over this grant.";
+                        font-size: TypeSize.small;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    Button {
+                        kind: ButtonKind.quiet;
+                        height: 24px;
+                        text: "Show the never rule";
+                        clicked => {
+                            root.go(root.rule.cut-by);
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                // A never: what it takes away now.
+                if root.rule.never: HorizontalLayout {
+                    spacing: Space.s8;
+                    Text {
+                        text: root.rule.cuts-words != "" ? root.rule.cuts-words + "." : "Cuts nothing now. It still holds if a matching grant is made later.";
+                        font-size: TypeSize.small;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.rule.cuts.length > 0: Button {
+                        kind: ButtonKind.quiet;
+                        height: 24px;
+                        text: root.rule.cuts.length == 1 ? "Show that grant" : "Show the first grant";
+                        clicked => {
+                            root.go(root.rule.cuts[0]);
+                        }
+                    }
                 }
                 HorizontalLayout {
-                    padding-top: Space.s4;
                     spacing: Space.s12;
                     Text {
-                        text: root.rule.queued ? "Not in force yet: it waits for owner proof." : "In force now. Every count above is live.";
+                        text: (root.rule.queued ? "Not in force: waits for owner proof" : root.rule.left != "" ? "In force, " + root.rule.left : "In force until revoked") + (root.rule.signed-by != "" ? " · signed by " + root.rule.signed-by : "");
                         font-size: TypeSize.small;
                         color: Theme.sub;
                         vertical-alignment: center;
@@ -290,6 +401,7 @@ export component RuleLine inherits Rectangle {
                     if !root.rule.queued: Button {
                         text: "Revoke";
                         kind: ButtonKind.quiet;
+                        height: 24px;
                         spoken: "Revoke: " + root.rule.spoken;
                         enabled: !Access.busy;
                         clicked => {
