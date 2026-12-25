@@ -1288,9 +1288,18 @@ class Engine:
     def exception(self, t, s, verb):
         return bool(self.allowances(t, s, verb))
 
+    def never_covers(self, who, s):
+        """Whether a never's `who` covers `s`. A never is the safe direction:
+        on @all it covers every principal any grant could admit (paired
+        outsiders and linked meshes' members too), where a grant's @all is the
+        live members."""
+        if who == ("all",) and MUTANT != "never-all-members-only":
+            return True
+        return s in self.members(who)
+
     def never(self, t, s, verb):
         loc = self.local.get(t, {})
-        remote = any(o[2] == verb and self.cred_ok(o[-1]) and o not in self.revoked and s in self.members(o[1])
+        remote = any(o[2] == verb and self.cred_ok(o[-1]) and o not in self.revoked and self.never_covers(o[1], s)
                      and o[3][0] in ("dev", "group", "all", "default", "pattern") and t in self.members(o[3])
                      for o in self.of("never"))
         return verb in loc.get("never", ()) or (remote and MUTANT != "remote-never-ignored")
@@ -1847,7 +1856,7 @@ def check_decision(e, objs, local, now, q, got, tr):
             return f"ALLOWANCE violated: {t} lets {s} {verb} through on no live allowance naming it"
         return None
     if verb in loc.get("never", ()) or any(o[0] == "never" and o[2] == verb and e.cred_ok(o[-1]) and o not in e.revoked
-                                          and s in sel_truth(e, o[1]) and t in sel_truth(e, o[3])
+                                          and (o[1] == ("all",) or s in sel_truth(e, o[1])) and t in sel_truth(e, o[3])
                                           for o in e.objs):
         return f"NEVER violated: {t} allows {s} {verb} although its never switch is on"
     witnesses = []
@@ -2854,6 +2863,9 @@ def selector_check(mutant=None, collect=None):
       FORK      two renames replacing the same record leave the name in
                 dispute until a rename replacing both settles it; no clock or
                 arrival order decides
+      NEVERALL  a never on @all covers every principal any grant could admit,
+                paired outsiders included: no grant of any kind reaches a
+                target it covers
       SET       membership is a set: an untag ends only the tag it names, so
                 a concurrent tag stays, in any arrival order"""
     global MUTANT
@@ -2962,6 +2974,17 @@ def selector_check(mutant=None, collect=None):
             return n, "SET violated: an untag ended a tag it does not name"
     if "phone" in Engine(objs + [t1, u1], local, 5).members(("group", "ci")):
         return n, "SET violated: an untag did not end the tag it names"
+    # NEVERALL: a never on @all covers every principal any grant could admit,
+    # paired outsiders included: no grant of any kind reaches what it covers
+    pair = ("pair", "pop", "ana", FOREVER, None, "pop")
+    by_pop = ("grant", ("dev", "ana"), "shell", ("dev", "pop"), FOREVER, pair, "pop")
+    base = objs + [pair, by_pop]
+    if not Engine(base, local, 5).decide("pop", "ana", "shell")[0]:
+        return n, "NEVERALL setup: the paired outsider's own grant does not reach pop"
+    for on in (("dev", "pop"), ("all",), ("group", "servers")):
+        v = Engine(base + [("never", ("all",), "shell", on, "phrase")], local, 5)
+        if v.decide("pop", "ana", "shell")[0]:
+            return n, f"NEVERALL violated: a never on @all with on {on} lets the paired outsider ana open a shell on pop"
     # REVOKE: a never is revoked by owner proof only; once revoked it cuts nothing
     objs, local = next(selector_states())
     base = objs + [grant, never]
@@ -2986,6 +3009,7 @@ SELECTOR_MUTANTS = [
     ("mixed-kinds-accepted", "a rule mixing a group of services into devices is accepted"),
     ("rules-beat-never", "a grant wins over a never"),
     ("never-unrevocable", "owner proof cannot revoke a never"),
+    ("never-all-members-only", "a never on @all covers only live members, so a paired outsider's grant gets through"),
     ("rules-by-name", "a rule reads its group by name, so a rename changes what it reaches"),
     ("fork-picks-one", "a disputed name is settled by picking one of the names"),
     ("rename-by-arrival", "the rename that arrived last names the group"),
@@ -5978,7 +6002,7 @@ def main(argv):
         for m, what in OWNEDKEY_MUTANTS:
             ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
         for m, what in SELECTOR_MUTANTS:
-            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET", what,
+            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET|NEVERALL", what,
                          with_mutant(m, lambda: selector_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1

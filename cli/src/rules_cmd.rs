@@ -732,6 +732,32 @@ mod tests {
         assert!(groups[&m.dev["dovm"]].contains(&gid("servers")), "the concurrent tag stands");
     }
 
+    /// A never on @all is the safe direction: it covers every principal a
+    /// grant could admit, so a paired outsider's own grant is cut too, and
+    /// the rule says so.
+    #[test]
+    fn a_never_on_all_cuts_a_paired_outsiders_grant() {
+        let _cfg = crate::tests::scratch_config_dir("rules-never-all");
+        let mut m = mesh("never-all");
+        let dovm_kp = Ed25519KeyPair::from_seed_unchecked(&[12; 32]).unwrap();
+        assert_eq!(dovm_kp.public_key().as_ref(), &m.dev["dovm"][..]);
+        let by_dovm = |o: Object| Signed::sign(o, tunlion_objects::PublicKey::ed25519(m.dev["dovm"]), |b| dovm_kp.sign(b).as_ref().to_vec());
+        let ana = key(60);
+        let pair = by_dovm(Object::Pair { subject: ana, until: None, introduced_by: None });
+        m.ps.insert_signed(&pair).unwrap();
+        let g = Grant { from: Grantee::Device(ana), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(m.dev["dovm"]), until: None, intro: Some(pair.hash()), accounts: None };
+        m.ps.insert_signed(&by_dovm(Object::Grant(g))).unwrap();
+        let shell = |m: &Mesh| decide(m.ps.store(), &m.dev["dovm"], m.ps.local_state(), &ana, &Ask::Use(AVerb::Shell), NOW).0;
+        assert!(shell(&m), "the pairing's own grant lets ana in");
+        let never = m.add(Object::Never { who: Grantee::All, verb: Verb::Shell, on: Target::Group(gid("servers")) });
+        assert!(!shell(&m), "a never on @all cuts the paired outsider too");
+        let rows = rules_view::rule_rows(m.ps.store(), None, m.ps.local_state(), NOW);
+        let row = rows.iter().find(|r| r.name == never).unwrap();
+        assert_eq!(rule_sentence(Kind::Never, &row.who, &row.verb, &row.on), "everyone, including paired people, never opens a shell on servers");
+        let outsider_grant = rows.iter().find(|r| r.kind == RuleKind::Grant && r.who == Grantee::Device(ana)).unwrap();
+        assert_eq!(outsider_grant.overridden_by, vec![never], "the grant it cuts names it");
+    }
+
     /// A never on selectors is ended by an owner-proof revoke, never by a
     /// device's.
     #[test]
