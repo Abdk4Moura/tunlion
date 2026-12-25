@@ -13,5 +13,12 @@
    "verb": "shell"
   }
  ],
- "sentence": "guests never open a shell on servers"
+ "sentence": "guests never open a shell on servers",
+ "who_matches": [
+  "guest-ipad"
+ ],
+ "on_matches": [
+  "build-1",
+  "dovm"
+ ]
 }

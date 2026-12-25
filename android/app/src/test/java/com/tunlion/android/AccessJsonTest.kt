@@ -79,6 +79,19 @@ class AccessJsonTest {
         assertEquals(listOf("No device gains or loses access."), AccessWords.effect(AccessPreview(emptyList(), emptyList(), "")))
     }
 
+    /** The verb decides the preposition, from the one table the desktop reads too
+     *  (docs/access-contract/verbs.json): "send files to", never "send files on". */
+    @Test fun theEffectSaysEachVerbWithItsOwnPreposition() {
+        val p = AccessPreview(listOf(AccessGain("web-1", "pop-os", "files"), AccessGain("mac", "dovm", "shell")), emptyList(), "")
+        assertEquals(listOf("mac gains open a shell on dovm.", "web-1 gains send files to pop-os."), AccessWords.effect(p).sorted())
+        val table = File("../../docs/access-contract/verbs.json").readText()
+        for (v in listOf("shell", "files", "folders", "connect")) {
+            assertTrue("$v is worded from verbs.json", table.contains("\"verb\": \"$v\", \"phrase\": \"${AccessWords.verb(v)}\", \"prep\": \"${AccessWords.prep(v)}\""))
+        }
+        assertEquals("route 10.0.0.0/8", AccessWords.verb("route:10.0.0.0/8"))
+        assertEquals("via", AccessWords.prep("route:10.0.0.0/8"))
+    }
+
     @Test fun othersCanComeFromTheirRules() {
         val lines = AccessWords.othersCan("build-1", rules)
         assertEquals(listOf("open a shell", "never open a shell"), lines.map { it.what })

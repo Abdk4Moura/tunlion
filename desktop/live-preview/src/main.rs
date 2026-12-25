@@ -147,6 +147,8 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
             let file = if name == "composer" { "preview-grant.json" } else { "preview-grant.json" };
             let pv = ax::preview(&read(c, file)).unwrap();
             p.push(("Access", "who-word", json!(who.word())));
+            p.push(("Access", "who-picked", json!(true)));
+            p.push(("Access", "on-picked", json!(true)));
             p.push(("Access", "who", json!(if name == "composer" { named } else { named + 2 + devices.len() })));
             p.push(("Access", "verb-word", json!(ax::verb_phrase(verb))));
             p.push(("Access", "verb", json!(ax::VERBS.iter().position(|v| *v == verb).unwrap())));
@@ -179,6 +181,8 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
             p.push(("Access", "composing", json!(true)));
             let d = ax::Draft { never: false, who: ax::Sel::named("group", "laptops"), verb: "shell".into(), on: ax::Sel::named("group", if name == "composer-clash" { "web-services" } else { "servers" }), until: None };
             p.push(("Access", "who-word", json!(d.who.word())));
+            p.push(("Access", "who-picked", json!(true)));
+            p.push(("Access", "on-picked", json!(true)));
             p.push(("Access", "verb-word", json!(ax::verb_phrase(&d.verb))));
             p.push(("Access", "on-word", json!(d.on.word())));
             if name == "composer-clash" {

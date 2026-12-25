@@ -246,6 +246,8 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_verb_word(ax::verb_phrase(verb).into());
     g.set_prep(ax::prep(verb).into());
     g.set_who_word(a.who.as_ref().map(|w| if w.kind == "pattern" && w.name.is_empty() { "a pattern…".to_string() } else { w.word() }).unwrap_or_else(|| "pick who".into()).into());
+    g.set_who_picked(a.who.is_some());
+    g.set_on_picked(a.on.is_some());
     g.set_on_word(a.on.as_ref().map(ax::Sel::word).unwrap_or_else(|| "pick where".into()).into());
     g.set_until_word(ax::UNTILS.get(a.until).map(|u| u.label(s.now)).unwrap_or_default().into());
     g.set_patterning(a.patterning);

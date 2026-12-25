@@ -1,0 +1,7 @@
+{"verbs": [
+ {"verb": "shell", "phrase": "open a shell", "prep": "on"},
+ {"verb": "files", "phrase": "send files", "prep": "to"},
+ {"verb": "folders", "phrase": "open folders", "prep": "on"},
+ {"verb": "connect", "phrase": "connect", "prep": "to"},
+ {"verb": "route:", "phrase": "route {cidr}", "prep": "via"}
+]}

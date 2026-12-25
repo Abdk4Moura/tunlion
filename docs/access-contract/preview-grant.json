@@ -33,5 +33,21 @@
   }
  ],
  "loses": [],
- "sentence": "everyone may open a shell on servers"
+ "sentence": "everyone may open a shell on servers",
+ "who_matches": [
+  "build-1",
+  "dovm",
+  "guest-ipad",
+  "jane",
+  "mac",
+  "pixel",
+  "pop-os",
+  "web-1",
+  "web-2",
+  "work-macbook-pro"
+ ],
+ "on_matches": [
+  "build-1",
+  "dovm"
+ ]
 }

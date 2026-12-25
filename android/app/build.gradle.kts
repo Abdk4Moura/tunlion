@@ -96,6 +96,23 @@ val accessFixtures = tasks.register("accessFixtures") {
 }
 tasks.matching { it.name.startsWith("compile") && it.name.contains("Debug") && it.name.contains("Kotlin") }.configureEach { dependsOn(accessFixtures) }
 
+// The verb table both apps word rules with (docs/access-contract/verbs.json; the desktop reads the
+// same file): "send files to", "open a shell on". Generated into the main source set as a Kotlin map.
+android.sourceSets.getByName("main").java.srcDir(layout.buildDirectory.dir("generated/accessVerbs"))
+val accessVerbs = tasks.register("accessVerbs") {
+    val src = rootProject.file("../docs/access-contract/verbs.json")
+    val out = layout.buildDirectory.file("generated/accessVerbs/com/tunlion/android/AccessVerbs.kt")
+    inputs.file(src)
+    outputs.file(out)
+    doLast {
+        val rows = Regex("""\{"verb": "([^"]+)", "phrase": "([^"]+)", "prep": "([^"]+)"\}""").findAll(src.readText()).map { it.destructured }.toList()
+        check(rows.size >= 4) { "verbs.json: expected the verb rows" }
+        val body = rows.joinToString(",\n") { (v, ph, pr) -> "        \"$v\" to Pair(\"$ph\", \"$pr\")" }
+        out.get().asFile.apply { parentFile.mkdirs() }.writeText("package com.tunlion.android\n\n/** Generated from docs/access-contract/verbs.json: verb to (phrase, preposition). */\nobject AccessVerbs {\n    val TABLE: Map<String, Pair<String, String>> = mapOf(\n$body\n    )\n}\n")
+    }
+}
+tasks.matching { it.name.startsWith("compile") && it.name.contains("Kotlin") }.configureEach { dependsOn(accessVerbs) }
+
 dependencies {
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     androidTestImplementation("androidx.test:runner:1.6.2")

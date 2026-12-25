@@ -205,28 +205,39 @@ pub fn preview(v: &Value) -> Result<Preview, String> {
     Ok(Preview { gains: ch("gains"), loses: ch("loses"), sentence: v["sentence"].as_str().unwrap_or_default().into(), who_matches: opt("who_matches"), on_matches: opt("on_matches") })
 }
 
-/// The verb as a rule's sentence says it.
+/// The one verb table both apps word rules with: (verb, phrase, preposition),
+/// from docs/access-contract/verbs.json, which Android generates its table
+/// from too. "route:" stands for every route, its phrase with `{cidr}`.
+fn verb_table() -> &'static [(String, String, String)] {
+    static T: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let v: Value = serde_json::from_str(include_str!("../../../docs/access-contract/verbs.json")).expect("verbs.json");
+        v["verbs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r["verb"].as_str()?.to_string(), r["phrase"].as_str()?.to_string(), r["prep"].as_str()?.to_string())))
+            .collect()
+    })
+}
+
+fn verb_row(verb: &str) -> Option<&'static (String, String, String)> {
+    let t = verb_table();
+    t.iter().find(|r| r.0 == verb).or_else(|| verb.starts_with("route:").then(|| t.iter().find(|r| r.0 == "route:")).flatten())
+}
+
+/// The verb as a rule's sentence says it: "open a shell", "route 10.0.0.0/8".
 pub fn verb_phrase(verb: &str) -> String {
-    match verb {
-        "shell" => "open a shell".into(),
-        "files" => "send files".into(),
-        "folders" => "open folders".into(),
-        "connect" => "connect".into(),
-        v => match v.strip_prefix("route:") {
-            Some(cidr) => format!("route {cidr}"),
-            None => v.to_string(),
-        },
+    match verb_row(verb) {
+        Some(r) => r.1.replace("{cidr}", verb.strip_prefix("route:").unwrap_or_default()),
+        None => verb.to_string(),
     }
 }
 
 /// The word between the verb and its target: "send files to", "open a
 /// shell on".
 pub fn prep(verb: &str) -> &'static str {
-    match verb {
-        "files" | "connect" => "to",
-        v if v.starts_with("route:") => "via",
-        _ => "on",
-    }
+    verb_row(verb).map_or("on", |r| r.2.as_str())
 }
 
 /// The verbs the composer offers, in its order.
@@ -996,5 +1007,15 @@ mod tests {
         assert_eq!(choice_note(&Sel::named("device", "dovm"), &g), "");
         let p = preview(&serde_json::from_str(include_str!("../../../docs/access-contract/preview-never.json")).unwrap()).unwrap();
         assert_eq!(effect_parts(&p), (String::new(), "guest-ipad loses open a shell on build-1, dovm.".to_string()));
+    }
+
+    #[test]
+    fn every_verb_is_worded_from_the_one_table() {
+        assert_eq!((verb_phrase("files"), prep("files")), ("send files".to_string(), "to"));
+        assert_eq!((verb_phrase("shell"), prep("shell")), ("open a shell".to_string(), "on"));
+        assert_eq!((verb_phrase("route:10.0.0.0/8"), prep("route:10.0.0.0/8")), ("route 10.0.0.0/8".to_string(), "via"));
+        let p = Preview { gains: vec![Change { device: "web-1".into(), on: "pop-os".into(), verb: "files".into() }], ..Preview::default() };
+        assert_eq!(effect_words(&p), "web-1 gains send files to pop-os.");
+        assert!(VERBS.iter().all(|v| verb_table().iter().any(|r| r.0 == *v)), "every composer verb is in verbs.json");
     }
 }

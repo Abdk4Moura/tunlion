@@ -190,21 +190,16 @@ object AccessWords {
     const val NOT_AVAILABLE = "Rules and groups are not available on this phone yet."
     val VERBS = listOf("shell", "files", "folders", "connect")
 
-    /** "open a shell", "send files", "open folders", "connect", "route 10.0.0.0/8". */
-    fun verb(v: String): String = when (v) {
-        "shell" -> "open a shell"
-        "files" -> "send files"
-        "folders" -> "open folders"
-        "connect" -> "connect"
-        else -> if (v.startsWith("route:")) "route ${v.removePrefix("route:")}" else v
-    }
+    /** "open a shell", "send files", "open folders", "connect", "route 10.0.0.0/8": the one verb table
+     *  (docs/access-contract/verbs.json), which the desktop reads too. */
+    fun verb(v: String): String = AccessVerbs.TABLE[v]?.first
+        ?: AccessVerbs.TABLE["route:"]?.takeIf { v.startsWith("route:") }?.first?.replace("{cidr}", v.removePrefix("route:"))
+        ?: v
 
-    /** The word between the verb and its target: "send files to @default", "open a shell on servers". */
-    fun prep(v: String): String = when (v) {
-        "files", "connect" -> "to"
-        "shell", "folders" -> "on"
-        else -> "via"
-    }
+    /** The word between the verb and its target, from the same table: "send files to @default", "open a shell on servers". */
+    fun prep(v: String): String = AccessVerbs.TABLE[v]?.second
+        ?: AccessVerbs.TABLE["route:"]?.takeIf { v.startsWith("route:") }?.second
+        ?: "on"
 
     /** "may open a shell on" or "never open a shell on". */
     fun middle(r: AccessRule): String = (if (r.never) "never " else "may ") + verb(r.verb) + " " + prep(r.verb)
@@ -271,7 +266,7 @@ object AccessWords {
                 gs.groupBy { it.device }.mapValues { (_, v) -> v.map { it.on }.distinct().sorted() }
                     .entries.groupBy({ it.value }, { it.key }).map { (ons, devs) ->
                         val end = gs.firstNotNullOfOrNull { g -> untilFor(g) }?.let { " ($it)" }.orEmpty()
-                        devs.sorted().joinToString(", ") + " " + (if (devs.size == 1) one else many) + " " + verb(verb) + " on " + ons.joinToString(", ") + end + "."
+                        devs.sorted().joinToString(", ") + " " + (if (devs.size == 1) one else many) + " " + verb(verb) + " " + prep(verb) + " " + ons.joinToString(", ") + end + "."
                     }
             }
         val out = lines(p.gains, "gains", "gain") + lines(p.loses, "loses", "lose")

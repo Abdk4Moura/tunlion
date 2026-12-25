@@ -91,6 +91,9 @@ export global Access {
     in property <int> until;
     // The words on each slot ("pick who", "@all").
     in property <string> who-word: "pick who";
+    // A side has been picked (the words above are only what to draw).
+    in property <bool> who-picked;
+    in property <bool> on-picked;
     in property <string> verb-word: "open a shell";
     in property <string> prep: "on";
     in property <string> on-word: "pick where";
