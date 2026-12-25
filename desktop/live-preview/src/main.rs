@@ -25,7 +25,8 @@ impl Platform for Headless {
     }
 }
 
-const W: f32 = 1040.0;
+// The window as it opens (window.rs WIDTH): overflow shows here as it would in the app.
+const W: f32 = 920.0;
 const H: f32 = 900.0;
 const NOW: u64 = 1796394900;
 pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "composer-filter", "composer-clash", "composer-refused", "queued", "group", "group-default", "group-create", "device", "device-leave", "this"];
