@@ -556,9 +556,6 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     // The daemon's answers about this device's access store, so this command
     // reads none of it itself (daemon_view.rs).
     crate::daemon_view::install(warm.as_ref());
-    // What the daemon was refused is part of why a device is not found: kept for
-    // the unknown-device answer (`identity_state::require_known_device`).
-    let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());
     // The names the verb's device was resolved with are the names it is shown
     // with ([`known_shown`]).
     let _ = LINKS.set(warm.clone());
@@ -577,24 +574,27 @@ pub(crate) fn known_shown() -> Vec<Known> {
     known_labelled(LINKS.get().and_then(|w| w.as_ref()))
 }
 
-/// The refusals the daemon held when this command started (name, reason, when).
-static DAEMON_REFUSALS: std::sync::OnceLock<Vec<(String, String, u64)>> = std::sync::OnceLock::new();
-
-/// The sentence for an unknown device when the daemon has been refused: this
-/// device may have been removed, which is not the same as a typo. Pure over
-/// the list; empty when there is nothing to say.
-pub(crate) fn refusal_note(refused: &[(String, String, u64)]) -> String {
-    match refused.first() {
+/// The sentence for an unknown device `name` when the device of that name
+/// refused this one: this device may have been removed, which is not the same
+/// as a typo. Another device's refusal says nothing about `name`. Pure; empty
+/// when there is nothing to say.
+pub(crate) fn refusal_note(name: &str, refused: Option<&crate::daemon_health::Held>) -> String {
+    match refused {
         None => String::new(),
-        Some((by, why, _)) => format!(
-            "\n  '{by}' refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)"
+        Some(h) => format!(
+            "\n  {who} refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)",
+            who = crate::daemon_health::refused_by(&DeviceAddr::new(name), h.claimed),
+            why = h.refused.reason
         ),
     }
 }
 
-/// [`refusal_note`] for this command's daemon.
-pub(crate) fn daemon_refusal_note() -> String {
-    refusal_note(DAEMON_REFUSALS.get().map(Vec::as_slice).unwrap_or_default())
+/// [`refusal_note`] for `name`, from the refusals this command's daemon held
+/// when the command resolved its device names ([`links_for`]), through the
+/// one keyed decision (`l2::refusal_of`).
+pub(crate) fn daemon_refusal_note(name: &str) -> String {
+    let warm = LINKS.get().and_then(|w| w.as_ref());
+    refusal_note(name, crate::l2::refusal_of(warm, &DeviceAddr::new(name)).as_ref())
 }
 
 /// The one device list, labelled the way the listing labels it.
@@ -1240,8 +1240,9 @@ mod tests {
 
     #[test]
     fn an_unknown_device_says_so_when_this_device_was_refused() {
-        assert_eq!(refusal_note(&[]), "");
-        let said = refusal_note(&[("dovm (unverified)".into(), "device revoked".into(), 1)]);
+        assert_eq!(refusal_note("dovm", None), "");
+        let revoked = crate::daemon_health::Held { refused: filament_peerloop::refusal::Refused::plain("device revoked"), claimed: false };
+        let said = refusal_note("dovm", Some(&revoked));
         assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
     }
 
@@ -1378,21 +1379,17 @@ mod tests {
     }
 }
 
-/// The overlay addresses and last-seen `addr` shows for a device: derived
-/// from its key when the resolver knows one (an address is the hash of the
-/// key, so no pairing record is needed), else the record's stored ones. Pure.
-pub(crate) fn addr_facts(
-    key: Option<[u8; 32]>,
-    record: Option<(u64, Option<String>, Option<String>)>,
-) -> (u64, Option<String>, Option<String>) {
-    let (seen, v6, v4) = record.unwrap_or((0, None, None));
+/// The overlay addresses `addr` shows for a device: derived from its key when
+/// the resolver knows one (an address is the hash of the key, so no pairing
+/// record is needed), else the record's stored ones. When it was last seen and
+/// how it is reached are not here: they are the `devices` row's. Pure.
+pub(crate) fn addr_facts(key: Option<[u8; 32]>, stored: Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
     match key {
         Some(k) => (
-            seen,
             Some(filament_overlay::addr_from_pubkey(&k).to_string()),
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
-        None => (seen, v6, v4),
+        None => stored.unwrap_or((None, None)),
     }
 }
 
@@ -1489,8 +1486,7 @@ mod addr_tests {
     #[test]
     fn a_device_known_only_by_key_has_an_address() {
         let key = [9u8; 32];
-        let (seen, v6, v4) = addr_facts(Some(key), None);
-        assert_eq!(seen, 0);
+        let (v6, v4) = addr_facts(Some(key), None);
         assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
         assert!(v4.is_some());
         // And the name it is asked by resolves to that key: its signed name,
@@ -1557,6 +1553,35 @@ impl DeviceAddr {
     pub(crate) fn address_form(&self) -> &str {
         address_form(&self.0)
     }
+
+    /// The address of the device with `key`: its key name.
+    pub(crate) fn for_key(key: &[u8; 32]) -> DeviceAddr {
+        DeviceAddr(filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name)
+    }
+}
+
+/// The stored record of `device`, from `records`: THE way from a device to its
+/// record. A device the resolver addresses by its key name is found by the
+/// key its record holds, never by a label (two records can go by one label,
+/// and a key name is no record's label); an address that is not a key name
+/// is the label of a record (one no link has proven a key for, or one picked
+/// from the pairing list), found by that label. A record lookup takes a
+/// `DeviceAddr`, so a name-shaped string cannot reach one
+/// (`crates/tunlion-source-guards/tests/device_record_guard.rs`). Pure.
+pub(crate) fn record_in<'a>(records: &'a [serde_json::Value], device: &DeviceAddr) -> Option<&'a serde_json::Value> {
+    let address = device.0.as_str();
+    if filament_peerloop::device_ref::DeviceRef::is_key_name(address) {
+        return records.iter().find(|r| {
+            record_key(r).is_some_and(|k| filament_peerloop::device_ref::DeviceRef::for_key(&k, None).key_name == address)
+        });
+    }
+    records.iter().find(|r| filament_peerloop::recv::store::record_label(r) == Some(address))
+}
+
+/// [`record_in`] over the records as every reader lists them (the listing's
+/// snapshot inside a scope, else the store).
+pub(crate) fn device_record(device: &DeviceAddr) -> Option<serde_json::Value> {
+    record_in(&crate::listing_snapshot::device_records(), device).cloned()
 }
 
 /// The ADDRESS a device goes by in something a program reads, not a person:

@@ -539,15 +539,21 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
 
 /// Why a device with no pairing here could not be reached: it is reached only
 /// over the link this device's daemon holds with it, and there was none. When
-/// the daemon holds a refusal (`refused`: name, reason), that is the cause, said
-/// first: an unreachable device and a device that REFUSED this one are different
-/// problems, and "check that `tunlion up` runs" sends the person the wrong way.
-/// Pure.
-pub(crate) fn key_member_unreachable(peer: &crate::device_names::DeviceAddr, refused: &[(String, String, u64)], cause: &str) -> String {
-    if let Some((by, why, _)) = refused.first() {
+/// the daemon holds a refusal from THAT device (`refused`, found by
+/// [`refusal_of`]), that is the cause, said first: an unreachable device and a
+/// device that REFUSED this one are different problems, and "check that
+/// `tunlion up` runs" sends the person the wrong way. Another device's refusal
+/// is never this one's cause. Pure.
+pub(crate) fn key_member_unreachable(
+    peer: &crate::device_names::DeviceAddr,
+    refused: Option<&crate::daemon_health::Held>,
+    cause: &str,
+) -> String {
+    if let Some(h) = refused {
         return format!(
-            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'",
-            peer = peer.shown()
+            "{who} refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device)",
+            who = crate::daemon_health::refused_by(peer, h.claimed),
+            why = h.refused.reason
         );
     }
     format!(
@@ -568,12 +574,23 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
     }
 }
 
+/// The refusal `peer` itself gave this device, of those the daemon's
+/// `list-warm` reply (`warm`) holds: the one decision on whether a held
+/// refusal is a verb's answer about `peer`, keyed by the device key the CLI
+/// resolves `peer` to ([`crate::daemon_health::refusal_from`]). Every verb
+/// that connects to a device (shell, exec, ssh, send, the proxy) reads held
+/// refusals only through here; a refusal from any other device is not an
+/// answer about this one. Pure over `warm`.
+pub(crate) fn refusal_of(warm: Option<&serde_json::Value>, peer: &crate::device_names::DeviceAddr) -> Option<crate::daemon_health::Held> {
+    crate::daemon_health::refusal_from(warm, peer, crate::device_names::key_called(peer.address_form()).as_ref())
+}
+
 /// The refusal `peer` gave this device that the daemon holds: the peer's last
 /// word once it cut this device (a revoke, a freeze, a removal), which no cold
 /// attempt could hear again. None when the daemon holds none for it.
-pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Option<filament_peerloop::refusal::Refused> {
+pub(crate) async fn held_refusal(peer: &crate::device_names::DeviceAddr) -> Option<crate::daemon_health::Held> {
     let warm = crate::ctl::try_list_warm().await;
-    crate::daemon_health::refusal_from(warm.as_ref(), peer.address_form(), crate::device_names::key_called(peer.address_form()).as_ref())
+    refusal_of(warm.as_ref(), peer)
 }
 
 /// [`key_member_unreachable`] with what the daemon holds now (no daemon, or a
@@ -589,15 +606,26 @@ pub(crate) async fn key_member_error_now(peer: &crate::device_names::DeviceAddr)
 /// request (`daemon_said`), which is the cause when there is one.
 pub(crate) async fn key_member_error(peer: &crate::device_names::DeviceAddr, daemon_said: Option<&str>) -> (crate::exit_codes::ExitKind, String) {
     let warm = crate::ctl::try_list_warm().await;
+    key_member_answer(warm.as_ref(), peer, daemon_said)
+}
+
+/// [`key_member_error`] over the daemon's `list-warm` reply (`warm`, None when
+/// no daemon answered): the refusal `peer` gave ([`refusal_of`]) is the
+/// answer, else the cause the daemon names. Pure over `warm`.
+pub(crate) fn key_member_answer(
+    warm: Option<&serde_json::Value>,
+    peer: &crate::device_names::DeviceAddr,
+    daemon_said: Option<&str>,
+) -> (crate::exit_codes::ExitKind, String) {
     let cause = member_unreachable_cause(warm.is_some(), daemon_said);
-    let refused = crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default();
-    (key_member_error_kind(&refused), key_member_unreachable(peer, &refused, &cause))
+    let refused = refusal_of(warm, peer);
+    (key_member_error_kind(refused.as_ref().map(|h| &h.refused)), key_member_unreachable(peer, refused.as_ref(), &cause))
 }
 
 /// Denied when the daemon holds a refusal from the peer, else unreachable.
 /// Pure.
-pub(crate) fn key_member_error_kind(refused: &[(String, String, u64)]) -> crate::exit_codes::ExitKind {
-    if refused.is_empty() {
+pub(crate) fn key_member_error_kind(refused: Option<&filament_peerloop::refusal::Refused>) -> crate::exit_codes::ExitKind {
+    if refused.is_none() {
         crate::exit_codes::ExitKind::Unreachable
     } else {
         crate::exit_codes::ExitKind::Denied
@@ -2525,7 +2553,7 @@ async fn mount_member(peer: &crate::device_names::DeviceAddr, root: &str) -> Res
         Opened::Refused(refused) => Err(anyhow!(crate::refusal::bare("mount", &refused.reason))),
         Opened::NoPath(why) => Err(crate::exit_codes::err(
             crate::exit_codes::ExitKind::Unreachable,
-            key_member_unreachable(&peer, &[], &member_cause(&why)),
+            key_member_unreachable(&peer, None, &member_cause(&why)),
         )),
     }
 }
@@ -2844,7 +2872,7 @@ pub async fn forward_cmd(
                     // connection does. The cold fallback below cannot hear it
                     // again: a device the owner made has no pairing to dial with,
                     // and the peer refuses this device on any link.
-                    if let Some(refused) = held_refusal(&peer).await.filter(|r| r.code.is_some()) {
+                    if let Some(refused) = held_refusal(&peer).await.map(|h| h.refused).filter(|r| r.code.is_some()) {
                         activity.view.conn_tried();
                         activity.refused_once(&refused);
                         drop(sock);
@@ -3130,18 +3158,84 @@ mod cold_dial_tests {
 
 #[cfg(test)]
 mod key_member_unreachable_tests {
-    use super::{key_member_error_kind, key_member_unreachable, member_cause, member_unreachable_cause};
+    use super::{key_member_answer, key_member_error_kind, key_member_unreachable, member_cause, member_unreachable_cause};
+    use crate::device_names::DeviceAddr;
+    use crate::exit_codes::ExitKind;
+    use serde_json::json;
+
+    fn revoked() -> filament_peerloop::refusal::Refused {
+        filament_peerloop::refusal::Refused { reason: "device revoked".into(), code: None, as_name: None }
+    }
 
     /// A removed device used to be told "check that `tunlion up` runs" for a
     /// link that was refused on purpose. The daemon holds the refusal; the
     /// sentence is that refusal.
     #[test]
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
-        assert_eq!(key_member_error_kind(&[("mac".into(), "device revoked".into(), 7)]), crate::exit_codes::ExitKind::Denied);
-        assert_eq!(key_member_error_kind(&[]), crate::exit_codes::ExitKind::Unreachable);
-        let said = key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
+        assert_eq!(key_member_error_kind(Some(&revoked())), ExitKind::Denied);
+        assert_eq!(key_member_error_kind(None), ExitKind::Unreachable);
+        let said = key_member_unreachable(
+            &DeviceAddr::new("mac"),
+            Some(&crate::daemon_health::Held { refused: revoked(), claimed: false }),
+            "the daemon holds no link to it",
+        );
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
+    }
+
+    /// `tunlion ssh dovm` on the owner's Mac failed with another device's
+    /// refusal: the daemon held one from 'cli-r-023dbbdc-... (unverified)', an
+    /// old build, and the member answer took the first refusal it held, not
+    /// one from dovm. A refusal from device X is no answer about device Y.
+    #[test]
+    fn another_device_s_refusal_does_not_end_a_connect_to_this_one() {
+        let _cfg = crate::tests::scratch_config_dir("refusal-of-another-device");
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "cli-r-023dbbdc-6595134e7dfdf (unverified)", "at": 316,
+              "reason": "the other device runs version 1 of the link key exchange, this one runs 2; update both devices" },
+            { "name": "mac", "reason": "device revoked", "at": 7, "code": "cert-revoked", "key": "cd".repeat(32) },
+        ] });
+        let (kind, said) = key_member_answer(Some(&warm), &DeviceAddr::new("dovm"), None);
+        assert_eq!(kind, ExitKind::Unreachable, "{said}");
+        assert!(!said.contains("refused this device"), "{said}");
+        assert!(said.contains("the daemon holds no link to it"), "{said}");
+    }
+
+    /// The positive case: a refusal from the device connected to still ends
+    /// the connect, denied, with its own reason.
+    #[test]
+    fn the_target_s_own_refusal_ends_the_connect_with_its_reason() {
+        let _cfg = crate::tests::scratch_config_dir("refusal-of-the-target");
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "cli-r-aed0e5fe-11aa (unverified)", "reason": "the other device did not run it", "at": 3 },
+            { "name": "dovm", "reason": "device revoked", "at": 7, "code": "cert-revoked" },
+        ] });
+        let (kind, said) = key_member_answer(Some(&warm), &DeviceAddr::new("dovm"), None);
+        assert_eq!(kind, ExitKind::Denied, "{said}");
+        assert!(said.contains("'dovm' refused this device: device revoked"), "{said}");
+        assert!(!said.contains("cli-r-aed0e5fe"), "{said}");
+    }
+
+    /// Source guard: a verb reads the refusals the daemon holds only through
+    /// `refusal_of`, keyed by its target's identity. `refusal_from` is called
+    /// from there alone and the unkeyed list (`refused_links`) only by
+    /// `status`, which lists every refusal. Test modules are not scanned.
+    #[test]
+    fn held_refusals_are_read_only_through_the_keyed_decision() {
+        let (keyed, unkeyed) = (["refusal_", "from("].concat(), ["refused_", "links("].concat());
+        let mut keyed_at = Vec::new();
+        let mut unkeyed_at = Vec::new();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            let rel = rel.trim_start_matches("cli/src/").to_string();
+            if rel == "daemon_health.rs" {
+                continue;
+            }
+            let text = tunlion_source_scan::production(&text);
+            keyed_at.extend(std::iter::repeat_n(rel.clone(), text.matches(&keyed).count()));
+            unkeyed_at.extend(std::iter::repeat_n(rel.clone(), text.matches(&unkeyed).count()));
+        }
+        assert_eq!(keyed_at, ["l2.rs"], "held refusals read outside l2::refusal_of");
+        assert_eq!(unkeyed_at, ["status_cmd.rs"], "the unkeyed refusal list read outside status");
     }
 
     /// The text names the cause it was given, not a guess: no daemon here is
@@ -3153,12 +3247,12 @@ mod key_member_unreachable_tests {
             member_cause("no warm link to that peer"),
             member_cause("warm link unresponsive"),
         ] {
-            let said = key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[], &cause);
+            let said = key_member_unreachable(&DeviceAddr::new("dovm"), None, &cause);
             assert!(said.contains(&cause), "{said}");
         }
         assert_eq!(member_cause("no daemon answers here"), "no daemon is running here");
         assert_eq!(member_cause("no warm link to that peer"), "the daemon holds no link to it");
-        assert!(!key_member_unreachable(&crate::device_names::DeviceAddr::new("dovm"), &[], &member_cause("no daemon answers here")).contains("holds none now"));
+        assert!(!key_member_unreachable(&DeviceAddr::new("dovm"), None, &member_cause("no daemon answers here")).contains("holds none now"));
     }
 
     #[test]

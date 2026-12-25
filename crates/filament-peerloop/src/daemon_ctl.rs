@@ -275,19 +275,8 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
             let key = crate::access_gate::peer_device_key(link);
-            let name = listed_link_name(
-                link.verified_name.as_deref(),
-                link.trusted,
-                key.as_ref(),
-            )?;
+            let name = proven_peer(conn, pid, link)?.name;
             let transport = link.transport.as_ref()?;
-            // `devices` renders "online" from this list, so a link is listed
-            // only at the manager's Up verdict, the one `link_answers`
-            // decision reach and exec place by. An open transport alone
-            // proves nothing.
-            if !conn.link_answers(pid) {
-                return None;
-            }
             let verdict = conn.link_liveness(pid);
             Some(json!({
                 "name": &name,
@@ -316,7 +305,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
             held.push((entry, RouteFacts::of(link)));
         }
     }
-    let refused = refused_json(&conn.refused, held.iter().filter_map(|(e, _)| e["name"].as_str()));
+    let refused = conn.refused_json();
     // Sibling states only over links that are still admitted siblings: what a
     // link said goes with it.
     let siblings: std::collections::HashSet<String> =
@@ -382,6 +371,29 @@ pub fn listed_link_name(
         (None, Some(k)) => Some(crate::device_ref::DeviceRef::for_key(k, None).key_name),
         _ => None,
     }
+}
+
+/// Link `pid` as a proven peer: listed under a proved name or an
+/// authenticated key ([`listed_link_name`]) and answering. `devices` renders
+/// "online" from these, so a link counts only at the manager's Up verdict,
+/// the one `link_answers` decision reach and exec place by; an open
+/// transport alone proves nothing. None for any other link.
+pub fn proven_peer(conn: &Conn, pid: &str, link: &crate::conn::Link) -> Option<crate::conn::ProvenPeer> {
+    let key = crate::access_gate::peer_device_key(link);
+    let name = listed_link_name(link.verified_name.as_deref(), link.trusted, key.as_ref())?;
+    if !conn.link_answers(pid) {
+        return None;
+    }
+    Some(crate::conn::ProvenPeer {
+        name,
+        key: key.map(hex::encode),
+        install: link.uid.as_deref().and_then(crate::conn::install_of_uid).map(str::to_string),
+    })
+}
+
+/// Every proven link held now ([`proven_peer`]).
+pub fn proven_peers(conn: &Conn) -> Vec<crate::conn::ProvenPeer> {
+    conn.links.iter().filter_map(|(pid, link)| proven_peer(conn, pid, link)).collect()
 }
 
 /// The name a link listed by its key name says it has: its presence name
@@ -1266,15 +1278,15 @@ mod liveness_tests {
     }
 }
 
-/// The refused links `status` shows: every recorded refusal whose peer is not
-/// linked now, sorted by name. Pure.
-pub fn refused_json<'a>(
+/// The refused links `status` shows: every recorded refusal still current
+/// against the proven links held now ([`crate::conn::refusal_is_current`]),
+/// sorted by name. Pure.
+pub fn refused_json(
     refused: &crate::sim_rt::SimHashMap<String, crate::conn::HeldRefusal>,
-    linked: impl Iterator<Item = &'a str>,
+    linked: &[crate::conn::ProvenPeer],
 ) -> Value {
-    let linked: std::collections::HashSet<&str> = linked.collect();
     let mut out: Vec<(&String, &crate::conn::HeldRefusal)> =
-        refused.iter().filter(|(name, _)| !linked.contains(name.as_str())).collect();
+        refused.iter().filter(|(name, h)| crate::conn::refusal_is_current(name, h, linked)).collect();
     out.sort_by(|a, b| a.0.cmp(b.0));
     Value::Array(
         out.into_iter()
@@ -1285,6 +1297,20 @@ pub fn refused_json<'a>(
                 }
                 if let Some(key) = &h.key {
                     v["key"] = json!(key);
+                }
+                // Who the refusal is held as from: a proved key, the record
+                // this end dialed, or only a name claimed on the fleet channel.
+                v["by"] = json!(if h.dialed {
+                    "dialed"
+                } else if h.key.is_some() {
+                    "proved"
+                } else if h.claimed.is_some() {
+                    "claimed"
+                } else {
+                    "unknown"
+                });
+                if let Some(claimed) = &h.claimed {
+                    v["claimed"] = json!(claimed);
                 }
                 v
             })
@@ -1300,25 +1326,24 @@ mod refused_tests {
     fn a_refused_peer_is_listed_with_its_reason_until_it_links_again() {
         let mut refused = crate::sim_rt::SimHashMap::default();
         let held = |why: &str, at, code, key: Option<&str>| crate::conn::HeldRefusal {
-            why: why.to_string(),
-            at,
-            code,
             key: key.map(str::to_string),
+            ..crate::conn::HeldRefusal::on(None, None, why.to_string(), at, code)
         };
+        let linked = |name: &str| [crate::conn::ProvenPeer { name: name.into(), key: None, install: None }];
         refused.insert("old-laptop".to_string(), held("the other device did not run it", 7, None, None));
         refused.insert(
             "phone".to_string(),
             held("device revoked", 9, Some(crate::refusal::Code::CertRevoked), Some("ab12")),
         );
-        let v = refused_json(&refused, ["laptop"].into_iter());
+        let v = refused_json(&refused, &linked("laptop"));
         assert_eq!(
             v,
             json!([
-                { "name": "old-laptop", "reason": "the other device did not run it", "at": 7 },
-                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12" },
+                { "name": "old-laptop", "reason": "the other device did not run it", "at": 7, "by": "unknown" },
+                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12", "by": "proved" },
             ])
         );
-        let v = refused_json(&refused, ["phone"].into_iter());
+        let v = refused_json(&refused, &linked("phone"));
         assert_eq!(v.as_array().unwrap().len(), 1, "a peer linked again is no longer shown refused");
     }
 }

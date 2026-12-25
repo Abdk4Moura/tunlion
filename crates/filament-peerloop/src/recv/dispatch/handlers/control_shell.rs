@@ -510,17 +510,14 @@ impl RecvLoop<'_> {
                 .link(&pid)
                 .map(|l| crate::conn::refused_name(l, &pid))
                 .unwrap_or_else(|| pid.clone());
-            let key = conn.link(&pid).and_then(crate::access_gate::peer_device_key).map(hex::encode);
             let code = v["code"].as_str().and_then(crate::refusal::Code::from_wire);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            crate::conn::record_refusal(
-                &mut conn.refused,
-                name,
-                crate::conn::HeldRefusal { why: why.to_string(), at: now, code, key },
-            );
+            let owner = conn.refusal_owner(&pid, None);
+            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code).owned_by(owner);
+            conn.hold_refusal(name, held);
         }
         log.debug(&format!(
             "link-revoked from {pid}: {} (nonce {})",

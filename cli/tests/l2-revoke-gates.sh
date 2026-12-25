@@ -120,6 +120,39 @@ for _ in $(seq 1 "$GRACE"); do kill -0 "$FWD_PID" 2>/dev/null || break; sleep 1;
 if kill -0 "$FWD_PID" 2>/dev/null; then
   bad "gateC: the forward is still running after its access was revoked"
   echo "-- fwd.log --"; tail -5 "$WORK/fwd.log"
+  # What the forward's daemon holds: the refusals it keeps and the key the
+  # forward's CLI resolves alpha to, so a red here names its cause.
+  echo "-- bravo daemon: held refusals --"
+  "$PYV" - "$WORK/bravo" <<'PY' || true
+import json, os, socket, sys
+for root, _, files in os.walk(sys.argv[1]):
+    for f in files:
+        if not f.endswith(".sock"):
+            continue
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        try:
+            s.connect(os.path.join(root, f))
+            s.sendall(b'{"op":"list-warm"}\n')
+            buf = b""
+            while True:
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError as e:
+            print(f, e)
+            continue
+        for line in buf.decode(errors="replace").splitlines():
+            try:
+                v = json.loads(line)
+            except ValueError:
+                continue
+            print("refused:", json.dumps(v.get("refused")))
+            print("links:", json.dumps([{k: l.get(k) for k in ("name", "verified", "key")} for l in v.get("links", [])]))
+PY
+  echo "-- bravo: devices --"
+  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" devices --json 2>&1 | "$PYV" -c 'import json,sys; print([(d.get("name"), d.get("key")) for d in json.load(sys.stdin)["data"]["devices"]])' || true
 else
   wait "$FWD_PID"; FWD_RC=$?
   fwdlog=$(tr -d '\r' <"$WORK/fwd.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')

@@ -13145,3 +13145,52 @@ async fn a_declined_rebuild_ends_the_stuck_ladder() {
     assert!(!conn.links.contains_key(pid), "the stuck link outlived its declined rebuild");
     assert!(!conn.builds.stuck_retry.contains_key(pid), "the ladder is still scheduled");
 }
+
+/// fleet_mixed step 13: a device on a new build exec'd to one of the owner's
+/// devices still on the old build and was told "offline". The old device
+/// refused the link with a version reason, before any proof, so the refusal
+/// was held unattributed and no verb could read it as that device's answer.
+/// Who a refusal belongs to is one decision: a proved key; else the pairing
+/// record this end dialed; else, on the owner's fleet channel, only the name
+/// the peer claims there; else nothing.
+#[tokio::test]
+async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed() {
+    let host = TestHost { devices: vec![("laptop".into(), "pair-secret".into())], fleet_rv: true, ..Default::default() };
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
+    let pair = ("laptop".to_string(), "pair-secret".to_string());
+    assert_eq!(conn.refusal_owner("sid-p", Some(&pair)), crate::conn::RefusalOwner::Dialed(key_of("laptop")));
+    let fleet = (crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".to_string());
+    assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown, "no presence: nothing claimed");
+    conn.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c", "uid": "cli-r-0c0c0c0c-1" }));
+    assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Claimed("dev-c".into()));
+    // A secret that is no record's names nobody, unless the peer is known on
+    // the fleet channel, where it is a claim like any fleet-shaped link's.
+    let stray = ("x".to_string(), "no-such-secret".to_string());
+    assert_eq!(conn.refusal_owner("sid-s", Some(&stray)), crate::conn::RefusalOwner::Unknown);
+    conn.roster.insert("sid-s".into(), json!({ "id": "sid-s", "name": "alpha" }));
+    assert_eq!(conn.refusal_owner("sid-s", None), crate::conn::RefusalOwner::Claimed("alpha".into()));
+    // A device in no fleet holds no claims.
+    let (mut lone, _far2, _rx2) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    lone.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c" }));
+    assert_eq!(lone.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown);
+
+    let why = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+    let dialed = crate::conn::HeldRefusal::on(None, None, why.into(), 5, None).owned_by(crate::conn::RefusalOwner::Dialed(key_of("laptop")));
+    assert_eq!((dialed.key.as_deref(), dialed.dialed), (Some(hex::encode(key_of("laptop")).as_str()), true));
+    let claimed = crate::conn::HeldRefusal::on(None, Some("cli-r-0c0c0c0c-1"), why.into(), 5, None)
+        .owned_by(crate::conn::RefusalOwner::Claimed("dev-c".into()));
+    assert_eq!((claimed.key.as_deref(), claimed.claimed.as_deref()), (None, Some("dev-c")));
+    let listed = crate::daemon_ctl::refused_json(
+        &[("cli-r-0c0c0c0c-1 (unverified)".to_string(), claimed.clone()), ("laptop".to_string(), dialed)].into_iter().collect(),
+        &[],
+    );
+    assert_eq!(listed[0]["by"], "claimed");
+    assert_eq!(listed[0]["claimed"], "dev-c");
+    assert_eq!(listed[1]["by"], "dialed");
+    // The device that claimed the name links proven under it, from another
+    // install too: the claim is answered, the refusal is gone.
+    let proven = crate::conn::ProvenPeer { name: "dev-c".into(), key: Some("ab".repeat(32)), install: Some("99999999".into()) };
+    assert!(!crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&proven)));
+    let other = crate::conn::ProvenPeer { name: "dev-b".into(), key: Some("cd".repeat(32)), install: None };
+    assert!(crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&other)));
+}

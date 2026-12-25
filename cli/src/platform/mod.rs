@@ -21,6 +21,9 @@ mod overlay;
 pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// Whether the macOS network helper an install loaded serves.
+#[cfg(any(target_os = "macos", test))]
+mod helper_serves;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
 /// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.

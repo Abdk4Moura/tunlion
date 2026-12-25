@@ -120,6 +120,17 @@ async fn devices_listing() -> Option<Value> {
 }
 
 async fn addr(device: Option<&str>) -> Result<Value> {
+    // The daemon's held links, read only for a named device: its row says
+    // how it is reached and whether it is linked now.
+    let warm = match device {
+        Some(_) => crate::ctl::try_list_warm().await,
+        None => None,
+    };
+    addr_with(device, warm.as_ref()).await
+}
+
+/// [`addr`] once the daemon's held links are known.
+async fn addr_with(device: Option<&str>, warm: Option<&Value>) -> Result<Value> {
     let l3_status = crate::l3_state::current().await;
     let Some(name) = device else {
         // A look makes no key: none yet is the answer `id` gives.
@@ -151,42 +162,76 @@ async fn addr(device: Option<&str>) -> Result<Value> {
         bail!("no device named '{name}', see `tunlion devices`");
     }
     let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());
-    // The effective caps (expiry and revocation folded in) with the fleet-safe
-    // channel: a fleet sibling has no pair secret and so no pair channel.
+    // The effective caps (expiry and revocation folded in).
     let caps = crate::device_access::effective_device_caps(name);
-    let channel = entry.map(|(_, secret)| crate::channel_of(&secret)).unwrap_or_default();
-    let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, crate::devices_info(name));
+    let (stored_v6, stored_v4) =
+        crate::device_names::addr_facts(key, crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
+            let facts = filament_peerloop::recv::store::record_facts(&r);
+            (facts.v6, facts.v4)
+        }));
+    // How it is reached and when it was last seen are what its `devices` row
+    // says (the held link's route, the record's last contact), read from that
+    // row by key: not a pair secret's hash (a fleet sibling has none) and not
+    // a record looked up by the name asked (the resolver hands the key name).
+    let rows = crate::listing_snapshot::Listing::new().run(|| super::devices_view::devices_json_rows_from(warm));
+    let row = row_of(&rows, key, name);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let last_seen_label = if last_seen == 0 {
-        "never".to_string()
-    } else {
-        let ago = now.saturating_sub(last_seen);
-        if ago < 60 {
-            "just now".to_string()
-        } else if ago < 3600 {
-            format!("{}m ago", ago / 60)
-        } else if ago < 86400 {
-            format!("{}h ago", ago / 3600)
-        } else {
-            format!("{}d ago", ago / 86400)
-        }
-    };
+    let link = link_facts(row, now);
     Ok(json!({
         "ok": true,
         "verb": "addr",
         "name": shown,
-        "channel": channel,
+        "channel": link.channel,
+        "route": link.route,
+        "online": link.online,
         "caps": caps,
-        "lastSeen": last_seen,
-        "lastSeenLabel": last_seen_label,
+        "lastSeen": link.last_seen,
+        "lastSeenLabel": link.last_seen_label,
         "overlayV6": stored_v6,
         "overlayV4": stored_v4,
         "host": crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()),
         "l3": l3_status,
     }))
+}
+
+/// The `devices` row `addr` speaks for: by the device's key when the resolver
+/// knows one, else by the name it was asked (a record no link proved yet).
+/// Pure.
+fn row_of<'a>(rows: &'a [Value], key: Option<[u8; 32]>, name: &str) -> Option<&'a Value> {
+    match key {
+        Some(k) => rows.iter().find(|r| r["key"].as_str() == Some(hex::encode(k).as_str())),
+        None => rows.iter().find(|row| row["name"].as_str() == Some(name) || row["recordName"].as_str() == Some(name)),
+    }
+}
+
+/// What `addr` says of a device's link, all read from its `devices` row.
+struct LinkFacts {
+    /// The held link's route in the words every surface shows ("direct",
+    /// "relayed", "local network"); null with no held link.
+    channel: Value,
+    /// The same route as a script reads it (`lan`, `direct`, `relay`).
+    route: Value,
+    online: Value,
+    /// Last contact (unix seconds); null when never seen.
+    last_seen: Value,
+    last_seen_label: String,
+}
+
+/// [`LinkFacts`] from a `devices` row (none: a device no row lists). A device
+/// linked now is seen now, whatever the record's stamp. Pure.
+fn link_facts(row: Option<&Value>, now: u64) -> LinkFacts {
+    let field = |k: &str| row.map_or(Value::Null, |r| r[k].clone());
+    let last_seen = field("lastSeen");
+    let online = field("online");
+    let last_seen_label = if online == Value::Bool(true) {
+        "now".to_string()
+    } else {
+        last_seen.as_u64().filter(|&s| s > 0).map_or_else(|| "never".to_string(), |s| crate::device_view::seen_ago(s, now))
+    };
+    LinkFacts { channel: field("routeShown"), route: field("route"), online, last_seen, last_seen_label }
 }
 
 #[cfg(test)]
@@ -274,5 +319,78 @@ mod tests {
             assert!(!body.contains("daemon_alive()"), "{what} reads a bare pid as 'up'");
             assert!(body.contains("daemon_health::check().await"), "{what} does not ask daemon_health::check");
         }
+    }
+
+    /// `addr` says how a device is reached and when it was last seen from the
+    /// row `devices` lists for its key, not from a copy of its own. It is
+    /// asked by the key name the resolver hands verbs; it read last seen by
+    /// record label (so a linked sibling said "never") and "channel" as a
+    /// pair secret's hash (empty for a fleet sibling, which has none).
+    #[tokio::test]
+    async fn addr_says_what_the_devices_row_says_of_a_device() {
+        let _guard = crate::tests::lock_test_config();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let dir = std::env::temp_dir().join(format!("tl-addr-row-{}-{now}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+        let key = [0x5au8; 32];
+        let seen = now - 5;
+        let record = json!([{
+            "label": "build-1",
+            "v": 2,
+            "caps": ["transfer"],
+            "deviceKey": hex::encode(key),
+            "deviceCert": {
+                "devicePub": hex::encode(key),
+                "userPub": hex::encode([0x11u8; 32]),
+                "expires": 9_999_999_999u64,
+                "issued": 1u64,
+                "sig": hex::encode([0u8; 64]),
+            },
+            "lastSeen": seen,
+        }]);
+        filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&record).unwrap()).unwrap();
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let a = build(&ReadVerb::Addr(Some(key_name.clone()))).await;
+        let rows = crate::listing_snapshot::Listing::new().run(|| crate::dispatch::devices_json_rows_from(None));
+        unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = a.unwrap();
+        let row = rows.iter().find(|r| r["key"] == json!(hex::encode(key))).unwrap_or_else(|| panic!("not listed: {rows:?}"));
+        assert_eq!(row["lastSeen"], json!(seen), "{row}");
+        assert_eq!(a["lastSeen"], row["lastSeen"], "addr {key_name}: {a}");
+        assert_eq!(a["lastSeenLabel"], json!("just now"), "addr {key_name}: {a}");
+        assert_eq!(a["channel"], row["routeShown"], "addr {key_name}: {a}");
+    }
+
+    /// A device with a live link: `addr` names its route in the row's words
+    /// and says it is seen now, never an empty channel or "never".
+    #[test]
+    fn a_linked_device_says_its_route_and_is_seen_now() {
+        let row = json!({ "online": true, "route": "direct", "routeShown": "direct", "lastSeen": null });
+        let l = link_facts(Some(&row), 1_000);
+        assert_eq!((l.channel, l.route, l.last_seen_label.as_str()), (json!("direct"), json!("direct"), "now"));
+        let row = json!({ "online": false, "route": null, "routeShown": null, "lastSeen": 2_800 });
+        let l = link_facts(Some(&row), 10_000);
+        assert_eq!((l.channel, l.last_seen, l.last_seen_label.as_str()), (Value::Null, json!(2_800), "2h ago"));
+        let l = link_facts(None, 1_000);
+        assert_eq!((l.channel, l.last_seen_label.as_str()), (Value::Null, "never"));
+    }
+
+    /// One source for how a device is reached and when it was last seen: the
+    /// `devices` row. `addr` reads neither a pair channel hash nor a
+    /// last-seen of its own beside it.
+    #[test]
+    fn addr_reads_reach_and_last_seen_from_the_devices_row() {
+        let src = tunlion_source_scan::source!("read_verbs.rs");
+        let production = tunlion_source_scan::production(&src);
+        let a = production.find("async fn addr_with(").expect("addr_with");
+        let b = a + production[a..].find("\nfn row_of").expect("row_of");
+        let body = &production[a..b];
+        assert!(body.contains("devices_json_rows_from(warm)") && body.contains("link_facts(row, now)"), "addr builds no devices row");
+        for copy in ["channel_of(", "\"lastSeen\"].as_u64", "\"lastSeen\": last_seen", "warm_route_shown("] {
+            assert!(!body.contains(copy), "addr keeps a copy of its own: {copy}");
+        }
+        assert!(!production.contains("\"channel\": channel"), "addr says a channel of its own");
     }
 }

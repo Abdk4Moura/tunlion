@@ -262,11 +262,6 @@ pub trait RecvStore: Send + Sync {
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         Vec::new()
     }
-    /// The overlay addresses (v6, v4) the store recorded for `name`: what the
-    /// local-discovery circular-route guard treats as carried by its link.
-    fn devices_overlay(&self, _name: &str) -> (Option<String>, Option<String>) {
-        (None, None)
-    }
     /// The siblings local discovery may dial, with their keys
     /// (`DeviceStore::sibling_dial_targets`). A store with no sibling records
     /// has none.

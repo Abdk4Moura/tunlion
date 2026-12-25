@@ -76,7 +76,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
             ExitKind::UnknownDevice,
             format!(
                 "no device named '{name}'. You have not paired any devices yet: `tunlion add` to pair one{}",
-                crate::device_names::daemon_refusal_note()
+                crate::device_names::daemon_refusal_note(name)
             ),
         ));
     }
@@ -85,7 +85,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
         format!(
             "no device named '{name}'. Known devices: {}\n  tunlion devices   to see them\n  tunlion add       to pair a new one{}",
             known.join(", "),
-            crate::device_names::daemon_refusal_note()
+            crate::device_names::daemon_refusal_note(name)
         ),
     ))
 }
@@ -255,14 +255,8 @@ pub(crate) fn ceiling_refusal_here(verb: &str, peer: &crate::device_names::Devic
 /// The persisted capability ceiling of a device record, when that record is a
 /// delegated (joined) device. None for an owner device or a plain pair, which
 /// are not ceiling-restricted.
-pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
-    // The records as every reader lists them (the daemon's answers when it
-    // gave them, else the store).
-    let arr = crate::listing_snapshot::device_records();
-    let record = arr
-        .iter()
-        .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
-    filament_peerloop::recv::store::delegated_ceiling(record)
+pub(crate) fn principal_ceiling_for(device: &crate::device_names::DeviceAddr) -> Option<Vec<String>> {
+    filament_peerloop::recv::store::delegated_ceiling(&crate::device_names::device_record(device)?)
 }
 
 

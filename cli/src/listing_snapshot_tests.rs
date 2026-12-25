@@ -181,7 +181,7 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     let known = crate::device_names::known_devices();
     let refusal = crate::device_names::named_standing_refusal("dev-03");
     let own = crate::device_names::own_standing_here();
-    let ceiling = crate::identity_state::principal_ceiling_for("dev-03");
+    let ceiling = crate::identity_state::principal_ceiling_for(&crate::device_names::DeviceAddr::new("dev-03"));
     let given = crate::device_names::given_names_here();
     // The store stays on disk: a reader that went around the answers would
     // find it, and the count below would see the ask.
@@ -193,7 +193,7 @@ fn a_command_the_daemon_answered_reads_no_access_store() {
     assert_eq!(crate::device_names::known_devices(), known);
     assert_eq!(crate::device_names::named_standing_refusal("dev-03"), refusal);
     assert_eq!(crate::device_names::own_standing_here(), own);
-    assert_eq!(crate::identity_state::principal_ceiling_for("dev-03"), ceiling);
+    assert_eq!(crate::identity_state::principal_ceiling_for(&crate::device_names::DeviceAddr::new("dev-03")), ceiling);
     assert_eq!(crate::device_names::given_names_here(), given);
     // The labels a command resolves members by (`known_labelled`).
     let _ = crate::dispatch::devices_view::member_labels_here(None);

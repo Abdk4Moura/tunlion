@@ -125,14 +125,6 @@ release build failed and nothing was published under it.
 
 ## [0.9.7] - 2026-12-25
 
-### Update every device together
-- This release changes the link and pairing protocol. A device on 0.9.7 and
-  a device on an earlier build no longer link or pair: each side refuses the
-  other at the handshake and says to update both devices, instead of failing
-  silently. Update the CLI, the desktop app and the Android app on all of
-  your devices. The browser at tunlion.autumated.com already speaks the new
-  version.
-
 ### Links on slow and busy paths
 - Data on a direct link rides its own stream beneath control traffic, so a
   large transfer or a big `exec` output no longer delays other commands,

@@ -34,7 +34,6 @@ use crate::daemon_alive;
 use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
-use crate::devices_info;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;
@@ -930,10 +929,11 @@ pub(crate) async fn async_main() -> Result<()> {
             let s = |k: &str| a[k].as_str().map(str::to_string);
             let shown = s("name").unwrap_or_default();
             if device.is_some() {
-                let channel = s("channel").unwrap_or_default();
+                // How it is reached now, in the words `devices` uses.
+                let channel = s("channel").unwrap_or_else(|| "not linked now".to_string());
                 let caps: Vec<String> = a["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
-                crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
+                crate::outln!("  channel:  {channel}");
                 // Show overlay addresses if we have them.
                 if let Some(v6) = s("overlayV6") {
                     let v4_str = s("overlayV4").map(|a| format!(" / {a}")).unwrap_or_default();
@@ -1862,7 +1862,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // serve one, and the denial was surfacing as a silent hang (the
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
@@ -1896,7 +1896,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // serve one, and the denial was surfacing as a silent hang (the
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
@@ -1957,7 +1957,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // Same ceiling pre-check as a shell: exec rides the shell grant,
             // so a device whose invitation ceiling excludes shell can never
             // serve one. Say so before opening anything, like #219 did.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }

@@ -1079,7 +1079,7 @@ fn refuse_on_runtime_worker(what: &str, instead: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve, watch_serving};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, first_answer, serve, watch_serving};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -1446,6 +1446,29 @@ mod shell {
     }
 
     // ---- the daemon (user) ----------------------------------------------
+
+    /// The helper's first line to a connection made now, read within `left`:
+    /// how an install knows the helper it loaded answers. The helper's socket
+    /// is dialed only in this file (a session's, `open_on_worker`, and this).
+    pub fn first_answer(left: std::time::Duration) -> std::result::Result<String, String> {
+        use std::io::BufRead;
+        let s = UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
+        // macOS refuses SO_RCVTIMEO on a socket its peer already closed
+        // (EINVAL): the helper refusing root writes `err not permitted` and
+        // closes at once, so its reply is already buffered and a read of a
+        // closed socket cannot block. Any other failure is one.
+        if let Err(e) = s.set_read_timeout(Some(left)) {
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(format!("read timeout: {e}"));
+            }
+        }
+        let mut line = String::new();
+        match std::io::BufReader::new(s).read_line(&mut line) {
+            Ok(0) => Err("the connection closed without a reply".into()),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(e) => Err(format!("no reply: {e}")),
+        }
+    }
 
     /// Call `serving` each time the helper says it serves
     /// ([`SERVING_NOTE`]), until it returns false. Blocks reading the

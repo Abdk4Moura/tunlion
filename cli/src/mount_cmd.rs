@@ -199,7 +199,7 @@ pub(crate) fn resolve_mount_plan(
     // letting the peer's denial come back as a ten-second transport timeout.
     // The device's ceiling lives on its record; a peer with no delegated
     // ceiling (an owner device or a plain pair) is not restricted here.
-    if let Some(caps) = principal_ceiling_for(&peer) {
+    if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
         if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "mount") {
             bail!("{}", crate::identity_state::ceiling_refusal_here("mount", &crate::device_names::DeviceAddr::new(peer.as_str()), "mount", &caps));
         }
