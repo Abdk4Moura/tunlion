@@ -258,19 +258,11 @@ impl LoadedHelper for Loaded {
     }
 
     fn answer(&mut self, deadline: Instant) -> std::result::Result<String, String> {
-        use std::io::BufRead;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("the install bound passed".into());
         }
-        let s = std::os::unix::net::UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
-        s.set_read_timeout(Some(left)).map_err(|e| format!("connect: {e}"))?;
-        let mut line = String::new();
-        match std::io::BufReader::new(s).read_line(&mut line) {
-            Ok(0) => Err("the connection closed without a reply".into()),
-            Ok(_) => Ok(line.trim_end().to_string()),
-            Err(e) => Err(format!("no reply: {e}")),
-        }
+        filament_peerloop::l3::tun::utun_helper::first_answer(left)
     }
 
     fn last_words(&mut self) -> Option<String> {
