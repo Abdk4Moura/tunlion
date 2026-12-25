@@ -1453,7 +1453,15 @@ mod shell {
     pub fn first_answer(left: std::time::Duration) -> std::result::Result<String, String> {
         use std::io::BufRead;
         let s = UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
-        s.set_read_timeout(Some(left)).map_err(|e| format!("connect: {e}"))?;
+        // macOS refuses SO_RCVTIMEO on a socket its peer already closed
+        // (EINVAL): the helper refusing root writes `err not permitted` and
+        // closes at once, so its reply is already buffered and a read of a
+        // closed socket cannot block. Any other failure is one.
+        if let Err(e) = s.set_read_timeout(Some(left)) {
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(format!("read timeout: {e}"));
+            }
+        }
         let mut line = String::new();
         match std::io::BufReader::new(s).read_line(&mut line) {
             Ok(0) => Err("the connection closed without a reply".into()),
