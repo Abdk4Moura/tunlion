@@ -165,7 +165,10 @@ async fn addr_with(device: Option<&str>, warm: Option<&Value>) -> Result<Value> 
     // The effective caps (expiry and revocation folded in).
     let caps = crate::device_access::effective_device_caps(name);
     let (stored_v6, stored_v4) =
-        crate::device_names::addr_facts(key, crate::devices_info(name).map(|(_, v6, v4)| (v6, v4)));
+        crate::device_names::addr_facts(key, crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
+            let facts = filament_peerloop::recv::store::record_facts(&r);
+            (facts.v6, facts.v4)
+        }));
     // How it is reached and when it was last seen are what its `devices` row
     // says (the held link's route, the record's last contact), read from that
     // row by key: not a pair secret's hash (a fleet sibling has none) and not
@@ -200,7 +203,7 @@ async fn addr_with(device: Option<&str>, warm: Option<&Value>) -> Result<Value> 
 fn row_of<'a>(rows: &'a [Value], key: Option<[u8; 32]>, name: &str) -> Option<&'a Value> {
     match key {
         Some(k) => rows.iter().find(|r| r["key"].as_str() == Some(hex::encode(k).as_str())),
-        None => rows.iter().find(|r| r["name"].as_str() == Some(name) || r["recordName"].as_str() == Some(name)),
+        None => rows.iter().find(|row| row["name"].as_str() == Some(name) || row["recordName"].as_str() == Some(name)),
     }
 }
 

@@ -135,6 +135,42 @@ pub fn principal_from_records(
     )
 }
 
+/// What a device record says of its device: when it was last seen (0 when
+/// never) and the overlay addresses it recorded. Read from the record itself:
+/// a caller holds the record it is about (found by the device's key, or by
+/// the label of a record no link has proven a key for), never a name to look
+/// one up by. Pure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordFacts {
+    pub last_seen: u64,
+    pub v6: Option<String>,
+    pub v4: Option<String>,
+}
+
+/// [`RecordFacts`] of `record`. Pure.
+pub fn record_facts(record: &Value) -> RecordFacts {
+    RecordFacts {
+        last_seen: record["lastSeen"].as_u64().unwrap_or(0),
+        v6: record["overlayV6"].as_str().map(str::to_string),
+        v4: record["overlayV4"].as_str().map(str::to_string),
+    }
+}
+
+/// Every record holding a pair secret, with its label and recorded overlay
+/// addresses: what the local-discovery circular-route guard treats as carried
+/// by that device's link. Each record is read itself, so two records under
+/// one label each count. Pure.
+pub fn recorded_overlays(records: &[Value]) -> Vec<(String, Option<String>, Option<String>)> {
+    records
+        .iter()
+        .filter(|r| r["secret"].as_str().is_some())
+        .filter_map(|r| {
+            let facts = record_facts(r);
+            Some((record_label(r)?.to_string(), facts.v6, facts.v4))
+        })
+        .collect()
+}
+
 /// The capability ceiling of a device record: `Some(words)` for a delegated
 /// (joined) device, `None` for every other record (an owner's device, a plain
 /// pair), which is not ceiling-restricted. A delegated record whose ceiling

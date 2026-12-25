@@ -1805,14 +1805,15 @@ fn periodic_observation_keeps_idle_connected_device_live() {
     // t0: the link comes up. The connect handler observes it once.
     let t0 = 1_000_000u64;
     devices_touch_at("quietbox", None, None, t0).unwrap();
-    let (last_seen, _, _) = devices_info("quietbox").unwrap();
+    let quietbox = || crate::device_names::device_record(&crate::device_names::DeviceAddr::new("quietbox")).unwrap();
+    let last_seen = filament_peerloop::recv::store::record_facts(&quietbox()).last_seen;
     assert_eq!(last_seen, t0);
 
     // Hold the link open with ZERO traffic for 15s, longer than the 10s
     // budget. The periodic observation (link still up) refreshes lastSeen.
     let t1 = t0 + 15;
     devices_touch_at("quietbox", None, None, t1).unwrap();
-    let (last_seen, _, _) = devices_info("quietbox").unwrap();
+    let last_seen = filament_peerloop::recv::store::record_facts(&quietbox()).last_seen;
     assert_eq!(
         last_seen, t1,
         "the periodic observation advanced lastSeen with no traffic at all"
@@ -5986,7 +5987,7 @@ fn the_ceiling_check_finds_the_record_for_the_key_name_a_verb_is_handed() {
     let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
     assert_eq!(handed, key_name, "the verb is handed the key name");
     assert_eq!(
-        crate::identity_state::principal_ceiling_for(&handed),
+        crate::identity_state::principal_ceiling_for(&crate::device_names::DeviceAddr::new(handed.as_str())),
         Some(vec!["transfer".to_string()]),
         "the ceiling of the device the verb was handed"
     );
@@ -6008,7 +6009,9 @@ fn last_seen_is_read_for_a_device_asked_by_its_key_name() {
     let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
     let known = crate::device_names::known_devices();
     assert_eq!(crate::device_names::key_named(&known, &Default::default(), &key_name), Some(key), "the name resolves to the device");
-    let last_seen = crate::device_view::devices_info(&key_name).map(|(t, _, _)| t);
+    let found = crate::device_names::key_named(&known, &Default::default(), &key_name).unwrap();
+    let last_seen = crate::device_names::device_record(&crate::device_names::DeviceAddr::for_key(&found))
+        .map(|r| filament_peerloop::recv::store::record_facts(&r).last_seen);
     assert_eq!(last_seen, Some(1_234_567), "the record of the device the name resolved to");
 }
 

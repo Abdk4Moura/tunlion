@@ -34,7 +34,6 @@ use crate::daemon_alive;
 use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
-use crate::devices_info;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;
@@ -1863,7 +1862,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // serve one, and the denial was surfacing as a silent hang (the
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
@@ -1897,7 +1896,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // serve one, and the denial was surfacing as a silent hang (the
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }
@@ -1958,7 +1957,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // Same ceiling pre-check as a shell: exec rides the shell grant,
             // so a device whose invitation ceiling excludes shell can never
             // serve one. Say so before opening anything, like #219 did.
-            if let Some(caps) = principal_ceiling_for(&peer) {
+            if let Some(caps) = principal_ceiling_for(&crate::device_names::DeviceAddr::new(peer.as_str())) {
                 if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new(peer.as_str()), "shell", &caps));
                 }

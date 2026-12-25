@@ -2029,13 +2029,7 @@ fn lan_dial_plan(
         };
         crate::sim_rt::run_blocking(move || {
             let devices = host.secret_holders();
-            let stored: Vec<(String, Option<String>, Option<String>)> = devices
-                .iter()
-                .map(|(n, _)| {
-                    let (v6, v4) = store.devices_overlay(n);
-                    (n.clone(), v6, v4)
-                })
-                .collect();
+            let stored = crate::recv::store::recorded_overlays(&store.devices_records());
             let own = crate::lan_glue::Ownership::build(stored, live);
             let (only, extra) = match &beacon {
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),

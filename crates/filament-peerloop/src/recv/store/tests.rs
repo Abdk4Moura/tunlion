@@ -2227,6 +2227,7 @@ fn a_liveness_touch_rewrites_the_records_at_most_once_per_period() {
     write_devices_json(&dir, r#"[{"label":"r","secret":"s-r","principalMaxOffline":10}]"#).unwrap();
     store.devices_touch_at("r", None, None, t0).unwrap();
     store.devices_touch_at("r", None, None, t0 + 5).unwrap();
-    assert_eq!(store.devices_info("r").unwrap().0, t0 + 5, "a budgeted device's stamp moves with every beat");
+    let r = store.devices_records().into_iter().find(|d| record_label(d) == Some("r")).unwrap();
+    assert_eq!(record_facts(&r).last_seen, t0 + 5, "a budgeted device's stamp moves with every beat");
     let _ = std::fs::remove_dir_all(&dir);
 }
