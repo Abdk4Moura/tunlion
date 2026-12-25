@@ -109,6 +109,30 @@ pub(super) fn contract() -> (Value, Value) {
     (p(include_str!("../../../docs/access-contract/rules.json")), p(include_str!("../../../docs/access-contract/groups.json")))
 }
 
+/// A preview render's state on these pages: "open" shows the first rule
+/// expanded, "compose" the composer with the contract's example sentence and
+/// its effect.
+pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
+    match key {
+        "open" => {
+            if let Some(r) = s.access.rules.as_ref().and_then(|r| r.first()) {
+                ui.global::<Access>().set_open_rule(r.name.clone().into());
+            }
+        }
+        "compose" => {
+            let a = &mut s.access;
+            a.composing = true;
+            a.who = Some(ax::Sel::all());
+            a.verb = 0;
+            a.on = Some(ax::Sel::named("group", "servers"));
+            let p = ax::preview(&serde_json::from_str(include_str!("../../../docs/access-contract/preview-grant.json")).expect("docs/access-contract")).expect("an effect");
+            a.effect = (2, ax::effect_words(&p));
+            (a.gains, a.loses) = ax::effect_parts(&p);
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn apply(s: &mut State, rules: Option<Value>, groups: Option<Value>) {
     s.access.rules = rules.as_ref().and_then(ax::rules);
     s.access.groups = groups.as_ref().and_then(ax::groups);

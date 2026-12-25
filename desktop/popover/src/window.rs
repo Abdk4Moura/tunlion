@@ -3401,6 +3401,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     if preview {
         let (rules, groups) = access_ui::contract();
         access_ui::apply(&mut c.st.borrow_mut(), Some(rules), Some(groups));
+        access_ui::fixture_state(ui, &mut c.st.borrow_mut(), key);
     }
     match key {
         "choosing" => {

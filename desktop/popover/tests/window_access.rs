@@ -146,7 +146,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     // The composer: no Save before the effect; the effect from --preview;
     // Save runs exactly that sentence, once, without --preview.
     fake.arm("signed", "ok");
-    let ui = page("R/compose");
+    let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     g.invoke_compose(true);
     assert_eq!(g.get_effect_state(), 0);
@@ -168,7 +168,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
 
     // Queued: owner proof is needed; nothing happened, and it is not said done.
     fake.arm("queued", "ok");
-    let ui = page("R/compose");
+    let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     g.invoke_compose(true);
     pick(&ui, 0, "guests (group)");
@@ -182,7 +182,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
 
     // A refused preview: said in full, and nothing can be saved.
     fake.arm("signed", "refused");
-    let ui = page("R/compose");
+    let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     g.invoke_compose(true);
     pick(&ui, 0, "@all (everyone)");
