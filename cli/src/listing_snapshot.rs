@@ -27,9 +27,9 @@ use tunlion_access::Verb;
 
 #[derive(Default)]
 struct Snapshot {
-    /// The raw device records, and the index of the first record per name
-    /// (the one every by-name reader of the store answers from).
-    records: OnceLock<(Vec<Value>, HashMap<String, usize>)>,
+    /// The raw device records. A record is found from them by its device
+    /// (`device_names::record_in`), never by an index of names.
+    records: OnceLock<Vec<Value>>,
     /// This device's overlay key, `None` when it has none.
     me: OnceLock<Option<[u8; 32]>>,
     /// The opened access store, `None` when there is none or it did not open.
@@ -82,27 +82,12 @@ fn current() -> Option<Arc<Snapshot>> {
 }
 
 impl Snapshot {
-    fn records(&self) -> &(Vec<Value>, HashMap<String, usize>) {
-        self.records.get_or_init(|| {
-            let records = crate::access_book::records();
-            let mut index = HashMap::new();
-            for (i, r) in records.iter().enumerate() {
-                if let Some(name) = filament_peerloop::recv::store::record_label(&r) {
-                    index.entry(name.to_string()).or_insert(i);
-                }
-            }
-            (records, index)
-        })
-    }
-
-    fn record(&self, name: &str) -> Option<&Value> {
-        let (records, index) = self.records();
-        index.get(name).map(|&i| &records[i])
+    fn records(&self) -> &Vec<Value> {
+        self.records.get_or_init(crate::access_book::records)
     }
 
     fn record_for_key(&self, key: &[u8; 32]) -> Option<&Value> {
-        let (records, _) = self.records();
-        records.iter().find(|r| filament_peerloop::recv::store::record_key(r).as_ref() == Some(key))
+        self.records().iter().find(|r| filament_peerloop::recv::store::record_key(r).as_ref() == Some(key))
     }
 
     fn me(&self) -> Option<[u8; 32]> {
@@ -129,13 +114,6 @@ impl Snapshot {
     }
 }
 
-/// The record `name` is stored under, as `DeviceStore` finds it (the first
-/// with that name). `None` outside a scope: the caller reads the store.
-pub(crate) fn record(name: &str) -> Option<Option<Value>> {
-    let snap = current()?;
-    Some(snap.record(name).cloned())
-}
-
 /// The record bound to `key`. `None` outside a scope: the caller reads the
 /// store.
 pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
@@ -147,7 +125,7 @@ pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
 /// the snapshot inside a scope, else read now.
 pub(crate) fn device_records() -> Vec<Value> {
     match current() {
-        Some(snap) => snap.records().0.clone(),
+        Some(snap) => snap.records().clone(),
         None => match crate::daemon_view::get() {
             Some(view) => view.records.clone(),
             None => crate::access_book::records(),
@@ -172,7 +150,6 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
     if !fresh {
         let mut subjects: Vec<[u8; 32]> = snap
             .records()
-            .0
             .iter()
             .filter_map(filament_peerloop::recv::store::record_key)
             .collect();

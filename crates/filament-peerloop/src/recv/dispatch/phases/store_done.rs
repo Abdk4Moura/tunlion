@@ -72,7 +72,6 @@ impl RecvLoop<'_> {
             run: RunArgs {
                 ref mut dir,
                 ref mut shell_user,
-                ref my_uid,
                 #[cfg(feature = "fleet")]
                 ref fleet_trace,
                 ..
@@ -454,13 +453,16 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
-                        for old in crate::recv::dispatch::retire_superseded_daemon_links(
+                        let ridden = crate::recv::dispatch::ridden_links(l2_muxes).await;
+                        let superseded = crate::recv::dispatch::retire_superseded_daemon_links(
                             &mut *conn,
                             &pid,
                             &cert.device_pub,
-                        ) {
+                            &ridden,
+                        );
+                        for old in &superseded.moved {
                             forget_dropped_fleet_link(
-                                &old,
+                                old,
                                 fleet_pending,
                                 fleet_verified,
                                 fleet_standing,
@@ -471,9 +473,11 @@ impl RecvLoop<'_> {
                             );
                             #[cfg(feature = "mesh")]
                             if let Some(m) = l3.as_ref() {
-                                m.end_link_pump(&old).await;
+                                m.end_link_pump(old).await;
                             }
-                            sync_tasks.cancel_sync_for_pid(&old, log.as_ref()).await;
+                        }
+                        for old in &superseded.retired {
+                            sync_tasks.cancel_sync_for_pid(old, log.as_ref()).await;
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
@@ -974,6 +978,7 @@ impl RecvLoop<'_> {
                             for (pid, label) in &doomed {
                                 let f = if cut_as_revoked.contains(pid) {
                                     let key = conn.link(pid).and_then(|l| l.swept_key());
+                                    conn.refuse_key(pid, key, None);
                                     crate::access_store::cert_revoked_frame(access_cache, key.as_ref())
                                 } else {
                                     let refusal = crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None);
@@ -1247,7 +1252,7 @@ impl RecvLoop<'_> {
                         let key = key.clone();
                         let live = ports
                             .servers
-                            .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio, &my_uid)
+                            .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio)
                             .await;
                         req.reply(&json!({ "ok": true, "live": live })).await;
                     }
@@ -1779,6 +1784,7 @@ async fn retire_cut_devices(
         let Some(l) = conn.links.get(&pid) else { continue };
         let key = crate::access_gate::link_named_keys(l).find(|k| cut_keys.contains(k));
         doomed.push((pid.clone(), l.shown().to_string(), crate::access_store::cert_revoked_frame(access, key.as_ref())));
+        conn.refuse_key(&pid, key, None);
     }
     #[cfg(feature = "pty-server")]
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;

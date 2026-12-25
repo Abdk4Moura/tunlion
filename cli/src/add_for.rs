@@ -103,10 +103,10 @@ pub(crate) async fn add_for_cmd(
         }
     }
     if let Some(name) = _invitee_name.as_deref() {
-        if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_some() {
+        if let Some(key) = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name) {
             let now = crate::identity::now_secs();
-            let seen = crate::device_view::devices_info(name)
-                .map(|(t, _, _)| t)
+            let seen = crate::device_names::device_record(&crate::device_names::DeviceAddr::for_key(&key))
+                .map(|r| filament_peerloop::recv::store::record_facts(&r).last_seen)
                 .filter(|t| *t > 0)
                 .map(|t| crate::reset_hints::ago(now.saturating_sub(t)));
             ui::say(&format!(

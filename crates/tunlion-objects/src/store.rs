@@ -261,17 +261,20 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
+        | Object::Untag { device, .. }
         | Object::SvcTag { device, .. }
-        | Object::Never { device, .. }
         | Object::Exception { device, .. }
         | Object::Left { device, .. } => vec![Ref::Device(*device)],
         Object::Unfreeze { freeze: h } | Object::Revoke { grant: h } | Object::Answer { request: h, .. } => {
             vec![Ref::Object(*h)]
         }
+        Object::GroupRename { prev, .. } => prev.iter().map(|h| Ref::Object(*h)).collect(),
+        Object::GroupMake { .. } => vec![],
         Object::Pair { .. } | Object::Publish { .. } | Object::History { .. } | Object::OwnerAsk { .. } => {
             me().into_iter().collect()
         }
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_target(&g.target).into_iter().collect(),
+        Object::Never { on, .. } => grant_target(on).into_iter().collect(),
         Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]
         }

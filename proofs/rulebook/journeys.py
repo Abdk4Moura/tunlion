@@ -133,19 +133,28 @@ FLEET_UPGRADE = [
     *_probes(["a", "c"]),
 ]
 
-# (b) One device stays on the previous build while the others run the one under test.
+# (b) One device stays on the previous build while the others move to the one
+# under test. Owner decision 2026-12-24: two builds hold no link, so the fleet
+# is made on the previous build (an old device cannot join an upgraded mesh)
+# and a and b upgrade; every pair with c is refused with "version". Last, a
+# fresh device on the previous build tries to join the upgraded mesh: refused
+# with "version" (`cross_join`).
 FLEET_MIXED = [
     ("setup", {"d": "a"}),
     ("code_join", {"d": "b"}),
     ("code_join", {"d": "c"}),
     ("grant", {"a": "a", "b": "c"}),
     *_probes(["a", "b", "c"]),
+    ("upgrade", {"d": "a"}),
+    ("upgrade", {"d": "b"}),
+    *_probes(["a", "b", "c"]),
     ("restart", {"d": "a"}),
     ("owner_add", {"d": "b"}),
     *_probes(["a", "b", "c"]),
+    ("cross_join", {"d": "d"}),
 ]
 
 FLEET_JOURNEYS = {
     "fleet_upgrade": (["a", "b", "c"], ["a", "b", "c"], FLEET_UPGRADE),
-    "fleet_mixed": (["a", "b", "c"], ["c"], FLEET_MIXED),
+    "fleet_mixed": (["a", "b", "c", "d"], ["a", "b", "c", "d"], FLEET_MIXED),
 }

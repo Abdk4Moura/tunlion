@@ -1311,6 +1311,60 @@ fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
     assert!(at >= 20_000, "told before it was back: {at}");
 }
 
+/// A removed device that comes back claiming another device's name is a
+/// squat, and the owner says so whichever step recognises the removed key
+/// first: the cut before its hello (the link's key) or the refusal of its
+/// hello. The cut refuses at once and records one event that carries the
+/// claimed name, so the transplant refusal is named on either path.
+#[test]
+fn test_a_removed_device_claiming_another_name_is_named_a_squat_on_any_path() {
+    let node = |n: &str, u: &str, p: &[(&str, &str)]| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: p.iter().map(|(p, s)| (p.to_string(), s.to_string())).collect(),
+    };
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![
+            node("alpha", "uid-alpha", &[("bravo", "s-ab"), ("charlie", "s-ac")]),
+            node("bravo", "uid-bravo", &[("alpha", "s-ab")]),
+            node("charlie", "uid-charlie", &[("alpha", "s-ac")]),
+        ],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), 10_000, 20_000)),
+        restart_announces: Some("charlie".into()),
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.quiet_logs = false;
+    let out = SimWorld::run(cfg);
+    let after_return: Vec<&str> =
+        out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str()).collect();
+    let cut: Vec<&&str> = after_return.iter().filter(|m| m.contains("closed the link to") || m.contains("refused fleet-hello")).collect();
+    println!("CUT: {cut:?}");
+    assert!(!cut.is_empty(), "alpha never refused the removed bravo after it returned");
+    let squat: Vec<&&str> = after_return.iter().filter(|m| m.contains("reason=name-taken claimed='charlie'")).collect();
+    assert!(!squat.is_empty(), "alpha refused the returning removed key but never named its claim on 'charlie' a squat: {cut:?}");
+}
+
+/// The transplant refusal names a squat on ANOTHER device's record: a
+/// removed device coming back under its own name squats on nothing, whichever
+/// step refuses it.
+#[test]
+fn test_a_removed_device_back_under_its_own_name_is_not_named_a_squat() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    let squat: Vec<&str> = out
+        .events
+        .iter()
+        .filter(|e| e.node == "alpha" && e.message.contains("reason=name-taken"))
+        .map(|e| e.message.as_str())
+        .collect();
+    assert!(squat.is_empty(), "alpha named the removed bravo's own name a squat: {squat:?}");
+}
+
 /// A removed member still holds a valid owner-signed certificate, so the
 /// certificate chain alone can never keep it out: when it comes back and says
 /// hello, the access store (which holds the owner's removal) refuses it by the
@@ -1330,4 +1384,157 @@ fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
     assert!(!refused.is_empty(), "alpha never refused the removed bravo after it returned");
     let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
     assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
+}
+
+/// The sim's direct transport models the real one's unacknowledged data
+/// (sim/net.rs `SimAcks`). Restated for the durable session (owner decision
+/// 1: a session never expires while both daemons run): data that fits the
+/// window and is never acknowledged no longer ends the link at QUIC's idle
+/// timeout, because the real session never idles out
+/// (`Connection::never_idle_out`). A hole on the direct path only: the
+/// session's warm relay path carries the frame once the direct path's trust
+/// lapses. A hole on every path (the relay partitioned too): the frame waits,
+/// the session is paused, never ended. Before, both ended the link at the
+/// idle timeout.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_unacknowledged_data_never_ends_the_session() {
+    use filament_transport::direct::IDLE_TIMEOUT;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    for (blackholed, relay_down) in [(false, false), (true, false), (true, true)] {
+        let net = filament_peerloop::sim::SimNetwork::new(7);
+        if blackholed {
+            net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+        }
+        if relay_down {
+            net.apply_fault(Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::Tcp });
+        }
+        let (a, b) = net.direct_pair("alpha", "bravo");
+        a.send_frame(1, 0, &[0u8; 1024]).await.expect("a small send fits the window");
+        // The far end keeps talking (control is not black-holed), so only
+        // the unacknowledged data could end the link.
+        let mut waited = Duration::ZERO;
+        while waited < IDLE_TIMEOUT + Duration::from_secs(5) {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (past the idle timeout is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            waited += Duration::from_secs(1);
+            assert!(
+                !a.is_dead(),
+                "blackholed={blackholed} relay_down={relay_down}: the session ended after {waited:?}"
+            );
+        }
+    }
+}
+
+/// A send that fills the direct link's flow-control window and makes no
+/// progress for the data write-stall budget latches the link dead, as the real
+/// transport's `write_stalled` does; the same bounds as the real transport.
+/// No path carries its data: the direct path swallows it and the relay path
+/// is partitioned.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_send_blocked_on_the_window_latches_dead_after_the_write_budget() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(8);
+    // A hole on every path: the direct path swallows data and the warm relay
+    // path is partitioned, so nothing acknowledges the window (owner decision
+    // 7: the relay is a path of the session, and with it up the window would
+    // drain over it).
+    net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+    net.apply_fault(Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::Tcp });
+    let (a, _b) = net.direct_pair("alpha", "bravo");
+    // Frames large enough that the window fills before the far end's inbox
+    // does: what no path carries is held there, not dropped.
+    let frame = vec![0u8; 1024 * 1024];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("within the window");
+    }
+    assert!(!a.is_dead(), "premise: a full window alone is no failure");
+    let started = tokio::time::Instant::now();
+    let err = a.send_frame(1, fit * frame.len() as u64, &frame).await.expect_err("a write past the window never progresses");
+    assert!(started.elapsed() >= data_write_stall_budget(), "gave up before the write budget: {:?}", started.elapsed());
+    assert!(err.to_string().contains("made no progress"), "{err}");
+    assert!(a.is_dead(), "the stalled write did not latch the link dead");
+}
+
+/// Slow is not stalled (exec-stream W3 shape: 2 MB over a slow data path).
+/// Every frame is acknowledged, slowly; the far end keeps talking. However
+/// long the whole send takes, a link whose data keeps getting acknowledged
+/// never latches dead: QUIC's idle timer is reset by every ACK it receives.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_slow_but_acknowledged_send_never_latches_dead() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(9);
+    // About 400 ms per frame one way: 2 MB in 16 KiB frames takes longer
+    // than the idle timeout end to end.
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 400, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; a.max_payload()];
+    let total = 2 * 1024 * 1024 / frame.len() as u64;
+    let started = tokio::time::Instant::now();
+    for i in 0..total {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("a slow send still progresses");
+        assert!(!a.is_dead(), "frame {i}: a slow, acknowledged link latched dead");
+    }
+    assert!(started.elapsed() > filament_transport::direct::IDLE_TIMEOUT, "premise: the send outlasts the idle timeout");
+    for _ in 0..40 {
+        // allowance: time (the last frames' acknowledgements arriving on the paused sim clock)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!a.is_dead(), "a slow, acknowledged link latched dead while its last frames landed");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
+}
+
+/// The window fills on a slow path, and acknowledgements keep arriving well
+/// inside the write budget: every write waits for room and gets it, and the
+/// link never latches dead, though the oldest frame in flight is older than
+/// the idle timeout by the time it is acknowledged.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_window_full_but_acknowledged_never_latches_dead() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(10);
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 2_000, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; 1024 * 1024];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit + 16 {
+        let before = tokio::time::Instant::now();
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("acks keep making room");
+        assert!(before.elapsed() < data_write_stall_budget(), "frame {i}: a write waited the whole budget");
+        assert!(!a.is_dead(), "frame {i}: a full but acknowledged window latched the link dead");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
 }

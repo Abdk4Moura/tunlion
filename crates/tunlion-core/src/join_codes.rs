@@ -988,7 +988,7 @@ async fn run_redeem(
     let my_uid = format!("p{}-{}-{stamp:x}", std::process::id(), REDEEM_SEQ.load(std::sync::atomic::Ordering::SeqCst));
     let mut sess = filament_peerloop::session::Session::new(&display_name, &my_uid);
     let solo = format!("pairc-{stamp:x}");
-    sess.emit(&sio, "join", json!({ "room": solo, "name": display_name, "uid": my_uid })).await;
+    sess.join(&sio, &solo).await;
     sio.emit("pair-claim", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
 
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
@@ -1260,6 +1260,7 @@ async fn run_redeem(
         match ev {
             Ev::Welcome(v) => {
                 conn.my_id = v["id"].as_str().unwrap_or_default().to_string();
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, true).await.map_err(|e| CoreError::Io(e.to_string()))?;
@@ -1283,7 +1284,7 @@ async fn run_redeem(
                 record.set(RedeemState::Proving, None, None);
                 sess.room = Some(room.clone());
                 sess.touch();
-                sess.emit(&sio, "join", json!({ "room": room, "name": display_name, "uid": my_uid })).await;
+                sess.join(&sio, &room).await;
             }
             Ev::PairUsed(_) => {
                 ceremony_deadline.get_or_insert_with(|| StdInstant::now() + ceremony_budget);

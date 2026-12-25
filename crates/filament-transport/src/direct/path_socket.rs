@@ -1722,6 +1722,10 @@ pub(crate) struct UdpSocket {
     /// Local addresses a pinned send was refused from while the routed one
     /// went through: the host no longer has them.
     gone: Mutex<Vec<IpAddr>>,
+    /// The census token (`live::SocketToken`): held for exactly the
+    /// socket's life, as `direct::counted_endpoint` holds it for an endpoint
+    /// off the path socket.
+    _token: crate::live::SocketToken,
 }
 
 impl fmt::Debug for UdpSocket {
@@ -1733,8 +1737,9 @@ impl fmt::Debug for UdpSocket {
 impl UdpSocket {
     pub(crate) fn new(sock: std::net::UdpSocket) -> io::Result<Arc<Self>> {
         let state = UdpSocketState::new((&sock).into())?;
+        let token = crate::live::SocketToken::new(sock.local_addr()?.port());
         let io = tokio::net::UdpSocket::from_std(sock)?;
-        Ok(Arc::new(Self { io, state, gone: Mutex::default() }))
+        Ok(Arc::new(Self { io, state, gone: Mutex::default(), _token: token }))
     }
 
     /// THE decision of the local address a send leaves from: quinn's pinned

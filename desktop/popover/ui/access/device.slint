@@ -1,0 +1,146 @@
+// A device's access (brief 7.3): its groups as chips with "+ group", the
+// effect of a move before saving, and "On this device, others can", each
+// line with the rule it comes from.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList } from "@tunlion";
+import { Access } from "model.slint";
+import { Hairline, ChangeBox } from "parts.slint";
+
+component GroupChip inherits Rectangle {
+    in property <string> name;
+    in property <bool> fixed;
+    // A waiting move takes the device out of this group: shown, not yet saved.
+    property <bool> leaving: !root.fixed && Access.change-at == "device" && Access.change-group == root.name && Access.dev-groups.length > 0 && Access.change-effect != "" && !Access.change-add;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: Radius.control;
+    border-width: 1px;
+    border-color: root.leaving ? Theme.bad : Theme.rule;
+    background: root.leaving ? transparent : Theme.soft;
+    accessible-role: none;
+    row := HorizontalLayout {
+        padding-left: Space.s8;
+        padding-right: root.fixed ? Space.s8 : Space.s4;
+        spacing: Space.s4;
+        Text {
+            text: root.leaving ? root.name + " (leaving)" : root.name;
+            font-weight: 600;
+            color: root.leaving ? Theme.bad : Theme.ink;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+        }
+        if !root.fixed: Button {
+            kind: ButtonKind.quiet;
+            height: 20px;
+            width: 16px;
+            y: (parent.height - self.height) / 2;
+            text: "×";
+            // On a chip already leaving, the same key takes the move back.
+            spoken: root.leaving ? "Keep " + Access.dev-name + " in " + root.name : "Remove " + Access.dev-name + " from " + root.name;
+            enabled: !Access.busy;
+            clicked => {
+                if (root.leaving) {
+                    Access.cancel-change();
+                } else {
+                    Access.leave(root.name);
+                }
+            }
+        }
+    }
+}
+
+export component DeviceAccess inherits VerticalLayout {
+    spacing: Space.s4;
+    SectionLabel {
+        text: "Groups";
+        spoken: "Groups of " + Access.dev-name;
+    }
+    HorizontalLayout {
+        spacing: Space.s4;
+        alignment: start;
+        for g in Access.dev-groups: GroupChip {
+            name: g;
+        }
+        if Access.dev-groups.length == 0: GroupChip {
+            name: "@default";
+            fixed: true;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "In @default: no named group";
+        }
+        Button {
+            height: 24px;
+            text: Access.change-at == "device" && Access.change-add && Access.change-group != "" ? "+ group (" + Access.change-group + ")" : "+ group";
+            spoken: "Add " + Access.dev-name + " to a group";
+            clicked => {
+                Access.joining = !Access.joining;
+            }
+        }
+    }
+    if Access.joining: SelectList {
+        choices: Access.join-choices;
+        picked: -1;
+        spoken: "Add " + Access.dev-name + " to a group";
+        take-focus: true;
+        chosen(i) => {
+            Access.join(i);
+        }
+        dismissed => {
+            Access.joining = false;
+        }
+    }
+    if Access.change-at == "device": VerticalLayout {
+        padding-top: Space.s8;
+        ChangeBox { }
+    }
+    SectionLabel {
+        text: "On this device, others can";
+    }
+    Hairline { }
+    for o in Access.others: Rectangle {
+        min-height: 40px;
+        accessible-role: list-item;
+        accessible-label: o.what + ", " + o.who + ". " + o.from;
+        VerticalLayout {
+            padding-top: Space.s4;
+            padding-bottom: Space.s4;
+            spacing: Space.s2;
+            HorizontalLayout {
+                spacing: Space.s8;
+                Text {
+                    text: o.what;
+                    font-weight: 600;
+                    color: o.never ? Theme.bad : Theme.ink;
+                    accessible-role: none;
+                }
+                Text {
+                    text: o.who;
+                    color: Theme.sub;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+            }
+            HorizontalLayout {
+                Button {
+                    kind: ButtonKind.quiet;
+                    height: 18px;
+                    text: o.from;
+                    spoken: "Show the rule: " + o.from;
+                    clicked => {
+                        Access.show-rule(o.rule);
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.rule;
+        }
+    }
+    if Access.others.length == 0: Text {
+        text: "No rule reaches " + Access.dev-name + " now.";
+        color: Theme.sub;
+    }
+}

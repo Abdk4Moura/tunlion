@@ -1915,6 +1915,7 @@ fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPe
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
         answered: Arc::new(AtomicBool::new(false)),
+        refused: Default::default(),
         probe: false,
         cancel: Arc::new(AtomicBool::new(false)),
     }
@@ -2893,6 +2894,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: cancel.clone(),
         },
@@ -2985,6 +2987,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel,
         },
@@ -3039,6 +3042,7 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             },
@@ -3120,6 +3124,7 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: cancel.clone(),
         },
@@ -3330,6 +3335,7 @@ fn armed_promotion(
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -3369,6 +3375,7 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
+            refused: Default::default(),
             probe: false,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -3668,7 +3675,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // 1. FleetSibling: the hello verified on the WebRTC binding.
     let old = link_epoch(&conn, pid).expect("installed");
     assert!(admit_verified_fleet_hello(
-        &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
+        &mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
     ).expect("the sibling is admitted").0);
     standing.greeted(pid, old);
     assert!(conn.link(pid).unwrap().is_sibling_link(), "the hello did not admit a sibling");
@@ -3703,7 +3710,7 @@ async fn a_sibling_that_adopts_a_fleet_direct_is_a_sibling_again_after_its_hello
     // stamped with the new epoch, so the same rotation event replayed
     // does not drop it.
     assert!(admit_verified_fleet_hello(
-        &mut conn, &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
+        &mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("sib".into()), owner, device, u64::MAX
     ).expect("the sibling is admitted").0);
     let l = conn.link(pid).unwrap();
     assert!(matches!(l.principal_kind, PrincipalKind::FleetSibling));
@@ -3738,8 +3745,8 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
     conn.links.insert(pid.into(), new);
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
-    let (_, retired) = admit_verified_fleet_hello(
-        &mut conn,
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(
+        &mut conn, &Default::default(),
         &mut standing,
         &mut verified,
         pid,
@@ -3890,6 +3897,24 @@ async fn a_lost_race_leaves_webrtc_serving_with_nothing_to_rebuild() {
 /// Cold sends on send-slow-lossy-link: the reaper retired the attempt at
 /// its deadline while the race (started later, when the peer's offer came
 /// over a slow signaling path) was still authenticating, or had just won
+/// A direct race the peer refused at the handshake (a peer of another link
+/// protocol version) leaves the sentence in its pending; the reaper holds it
+/// as that peer's refusal, under the name its binding dialed, so `exec` and
+/// the other commands addressed to it say why instead of "offline" (the
+/// WebRTC end that offered the key exchange sees only a closed channel).
+#[tokio::test]
+async fn a_refused_direct_handshake_is_held_as_the_peers_refusal() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-old-build";
+    expired_direct_pending(&mut conn, pid, soon());
+    let line = filament_transport::direct::VERSION_REFUSAL_LINE;
+    *conn.direct_pending[pid].refused.lock().unwrap() = Some(line.to_string());
+    let _ = conn.expired_direct();
+    let held = conn.refused.get(pid).expect("the refusal is held under the name the binding dialed");
+    assert_eq!(held.why, line);
+    assert!(conn.direct_pending[pid].refused.lock().unwrap().is_none(), "held once, not on every tick");
+}
+
 /// with its DirectReady still queued. A running race, or a won one, is
 /// owed until the backstop; a lost one falls back at once.
 #[tokio::test]
@@ -4177,6 +4202,7 @@ fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectP
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
         answered: Arc::new(AtomicBool::new(false)),
+        refused: Default::default(),
         probe: false,
         cancel: Arc::new(AtomicBool::new(false)),
     }
@@ -6089,7 +6115,7 @@ async fn offer_from(conn: &Conn, pid: &str, pc: u32) -> Value {
     let ld = offerer.raw_pc().local_description().await.expect("offer");
     json!({
         "from": pid,
-        "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld }
+        "data": { "type": "description", "link": 2, "uid": "cli-l2-far", "pc": pc, "description": ld }
     })
 }
 
@@ -6235,7 +6261,7 @@ async fn live_offerer(conn: &Conn, pc: u32) -> (Arc<net::Peer>, mpsc::UnboundedR
     let mut done = offerer.raw_pc().gathering_complete_promise().await;
     tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("offerer gathered");
     let ld = offerer.raw_pc().local_description().await.expect("offer");
-    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld } });
+    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "link": 2, "uid": "cli-l2-far", "pc": pc, "description": ld } });
     (offerer, orx, offer)
 }
 
@@ -6263,7 +6289,7 @@ async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_respond
     tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("responder gathered");
     let answer = responder.raw_pc().local_description().await.expect("answer");
     second_offerer
-        .handle_signal(json!({ "type": "description", "uid": "zz-me", "pc": 7, "description": answer }))
+        .handle_signal(json!({ "type": "description", "link": 2, "uid": "zz-me", "pc": 7, "description": answer }))
         .await
         .expect("answer applies");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -9938,14 +9964,14 @@ async fn the_cli_offerer_answers_a_browser_renegotiation_as_dtls_server() {
     browser.set_remote_description(offer).await.expect("offer applies");
     let answer = browser.create_answer(None).await.expect("answer");
     browser.set_local_description(answer.clone()).await.expect("answer set");
-    cli.handle_signal(json!({ "type": "description", "description": answer }))
+    cli.handle_signal(json!({ "type": "description", "link": 2, "description": answer }))
         .await
         .expect("answer applies");
 
     let reoffer = browser.create_offer(None).await.expect("renegotiation offer");
     browser.set_local_description(reoffer.clone()).await.expect("reoffer set");
     let _ = cli
-        .handle_signal(json!({ "type": "description", "description": reoffer }))
+        .handle_signal(json!({ "type": "description", "link": 2, "description": reoffer }))
         .await;
     // The answer may finish off the inline budget; wait for it, bounded.
     let mut reanswer = None;
@@ -10194,13 +10220,13 @@ async fn a_fleet_hello_binds_a_paired_link_only_to_its_records_device() {
     assert_ne!(record_key, other, "fixture: two devices");
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, other, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, other, u64::MAX);
     assert_ne!(
         crate::access_gate::peer_device_key(&conn.links[pid]),
         Some(other),
         "the paired link was bound to another device's key"
     );
-    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, record_key, u64::MAX)
+    admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, record_key, u64::MAX)
         .expect("the record's own device is admitted");
     assert_eq!(crate::access_gate::peer_device_key(&conn.links[pid]), Some(record_key));
 }
@@ -10229,7 +10255,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     assert!(warm_link_for(&conn, "mac").is_none(), "placed before any proof");
 
     // The hello verified on the WebRTC binding: placed.
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     let before = conn.transport_epoch(pid);
@@ -10252,7 +10278,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     );
 
     // The hello verifies on the new transport: placed again.
-    let _ = admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let _ = admit_verified_fleet_hello(&mut conn, &Default::default(), &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
@@ -11084,6 +11110,93 @@ fn adopt_direct_reads_no_roster_name() {
     assert!(info, "the one roster read is not the link's display info");
 }
 
+/// Guard: a held binding is told fleet or pairing in one place
+/// (`is_fleet_binding`, by the binding's name), and a probe dials the whole
+/// binding, so it never names its dial from the secret alone. A probe that
+/// looked the fleet rendezvous secret up among the pairings found no record,
+/// armed nothing, and came due on every pass (#892 gate F4-F6). Restated for
+/// the durable session (owner decision 7): the probe is the path prober's
+/// (`tick_path_prober`), and nothing answers a peer's probe with a dial
+/// beside a held link.
+#[test]
+fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
+    let fleet_name = concat!("FLEET_LINK", "_NAME");
+    let mut compares = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production(&text);
+        for line in prod.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains(&format!("== {fleet_name}")) || t.contains(&format!("{fleet_name} ==")) {
+                compares.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        compares,
+        vec![format!("crates/filament-peerloop/src/conn/direct.rs: name == {fleet_name}")],
+        "a binding is told fleet outside is_fleet_binding"
+    );
+    let src = tunlion_source_scan::source!("path_prober.rs");
+    let start = src.find("pub(crate) async fn tick_path_prober(").expect("tick_path_prober");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of tick_path_prober")];
+    assert!(
+        body.contains("self.path_probe_binding(pid)") && body.contains("for (pid, (name, secret)) in wanted"),
+        "the path prober does not dial the binding the link holds"
+    );
+    assert!(!body.contains(concat!("label_for", "_secret(")), "the path prober names its dial from the secret alone");
+    let direct = tunlion_source_scan::source!("direct.rs");
+    assert!(
+        direct.contains("let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && is_fleet_binding(name));"),
+        "a probe of a fleet binding is not a fleet dial"
+    );
+    assert!(!direct.contains(concat!("fn answer_upgrade", "_probe(")), "a peer's probe is answered with a dial beside the link");
+}
+
+/// Guard: a path probe is started in one place, `tick_path_prober`, which
+/// records a probe the dial path refused (`path_probe_refused`) so it is not
+/// asked again on every pass. Any other production probe could leave a
+/// refused one to fire again on every pass. Restated for the durable session
+/// (owner decision 7): the upgrade prober and its schedule are gone.
+#[test]
+fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
+    let call = "DirectIntent::Probe)";
+    let mut sites = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        for line in tunlion_source_scan::production(&text).lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains(call) {
+                sites.push(format!("{rel}: {t}"));
+            }
+        }
+    }
+    assert_eq!(
+        sites,
+        vec!["crates/filament-peerloop/src/conn/path_prober.rs: self.start_direct_inner(&pid, &name, &secret, DirectIntent::Probe).await;".to_string()],
+        "a probe is started outside tick_path_prober"
+    );
+    let src = tunlion_source_scan::source!("path_prober.rs");
+    let start = src.find("pub(crate) async fn tick_path_prober(").expect("tick_path_prober");
+    let rest = &src[start..];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of tick_path_prober")];
+    assert!(
+        body.contains("!self.direct_pending.contains_key(&pid)") && body.contains("path_probe_refused.insert("),
+        "tick_path_prober does not record a probe that armed nothing"
+    );
+}
+
 /// An interface change is reported to the loop once, and an unchanged set is
 /// not a change.
 #[tokio::test]
@@ -11195,4 +11308,695 @@ async fn a_lan_link_toward_a_device_that_holds_a_session_is_refused() {
         sink.as_ref(),
     );
     assert!(!lan2.is_dead() && conn.direct_pending.contains_key("sid-lan2"), "a device with no session lost its LAN link");
+}
+
+/// A dropped link whose transport already ended owes its peer no close: it is
+/// closed and released at once. Held for DROP_CLOSE_GRACE, a direct link's
+/// transport kept its endpoint and UDP socket open two seconds past the
+/// link's end (idle-cpu gate I3).
+#[tokio::test]
+async fn a_dropped_link_on_an_ended_transport_is_released_at_once() {
+    let t = FakeQuic::dead();
+    close_dropped_link(direct_link("sid-1", "x", "x", t.clone()));
+    tokio::task::yield_now().await;
+    assert_eq!(Arc::strong_count(&t), 1, "the close grace still holds a transport that ended");
+    assert_eq!(t.closes.load(Ordering::Relaxed), 1, "the ended transport was not closed");
+}
+
+/// A dropped link on a live transport still gets the grace: its last frame is
+/// delivered before the close.
+#[tokio::test]
+async fn a_dropped_link_on_a_live_transport_keeps_the_close_grace() {
+    let t = FakeQuic::live();
+    close_dropped_link(direct_link("sid-1", "x", "x", t.clone()));
+    tokio::task::yield_now().await;
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
+    assert!(Arc::strong_count(&t) > 1, "the grace does not hold the live transport");
+}
+
+/// A sid that left signaling cannot be reached again (its signals are
+/// refused): a direct attempt still in flight toward it ends at its
+/// departure, without the WebRTC fallback that would only build toward a sid
+/// that left (a peer connection and an upgrade prober per departed sid).
+#[tokio::test]
+async fn a_departed_sids_direct_attempt_ends_without_a_fallback() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    expired_direct_pending(&mut conn, "sid-gone", Instant::now());
+    conn.on_known_peer_left(&json!({ "id": "sid-gone", "channel": CH }));
+    assert!(!conn.direct_pending.contains_key("sid-gone"), "the attempt outlived its sid's departure");
+    assert!(conn.expired_direct().is_empty(), "a fallback toward a sid that left");
+}
+
+/// A link whose transport ended, to a sid that already left, is retired and
+/// not redialled: the departure is recorded on the link before its verdict
+/// edge, and a dial toward that sid could only fall back to a build toward it.
+#[tokio::test]
+async fn an_ended_link_to_a_departed_sid_is_retired_without_a_redial() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let t: Arc<dyn Transport> = FakeQuic::dead();
+    let mut link = direct_link("sid-left", "x", "user@x", t);
+    link.expected_secret = Some((FLEET_LINK_NAME.to_string(), "rv".to_string()));
+    conn.direct_ok = true;
+    conn.links.insert("sid-left".into(), link);
+    conn.on_known_peer_left(&json!({ "id": "sid-left", "channel": CH }));
+    conn.observe_heartbeats();
+    conn.redial_pid("sid-left").await;
+    assert!(!conn.links.contains_key("sid-left"), "the ended link was not retired");
+    assert!(!conn.direct_pending.contains_key("sid-left"), "a sid that left was redialled");
+}
+
+/// A cold direct adoption that replaced a live path waits for the old path
+/// to go quiet (up to `RELEASE_BOUND`, 30 s). The new link's transport
+/// belongs to the link: the waiter held it to its end once, so a new link
+/// that ended in the meantime kept its endpoint and UDP socket for up to 30 s
+/// (idle-cpu I3: freed 30.05 s after the link ended, bound 3.04 s). Here the
+/// new link ends while the waiter runs: nothing but the link held it.
+#[tokio::test]
+async fn retiring_a_replaced_path_does_not_hold_the_new_link() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let next = FakeQuic::live();
+    let old = FakeQuic::flowing();
+    conn.links.insert("sid-1".into(), direct_link("sid-1", "peer", "peer", next.clone()));
+    let retiring = super::stall::RetiringLink {
+        transport: Some(old.clone()),
+        peer: None,
+        source: net::SourceId::next(),
+    };
+    conn.retire_replaced_path("sid-1", retiring);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    conn.links.remove("sid-1");
+    assert_eq!(Arc::strong_count(&next), 1, "the retiring path's waiter still holds the new link's transport");
+    assert!(Arc::strong_count(&old) > 1, "the old path was released before it went quiet");
+}
+
+#[cfg(feature = "sim")]
+fn retiring_link(t: Arc<dyn Transport>) -> super::stall::RetiringLink {
+    super::stall::RetiringLink {
+        transport: Some(t),
+        peer: None,
+        source: net::SourceId::next(),
+    }
+}
+
+/// Let the waiter's tasks run up to `secs` of paused time.
+#[cfg(feature = "sim")]
+async fn run_for(secs: u64) {
+    for _ in 0..secs * 10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// A replaced path that no session rides and that carries none of the
+/// peer's stream data is released at once, whatever else crosses it. Its
+/// heartbeats and keepalives kept its idle time near zero, so a quiet test on
+/// traffic in general never read it idle and it was always held to
+/// RELEASE_BOUND (30 s), with its peer connection and sockets.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_nothing_rides_is_released_at_once() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    conn.retire_replaced_path("sid-q", retiring_link(old.clone()));
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path nothing rides was held past its close grace");
+}
+
+/// A session that stayed on the replaced path keeps it: the path is
+/// released only once that session no longer rides it.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_a_session_still_rides_is_kept() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let session = crate::l2::warm_send::ride("sid-r", old.clone());
+    conn.retire_replaced_path("sid-r", retiring_link(old.clone()));
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a session that still rides it");
+    drop(session);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the session ended");
+}
+
+/// A peer's sid leaves while a redial toward it is on the way: the redial
+/// builds nothing. Its link was gone when the leave came, so nothing marked
+/// the departure on a link, and a rebuild from a bare `{id, name}` built a
+/// WebRTC link toward a sid that could never answer; the link held its peer
+/// connection for the life of the daemon (I3 on build-1, run 12). A build is
+/// made only from a roster entry (`roster_info_to_build`). Restated for the
+/// durable session (owner decision 7): the redial came from the relay
+/// commitment, which is gone; the outcome holds for any dial toward the sid.
+#[tokio::test]
+async fn a_redial_builds_nothing_for_a_sid_that_left() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    })).await;
+    conn.direct_ok = true;
+    let pid = "sid-left-before-redial";
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "user@x", "uid": "uid-x", "channel": "ch-x" }));
+    assert!(conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" })), "premise: the entry went");
+    conn.start_direct(pid, "pair-secret").await;
+    assert!(!conn.links.contains_key(pid), "a link was built toward a sid that left");
+    assert!(!conn.builds.builds.contains_key(pid), "a build is in flight toward a sid that left");
+}
+
+/// A stuck link whose rebuild is declined (its intent was revoked, so
+/// `prepare_build` refuses) ends its ladder: the rung either
+/// rebuilds or ends, never neither. The declined rung used to leave the
+/// link with its watchdog spent and no retry scheduled, so a link that never
+/// proved its peer held its peer connection until shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn a_declined_rebuild_ends_the_stuck_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-stuck-committed";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "premise: a retry is scheduled");
+    // Its intent was revoked, so `prepare_build` declines the rebuild (the
+    // relay commitment that declined it before is gone, owner decision 7).
+    conn.builds.revoked_peers.insert(pid.into(), super::builds::RetiredIntent { generation: g, at: Instant::now() });
+    conn.on_retry_due(pid, g).await.unwrap();
+    assert!(!conn.builds.builds.contains_key(pid), "premise: the rebuild was declined");
+    assert!(!conn.links.contains_key(pid), "the stuck link outlived its declined rebuild");
+    assert!(!conn.builds.stuck_retry.contains_key(pid), "the ladder is still scheduled");
+}
+
+/// fleet_mixed step 13: a device on a new build exec'd to one of the owner's
+/// devices still on the old build and was told "offline". The old device
+/// refused the link with a version reason, before any proof, so the refusal
+/// was held unattributed and no verb could read it as that device's answer.
+/// Who a refusal belongs to is one decision: a proved key; else the pairing
+/// record this end dialed; else, on the owner's fleet channel, only the name
+/// the peer claims there; else nothing.
+#[tokio::test]
+async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed() {
+    let host = TestHost { devices: vec![("laptop".into(), "pair-secret".into())], fleet_rv: true, ..Default::default() };
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
+    let pair = ("laptop".to_string(), "pair-secret".to_string());
+    assert_eq!(conn.refusal_owner("sid-p", Some(&pair)), crate::conn::RefusalOwner::Dialed(key_of("laptop")));
+    let fleet = (crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".to_string());
+    assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown, "no presence: nothing claimed");
+    conn.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c", "uid": "cli-r-0c0c0c0c-1" }));
+    assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Claimed("dev-c".into()));
+    // A secret that is no record's names nobody, unless the peer is known on
+    // the fleet channel, where it is a claim like any fleet-shaped link's.
+    let stray = ("x".to_string(), "no-such-secret".to_string());
+    assert_eq!(conn.refusal_owner("sid-s", Some(&stray)), crate::conn::RefusalOwner::Unknown);
+    conn.roster.insert("sid-s".into(), json!({ "id": "sid-s", "name": "alpha" }));
+    assert_eq!(conn.refusal_owner("sid-s", None), crate::conn::RefusalOwner::Claimed("alpha".into()));
+    // A device in no fleet holds no claims.
+    let (mut lone, _far2, _rx2) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    lone.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c" }));
+    assert_eq!(lone.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown);
+
+    let why = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+    let dialed = crate::conn::HeldRefusal::on(None, None, why.into(), 5, None).owned_by(crate::conn::RefusalOwner::Dialed(key_of("laptop")));
+    assert_eq!((dialed.key.as_deref(), dialed.dialed), (Some(hex::encode(key_of("laptop")).as_str()), true));
+    let claimed = crate::conn::HeldRefusal::on(None, Some("cli-r-0c0c0c0c-1"), why.into(), 5, None)
+        .owned_by(crate::conn::RefusalOwner::Claimed("dev-c".into()));
+    assert_eq!((claimed.key.as_deref(), claimed.claimed.as_deref()), (None, Some("dev-c")));
+    let listed = crate::daemon_ctl::refused_json(
+        &[("cli-r-0c0c0c0c-1 (unverified)".to_string(), claimed.clone()), ("laptop".to_string(), dialed)].into_iter().collect(),
+        &[],
+    );
+    assert_eq!(listed[0]["by"], "claimed");
+    assert_eq!(listed[0]["claimed"], "dev-c");
+    assert_eq!(listed[1]["by"], "dialed");
+    // The device that claimed the name links proven under it, from another
+    // install too: the claim is answered, the refusal is gone.
+    let proven = crate::conn::ProvenPeer { name: "dev-c".into(), key: Some("ab".repeat(32)), install: Some("99999999".into()) };
+    assert!(!crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&proven)));
+    let other = crate::conn::ProvenPeer { name: "dev-b".into(), key: Some("cd".repeat(32)), install: None };
+    assert!(crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&other)));
+}
+
+/// A WebRTC offer arriving on a direct link builds nothing beside it,
+/// relay-only or not. Read as a rescue, the peer's ordinary establishment
+/// offer (its WebRTC build that lost the race to the direct connection,
+/// delivered after this end adopted the direct one) built an answering relay
+/// for a peer connection the peer had already freed; that relay replaced the
+/// healthy direct link once it went idle, and the device read offline until
+/// a fresh link came up (mesh-matrix fleet_mixed step 18, userspace lane).
+/// Restated for the durable session (owner decision 7): the relay is a path
+/// of the session, never a second link, so even the peer's relay-only offer
+/// builds nothing, and the direct link stays.
+#[tokio::test(flavor = "current_thread")]
+async fn no_offer_builds_a_relay_beside_the_direct_link() {
+    for relay_only in [false, true] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-offer-beside-direct";
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", FakeQuic::flowing()));
+        conn.observe_heartbeats();
+        conn.observe_heartbeats();
+        let before = conn.links[pid].transport_id;
+        let mut offer = json!({ "type": "description", "pc": 2, "description": { "type": "offer", "sdp": "" } });
+        if relay_only {
+            offer["relay_only"] = json!(true);
+        }
+        test_inline::set(false);
+        let _ = conn.ensure_responder(pid, &offer).await;
+        test_inline::set(true);
+        assert!(
+            !conn.builds.builds.contains_key(pid) && !conn.builds.build_deferred.contains_key(pid),
+            "relay_only={relay_only}: an answering relay build beside the direct link"
+        );
+        assert!(conn.links[pid].direct, "the direct link stays");
+        assert_eq!(conn.links[pid].transport_id, before, "relay_only={relay_only}: the direct link was replaced");
+    }
+}
+
+/// The overlay route rides a link's transport, identified by its
+/// `transport_id`. A direct connection adopted in place on a link whose WebRTC
+/// transport already carried the route is a new transport, so the route
+/// moves onto it. It kept the WebRTC transport's id, so the route stayed on
+/// the transport the adoption replaced, which then closed: the device was
+/// unreachable over the overlay while its link was Up. Which happened first
+/// (the WebRTC link carrying the route, or the direct adoption) decided it
+/// (mesh-matrix fleet_mixed step 11, upgrade b, user lane).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn a_direct_adopted_in_place_carries_the_overlay_route() {
+    use crate::recv::l3_route::{plan, RouteState};
+    let host = Arc::new(TestHost { devices: vec![("peer".into(), "pair-secret".into())], ..TestHost::default() });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-route-adopt";
+    let key = key_of("peer");
+    let webrtc: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    let mut link = relay_link(pid, "peer", "peer", webrtc.clone());
+    link.announced_device_pub = Some(key);
+    conn.links.insert(pid.into(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let bound: std::collections::HashMap<String, [u8; 32]> = [(pid.to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    let moves = plan(&conn, &bound, &mut st);
+    assert_eq!(moves.len(), 1, "premise: the WebRTC link carries the route");
+    assert!(Arc::ptr_eq(&moves[0].t, &webrtc));
+    st.installed(&moves[0]);
+    let before = conn.links[pid].transport_id;
+
+    // The direct connection wins after that and is adopted onto the same pid.
+    let attempt = net::AttemptId::next();
+    conn.direct_pending.insert(pid.into(), direct_pending_with(attempt, ("peer", "pair-secret")));
+    let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+    assert!(matches!(conn.adopt_direct(pid, quic.clone(), "direct-quic"), DirectAdoption::Adopted { .. }));
+    conn.links.get_mut(pid).unwrap().announced_device_pub = Some(key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let moves = plan(&conn, &bound, &mut st);
+    assert!(
+        moves.iter().any(|m| m.pid == pid && Arc::ptr_eq(&m.t, &quic)),
+        "the route stayed on the transport the adoption replaced"
+    );
+    assert_ne!(conn.links[pid].transport_id, before, "a transport adopted in place kept the id of the one it replaced");
+}
+
+/// Guard: a link takes a new transport through ONE decision,
+/// `Link::carry_transport` (a different transport, a new `transport_id`); the
+/// in-place direct adoption, ChannelReady and `mark_ready` all go through it.
+/// And no offer builds a relay beside a link this end holds (owner decision
+/// 7): `ensure_responder` refuses every offer for a held link at one place.
+#[test]
+fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
+    let conn_src = tunlion_source_scan::source!("../conn.rs");
+    assert_eq!(
+        conn_src.matches("transport_id = next_transport_id()").count(),
+        1,
+        "a transport id is renewed outside Link::carry_transport"
+    );
+    assert!(!conn_src.contains("offer_rescues_direct_link"), "a decision to build a relay beside a direct link is back");
+    assert!(
+        conn_src.contains("// A peer we hold a link with gets no answering link built beside it"),
+        "ensure_responder no longer refuses an offer for a held link"
+    );
+    for (file, src) in [
+        ("conn/direct.rs", tunlion_source_scan::source!("direct.rs")),
+        ("recv/dispatch/handlers/channel_ready.rs", tunlion_source_scan::source!("../recv/dispatch/handlers/channel_ready.rs")),
+    ] {
+        assert!(!src.contains("transport_id = "), "{file} renews a transport id itself");
+        assert!(!src.contains(".transport = Some(t"), "{file} attaches a new transport without Link::carry_transport");
+    }
+}
+
+/// An idle link is not a stalled link, and a broken path is not a broken
+/// session. Restated for the durable session (owner decisions 1 and 7): no
+/// relay is built beside a CLI peer's session, idle or broken, and the stall
+/// ladder never repairs, rebuilds or moves it: every rung resumes on the
+/// session, whose warm relay path carries what its direct path cannot
+/// (`test_relay_rescues_a_blackholed_direct_data_path`). Replacing an idle
+/// healthy link with a relay that never connected took a device offline
+/// (mesh-matrix fleet_mixed step 18).
+#[tokio::test]
+async fn a_relay_never_displaces_a_session_idle_or_broken() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-idle";
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let session_t: Arc<dyn Transport> = session.clone();
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", session_t.clone()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let before = conn.links[pid].transport_id;
+    // Idle: nothing may be built beside it.
+    assert!(
+        !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+        "a relay may be built beside an idle session"
+    );
+    // Broken: this end's ladder fires on it again and again. Every rung
+    // resumes on the session; nothing is built and the link is not replaced.
+    for attempt in 0..(crate::limits::STALL_MAX_REPAIRS + 2) {
+        assert_eq!(conn.correct_stall(pid).await, Rung::Resume, "attempt {attempt}: the ladder moved the session");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "attempt {attempt}: a relay may be built beside a broken session"
+        );
+    }
+    assert!(conn.builds.builds.is_empty(), "a build beside the session");
+    assert!(!conn.direct_pending.contains_key(pid), "a repair dial beside the session");
+    assert_eq!(conn.links[pid].transport_id, before, "the session was replaced");
+    assert!(conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)));
+    assert!(!session.is_dead(), "the session was closed");
+}
+
+/// The same rule when the peer's relay lands: over a session, answering or
+/// not, the peer's relay-only offer builds nothing and the session stays
+/// (owner decision 7). Before, over an idle but answering incumbent it
+/// parked, and over one that stopped answering it installed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_relay_landing_over_a_session_builds_nothing() {
+    for answering in [true, false] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-rescue-land-idle";
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", session.clone()));
+        if answering {
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
+        }
+        let before = conn.links[pid].transport_id;
+        let offer = json!({ "type": "description", "pc": 2, "relay_only": true, "description": { "type": "offer", "sdp": "" } });
+        test_inline::set(false);
+        let _ = conn.ensure_responder(pid, &offer).await;
+        test_inline::set(true);
+        assert!(
+            !conn.builds.builds.contains_key(pid) && !conn.builds.build_deferred.contains_key(pid),
+            "answering={answering}: a relay build beside the session"
+        );
+        assert!(conn.links[pid].direct, "answering={answering}: the session was displaced");
+        assert_eq!(conn.links[pid].transport_id, before, "answering={answering}: the session was replaced");
+    }
+}
+
+/// Slow is not stalled: a direct link whose data keeps moving, each byte
+/// inside the stall threshold, with a transfer in flight, never opens a stall
+/// episode, and nothing may be built beside it (owner decision 7: no relay
+/// ever displaces it).
+#[tokio::test]
+async fn a_slow_link_that_keeps_moving_is_never_displaced() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-slow-moving";
+    let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::flowing());
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    // Slow: the last byte arrived just inside the stall threshold, and a
+    // transfer is in flight.
+    let slow = FakeQuic::with(net::stall_ms() - 1, None, true, false, false);
+    conn.links.get_mut(pid).unwrap().transport = Some(slow);
+    for pass in 0..5 {
+        conn.observe_heartbeats();
+        assert!(conn.detect_stall(pid, true, true).is_none(), "pass {pass}: a slow, moving link read as stalled");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "pass {pass}: a relay may be built beside a slow, moving link"
+        );
+        assert!(conn.links[pid].direct, "pass {pass}: a slow, moving link was displaced");
+        assert_eq!(conn.links[pid].generation, 7, "pass {pass}: a slow, moving link was replaced");
+    }
+    assert!(conn.builds.builds.is_empty(), "a build beside a slow, moving link");
+}
+
+/// Make before break for a superseded daemon link: a proven replacement
+/// retires the earlier link of that device only once no session rides it. A
+/// session already on it (here a warm send; an L2 stream is the same,
+/// `ridden`) finishes on it; the link is retired when the session ends, and a
+/// link whose replacement left is the device's link again. Retiring it at
+/// the proof cut a warm exec mid-stream (gate exec-stream W3: "link to
+/// 'boxa' died during exec", `link closed (ReplacementProven)`).
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
+    use crate::recv::dispatch::{admit_verified_fleet_hello, retire_quiet_superseded};
+    use crate::recv::fleet_bind::Standing;
+    let link = |pid: &str, key: Option<[u8; 32]>| {
+        let mut l = linked_direct(pid, "mac", "uid-mac", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = key;
+        l.trusted = false;
+        l.expected_secret = None;
+        l
+    };
+    let key = [3u8; 32];
+    let none = std::collections::HashSet::new();
+
+    // A warm send rides the earlier link.
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (old_pid, pid) = ("sid-old-ridden", "sid-new-ridden");
+    conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
+    conn.links.insert(pid.into(), link(pid, None));
+    let (tx, _answers) = tokio::sync::mpsc::unbounded_channel();
+    let session = crate::l2::warm_send::register(old_pid, &["t1".to_string()], tx);
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &none, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+        .expect("the replacement is admitted");
+    assert!(retired.is_empty(), "a link a session rides was retired at the proof: {retired:?}");
+    assert!(conn.links.contains_key(old_pid), "the session's link was cut by the replacement's proof");
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty(), "retired while the session lasts");
+    drop(session);
+    assert_eq!(retire_quiet_superseded(&mut conn, &none), [old_pid], "the session ended: the link is retired");
+    assert!(!conn.links.contains_key(old_pid));
+    assert!(conn.links.contains_key(pid), "the replacement stays");
+
+    // An L2 stream (a warm exec) rides the earlier link.
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (old_pid, pid) = ("sid-old-exec", "sid-new-exec");
+    conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
+    conn.links.insert(pid.into(), link(pid, None));
+    let exec: std::collections::HashSet<String> = [old_pid.to_string()].into_iter().collect();
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &exec, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+        .expect("the replacement is admitted");
+    assert!(retired.is_empty() && conn.links.contains_key(old_pid), "a link a stream rides was retired at the proof");
+    // The replacement leaves first: the earlier link is the device's link again.
+    conn.links.remove(pid);
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty());
+    assert!(conn.links.contains_key(old_pid), "the device's only link was retired");
+    assert!(conn.resil.superseded.is_empty(), "a link whose replacement left stayed superseded");
+}
+
+/// Guard: a superseded daemon link ends in ONE place,
+/// `retire_quiet_superseded`, which keeps a link a session rides; the proof
+/// only records what it superseded.
+#[test]
+fn a_superseded_link_ends_only_where_its_sessions_are_read() {
+    let src = tunlion_source_scan::source!("../recv/dispatch/fleet_link.rs");
+    assert_eq!(src.matches("DropReason::ReplacementProven").count(), 1, "a second path retires a superseded link");
+    let at = src.find("pub fn retire_quiet_superseded(").expect("the one decision");
+    let body = &src[at..];
+    let end = body.find("\n}\n").expect("its body");
+    assert!(body[..end].contains("DropReason::ReplacementProven"), "the retirement moved out of retire_quiet_superseded");
+    assert!(body[..end].contains("ridden.contains(") && body[..end].contains("has_live_session("), "the session check left the decision");
+}
+
+/// A superseded daemon link kept for the session riding it keeps ONLY that
+/// session. The overlay route belongs to the replacement from the proof on:
+/// a peer whose daemon restarted (SIGKILL) while an exec rode its earlier
+/// link otherwise kept routing to the dead link, the older of two links to
+/// the device, and ping by name failed after the restart
+/// (overlay-chaos-gates chaos-ping-by-name).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn the_overlay_route_moves_to_the_replacement_at_proof_while_a_session_rides_the_old_link() {
+    use crate::recv::dispatch::retire_superseded_daemon_links;
+    use crate::recv::l3_route::{plan, RouteState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str, age_s: u64| {
+        let mut l = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l.announced_device_pub = Some(key);
+        l.established_at = Some(Instant::now() - Duration::from_secs(age_s));
+        l
+    };
+    conn.links.insert("old-1".into(), link("old-1", 60));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let mut bound: std::collections::HashMap<String, [u8; 32]> = [("old-1".to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_eq!(st.routed(&key), Some("old-1"), "premise: the route rides the earlier link");
+
+    // The replacement proves the device while an exec rides the earlier link.
+    conn.links.insert("new-1".into(), link("new-1", 1));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    bound.insert("new-1".to_string(), key);
+    let ridden: std::collections::HashSet<String> = ["old-1".to_string()].into_iter().collect();
+    assert!(retire_superseded_daemon_links(&mut conn, "new-1", &key, &ridden).retired.is_empty(), "premise: the session's link is kept");
+    assert!(conn.links.contains_key("old-1"), "premise: the session's link is kept");
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_eq!(st.routed(&key), Some("new-1"), "the overlay route stayed on the superseded link the session keeps");
+}
+
+/// A link superseded by a proof is THAT link: a new link on the same pid (a
+/// new generation after a restart, a re-join or a rebuild) is not superseded.
+/// It carries the route and new placements, and the sweep never retires it.
+/// Keyed by pid alone, the mark outlived its link and the next generation on
+/// that pid was excluded from routing and retired as a replacement
+/// (pty-resume R1/R2, fuzz root-2 owned_join).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn a_new_link_on_a_superseded_pid_is_not_superseded() {
+    use crate::recv::dispatch::{retire_quiet_superseded, retire_superseded_daemon_links};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str| {
+        let mut l = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l.announced_device_pub = Some(key);
+        l
+    };
+    conn.links.insert("old-2".into(), link("old-2"));
+    conn.links.insert("new-2".into(), link("new-2"));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let ridden: std::collections::HashSet<String> = ["old-2".to_string()].into_iter().collect();
+    assert!(retire_superseded_daemon_links(&mut conn, "new-2", &key, &ridden).retired.is_empty(), "premise: kept for its session");
+    // That link ends, and a new link to the device opens on the same pid.
+    conn.drop_link("old-2", DropReason::Refused);
+    let mut fresh = link("old-2");
+    fresh.transport_id = crate::conn::next_transport_id();
+    conn.links.insert("old-2".into(), fresh);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let bound = |p: &str| (p == "old-2").then_some(key);
+    assert_eq!(l3_route_link(&conn, &key, &bound).as_deref(), Some("old-2"), "the new link on the pid was excluded as superseded");
+    let none = std::collections::HashSet::new();
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty(), "the new link on the pid was retired as superseded");
+    assert!(conn.links.contains_key("old-2"));
+}
+
+/// #892 gate F4-F6, the restart race, restated for the durable session
+/// (owner decision 7: there is no upgrade prober; a link that carries
+/// nothing yet keeps a path probe in flight, `tick_path_prober`). A link
+/// carrying a fleet binding (the fleet label over the rendezvous secret,
+/// carried from a fleet dial) is probed as a fleet dial: by the fleet label,
+/// as a fleet attempt, never by looking the secret up among the pairings,
+/// which found no record for a rendezvous secret, armed nothing, and left the
+/// device on its relay for good.
+#[tokio::test]
+async fn a_link_carrying_a_fleet_binding_is_probed_as_a_fleet_dial() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet-restart";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.establish_as(mac_entry(pid), Some(true)).await.expect("a build that carries nothing yet");
+    let link = conn.links.get_mut(pid).expect("premise: the build's link");
+    link.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+    assert!(link.transport.is_none(), "premise: the link carries nothing yet");
+    conn.tick_path_prober().await;
+    let pending = conn.direct_pending.get(pid).expect("the path prober armed no dial for the fleet binding the link carries");
+    assert!(pending.probe, "the dial is not a path probe");
+    assert!(pending.fleet, "a fleet binding was dialled as a pairing");
+    assert_eq!(pending.secret.0, crate::limits::FLEET_LINK_NAME, "the fleet binding was dialled by another name");
+}
+
+/// A probe the dial path refuses is not asked again on every pass. Here a
+/// plain (browser-style) `direct:false` hint holds back every dial, so the
+/// path probe arms nothing; asked again on the next pass, it fired four
+/// times a second for as long as the link lived (#892 gate F4-F6 logs).
+/// Restated for the durable session (owner decision 7): the upgrade prober's
+/// schedule is gone; the path prober records the refusal for the link's
+/// generation, and a new generation is asked again.
+#[tokio::test]
+async fn a_path_probe_the_dial_path_refuses_is_not_asked_again() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-refused";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.establish_as(mac_entry(pid), Some(true)).await.expect("a build that carries nothing yet");
+    conn.links.get_mut(pid).unwrap().expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false })).await;
+    assert!(conn.path_probe_binding(pid).is_some(), "premise: the link wants a probe");
+    conn.tick_path_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "premise: the hint refused the probe");
+    assert!(
+        conn.path_probe_binding(pid).is_none(),
+        "a probe that armed nothing is asked again on the next pass"
+    );
+    let log = Arc::new(crate::host::VecLog::new());
+    conn.log = log.clone() as Arc<dyn LogSink>;
+    for _ in 0..4 {
+        conn.tick_path_prober().await;
+    }
+    assert!(!conn.direct_pending.contains_key(pid));
+    assert!(log.take().is_empty(), "the refused probe was asked again");
+    // A new generation of the link is a new build: it is asked again.
+    conn.links.get_mut(pid).unwrap().generation += 1;
+    conn.direct.webrtc_only.remove(pid);
+    assert!(conn.path_probe_binding(pid).is_some(), "a new generation of the link is never probed");
+}
+
+/// A fleet binding never stands for a verified pairing, and a binding alone
+/// never moves a link. Restated for the durable session (owner decisions 5
+/// and 7): the peer's probe is no longer joined by a dial beside the link;
+/// a session gains its direct path inside the one connection, from an
+/// address the peer announced under the session key
+/// (`direct::tests::a_session_born_over_the_relay_gains_a_direct_path_once_one_answers`).
+/// So a link carrying a fleet binding gets no dial beside it, proved device
+/// key or not, and keeps its transport.
+#[tokio::test]
+async fn a_link_carrying_a_fleet_binding_gets_no_dial_beside_it() {
+    for proved in [true, false] {
+        let (mut conn, _far, _rx) = flap_conn().await;
+        let pid = "sid-fleet-carried";
+        conn.roster.insert(pid.into(), mac_entry(pid));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let session_t: Arc<dyn Transport> = session.clone();
+        let mut l = relay_link(pid, "mac", "user@mac", session_t.clone());
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+        if proved {
+            l.verified_name = None;
+            l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+        } else {
+            l.verified_name = Some("mac".into());
+        }
+        conn.links.insert(pid.into(), l);
+        conn.tick_path_prober().await;
+        conn.start_direct_fleet(pid, "fleet-rv").await;
+        assert!(!conn.direct_pending.contains_key(pid), "proved={proved}: a dial beside the session");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "proved={proved}: a build may start beside the session"
+        );
+        assert!(
+            conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)),
+            "proved={proved}: the session was replaced"
+        );
+    }
 }

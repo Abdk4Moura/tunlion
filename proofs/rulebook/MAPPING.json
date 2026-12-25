@@ -366,6 +366,7 @@
         "r_group_join",
         "r_owned_join",
         "r_legacy_join",
+        "r_cross_join",
         "r_upgrade",
         "r_owner_add",
         "r_rename",
@@ -1189,6 +1190,18 @@
           "why": "a second answer to which device a link is: two links to one device seen as two"
         }
       ]
+    },
+    "link_protocol": {
+      "says": "Do two builds link: only on one link protocol, with no compatibility mode (owner decision 2026-12-24). A peer of another version is refused at the handshake with a version reason: the direct ALPN (filament-direct/2, one offered and accepted; a mismatch is no_application_protocol, classified by handshake_refusal) and the channel key exchange's VERSION (parse refuses any other).",
+      "model": [
+        "same_build"
+      ],
+      "code": [
+        "crates/filament-transport/src/direct/handshake.rs::handshake_refusal",
+        "crates/filament-pair/src/channel.rs::parse"
+      ],
+      "guard": "crates/filament-transport/src/direct/tests.rs::an_older_build_is_refused_at_the_handshake_with_a_version_reason",
+      "second_sources": []
     }
   },
   "observations": {

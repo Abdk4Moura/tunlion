@@ -78,6 +78,12 @@ mod on {
     pub fn disable_no_offer_stop() -> bool {
         std::env::var("TUNLION_TEST_DISABLE_NO_OFFER_STOP").is_ok()
     }
+    /// Revert arm: a transport's end is not a retire edge, so a link whose
+    /// transport ended stays held until a replacement or the upkeep sweep
+    /// (gate 18b's baseline, the reconnect-always ladder).
+    pub fn disable_end_retire() -> bool {
+        std::env::var("TUNLION_TEST_DISABLE_END_RETIRE").is_ok()
+    }
     /// Two-machine rig: the digest reconcile keeps a departed sid's link, so
     /// the stuck-link ladder is what ends it (the production shape).
     pub fn keep_digest_absent_links() -> bool {
@@ -388,6 +394,10 @@ mod off {
     }
     #[inline]
     pub fn disable_no_offer_stop() -> bool {
+        false
+    }
+    #[inline]
+    pub fn disable_end_retire() -> bool {
         false
     }
     #[inline]

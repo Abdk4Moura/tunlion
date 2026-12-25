@@ -14,8 +14,11 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
-use filament_peerloop::l3::tun::utun_helper::{installed, BINARY, LABEL, PLIST, SOCKET};
+use super::helper_serves::{installed_helper_serves, LoadedHelper};
+
+use filament_peerloop::l3::tun::utun_helper::{installed, launchd_sockets, BINARY, LABEL, PLIST, SOCKET};
 use tunlion_access::Prefix;
 
 /// The helper's stderr, written by launchd.
@@ -134,10 +137,11 @@ pub(crate) fn plist(owner: u32, protocol: u32, allow: &[Prefix]) -> String {
   <array>{args}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>{LOG}</string>
+{sockets}  <key>StandardErrorPath</key><string>{LOG}</string>
 </dict>
 </plist>
-"#
+"#,
+        sockets = launchd_sockets(owner)
     )
 }
 
@@ -215,24 +219,64 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
-    // A socket left by the previous helper must not count as the new one up.
+    // A socket a protocol 3 helper bound itself must not stand where launchd
+    // binds the new one.
     let _ = std::fs::remove_file(SOCKET);
-    run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
-    for _ in 0..50 {
-        if Path::new(SOCKET).exists() {
-            crate::render::utun_helper_installed(BINARY, owner, SOCKET);
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // Listen for the helper's word before loading it, so no post is missed.
+    let mut loaded = Loaded::expect()?;
+    crate::platform::launchd::replace("system", LABEL, PLIST).map_err(anyhow::Error::msg)?;
+    // `bootstrap` returns before launchd creates the socket: the helper
+    // answering on it decides, within launchd's own bound.
+    let deadline = Instant::now() + crate::platform::launchd::GONE_WITHIN;
+    installed_helper_serves(&mut loaded, deadline).map_err(|why| anyhow::anyhow!("loaded {PLIST}, but {why}; see {LOG}"))?;
+    crate::render::utun_helper_installed(BINARY, owner, SOCKET);
+    Ok(())
+}
+
+/// The helper launchd just loaded, on this Mac: the posts of
+/// [`filament_peerloop::l3::tun::utun_helper::SERVING_NOTE`], its socket and
+/// its log.
+struct Loaded {
+    posts: std::sync::mpsc::Receiver<()>,
+    /// The log's length before the load: what the helper writes after it is
+    /// this helper's.
+    log_from: u64,
+}
+
+impl Loaded {
+    fn expect() -> Result<Self> {
+        let (tx, posts) = std::sync::mpsc::channel();
+        filament_peerloop::l3::tun::utun_helper::watch_serving(move || tx.send(()).is_ok())?;
+        let log_from = std::fs::metadata(LOG).map(|m| m.len()).unwrap_or(0);
+        Ok(Self { posts, log_from })
     }
-    bail!("loaded {PLIST}, but {SOCKET} did not appear; see {LOG}")
+}
+
+impl LoadedHelper for Loaded {
+    fn posted(&mut self, deadline: Instant) -> bool {
+        self.posts.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
+    }
+
+    fn answer(&mut self, deadline: Instant) -> std::result::Result<String, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the install bound passed".into());
+        }
+        filament_peerloop::l3::tun::utun_helper::first_answer(left)
+    }
+
+    fn last_words(&mut self) -> Option<String> {
+        let text = std::fs::read(LOG).ok()?;
+        // A log shorter than before was replaced: all of it is this helper's.
+        let new = text.get(self.log_from as usize..).unwrap_or(&text[..]);
+        String::from_utf8_lossy(new).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+    }
 }
 
 /// Root: unload and delete everything `install` created.
 fn uninstall() -> Result<()> {
     require_root()?;
-    let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    crate::platform::launchd::unload(&format!("system/{LABEL}")).map_err(anyhow::Error::msg)?;
     // The helper removes its DNS keys on SIGTERM; remove them here as well
     // (removing an absent key is not an error), so none outlives it.
     if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {

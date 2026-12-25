@@ -441,10 +441,12 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(tun: Arc<dyn TunDevice>) -> Endpoint {
-        let name = tun.name().to_string();
+    /// `None`: no device yet (a kernel open the device's owner refused);
+    /// overlay health opens it.
+    fn new(tun: Option<Arc<dyn TunDevice>>) -> Endpoint {
+        let name = tun.as_ref().map(|t| t.name().to_string()).unwrap_or_default();
         Endpoint {
-            tun: tokio::sync::RwLock::new(Some(tun)),
+            tun: tokio::sync::RwLock::new(tun),
             name: std::sync::RwLock::new(name),
         }
     }
@@ -703,11 +705,20 @@ impl L3 {
             )?);
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
-        let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+        let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
+            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
+                Ok(t) => (Some(t), None),
+                Err(e) if kernel_open_failure_is_final(tun::device_from_helper()) => return Err(e),
+                Err(e) => {
+                    log.critical(&format!(
+                        "  ! no kernel overlay yet: {e:#}. It opens when the network helper serves it."
+                    ));
+                    (None, None)
+                }
+            },
             L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
-                Ok(t) => (t, None),
+                Ok(t) => (Some(t), None),
                 Err(e) => {
                     log.say(&format!(
                         "  {} no kernel TUN: {}",
@@ -719,13 +730,13 @@ impl L3 {
                          no host firewall, and WireGuard cannot be used",
                         log.paint(Tone::Dim, "·")
                     ));
-                    open_netstack()?
+                    open_netstack().map(|(t, ns)| (Some(t), ns))?
                 }
             },
         };
         let userspace = netstack.is_some();
+        let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
-        let endpoint_alive = Arc::new(AtomicBool::new(true));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
@@ -796,6 +807,14 @@ impl L3 {
         // The single health owner lives only as long as the endpoint (weak
         // backend); the startup check runs after the endpoint is built.
         let _ = health_owner.spawn(Arc::downgrade(&l3));
+        #[cfg(target_os = "macos")]
+        if !userspace && tun::device_from_helper() {
+            let weak = Arc::downgrade(&l3);
+            let watched = tun::utun_helper::watch_serving(move || weak.upgrade().map(|l3| l3.helper_serving()).is_some());
+            if let Err(e) = watched {
+                l3.log.critical(&format!("  ! the overlay cannot watch for the network helper: {e:#}"));
+            }
+        }
         l3.health.request();
         Ok(l3)
     }
@@ -964,6 +983,14 @@ impl L3 {
     pub fn l3_live(&self) -> bool {
         self.endpoint_alive.load(Ordering::Relaxed)
             && self.netstack.as_ref().map_or(true, |ns| ns.poll_task_running())
+    }
+
+    /// The network helper is serving (its socket appeared): an overlay
+    /// without a live endpoint asks health to open it.
+    pub fn helper_serving(&self) {
+        if !self.l3_live() {
+            self.health.request();
+        }
     }
 
     /// Queue the single overlay health owner to re-check owned OS state.
@@ -1850,6 +1877,15 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
+/// Is a refused kernel open final for this daemon's life? Where the daemon
+/// creates the device itself, its own rights decide, and they do not change
+/// while it runs. Where the macOS network helper hands it over, what the
+/// helper refused (it was not loaded, being replaced, still detaching an old
+/// utun) clears when the helper serves again. Pure.
+fn kernel_open_failure_is_final(device_from_helper: bool) -> bool {
+    !device_from_helper
+}
+
 async fn open_kernel(
     cidr: &str,
     mtu: u32,
@@ -2798,7 +2834,7 @@ mod tests {
         use super::*;
         let (health, _owner) = health::channel(std::sync::Arc::new(crate::host::NoLog));
         std::sync::Arc::new(L3 {
-            endpoint: std::sync::Arc::new(Endpoint::new(tun)),
+            endpoint: std::sync::Arc::new(Endpoint::new(Some(tun))),
             reader: tokio::sync::Mutex::new(None),
             cidr: "fdf1:1af7:c30d::1/128".into(),
             mtu: 1280,
@@ -2834,6 +2870,32 @@ mod tests {
             _gate_refresher: None,
             access: std::sync::Arc::new(super::HostAccess::default),
         })
+    }
+
+    /// A kernel open refused at start is final only where the daemon creates
+    /// the device with rights that do not change while it runs. Where the
+    /// macOS network helper hands it over, the helper restarting, being
+    /// replaced or still detaching an old utun clears the cause: the overlay
+    /// starts without an endpoint instead of being disabled for the daemon's
+    /// life.
+    #[test]
+    fn a_refused_kernel_open_is_final_only_where_the_daemon_owns_the_device() {
+        assert!(super::kernel_open_failure_is_final(false));
+        assert!(!super::kernel_open_failure_is_final(true));
+    }
+
+    /// The helper starting to serve is the event that clears a refusal: an
+    /// overlay without a live endpoint asks overlay health to open it, and a
+    /// live one is left alone.
+    #[tokio::test]
+    async fn the_helper_serving_wakes_health_only_for_a_missing_endpoint() {
+        let l3 = test_l3_with_tun(std::sync::Arc::new(DeadTun), None);
+        let before = l3.health.requests();
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before, "a live endpoint is not reopened");
+        l3.endpoint_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before + 1, "the missing endpoint was not opened when the helper came up");
     }
 
     struct DeadTun;
@@ -3143,14 +3205,14 @@ mod tests {
         let helper = super::tun::utun_helper::HelperClient::spawn_with(|op| {
             if let super::tun::utun_helper::HelperOp::Open { reply, .. } = op {
                 let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+                let _ = reply.send(Ok(super::tun::utun_helper::Opened::unended(sock.into(), "utun99")));
             }
         });
-        let (_fd, name) = helper
+        let opened = helper
             .open("fd00::1/128", 1280)
             .await
             .expect("helper open inside tokio runtime");
-        assert_eq!(name, "utun99");
+        assert_eq!(opened.name, "utun99");
     }
 
     #[cfg(unix)]

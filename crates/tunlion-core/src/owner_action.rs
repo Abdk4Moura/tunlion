@@ -416,7 +416,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         OwnerActionKind::Never => {
             let word = req.verb.clone().unwrap_or_default();
             let verb = use_verb(&word).ok_or_else(|| CoreError::Usage(format!("unknown verb '{word}': expected files, folders or shell")))?;
-            let object = Object::Never { device, verb };
+            let object = Object::Never { who: tunlion_objects::Grantee::All, verb, on: tunlion_objects::Target::Device(device) };
             let names = Names::for_objects([&object], |dk| owner_key::record_name(dir, dk));
             let screen = OwnerActionScreen {
                 title: format!("Never {} on {shown}", word.trim().to_ascii_lowercase()),

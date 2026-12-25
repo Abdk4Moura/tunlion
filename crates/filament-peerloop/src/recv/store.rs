@@ -18,8 +18,8 @@
 //!   record-merge rules (`upsert_peer_record`, `refuse_unowned_rewrite`,
 //!   `free_device_name`, `insert_new_peer_record`, `place_joined_owner`);
 //! * the store reads used by the dispatch and by identity resolution
-//!   (`device_cert_for`, `device_cert_valid_for`, `devices_find_by_device_pub`,
-//!   `device_cert_revoked`, `devices_load`, `any_shell_grant`, `devices_info`);
+//!   (`device_cert_for`, `devices_find_by_device_pub`,
+//!   `device_cert_revoked`, `devices_load`, `any_shell_grant`);
 //! * the store mutations behind the `RecvStore` port (`devices_touch`,
 //!   `devices_remove`, `devices_sweep_lapsed`, `mark_lapsed_now`,
 //!   `mark_bounded_cap_source`, `promote_provisional_identity`, the capability
@@ -71,7 +71,7 @@ pub use records::{
     principal_revoked, record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
-    record_cert, record_key, record_key_hex, record_label, record_user_key_hex, set_record_label, LABEL_FIELD,
+    record_cert, record_facts, recorded_overlays, RecordFacts, record_key, record_key_hex, record_label, record_user_key_hex, set_record_key, set_record_label, LABEL_FIELD,
 };
 
 /// The device store's file name, relative to the root.
@@ -1195,18 +1195,6 @@ impl DeviceStore {
             .and_then(|d| DeviceCert::from_json(&d["deviceCert"]))
     }
 
-    /// The certificate stored for `name` IF it is still valid right now.
-    pub fn device_cert_valid_for(&self, name: &str) -> Option<DeviceCert> {
-        self.device_cert_for(name)
-            .filter(|c| c.verify(now_secs()).is_ok())
-    }
-
-    pub fn device_record_exists(&self, name: &str) -> bool {
-        self.devices_records()
-            .iter()
-            .any(|d| record_label(&d) == Some(name))
-    }
-
     pub fn device_name_for_pub(&self, device_pub: &[u8; 32]) -> Option<String> {
         let key = hex::encode(device_pub);
         self.devices_records()
@@ -1516,16 +1504,6 @@ impl DeviceStore {
         })
     }
 
-    /// Read the `lastSeen` timestamp and overlay addresses for a known device.
-    pub fn devices_info(&self, name: &str) -> Option<(u64, Option<String>, Option<String>)> {
-        let arr = self.devices_records();
-        let d = arr.iter().find(|d| record_label(&d) == Some(name))?;
-        let last_seen = d["lastSeen"].as_u64();
-        let v6 = d["overlayV6"].as_str().map(|s| s.to_string());
-        let v4 = d["overlayV4"].as_str().map(|s| s.to_string());
-        Some((last_seen.unwrap_or(0), v6, v4))
-    }
-
     /// Sweep the device store for lapsed delegated records. Returns how many
     /// records newly lapsed, plus how many ended records were removed: an
     /// ephemeral device whose lease or offline budget is over, and (on a
@@ -1576,14 +1554,6 @@ impl DeviceStore {
             }
             Ok(())
         })
-    }
-
-    /// Whether `name`'s key must be proven on each link (see
-    /// [`devices_mark_proves_key`](Self::devices_mark_proves_key)).
-    pub fn device_proves_key(&self, name: &str) -> bool {
-        self.devices_records()
-            .iter()
-            .any(|d| record_label(&d) == Some(name) && d["provesKey"].as_bool() == Some(true))
     }
 
     /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
@@ -2143,9 +2113,6 @@ mod port_impl {
             DeviceStore::read_snapshot_paths(self)
         }
 
-        fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
-            self.devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
-        }
         fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
             DeviceStore::sibling_dial_targets(self, now)
         }

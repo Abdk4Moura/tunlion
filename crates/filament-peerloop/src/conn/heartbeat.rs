@@ -238,8 +238,22 @@ impl Conn {
             // open (`down_retires_link`): nothing is built beside it
             // (`resilience::may_build_link`).
             Liveness::Down if self.down_retires_link(pid) => {
+                // A sid whose leave was deferred while its link still flowed
+                // has left: the transport's end completes that departure,
+                // through the deferred-leave reaper and the peer-left handler
+                // (a transfer's partial parked for its resume, the rejoin
+                // window), not through a retire and a redial.
+                if self.digest.deferred_left.contains_key(pid) {
+                    self.reap_deferred();
+                    return;
+                }
+                // A sid that already left (`on_known_peer_left` marked its
+                // link) is retired and not redialled: its signals are refused,
+                // so a dial could only fall back to a build toward it.
+                let departed = self.builds.departed.contains(pid);
                 self.log.debug(&format!(
-                    "heartbeat: link {pid} down; retiring it and redialling direct"
+                    "heartbeat: link {pid} down; retiring it{}",
+                    if departed { " (its sid left)" } else { " and redialling direct" }
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
                 // A path probe in flight for the dropped link has nothing
@@ -248,7 +262,7 @@ impl Conn {
                 if self.direct_pending.get(pid).is_some_and(|p| p.probe) {
                     let _ = self.take_direct_pending(pid);
                 }
-                if let Some(binding) = binding {
+                if let Some(binding) = binding.filter(|_| !departed) {
                     self.redial_direct(pid, &binding).await;
                 }
             }

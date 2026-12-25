@@ -25,6 +25,12 @@ pub struct ResilienceState {
     /// is in flight, so a single stall can't re-fire the ladder every tick while
     /// a repair is converging. Reset once the link starts flowing again.
     pub stall_repairs: SimHashMap<String, StallState>,
+    /// Earlier daemon links a proven replacement superseded, by pid: the
+    /// exact links (`recv::dispatch::supersede`, `Conn::is_superseded`).
+    pub superseded: SimHashMap<String, crate::conn::Supersession>,
+    /// Links whose last path probe the dial path refused, by pid, with the
+    /// link generation it was refused for (`Conn::path_probe_binding`).
+    pub path_probe_refused: SimHashMap<String, u32>,
     /// Replaced paths a link is still draining, by source, until released:
     /// what the peer sent on the old transport before the link moved is still
     /// this link's (`source_current`), and so is the binding it arrived on.
@@ -655,19 +661,33 @@ impl Conn {
 /// A replaced path is released at this bound, whatever still rides it.
 const RELEASE_BOUND: Duration = Duration::from_secs(30);
 
-/// Release a replaced path once it is quiet, or at `RELEASE_BOUND`: what the
-/// peer queued on it before the replacement is still read (`draining`), so it
-/// is closed only once nothing crossed it for a round trip's second.
-async fn release_retiring_when_quiet(retiring: RetiringLink) {
+/// Release a replaced path once no session rides it, or at `RELEASE_BOUND`:
+/// what the peer queued on it before the replacement is still read
+/// (`draining`), and releasing it while a send still rode it cut that send
+/// (`retiring_path_ridden`).
+async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        let quiet = Duration::from_secs(1);
-        while Instant::now() < until && !t.is_dead() && t.idle_ms() < quiet.as_millis() as u64 {
-            // allowance: time (quiet is time since the last byte crossed the replaced path)
+        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t) {
+            // allowance: time (a session riding the replaced path is read each pass)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     Self::release_retiring(retiring);
+}
+
+/// Does a session still ride the replaced path `t` of link `pid`? One of
+/// ours that started on it and still runs (`warm_send::rides`), or the
+/// peer's: its stream data arrived on `t` within the last second (a round
+/// trip's second, as the quiet wait read it). Heartbeats and keepalives are
+/// no session: read as traffic in general they kept the path from ever being
+/// idle, and every replaced path was held to RELEASE_BOUND.
+fn retiring_path_ridden(pid: &str, t: &Arc<dyn Transport>) -> bool {
+    let window = Duration::from_secs(1);
+    crate::l2::warm_send::rides(pid, t)
+        || t.data_received_at_ms().is_some_and(|at| {
+            filament_transport::clock::now_ms().saturating_sub(at) < window.as_millis() as u64
+        })
 }
 
 /// Release a replaced transport+peer: mark the peer closed and close both
@@ -691,8 +711,10 @@ fn release_retiring(retiring: RetiringLink) {
 
 /// Retire the live path a cold direct adoption just replaced (two sessions
 /// dialled at once, `link_arbiter`): keep reading it while it drains
-/// (`source_current`), then close it once it is quiet.
+/// (`source_current`), then close it once no session rides it. The new path
+/// belongs to its link: nothing here holds it.
 pub(super) fn retire_replaced_path(&mut self, pid: &str, retiring: RetiringLink) {
+    let who = pid.to_string();
     self.resil
         .draining
         .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
@@ -707,7 +729,7 @@ pub(super) fn retire_replaced_path(&mut self, pid: &str, retiring: RetiringLink)
         },
     );
     tokio::spawn(async move {
-        Self::release_retiring_when_quiet(retiring).await;
+        Self::release_retiring_when_quiet(&who, retiring).await;
         released.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }

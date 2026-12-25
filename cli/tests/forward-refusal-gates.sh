@@ -74,7 +74,7 @@ access_pair "$DA" alpha "$WORK/charlie" charlie || fixture_die "setup: pairing a
 # alpha (expose: the store publishes them and grants the named peer connect);
 # charlie shares nothing. Rule 6 excludes localhost from LAN-like reach, so an
 # unshared localhost port is refused. bravo is not explicit-only, charlie is.
-for p in 39777 39998; do
+for p in 19787 19988; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
   # design); the store reads the saved binding.
   env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" --peer "$(access_key "$DA")" >"$WORK/expose-$p.log" 2>&1
@@ -136,18 +136,19 @@ start_acceptor_l2() {
   fi
 }
 
-# $1 = local port, $2 = remote port, $3 = curls to make (default 1). Leaves the
+# $1 = the gate, $2 = remote port, $3 = curls to make (default 1). The local
+# port is the kernel's (`--lport 0`, read back by listen_port). Leaves the
 # log in $WORK/fwd-$1.log. FORWARD_EXITED/FWD_RC/FWD_SECS record a forward that
 # ended by itself before listening (the fail-fast refusal of gate A).
 run_forward() {
-  local lport="$1" rport="$2" ncurl="${3:-1}"
+  local gate="$1" rport="$2" ncurl="${3:-1}" lport=""
   # Reset every per-run result: a forward that never listens sets none of
   # them, and under `set -u` a gate reading a stale or unset one aborted the
   # whole suite instead of reporting that the forward never came up.
   FORWARD_UP=0; FORWARD_EXITED=0; FWD_RC=""; FWD_SECS=""; CURL_RC=""; ELAPSED=""
   local s0; s0=$(date +%s)
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward "$FWD_PEER:$rport" --lport "$lport" \
-    >"$WORK/fwd-$lport.log" 2>&1 &
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward "$FWD_PEER:$rport" --lport 0 \
+    >"$WORK/fwd-$gate.log" 2>&1 &
   local fpid=$!
   echo $fpid >"$WORK/fwd.pid"
   FIX_PIDS+=($fpid)
@@ -158,18 +159,23 @@ run_forward() {
       FORWARD_EXITED=1; FWD_SECS=$(( $(date +%s) - s0 ))
       return
     fi
-    grep -qsE 'ready|listening on' "$WORK/fwd-$lport.log" && break
+    grep -qsE 'ready|listening on' "$WORK/fwd-$gate.log" && break
     sleep 0.5
   done
   # The forward must actually be listening before the client speaks, or curl's
   # ECONNREFUSED reads exactly like a fast refusal from the peer and every
   # assertion below becomes a coin flip. Same reason the cross-machine rig
   # aborts when the acceptor fails to come up.
-  if ! grep -qsE 'ready|listening on' "$WORK/fwd-$lport.log"; then
-    echo "## forward did not start listening:"; sed 's/^/    /' "$WORK/fwd-$lport.log" | tail -5
+  if ! grep -qsE 'ready|listening on' "$WORK/fwd-$gate.log"; then
+    echo "## forward did not start listening:"; sed 's/^/    /' "$WORK/fwd-$gate.log" | tail -5
     FORWARD_UP=0
     return
   fi
+  lport=$(listen_port "$WORK/fwd-$gate.log" "forward-refusal gate $gate") || {
+    echo "## forward did not name the port it listens on:"; sed 's/^/    /' "$WORK/fwd-$gate.log" | tail -5
+    FORWARD_UP=0
+    return
+  }
   FORWARD_UP=1
   local t0 t1 i
   for i in $(seq 1 "$ncurl"); do
@@ -191,8 +197,8 @@ run_forward() {
 # ------------------------------------------------------------ gates A, B, C
 say "forward-refusal gates A/B/C: a peer whose engine refuses the port"
 start_acceptor_l2 off
-run_forward 39801 39999
-fwd=$(tr -d '\r' <"$WORK/fwd-39801.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+run_forward A 19989
+fwd=$(tr -d '\r' <"$WORK/fwd-A.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd" | grep -avE '^\s*$' | sed 's/^/   /' | tail -6
 echo "## forward exited=$FORWARD_EXITED rc=${FWD_RC:-} after ${FWD_SECS:-?}s (up=$FORWARD_UP)"
 
@@ -236,11 +242,14 @@ fi
 say "forward-refusal gate D: a peer that allows the forward, with a live target (control)"
 start_acceptor_l2 on
 # A real target on the acceptor side, so a working forward has something to serve.
-( cd "$WORK" && $PYV -m http.server 39777 >/dev/null 2>&1 & echo $! >"$WORK/http.pid" )
+# `cd && server &` backgrounds the whole list, so $! was a subshell and the
+# server outlived the gate's cleanup (still serving 19787 after a passing run).
+# The cd runs first; $! is the server itself.
+( cd "$WORK" || exit 1; $PYV -m http.server 19787 >/dev/null 2>&1 & echo $! >"$WORK/http.pid" )
 FIX_PIDS+=($(cat "$WORK/http.pid"))
 sleep 2
-run_forward 39802 39777
-fwd2=$(tr -d '\r' <"$WORK/fwd-39802.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+run_forward D 19787
+fwd2=$(tr -d '\r' <"$WORK/fwd-D.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## curl rc=$CURL_RC after ${ELAPSED}s"
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateD: the forward never listened, so the control measured nothing"
@@ -264,7 +273,7 @@ fi
 
 # ---------------------------------------------------------------- gate E
 say "forward-refusal gate E: L2 ON, nothing listening on the remote port"
-# 39998: nothing listens there. The forward must still start (a service may come
+# 19988: nothing listens there. The forward must still start (a service may come
 # up later), and the refusals must reach the forward's own stderr, not only a
 # peer's log. The contract changed with the forward status view: a browser
 # retrying a dead port used to scroll one identical line per connection, so the
@@ -274,11 +283,11 @@ say "forward-refusal gate E: L2 ON, nothing listening on the remote port"
 # it is not a connection and is never counted, so the count must be exactly
 # the three connections made here: fewer means connections went unreported,
 # more means probes were counted as connections.
-run_forward 39803 39998 3
-fwd3=$(tr -d '\r' <"$WORK/fwd-39803.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+run_forward E 19988 3
+fwd3=$(tr -d '\r' <"$WORK/fwd-E.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd3" | grep -avE '^\s*$' | sed 's/^/   /' | tail -8
-nexp=$(printf '%s\n' "$fwd3" | grep -c 'nothing is listening on bravo port 39998' || true)
-stopped=$(printf '%s\n' "$fwd3" | grep 'forward to bravo:39998 stopped:' | tail -1)
+nexp=$(printf '%s\n' "$fwd3" | grep -c 'nothing is listening on bravo port 19988' || true)
+stopped=$(printf '%s\n' "$fwd3" | grep 'forward to bravo:19988 stopped:' | tail -1)
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateE: the forward did not stay up for a merely closed remote port"
 elif [ "$nexp" -ne 1 ]; then
@@ -302,8 +311,8 @@ if [ -n "$ACCEPTOR_PID" ]; then
 fi
 env TUNLION_CONFIG_DIR="$BDIR" "$BIN" down >/dev/null 2>&1
 sleep 4
-run_forward 39804 39998 1
-fwd4=$(tr -d '\r' <"$WORK/fwd-39804.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+run_forward F 19988 1
+fwd4=$(tr -d '\r' <"$WORK/fwd-F.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd4" | grep -avE '^\s*$' | sed 's/^/   /' | tail -6
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateF: the forward did not start listening while bravo was offline"

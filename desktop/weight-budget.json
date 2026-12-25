@@ -75,6 +75,29 @@
     "windows.installer_mb": "-setup.exe 16.84 -> 16.89: +0.05 measured (16.84 -> 16.89), same cause",
     "darwin.installed_mb": "42.4 -> 42.5: +0.1 measured (42.4 -> 42.5; CLI +0.06 MB), same cause"
   },
+  "_raised_2026_12_23_75ade9fa9": {
+    "_how": "Raised 2026-12-23, same ruling (old budget plus measured growth). Baseline: desktop-weight run 50941874302 on fresh-mesh b4718ab75 (.dmg 21,518,773 bytes, 20.52 MiB); measured: run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB, +77,498). No product code changed between the two: the diff is the 0.9.6 version strings (CLI 0.9.5 -> 0.9.6, desktop workspace 0.1.0 -> 0.9.6), CHANGELOG.md, lockfiles and one workflow line. Unpacked app compared file by file from both runs artifacts: tunlion CLI 26,600,416 -> 26,616,848 (+16,432, one 16 KiB arm64 page plus 48 bytes: the version string moving a segment), tunlion-popover +16, tunlion-desktop -16, tray, touchid, icons, plists and code signatures identical. The compressed image moved about 4.7 times its uncompressed content; the budget had 0.01 MiB headroom.",
+    "darwin.installer_mb": ".dmg 20.53 -> 20.60: +0.07 measured (20.52 -> 20.60), the version bump above"
+  },
+  "_raised_2026_12_24_46516ea1f": {
+    "_how": "Raised 2026-12-24, same ruling (old budget plus measured growth). Baseline: desktop-weight run 51313903562 on fresh-mesh 75ade9fa9 (.dmg 21,596,271 bytes, 20.60 MiB), the measurement the block above was set from; measured: run 51459720123 on fresh-mesh 46516ea1f (.dmg 21,616,560 bytes, 20.62 MiB, +20,289). The product change between the two is fix/macos-helper-sturdy (launchd unload before load, the helper session read for its whole life, the launchd-held helper socket and its serving notification, the overlay start without an endpoint, the settled-absent label record). Unpacked app compared file by file from both runs artifacts: only the tunlion CLI changed, 26,616,848 -> 26,649,968 bytes (+33,120): __TEXT +32,768 (two 16 KiB arm64 pages), of which __text +31,616, __gcc_except_tab +1,960, __eh_frame +1,816, __cstring +454, __unwind_info +224; popover, desktop, tray, touchid, icons and plists identical. The growth is macOS-only code: the Linux release CLI built on build-1 at a25a8ddc8 and 46516ea1f (unstripped, cargo bloat --crates) has .text 26,825,017 -> 26,815,929 (-9,088; stripped 34,148,784 -> 34,138,576) with no crate moving more than 0.3 KiB, because the shared change deleted the live-lookup registration probe while the added code (label record, helper session, launchd socket and serving notification) is called only on macOS. No dependency changed; nothing to trim.",
+    "darwin.installer_mb": ".dmg 20.6 -> 20.62: +0.02 measured (20.60 -> 20.62), the macOS-only helper code above; installed 42.5 still fits 42.5"
+  },
+  "_raised_2026_12_24_eca7cfd5e": {
+    "_how": "Raised 2026-12-24, same ruling (old budget plus measured growth). Baseline: desktop-weight run 51499497191 on fresh-mesh 2c5ee7303 (.dmg 21,617,133 bytes, 20.62 MiB; -setup.exe 17,699,625 bytes, 16.88 MiB; macOS installed 42.5); measured: run 51511141693 on fresh-mesh eca7cfd5e (.dmg 21,639,542 bytes, 20.64 MiB, +22,409; -setup.exe 17,717,397 bytes, 16.90 MiB, +17,772; macOS installed 42.6). The product change between the two is fix/path-prober-beside-build (the data lane below control on a direct link, stream data as a liveness answer, exec answer waits and early close, the link identity decision, one cut operation, the path prober). Only the tunlion CLI grew in both runs' binaries (macOS 25.42 -> 25.45 MB, Windows 41.80 -> 41.87 MB; desktop, tray and popover unchanged to 0.01). Linux release CLI built on build-1 at 2c5ee7303 and at fix/prober-socket-churn (eca7cfd5e plus the endpoint-lifetime fix), cargo bloat --crates: .text 26,818,873 -> 26,844,217 (+25,344; stripped 34,150,736 -> 34,178,384, +27,648): filament_peerloop +11,771, filament_transport +5,694, std +4,619, tunlion +3,989, tunlion_client +707, filament_proto +618, no other crate moving more than 1.8 KiB. No dependency changed; nothing to trim. The installed size is measured to 0.1 MB, so the +0.03 MB CLI growth moved it one step, 42.5 -> 42.6.",
+    "darwin.installed_mb": "42.5 -> 42.6: the CLI +0.03 MB above, one 0.1 MB measuring step",
+    "darwin.installer_mb": ".dmg 20.62 -> 20.64: +0.02 measured (20.62 -> 20.64)",
+    "windows.installer_mb": "-setup.exe 16.89 -> 16.91: +0.02 measured (16.88 -> 16.90, +17,772 bytes)"
+  },
+  "_raised_2026_12_25_access_ui": {
+    "_how": "Raised 2026-12-25 for the access UI (Rules, Groups, the composer, a device's groups; feat/access-ui), same ruling: trim first, then the old budget plus the measured growth. Baseline: desktop-weight run 51754102947 on fresh-mesh 51d150e5b (the branch base); measured: run 51769896342 on feat/access-ui 5c6e2ea9b. The bundled CLI is identical in both runs (25.65 macOS, 41.78 Windows, 32.72 Linux), as are tunlion-desktop and the tray; only tunlion-popover grew: Linux 16.61 -> 16.82, Windows 11.82 -> 12.05, macOS 10.93 -> 11.07 MB. Trimmed first: the shared Button, Toggle and TextField set opacity on their root, which makes Slint inline the whole component at every use (i-slint-compiler passes/inlining.rs, component_requires_inlining); dimming a child instead shares one copy. The Linux release popover built on build-1 measured 19,003,520 bytes stripped before that trim and 17,703,200 after (base 17,490,176), with 28 headless renders pixel-identical before and after. What remains is the access pages in use (their generated Slint code and the CLI wiring). No dependency was added; desktop/live-preview (the Slint interpreter) is its own workspace and is not linked.",
+    "linux.installed_mb": "58.3 -> 58.5: +0.2 measured (58.3 -> 58.5)",
+    "linux.installer_mb": ".deb 26.57 -> 26.73 and .rpm 26.58 -> 26.74: +0.16 measured each (26.52 -> 26.68)",
+    "windows.installed_mb": "59.6 -> 59.8: +0.2 measured (59.5 -> 59.7)",
+    "windows.installer_mb": "-setup.exe 16.91 -> 17.01: +0.10 measured (16.86 -> 16.96)",
+    "darwin.installed_mb": "42.6 -> 42.7: +0.1 measured (42.7 -> 42.8). The base itself measured over budget (42.7 > 42.6, .dmg 20.68 > 20.64; the CLI is 25.65 against 25.45 at the eca7cfd5e raise): that is fresh-mesh growth, not raised here",
+    "darwin.installer_mb": ".dmg 20.64 -> 20.77: +0.13 measured (20.68 -> 20.81)"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -83,10 +106,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 58.3,
+    "installed_mb": 58.5,
     "installer_mb": {
-      ".deb": 26.57,
-      ".rpm": 26.58,
+      ".deb": 26.73,
+      ".rpm": 26.74,
       ".AppImage": 100
     }
   },
@@ -97,9 +120,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 59.6,
+    "installed_mb": 59.8,
     "installer_mb": {
-      "-setup.exe": 16.89
+      "-setup.exe": 17.01
     }
   },
   "darwin": {
@@ -109,9 +132,9 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.5,
+    "installed_mb": 42.7,
     "installer_mb": {
-      ".dmg": 20.53
+      ".dmg": 20.77
     }
   }
 }

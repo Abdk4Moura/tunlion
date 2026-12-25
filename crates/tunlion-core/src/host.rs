@@ -879,7 +879,6 @@ impl RecvServers for CoreServers {
         _shell_user: &mut Option<String>,
         _sess: &mut filament_peerloop::session::Session,
         _sio: &filament_signal::Client,
-        _my_uid: &str,
     ) -> bool {
         false
     }

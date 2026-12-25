@@ -240,6 +240,198 @@ async fn a_control_frame_is_not_queued_behind_data() {
     .expect("the control frame never arrived");
 }
 
+/// The one-stream direct protocol, as a build before the data lane offers it.
+const ONE_STREAM_ALPN: &[u8] = b"filament-direct/1";
+
+/// A peer on a build before the data lane reads only the link's first stream.
+/// Linked, it lost every frame this build sent on the data lane: mesh-matrix
+/// fleet_mixed, all three lanes, an exec from a device on the previous build
+/// to one on this build was refused, the refusal (`l2-close`) rode the data
+/// lane the old build never reads, and the exec said "offline" while the
+/// devices list and `reach` said online. The owner retired the one-stream
+/// protocol (2026-12-24, no compatibility): such a peer is refused at the
+/// handshake, from either role, and both ends say it is a version refusal.
+/// Where the handshake still completes (the build before this one), the test
+/// shows what the old end then sees: the data frame never reaches its only
+/// stream.
+#[tokio::test]
+async fn an_older_build_is_refused_at_the_handshake_with_a_version_reason() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let old_listener = || handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        let old_dialer = || handshake::client_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        for (role, server, client, new_dials) in [
+            ("this build dials", old_listener(), client_config().unwrap(), true),
+            ("this build listens", server_config().unwrap(), old_dialer(), false),
+        ] {
+            let (d, a) = dial_once(server.clone(), client.clone()).await;
+            if d.is_ok() && a.is_ok() {
+                let what = silent_loss_on_a_completed_link(server, client, new_dials).await;
+                panic!("{role}: linked with a build of the one-stream protocol: {what}");
+            }
+            let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+            let ours = ours.expect_err("this build's end fails the handshake");
+            let theirs = theirs.expect_err("the old build's end fails the handshake");
+            assert!(version_refusal(&ours), "{role}: this end: {ours:?}");
+            assert!(version_refusal(&theirs), "{role}: the old end: {theirs:?}");
+            assert!(!kx_refusal(&ours), "{role}: a version refusal is not a key exchange refusal");
+            let said = handshake_error(ours, "handshake").to_string();
+            assert!(
+                said.contains("DIRECT-VERSION-REFUSED") && said.contains("another version of the direct link protocol"),
+                "{role}: {said}"
+            );
+        }
+    })
+    .await
+    .expect("an older build: the exchange did not finish within 60s");
+}
+
+/// On a link that completed with a one-stream peer: send it a data frame and
+/// the close that follows it, and say whether its only stream got them.
+async fn silent_loss_on_a_completed_link(server: quinn::ServerConfig, client: quinn::ClientConfig, new_dials: bool) -> String {
+    let (d, a) = connected_pair_with(server, client).await;
+    let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+    let (conn_o, send_o, recv_o) = ours;
+    let (_conn_t, _send_t, mut recv_t) = theirs;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
+    new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
+    new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t)).await {
+        Err(_) => "the data frame never reached the old end's only stream (silent loss)".to_string(),
+        Ok((kind, _)) => format!("the old end's only stream got a frame of kind {kind}"),
+    }
+}
+
+/// One authenticated pair as `connected_pair` makes it, from the listener and
+/// dialer configs given, so a test can stand one end in for another build.
+async fn connected_pair_with(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+) -> (
+    (quinn::Connection, SendStream, RecvStream),
+    (quinn::Connection, SendStream, RecvStream),
+) {
+    let exchange = async {
+        let acc_ep = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).expect("acceptor endpoint");
+        let addr = acc_ep.local_addr().unwrap();
+        let dial_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("dialer endpoint");
+        let dialing = dial_ep.connect_with(client, addr, "filament-direct").expect("connect");
+        let tkey = transport_key("lanes-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true),
+            authenticate(&incoming, &tkey, false),
+        );
+        let (send_d, recv_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        ((conn, send_d, recv_d), (incoming, send_a, recv_a))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("connected_pair_with: the handshake/authenticate exchange did not complete within 20s")
+}
+
+/// Read one frame `[kind][len][body]` off a raw stream, as a build that reads
+/// only the link's first stream reads it.
+async fn read_raw_frame(recv: &mut RecvStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 5];
+    recv.read_exact(&mut hdr).await.expect("a frame header on the first stream");
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.expect("a frame body on the first stream");
+    (hdr[0], body)
+}
+
+/// A race that dials a peer of another direct protocol loses, and keeps the
+/// version sentence for its caller to hold as that peer's refusal: the new
+/// end that offered the WebRTC key exchange to an old answerer sees only a
+/// closed channel, and without this its `exec` said "offline".
+#[tokio::test]
+async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
+    let old = Endpoint::server(handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap(), "127.0.0.1:0".parse().unwrap())
+        .expect("old listener");
+    let addr = old.local_addr().unwrap();
+    let listening = tokio::spawn(async move {
+        while let Some(incoming) = old.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let (ep, _) = bind_endpoint().expect("our endpoint");
+    #[cfg(feature = "sim")]
+    let ep = BoundEndpoint::Real(ep);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let refused = RefusalSlot::default();
+    let ctx = crate::TransportContext::default();
+    let won = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        race_connect_legs(
+            &ctx,
+            ep,
+            vec![addr.to_string()],
+            "secret",
+            "pid-old".to_string(),
+            AttemptId::next(),
+            "uid-new".to_string(),
+            "uid-old".to_string(),
+            "id-new".to_string(),
+            tx,
+            "direct-quic",
+            true,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            refused.clone(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the race ends at its budget");
+    assert!(won.is_none(), "no link with a peer of another version");
+    assert_eq!(refused.lock().unwrap().as_deref(), Some(handshake::VERSION_REFUSAL_LINE));
+    listening.abort();
+}
+
+/// Both ends of a direct link offer and accept one ALPN: there is no other
+/// protocol to fall back to, so no build of another protocol can link.
+#[tokio::test]
+async fn a_direct_link_offers_and_accepts_one_protocol() {
+    let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(crate::lan::negotiated_alpn(&d).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a).as_deref(), Some(ALPN));
+    let (d, a) = dial_once(server_config_lan().unwrap(), client_config().unwrap()).await;
+    assert_eq!(crate::lan::negotiated_alpn(&d.expect("lan dialer")).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
+}
+
+/// Source guard: which lane a frame rides rests on `lanes`, the one value
+/// `lane::has_data_lane` decides, and the direct configs name one ALPN. The
+/// one-stream mode chose on what the peer negotiated; a peer that never reads
+/// a second stream is now refused at the handshake instead.
+#[test]
+fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
+    let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
+    for line in body.lines().filter(|l| l.contains("frame_lane(") || l.contains("control_lane(")) {
+        if line.trim_start().starts_with("//") || line.contains("use crate::lane") {
+            continue;
+        }
+        assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
+    }
+    assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
+    assert!(body.contains("let lanes = has_data_lane(primary);"));
+    // The data lane is a stream per L2 stream (`DataStreams`): a reader for
+    // each, only on a link that has a data lane.
+    assert!(body.contains("if !lanes {\n                return;\n            }\n            while let Ok(recv) = conn.accept_uni()"),
+        "the data lane is read only on a link that has one");
+    let hs = tunlion_source_scan::production(&tunlion_source_scan::source!("handshake.rs"));
+    assert!(hs.contains("server_config_with_alpn(&[ALPN])") && hs.contains("client_config_with_alpn(&[ALPN])"),
+        "a direct listener and dialer name the one ALPN");
+    assert!(hs.contains("server_config_with_alpn(&[ALPN, PAIR_ALPN])"), "the LAN listener adds only the pairing carrier");
+}
+
 /// Data sent on a primary link arrives at the peer's transport as chunks,
 /// whole and in order, whichever lane carried them.
 #[tokio::test]
@@ -1081,6 +1273,8 @@ fn kx_refusal_is_only_the_handshake_failure() {
     };
     assert!(kx_refusal(&closed(40)));
     assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+    assert!(version_refusal(&closed(120)), "no_application_protocol is a version refusal");
+    assert!(!version_refusal(&closed(40)) && !version_refusal(&other));
 }
 
 /// A direct link carries a full-size overlay packet (1280 bytes, the TUN MTU)
@@ -2533,4 +2727,61 @@ async fn a_session_born_over_the_relay_gains_a_direct_path_once_one_answers() {
     })
     .await
     .expect("the learned direct path test did not finish within 90 s");
+}
+
+/// An endpoint lives exactly as long as the connection it was kept for. When
+/// that connection ends, the endpoint closes, and every other connection on it
+/// with it: one left open (here a second connection the peer dialed into the
+/// same endpoint, as a race leg can) kept the endpoint and its UDP socket
+/// until that connection idled out, one socket per rebuilt link while a peer
+/// came and went (idle-cpu gate I3).
+#[tokio::test]
+async fn a_kept_endpoint_closes_with_its_connection() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (ours, port) = bind_endpoint().expect("our endpoint");
+        let (theirs, _) = bind_endpoint().expect("their endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let dial = |ep: &Endpoint| ep.connect(addr, "filament-direct").expect("connect");
+        let (link_theirs, link_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("dial handshake") },
+            async { ours.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (_other_theirs, other_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("second dial handshake") },
+            async { ours.accept().await.expect("second accept").await.expect("second handshake") },
+        );
+        keep_endpoint_alive(ours, &link_ours, "test");
+        drop(link_ours);
+        link_theirs.close(0u32.into(), b"dropped");
+        let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
+            .await
+            .expect("a connection on the endpoint outlived the connection the endpoint was kept for");
+        assert!(matches!(why, quinn::ConnectionError::LocallyClosed), "{why:?}");
+    })
+    .await
+    .expect("the kept-endpoint test did not finish");
+}
+
+/// The release rule, pinned in literals: a closed link's socket is released
+/// within the close grace (2 s) plus three probe timeouts (RFC 9000 10.2) at
+/// quinn's PTO (smoothed RTT + max(4 x RTT variance, 1 ms) + max_ack_delay
+/// 25 ms, the variance at its initial RTT/2), or, for the race's losing
+/// connections, three PTOs at the initial RTT (333 ms) counted from the race.
+/// The idle-cpu gate's ordering checks mean something only while this holds.
+#[test]
+fn release_bound_is_the_grace_plus_three_ptos() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    // A measured RTT of 10 ms, long after the race: 2 s + 3 x (10 + 20 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::from_secs(60)), ms(2000) + 3 * ms(55));
+    // 200 us on loopback: the 1 ms granularity floors the variance term.
+    assert_eq!(release_bound(us(200), Duration::from_secs(60)), ms(2000) + 3 * (us(200) + ms(1) + ms(25)));
+    // Right after the race the losing connections bound it: 3 x (333 + 666 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::ZERO), 3 * ms(1024));
+    // 100 ms after the race, 100 ms less of their drain is left.
+    assert_eq!(release_bound(ms(10), ms(100)), 3 * ms(1024) - ms(100));
+    // The constants the rule is built from.
+    assert_eq!(DROP_CLOSE_GRACE, ms(2000));
+    assert_eq!(INITIAL_RTT, ms(333));
 }

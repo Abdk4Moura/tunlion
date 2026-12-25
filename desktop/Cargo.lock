@@ -7534,7 +7534,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tunlion-desktop"
-version = "0.1.0"
+version = "0.9.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -7549,7 +7549,7 @@ dependencies = [
 
 [[package]]
 name = "tunlion-desktop-common"
-version = "0.1.0"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "libc",
@@ -7560,7 +7560,7 @@ dependencies = [
 
 [[package]]
 name = "tunlion-popover"
-version = "0.1.0"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "i-slint-backend-testing",
@@ -7577,7 +7577,7 @@ dependencies = [
 
 [[package]]
 name = "tunlion-tray"
-version = "0.1.0"
+version = "0.9.6"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",

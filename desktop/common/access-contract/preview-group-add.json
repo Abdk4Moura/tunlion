@@ -1,0 +1,12 @@
+{
+ "ok": true,
+ "gains": [
+  {
+   "device": "build-1",
+   "on": "dovm",
+   "verb": "folders"
+  }
+ ],
+ "loses": [],
+ "sentence": "build-1 joins laptops"
+}

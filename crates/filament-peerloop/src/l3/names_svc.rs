@@ -240,55 +240,6 @@ pub(crate) fn without_ours(mut domains: Vec<String>, apexes: &[String]) -> Vec<S
     domains
 }
 
-/// A registration is intact only when the OS readback holds the desired
-/// effective registrations; resolution is asked only after readback passes,
-/// so a qualified answer cannot hide a missing search domain. Pure.
-pub(crate) fn registration_verdict(readback_intact: bool, resolution_intact: Option<bool>) -> bool {
-    readback_intact && resolution_intact != Some(false)
-}
-
-/// Did the OS answer the record with its own overlay address? Pure.
-pub(crate) fn resolution_matches(addrs: &[IpAddr], entry: &Entry) -> bool {
-    addrs.iter().any(|a| match a {
-        IpAddr::V6(v6) => *v6 == entry.v6,
-        IpAddr::V4(v4) => entry.v4 == Some(*v4),
-    })
-}
-
-/// One served record under each wanted apex: the bare name under the first
-/// (which is the searched `b.<mesh>`), qualified under the others. A bare
-/// name the host shadows is asked qualified instead. Pure.
-pub(crate) fn live_probes(zone: &Zone, merged: &[Entry], want: &[String]) -> Vec<(String, Entry)> {
-    let mut out = Vec::new();
-    for (i, apex) in want.iter().enumerate() {
-        let found = merged.iter().find_map(|e| {
-            let bare = if i == 0 { zone.resolve(&e.name) } else { None };
-            let (name, hit) = match bare {
-                Some(hit) if hit.v6 == e.v6 && hit.v4 == e.v4 => (dns::canonical(&e.name), hit),
-                _ => {
-                    let qualified = format!("{}.{}", dns::canonical(&e.name), apex);
-                    let hit = zone.resolve(&qualified)?;
-                    (qualified, hit)
-                }
-            };
-            (hit.v6 == e.v6 && hit.v4 == e.v4).then(|| (name, hit.clone()))
-        });
-        if let Some(probe) = found {
-            out.push(probe);
-        }
-    }
-    out
-}
-
-/// Resolve `name` through the system resolver and match `entry`'s overlay
-/// address. Blocking: callers run it off the runtime.
-fn resolves_to_overlay(name: &str, entry: &Entry) -> bool {
-    use std::net::ToSocketAddrs;
-    let Ok(addrs) = (name, 0).to_socket_addrs() else { return false };
-    let addrs: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-    resolution_matches(&addrs, entry)
-}
-
 /// Linux readback: our link holds exactly the desired plan's domains and the
 /// responder, and nothing stale. Pure.
 pub(crate) fn resolved_registration_matches(
@@ -316,49 +267,59 @@ pub(crate) fn resolved_registration_matches(
     }
 }
 
-/// macOS readback: the responder blocks and every domain they hold. Pure.
+/// macOS readback: whether a resolver block is the responder's, every domain
+/// those blocks hold, and the match domains of every other resolver. Pure.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn scutil_responder(scutil: &str) -> (bool, BTreeSet<String>) {
+fn scutil_responder(scutil: &str) -> (bool, BTreeSet<String>, Vec<String>) {
     fn value(line: &str) -> Option<&str> {
         line.split_once(':').map(|(_, v)| v.trim())
     }
     let responder = dns::RESPONDER_V6.to_string();
-    let mut blocks: Vec<(Vec<String>, bool)> = Vec::new();
+    // Per block: (search and match domains, match domains, ours).
+    let mut blocks: Vec<(Vec<String>, Vec<String>, bool)> = Vec::new();
     for line in scutil.lines().map(str::trim) {
         if line.starts_with("resolver #") {
-            blocks.push((Vec::new(), false));
+            blocks.push((Vec::new(), Vec::new(), false));
             continue;
         }
         let Some(block) = blocks.last_mut() else { continue };
-        if line.starts_with("search domain") || line.starts_with("domain") {
+        let search = line.starts_with("search domain");
+        if search || line.starts_with("domain") {
             if let Some(v) = value(line) {
                 let d = dns::canonical(v);
                 if !d.is_empty() {
+                    if !search {
+                        block.1.push(d.clone());
+                    }
                     block.0.push(d);
                 }
             }
         } else if line.starts_with("nameserver") {
             if value(line).is_some_and(|v| dns::canonical(v) == responder) {
-                block.1 = true;
+                block.2 = true;
             }
         }
     }
     let mut has_responder = false;
     let mut domains = BTreeSet::new();
-    for (d, ours) in blocks {
+    let mut foreign = Vec::new();
+    for (d, matched, ours) in blocks {
         if ours {
             has_responder = true;
             domains.extend(d);
+        } else {
+            foreign.extend(matched);
         }
     }
-    (has_responder, domains)
+    (has_responder, domains, foreign)
 }
 
 /// macOS readback compared with the wanted apexes plus the searched bare
-/// domain of the first. Pure.
+/// domain of the first, with no other resolver matching one of them (it
+/// would answer for our names). Pure.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn scutil_registration_matches(scutil: &str, want: &[String]) -> bool {
-    let (has_responder, observed) = scutil_responder(scutil);
+    let (has_responder, observed, foreign) = scutil_responder(scutil);
     let expected: BTreeSet<String> = want
         .iter()
         .map(|m| dns::canonical(m))
@@ -368,7 +329,7 @@ pub(crate) fn scutil_registration_matches(scutil: &str, want: &[String]) -> bool
     if expected.is_empty() {
         !has_responder && observed.is_empty()
     } else {
-        has_responder && observed == expected
+        has_responder && observed == expected && want.iter().all(|w| dns::domain_taken(w, &foreign).is_none())
     }
 }
 
@@ -585,9 +546,11 @@ impl NameService {
         }))
     }
 
-    /// Does the OS resolve a served record to our overlay, or hold the
-    /// registration when there is no record to query? Live truth, never the
-    /// remembered `applied`.
+    /// Does the OS hold the registration we want? Read from what the OS
+    /// applied (the dynamic store, resolved's link state, NRPT), never the
+    /// remembered `applied` and never a live lookup, which a network outage
+    /// fails while the registration stands. A resolver of another network
+    /// that would answer for one of our domains is in that state too.
     pub(super) async fn registration_intact(&self) -> anyhow::Result<bool> {
         let Some(dev) = self.dev() else { return Ok(true) };
         let zone = self.zone();
@@ -600,32 +563,13 @@ impl NameService {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             live_want(&desired(&apexes, &domains), st.refused.as_deref())
         };
-        let readback_intact = registration_readback(&dev, &want).await?;
-        if !readback_intact {
-            return Ok(registration_verdict(false, None));
-        }
-        let probes = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            live_probes(&zone, &st.merged, &want)
-        };
-        let resolution_intact = if want.is_empty() || probes.len() != want.len() {
-            None
-        } else {
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    probes.iter().all(|(name, entry)| resolves_to_overlay(name, entry))
-                })
-                .await
-                .map_err(|e| anyhow!("name resolution task failed: {e}"))?,
-            )
-        };
-        Ok(registration_verdict(readback_intact, resolution_intact))
+        registration_readback(&dev, &want).await
     }
 
     /// Point the rebuilder at `dev` (a replacement device has a new name),
     /// apply again through the existing single-flight owner within the failure
-    /// backoff, and report success only if live resolution or readback now
-    /// confirms the registration.
+    /// backoff, and report success only if the readback now confirms the
+    /// registration.
     pub(super) async fn repair_registration(self: &Arc<Self>, dev: &str) -> anyhow::Result<()> {
         if self.dev().is_none() {
             return Ok(());
@@ -1080,8 +1024,7 @@ async fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     search.to_vec()
 }
 
-/// What the OS holds for our names, read live on each platform. Used when
-/// there is no served record to ask the system resolver for.
+/// What the OS holds for our names, read live on each platform.
 async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -1931,53 +1874,8 @@ mod tests {
 mod durability_tests {
     use super::*;
 
-    fn probe_entry(name: &str, n: u16) -> Entry {
-        Entry {
-            name: name.into(),
-            v6: std::net::Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 1, 0, 0, 0, n),
-            v4: Some(std::net::Ipv4Addr::new(198, 18, 0, n as u8)),
-        }
-    }
-
     fn v(x: &[&str]) -> Vec<String> {
         x.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// Live DNS resolution counts only the overlay address of the exact zone
-    /// record: a public answer, another device or no answer is not our names.
-    #[test]
-    fn live_resolution_must_match_the_zone_record_overlay_address() {
-        let e = probe_entry("dvps", 7);
-        assert!(resolution_matches(&[IpAddr::V6(e.v6)], &e));
-        assert!(resolution_matches(&[IpAddr::V4(e.v4.unwrap())], &e));
-        assert!(resolution_matches(&[IpAddr::V4("192.168.1.7".parse().unwrap()), IpAddr::V6(e.v6)], &e));
-        assert!(!resolution_matches(&[IpAddr::V4("192.168.1.7".parse().unwrap())], &e));
-        assert!(!resolution_matches(&[IpAddr::V6(probe_entry("other", 8).v6)], &e));
-        assert!(!resolution_matches(&[], &e));
-    }
-
-    /// The probe is a served record under each wanted apex, never a bare name
-    /// that the host shadows.
-    #[test]
-    fn live_probe_uses_a_served_zone_record_under_each_wanted_apex() {
-        let e = probe_entry("dvps", 7);
-        let z = Zone::new(Some("lab"), vec![e.clone()], &["dvps".to_string()].into_iter().collect())
-            .with_local_name(Some("lion"));
-        let probes = live_probes(&z, &[e.clone()], &v(&["lab", "lion"]));
-        assert_eq!(
-            probes,
-            vec![("dvps.lab".to_string(), e.clone()), ("dvps.lion".to_string(), e.clone())]
-        );
-        assert_eq!(live_probes(&z, &[probe_entry("dvps", 7)], &v(&["lion"])).len(), 1);
-        assert!(live_probes(&z, &[], &v(&["lab"])).is_empty());
-        // An unshadowed first apex is asked bare, which proves the search
-        // domain; the second apex is asked qualified.
-        let clear = Zone::new(Some("lab"), vec![e.clone()], &BTreeSet::new()).with_local_name(Some("lion"));
-        let probes = live_probes(&clear, &[e.clone()], &v(&["lab", "lion"]));
-        assert_eq!(
-            probes,
-            vec![("dvps".to_string(), e.clone()), ("dvps.lion".to_string(), e)]
-        );
     }
 
     /// Linux readback: our link holds exactly the desired plan's domains and
@@ -2059,15 +1957,34 @@ mod durability_tests {
         assert_eq!(record_partial(&want, &old), (want.clone(), false));
     }
 
-    /// A readback mismatch fails closed before resolution, so a shadowed
-    /// first name's qualified answer cannot hide a missing search domain.
+    /// A network outage fails every live lookup while the OS still holds the
+    /// registration: the check reads only what the OS applied, so an outage
+    /// is not a lost registration.
     #[test]
-    fn readback_decides_before_resolution() {
-        assert!(registration_verdict(true, Some(true)));
-        assert!(registration_verdict(true, None));
-        assert!(!registration_verdict(true, Some(false)));
-        assert!(!registration_verdict(false, Some(true)));
-        assert!(!registration_verdict(false, None));
+    fn an_outage_does_not_make_an_applied_registration_not_intact() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("names_svc.rs"));
+        let start = src.find("async fn registration_intact").expect("the check");
+        let body = &src[start..start + src[start..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches(".await").count(), 3, "{body}");
+        assert!(body.contains("spawn_blocking(read_resolv_conf)"), "{body}");
+        assert!(body.contains("host_domains(&dev, &search).await"), "{body}");
+        assert!(body.ends_with("registration_readback(&dev, &want).await"), "{body}");
+    }
+
+    /// Another resolver that would answer for our names (a VPN's match
+    /// domain equal to or under ours) reads back as not intact, from the OS
+    /// state alone; a search domain of another network answers nothing of
+    /// ours, nor does our bare domain echoed on the primary search list.
+    #[test]
+    fn a_foreign_resolver_matching_our_domain_reads_back_as_not_intact() {
+        let want = v(&["lab", "lion"]);
+        let ours = "resolver #1\n  search domain[0] : corp.example\n  search domain[1] : b.lab\n  nameserver[0] : 192.168.1.1\n\nresolver #2\n  domain   : lab\n  domain   : lion\n  nameserver[0] : fdf1:1af7:c30d::53\n\nresolver #3\n  search domain[0] : b.lab\n  nameserver[0] : fdf1:1af7:c30d::53\n";
+        assert!(scutil_registration_matches(ours, &want));
+        let vpn = |line: &str| format!("{ours}\nresolver #4\n  {line}\n  nameserver[0] : 10.8.0.1\n");
+        assert!(!scutil_registration_matches(&vpn("domain   : lion"), &want), "same domain");
+        assert!(!scutil_registration_matches(&vpn("domain   : corp.lab"), &want), "under ours");
+        assert!(scutil_registration_matches(&vpn("search domain[0] : lion"), &want), "search only");
+        assert!(scutil_registration_matches(&vpn("domain   : vpn.corp"), &want), "unrelated");
     }
 
     /// A live miss can ask the serialized owner to apply again, but never

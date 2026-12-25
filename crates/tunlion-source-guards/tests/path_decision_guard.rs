@@ -197,10 +197,41 @@ fn every_peer_link_endpoint_rides_a_path_socket() {
         if UNWRAPPED.iter().any(|(f, _)| *f == rel) || rel.ends_with("tests.rs") {
             continue;
         }
-        let allowed: &[&str] = if rel == "crates/filament-transport/src/direct/handshake.rs" { &["endpoint_over"] } else { &[] };
+        // `counted_endpoint` makes the endpoints that are not peer links'
+        // own (the socket census wraps their socket): the ones below.
+        let allowed: &[&str] =
+            if rel == "crates/filament-transport/src/direct/handshake.rs" { &["endpoint_over", "counted_endpoint"] } else { &[] };
         hits.extend(outside(&rel, &text, "Endpoint::new_with_abstract_socket(", allowed));
     }
     assert!(hits.is_empty(), "a peer-link endpoint is made by `direct::endpoint_over`, over a path socket: {hits:#?}");
+    // The endpoints off the path socket, each by `counted_endpoint`: the
+    // local-discovery listener (UNWRAPPED), serve-tun's listener and dialer,
+    // and a hole punch's socket. No peer link's endpoint is among them.
+    let mut callers = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let body = tunlion_source_scan::production_keeping_lines(&text);
+        let spans = tunlion_source_scan::fn_spans(&body);
+        for (i, l) in body.lines().enumerate() {
+            if l.contains("counted_endpoint(") && !l.contains("fn counted_endpoint(") && !l.trim_start().starts_with("//") {
+                let f = tunlion_source_scan::enclosing_fn(&spans, i).map(|f| f.name.clone()).unwrap_or_default();
+                callers.push(format!("{rel}::{f}"));
+            }
+        }
+    }
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "crates/filament-peerloop/src/holepunch.rs::endpoint_from_socket",
+            "crates/filament-transport/src/direct.rs::serve_tun_connect",
+            "crates/filament-transport/src/direct.rs::serve_tun_listen",
+            "crates/filament-transport/src/lan.rs::bind_with",
+        ],
+        "an endpoint made off the path socket"
+    );
 }
 
 #[test]

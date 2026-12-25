@@ -4,9 +4,10 @@
 //! user. The helper is a LaunchDaemon that does exactly this for ONE uid (the
 //! one that installed it): create a utun, give it the overlay addresses, add or
 //! remove routes on it, and pass the utun's descriptor to the daemon over a
-//! Unix socket (SCM_RIGHTS). It holds no keys and no state beyond the open
-//! connection. Packets, the inbound gate and every access decision stay in the
-//! daemon, exactly as on Linux.
+//! Unix socket (SCM_RIGHTS). It holds no keys, and no state beyond the open
+//! connection except the labels the upstream DNS settled as absent
+//! ([`super::label_record`]). Packets, the inbound gate and every access
+//! decision stay in the daemon, exactly as on Linux.
 //!
 //! The protocol is one request per line, one reply per line:
 //!
@@ -50,6 +51,26 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
+/// The Darwin notification (notify(3)) the helper posts once it holds
+/// launchd's listening socket: the event a daemon waiting for it wakes on.
+/// Anyone may post it; it only makes a daemon without an endpoint try to open
+/// one.
+pub const SERVING_NOTE: &str = "autumated.tunlion.utun-helper.serving";
+
+/// The name of the helper's launchd socket, which it asks launchd for.
+pub const LISTENER: &str = "Listener";
+
+/// The launchd `Sockets` entry of the helper's plist: the socket the helper
+/// listens on and who may connect to it. Pure.
+pub fn launchd_sockets(owner: u32) -> String {
+    format!(
+        "  <key>Sockets</key>\n  <dict>\n    <key>{LISTENER}</key>\n    <dict>\n      \
+         <key>SockPathName</key><string>{SOCKET}</string>\n      \
+         <key>SockPathOwner</key><integer>{owner}</integer>\n      \
+         <key>SockPathMode</key><integer>384</integer>\n    </dict>\n  </dict>\n"
+    )
+}
+
 /// The helper's protocol and behaviour version, recorded in its plist at
 /// install. Bump it ONLY when what the helper accepts or does changes; a
 /// tunlion of another build with the same protocol needs no reinstall.
@@ -59,8 +80,10 @@ pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.pl
 /// interface and its routes when the connection ends, and every descriptor it
 /// creates or hands over is close-on-exec. An older helper refuses what it
 /// does not know (its parser is strict), so a newer request fails closed
-/// there; the daemon then registers the label alone.
-pub const PROTOCOL: u32 = 3;
+/// there; the daemon then registers the label alone. 4: launchd holds the
+/// socket (the plist's `Sockets`), so it exists and listens whenever the job
+/// is loaded and a client never races the helper's start.
+pub const PROTOCOL: u32 = 4;
 
 /// The helper's reply reason for a request form it does not know. Every
 /// protocol so far has sent exactly this, so a newer request to an older
@@ -423,7 +446,8 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
         Request::Dns(Some(domains)) => {
             for (label, upstream) in domains.labels().iter().zip(host.upstream) {
                 let l = label.as_str();
-                // Fail closed: only a name the upstream DNS says does not exist.
+                // Fail closed: only a name the upstream DNS says does not
+                // exist, now or within `label_record::SETTLED_FOR_SECS`.
                 match upstream {
                     crate::l3::dns::Upstream::Absent => {}
                     crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
@@ -756,6 +780,187 @@ pub(crate) fn owned_fd_cloexec(raw: std::os::fd::RawFd) -> std::io::Result<std::
     Ok(owned)
 }
 
+/// One protocol line, byte by byte (lines are tiny); both ends read with it.
+/// `None` when the connection ends, `Some(Err)` for a line that is too long
+/// or not UTF-8 (read to its end and refused, so the session and its overlay
+/// carry on).
+#[cfg(unix)]
+fn read_line(s: &mut impl std::io::Read) -> Option<Result<String, String>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut b = [0u8; 1];
+    loop {
+        match s.read(&mut b) {
+            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+            Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
+            Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+            Ok(1) => too_long = true,
+            _ => return None,
+        }
+    }
+}
+
+/// What `open` gave the daemon: the utun's descriptor and name, and the end
+/// of the helper session that owns that utun.
+#[cfg(unix)]
+pub struct Opened {
+    pub fd: std::os::fd::OwnedFd,
+    pub name: String,
+    pub session_end: SessionEnd,
+}
+
+/// The end of one helper session, as the utun it created sees it: the helper
+/// owns that utun, its addresses, routes and DNS keys for exactly the
+/// session's life (protocol 3), so the end of the session is the end of the
+/// endpoint, whoever ended it.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct SessionEnd(tokio::sync::watch::Receiver<()>);
+
+#[cfg(all(unix, test))]
+impl Opened {
+    /// An `open` answer whose session never ends, for a fake helper.
+    pub fn unended(fd: std::os::fd::OwnedFd, name: &str) -> Opened {
+        let (end, session_end) = tokio::sync::watch::channel(());
+        std::mem::forget(end);
+        Opened { fd, name: name.to_string(), session_end: SessionEnd(session_end) }
+    }
+}
+
+#[cfg(unix)]
+impl SessionEnd {
+    /// Resolves once the session has ended.
+    pub async fn ended(&self) {
+        let mut end = self.0.clone();
+        while end.changed().await.is_ok() {}
+    }
+}
+
+/// The daemon's side of one helper session, from `open` on. One thread
+/// reads the connection for the session's whole life, so its end is seen the
+/// moment it happens, idle or not: each reply line goes to the request
+/// waiting for it, and the end of the connection, whoever ended it, ends the
+/// thread and with it the session's [`SessionEnd`].
+#[cfg(unix)]
+pub struct HelperSession {
+    stream: std::os::unix::net::UnixStream,
+    replies: std::sync::mpsc::Receiver<Result<String, String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl HelperSession {
+    /// Ask the helper on `stream` for a utun carrying `cidr` and keep the
+    /// session that owns it.
+    pub fn open(stream: std::os::unix::net::UnixStream, cidr: &str, mtu: u32) -> anyhow::Result<(Opened, HelperSession)> {
+        use std::io::Write;
+        (&stream).write_all(format!("open {cidr} {mtu}\n").as_bytes())?;
+        let (reply, fd) = recv_with_fd(&stream)?;
+        let name = reply
+            .strip_prefix("ok ")
+            .ok_or_else(|| anyhow::anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
+            .to_string();
+        let fd = fd.ok_or_else(|| anyhow::anyhow!("the network helper sent no descriptor"))?;
+        let (end, session_end) = tokio::sync::watch::channel(());
+        let (tx, replies) = std::sync::mpsc::channel();
+        let mut incoming = stream.try_clone()?;
+        let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
+            let _end = end;
+            while let Some(line) = read_line(&mut incoming) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok((Opened { fd, name, session_end: SessionEnd(session_end) }, HelperSession { stream, replies, reader: Some(reader) }))
+    }
+
+    /// One `addr` / `route` / `dns` request and the helper's answer to it.
+    pub fn request(&mut self, req: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        self.stream.write_all(format!("{req}\n").as_bytes())?;
+        let reply = self
+            .replies
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the network helper closed the connection"))?
+            .map_err(|e| anyhow::anyhow!("the network helper's reply: {e}"))?;
+        match reply.as_str() {
+            "ok" => Ok(()),
+            r => Err(Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
+        }
+    }
+}
+
+/// Ending the session from our side (a reopen replacing it) ends the
+/// connection, which ends the reader.
+#[cfg(unix)]
+impl Drop for HelperSession {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// One `sendmsg` carrying `data` and `fd` as SCM_RIGHTS.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn send_with_fd(s: &std::os::unix::net::UnixStream, data: &[u8], fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut std::os::fd::RawFd, fd);
+    }
+    if unsafe { libc::sendmsg(std::os::fd::AsRawFd::as_raw_fd(s), &msg, 0) } as usize != data.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read the `open` reply: its line and, with `ok`, the descriptor.
+#[cfg(unix)]
+fn recv_with_fd(s: &std::os::unix::net::UnixStream) -> anyhow::Result<(String, Option<std::os::fd::OwnedFd>)> {
+    let mut data = [0u8; MAX_LINE];
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_mut_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    let n = unsafe { libc::recvmsg(std::os::fd::AsRawFd::as_raw_fd(s), &mut msg, flags) };
+    if n <= 0 {
+        anyhow::bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
+    }
+    let mut fd = None;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+            let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const std::os::fd::RawFd);
+            // Also set here, where the daemon takes the descriptor: the
+            // daemon's children must never inherit the utun.
+            fd = Some(owned_fd_cloexec(raw)?);
+        }
+    }
+    let text = String::from_utf8_lossy(&data[..n as usize]);
+    Ok((text.trim_end_matches('\n').to_string(), fd))
+}
+
 /// Is the helper installed here?
 pub fn installed() -> bool {
     std::path::Path::new(PLIST).exists()
@@ -769,7 +974,7 @@ pub enum HelperOp {
     Open {
         cidr: String,
         mtu: u32,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<(std::os::fd::OwnedFd, String)>>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Opened>>,
     },
     Request {
         req: String,
@@ -814,7 +1019,7 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
-    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<Opened> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -844,7 +1049,7 @@ impl HelperClient {
     }
 
     /// Blocking, as [`Self::request_blocking`].
-    pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+    pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<Opened> {
         refuse_on_runtime_worker("HelperClient::open_blocking", "open().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -874,15 +1079,14 @@ fn refuse_on_runtime_worker(what: &str, instead: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, first_answer, serve, watch_serving};
 
 #[cfg(target_os = "macos")]
 mod shell {
     use super::*;
     use anyhow::{anyhow, bail, Context, Result};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{Mutex, OnceLock};
 
@@ -918,17 +1122,14 @@ mod shell {
                         eprintln!("could not remove {} on helper exit: {e}", lease.name);
                     }
                 }
-                let _ = std::fs::remove_file(SOCKET);
                 std::process::exit(0);
             });
         }
-        let _ = std::fs::remove_file(SOCKET);
-        let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
-        let c = std::ffi::CString::new(SOCKET).expect("no NUL");
-        if unsafe { libc::chown(c.as_ptr(), owner, 0) } != 0 {
-            bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
+        let listener = launchd_listener()?;
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        if unsafe { notify_post(note.as_ptr()) } != 0 {
+            eprintln!("could not post {SERVING_NOTE}");
         }
-        std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
         eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
@@ -940,6 +1141,34 @@ mod shell {
             }
         }
         Ok(())
+    }
+
+    unsafe extern "C" {
+        fn notify_post(name: *const libc::c_char) -> u32;
+        fn notify_register_file_descriptor(
+            name: *const libc::c_char,
+            notify_fd: *mut libc::c_int,
+            flags: libc::c_int,
+            out_token: *mut libc::c_int,
+        ) -> u32;
+        fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
+    }
+
+    /// The socket launchd holds for this job ([`launchd_sockets`]): created,
+    /// owned by the allowed uid and listening from the moment the job is
+    /// loaded, across every restart of the helper.
+    fn launchd_listener() -> Result<UnixListener> {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(LISTENER).expect("no NUL");
+        let (mut fds, mut cnt): (*mut libc::c_int, libc::size_t) = (std::ptr::null_mut(), 0);
+        let rc = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut cnt) };
+        if rc != 0 {
+            bail!("launchd holds no {LISTENER} socket for this job: {}", std::io::Error::from_raw_os_error(rc));
+        }
+        let all = unsafe { std::slice::from_raw_parts(fds, cnt) }.to_vec();
+        unsafe { libc::free(fds.cast()) };
+        let [fd] = all[..] else { bail!("launchd holds {} {LISTENER} sockets for this job, not one", all.len()) };
+        Ok(unsafe { UnixListener::from_raw_fd(fd) })
     }
 
     fn peer_uid(s: &UnixStream) -> Option<u32> {
@@ -1123,9 +1352,14 @@ mod shell {
         let unknown = crate::l3::dns::Upstream::Unknown;
         let (resolver_domains, upstream) = match req {
             Request::Dns(Some(d)) => {
+                let labels = d.labels();
+                let fresh: Vec<_> = labels.iter().map(|l| (l.as_str(), crate::l3::public_domain_check(l.as_str()))).collect();
+                let record = crate::l3::tun::label_record::DIR;
+                let settled = crate::l3::tun::label_record::settle(std::path::Path::new(record), 0, &fresh, crate::access_store::now_utc_secs())
+                    .map_err(|e| format!("the settled-label record in {record}: {e}"))?;
                 let mut up = [unknown; 2];
-                for (slot, l) in up.iter_mut().zip(d.labels()) {
-                    *slot = crate::l3::public_domain_check(l.as_str());
+                for (slot, verdict) in up.iter_mut().zip(settled) {
+                    *slot = verdict;
                 }
                 (resolver_domains().map_err(|e| format!("{e:#}"))?, up)
             }
@@ -1211,58 +1445,64 @@ mod shell {
         routing_table().is_ok_and(|t| t.iter().any(|(r, d)| *r == net && d == dev))
     }
 
-    /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
-    /// on an error, or for a line longer than the protocol allows.
-    /// One request line: `None` when the connection ends, `Some(Err)` for a
-    /// line that is too long or not UTF-8 (read to its end and refused, so the
-    /// session and its overlay carry on).
-    fn read_line(s: &mut UnixStream) -> Option<Result<String, String>> {
-        let mut line = Vec::new();
-        let mut too_long = false;
-        let mut b = [0u8; 1];
-        loop {
-            match s.read(&mut b) {
-                Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
-                Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
-                Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
-                Ok(1) => too_long = true,
-                _ => return None,
+    // ---- the daemon (user) ----------------------------------------------
+
+    /// The helper's first line to a connection made now, read within `left`:
+    /// how an install knows the helper it loaded answers. The helper's socket
+    /// is dialed only in this file (a session's, `open_on_worker`, and this).
+    pub fn first_answer(left: std::time::Duration) -> std::result::Result<String, String> {
+        use std::io::BufRead;
+        let s = UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
+        // macOS refuses SO_RCVTIMEO on a socket its peer already closed
+        // (EINVAL): the helper refusing root writes `err not permitted` and
+        // closes at once, so its reply is already buffered and a read of a
+        // closed socket cannot block. Any other failure is one.
+        if let Err(e) = s.set_read_timeout(Some(left)) {
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(format!("read timeout: {e}"));
             }
+        }
+        let mut line = String::new();
+        match std::io::BufReader::new(s).read_line(&mut line) {
+            Ok(0) => Err("the connection closed without a reply".into()),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(e) => Err(format!("no reply: {e}")),
         }
     }
 
-    /// One `sendmsg` carrying `data` and `fd` as SCM_RIGHTS.
-    fn send_with_fd(s: &UnixStream, data: &[u8], fd: RawFd) -> std::io::Result<()> {
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut cbuf = vec![0u8; space];
-        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space as _;
-        unsafe {
-            let c = libc::CMSG_FIRSTHDR(&msg);
-            (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+    /// Call `serving` each time the helper says it serves
+    /// ([`SERVING_NOTE`]), until it returns false. Blocks reading the
+    /// notification's descriptor on one thread of its own: no polling.
+    pub fn watch_serving(mut serving: impl FnMut() -> bool + Send + 'static) -> Result<()> {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        let (mut fd, mut token) = (-1, 0);
+        let status = unsafe { notify_register_file_descriptor(note.as_ptr(), &mut fd, 0, &mut token) };
+        if status != 0 {
+            bail!("register for {SERVING_NOTE}: notify status {status}");
         }
-        if unsafe { libc::sendmsg(s.as_raw_fd(), &msg, 0) } as usize != data.len() {
-            return Err(std::io::Error::last_os_error());
-        }
+        // Each post writes the 4-byte token to the descriptor.
+        let mut posts = unsafe { std::fs::File::from_raw_fd(fd) };
+        std::thread::Builder::new().name("utun-helper-watch".into()).spawn(move || {
+            let mut token = [0u8; 4];
+            while posts.read_exact(&mut token).is_ok() {
+                if !serving() {
+                    return;
+                }
+            }
+            eprintln!("the overlay stopped waiting for the network helper");
+        })?;
         Ok(())
     }
 
-    // ---- the daemon (user) ----------------------------------------------
-
     /// The ONE helper client for this process: its worker thread owns the
-    /// `UnixStream` session and serves all `open` / `addr` / `route` / `dns`
-    /// requests sequentially, returning via `oneshot`.
+    /// [`super::HelperSession`] and serves all `open` / `addr` / `route` /
+    /// `dns` requests sequentially, returning via `oneshot`.
     pub fn client() -> &'static super::HelperClient {
         static CLIENT: std::sync::OnceLock<super::HelperClient> = std::sync::OnceLock::new();
         CLIENT.get_or_init(|| {
-            let mut session: Option<UnixStream> = None;
+            let mut session: Option<super::HelperSession> = None;
             super::HelperClient::spawn_with(move |op| match op {
                 super::HelperOp::Open { cidr, mtu, reply } => {
                     let _ = reply.send(open_on_worker(&mut session, &cidr, mtu));
@@ -1274,10 +1514,10 @@ mod shell {
         })
     }
 
-    fn open_on_worker(session: &mut Option<UnixStream>, cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    fn open_on_worker(session: &mut Option<super::HelperSession>, cidr: &str, mtu: u32) -> Result<super::Opened> {
         // The helper serves one session: end ours before asking for another.
         drop(session.take());
-        let mut s = match UnixStream::connect(SOCKET) {
+        let s = match UnixStream::connect(SOCKET) {
             Ok(s) => s,
             Err(_) if !installed() => bail!(
                 "macOS needs the tunlion network helper for a kernel overlay when the daemon is \
@@ -1285,38 +1525,25 @@ mod shell {
             ),
             Err(e) => bail!("the tunlion network helper is installed but did not answer at {SOCKET}: {e}"),
         };
-        s.write_all(format!("open {cidr} {mtu}\n").as_bytes())?;
-        let (reply, fd) = recv_with_fd(&s)?;
-        let name = reply
-            .strip_prefix("ok ")
-            .ok_or_else(|| anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
-            .to_string();
-        let fd = fd.ok_or_else(|| anyhow!("the network helper sent no descriptor"))?;
-        *session = Some(s);
-        Ok((fd, name))
+        let (opened, kept) = super::HelperSession::open(s, cidr, mtu)?;
+        *session = Some(kept);
+        Ok(opened)
     }
 
-    fn request_on_worker(session: &mut Option<UnixStream>, req: &str) -> Result<()> {
-        let s = session
+    fn request_on_worker(session: &mut Option<super::HelperSession>, req: &str) -> Result<()> {
+        session
             .as_mut()
-            .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
-        s.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(s)
-            .ok_or_else(|| anyhow!("the network helper closed the connection"))?
-            .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
-        match reply.as_str() {
-            "ok" => Ok(()),
-            r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
-        }
+            .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?
+            .request(req)
     }
 
     /// Ask the helper for a utun carrying `cidr` (`<overlay v6>/128`).
-    pub fn client_open(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    pub fn client_open(cidr: &str, mtu: u32) -> Result<super::Opened> {
         client().open_blocking(cidr, mtu)
     }
 
     /// Async counterpart of [`client_open`] for callers inside a Tokio runtime.
-    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<super::Opened> {
         client().open(cidr, mtu).await
     }
 
@@ -1330,38 +1557,6 @@ mod shell {
         client().request(req).await
     }
 
-    /// Read the `open` reply: its line and, with `ok`, the descriptor.
-    fn recv_with_fd(s: &UnixStream) -> Result<(String, Option<OwnedFd>)> {
-        let mut data = [0u8; MAX_LINE];
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut cbuf = vec![0u8; space];
-        let mut iov = libc::iovec { iov_base: data.as_mut_ptr() as *mut libc::c_void, iov_len: data.len() };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space as _;
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_CMSG_CLOEXEC;
-        #[cfg(not(target_os = "linux"))]
-        let flags = 0;
-        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, flags) };
-        if n <= 0 {
-            bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
-        }
-        let mut fd = None;
-        unsafe {
-            let c = libc::CMSG_FIRSTHDR(&msg);
-            if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd);
-                // Also set here, where the daemon takes the descriptor: the
-                // daemon's children must never inherit the utun.
-                fd = Some(owned_fd_cloexec(raw)?);
-            }
-        }
-        let text = String::from_utf8_lossy(&data[..n as usize]);
-        Ok((text.trim_end_matches('\n').to_string(), fd))
-    }
 }
 
 #[cfg(test)]
@@ -1390,10 +1585,10 @@ mod tests {
         let client = HelperClient::spawn_with(|op| {
             if let HelperOp::Open { reply, .. } = op {
                 let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+                let _ = reply.send(Ok(Opened::unended(sock.into(), "utun99")));
             }
         });
-        let got = tokio::task::spawn_blocking(move || client.open_blocking("fd00::1/128", 1280).map(|(_, n)| n)).await;
+        let got = tokio::task::spawn_blocking(move || client.open_blocking("fd00::1/128", 1280).map(|o| o.name)).await;
         assert!(matches!(&got, Ok(Ok(n)) if n == "utun99"), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
     }
 
@@ -1409,6 +1604,100 @@ mod tests {
             }
         });
         let _ = client.request_blocking("dns clear");
+    }
+
+    /// A fake helper on the other end of `ours`: answers `open` with a
+    /// descriptor and `utun9`, then each request with `ok`, until it is told
+    /// to end the session.
+    #[cfg(unix)]
+    fn fake_helper(theirs: std::os::unix::net::UnixStream, end: std::sync::mpsc::Receiver<()>) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::Write;
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut s = theirs;
+            let open = read_line(&mut s).expect("open line").expect("utf-8");
+            let (utun, _keep) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            send_with_fd(&s, b"ok utun9\n", std::os::fd::AsRawFd::as_raw_fd(&utun)).expect("send fd");
+            seen.push(open);
+            let req = read_line(&mut s).expect("request line").expect("utf-8");
+            s.write_all(b"ok\n").expect("reply");
+            seen.push(req);
+            let _ = end.recv();
+            seen
+        })
+    }
+
+    /// The helper ending the session (restarted by launchd, replaced by an
+    /// install, crashed) is seen by the utun it owned at once, with no
+    /// request to discover it: that utun's addresses, routes and names went
+    /// with the session, so the endpoint is gone and overlay health reopens it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_helper_session_is_seen_without_a_request() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let (end_helper, end) = std::sync::mpsc::channel();
+        let helper = fake_helper(theirs, end);
+        let (opened, mut session) = tokio::task::spawn_blocking(move || HelperSession::open(ours, "fdf1::1/128", 1280))
+            .await
+            .expect("open task")
+            .expect("open");
+        assert_eq!(opened.name, "utun9");
+        let (reply, session) = tokio::task::spawn_blocking(move || (session.request("dns clear").map_err(|e| e.to_string()), session))
+            .await
+            .expect("request task");
+        assert_eq!(reply, Ok(()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, opened.session_end.ended()).await.is_err(),
+            "a live session reads as ended"
+        );
+        end_helper.send(()).expect("end the helper");
+        assert_eq!(helper.join().expect("helper"), ["open fdf1::1/128 1280", "dns clear"]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), opened.session_end.ended())
+            .await
+            .expect("the helper ended the session and the utun it owned never saw it");
+        drop(session);
+    }
+
+    /// The race: a daemon reopening right after launchd restarted or loaded
+    /// the helper connected before the helper was listening, and the reopen
+    /// failed. launchd owns the socket instead: it exists, listening, for as
+    /// long as the job is loaded, so a connection made while the helper
+    /// starts waits for it. Only the installing uid may connect.
+    #[test]
+    fn launchd_holds_the_helper_socket_for_the_owner_only() {
+        let sockets = launchd_sockets(501);
+        let listener = format!("<key>{LISTENER}</key>");
+        assert!(sockets.contains("<key>Sockets</key>") && sockets.contains(&listener), "{sockets}");
+        assert!(sockets.contains(&format!("<key>SockPathName</key><string>{SOCKET}</string>")), "{sockets}");
+        assert!(sockets.contains("<key>SockPathOwner</key><integer>501</integer>"), "{sockets}");
+        assert!(sockets.contains("<key>SockPathMode</key><integer>384</integer>"), "0600: {sockets}");
+    }
+
+    /// Guard: the helper never creates its own socket; it serves the one
+    /// launchd holds.
+    #[test]
+    fn the_helper_serves_the_socket_launchd_holds() {
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
+        assert!(!code.contains(concat!("UnixListener::", "bind(")), "the helper binds its own socket");
+        assert!(code.contains(concat!("launch_activate_", "socket(")), "the helper does not take launchd's socket");
+    }
+
+    /// The race on a fresh load: launchd binds the socket file before it
+    /// sets its owner and mode and listens on it, so the file appearing is
+    /// not the helper serving, and a daemon woken by it could be refused
+    /// with nothing to wake it again. The helper itself says it serves, once
+    /// it holds launchd's listening socket, and the daemon wakes on that.
+    #[test]
+    fn the_daemon_wakes_on_the_helper_saying_it_serves() {
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
+        let serve = &code[code.find("pub fn serve(").expect("serve")..];
+        let listener = serve.find("launchd_listener()?").expect("serve takes launchd's socket");
+        let said = serve.find("notify_post(").expect("the helper never says it serves");
+        assert!(listener < said, "the helper says it serves before it holds the listening socket");
+        let watch = &code[code.find("pub fn watch_serving(").expect("watch_serving")..];
+        let watch = &watch[..watch.find("\n    }\n").expect("end of watch_serving")];
+        assert!(watch.contains("notify_register_file_descriptor("), "the daemon does not wake on the helper's word");
+        assert!(!watch.contains("EVFILT_VNODE"), "the daemon wakes on the socket file appearing");
     }
 
     use super::*;

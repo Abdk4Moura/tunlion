@@ -1,0 +1,24 @@
+{
+ "ok": true,
+ "gains": [],
+ "loses": [
+  {
+   "device": "guest-ipad",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "guest-ipad",
+   "on": "dovm",
+   "verb": "shell"
+  }
+ ],
+ "sentence": "guests never open a shell on servers",
+ "who_matches": [
+  "guest-ipad"
+ ],
+ "on_matches": [
+  "build-1",
+  "dovm"
+ ]
+}

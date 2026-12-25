@@ -253,14 +253,6 @@ pub(crate) fn resolve_for_kind(
     }
 }
 
-/// What stops a launchd job for good: `bootout` unloads it, so `KeepAlive`
-/// has nothing left to restart. `kill` (what `down` used) only ended the
-/// process, and launchd started the next one at once: `down` said "stopped"
-/// while a daemon was already running again. Pure.
-pub(crate) fn launchd_bootout_args(target: &str) -> [String; 2] {
-    ["bootout".to_string(), target.to_string()]
-}
-
 /// The line `down` adds once it unloaded a launchd service, so the owner
 /// knows the service is off and how it comes back. Pure.
 pub(crate) fn launchd_unloaded_note(target: &str) -> String {
@@ -276,18 +268,11 @@ pub(crate) fn stop_launchd_service(pid: u32) -> Result<Option<String>, String> {
     let Some(target) = crate::platform::launchd_target_running(pid) else {
         return Ok(None);
     };
-    let args = launchd_bootout_args(&target);
-    match crate::platform::command("launchctl").args(&args).output() {
-        Ok(out) if out.status.success() => Ok(Some(target)),
-        Ok(out) => Err(format!(
-            "pid {pid} is the launchd service {target}, which restarts it whenever it stops, and `launchctl {}` failed ({}): {}. Stop it with `sudo launchctl {}`",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim(),
-            args.join(" "),
-        )),
-        Err(e) => Err(format!("pid {pid} is the launchd service {target}, which restarts it whenever it stops, and launchctl could not run: {e}")),
-    }
+    crate::platform::launchd::unload(&target).map(|()| Some(target.clone())).map_err(|e| {
+        format!(
+            "pid {pid} is the launchd service {target}, which restarts it whenever it stops, and {e}. Stop it with `sudo launchctl bootout {target}`"
+        )
+    })
 }
 
 pub(crate) fn stop_managed_service(pid: u32) -> bool {
@@ -402,10 +387,6 @@ mod launchd_stop_tests {
 
     #[test]
     fn down_unloads_a_launchd_service_instead_of_killing_its_process() {
-        assert_eq!(
-            launchd_bootout_args("gui/501/autumated.tunlion"),
-            ["bootout".to_string(), "gui/501/autumated.tunlion".to_string()]
-        );
         let note = launchd_unloaded_note("gui/501/autumated.tunlion");
         assert!(note.contains("gui/501/autumated.tunlion") && note.contains("tunlion up --install"), "{note}");
         // Not a launchd job (and always so off macOS): nothing is unloaded.

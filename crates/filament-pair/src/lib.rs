@@ -63,8 +63,13 @@ fn identity_bytes(nameplate: &[u8]) -> Vec<u8> {
 }
 
 /// The version on every PAKE frame. No compatibility: a frame of any other
-/// version is refused.
-pub const WIRE_VERSION: u64 = 3;
+/// version is refused. 4 since 2026-12-24 (owner decision: two builds hold no
+/// link): the pairing of a build with link key exchange version 2 and the
+/// direct data lane. A device of the build before claims a code and is
+/// refused at its first frame, with the version sentence, from either end;
+/// its ceremony link would be refused anyway, and the end that offered the
+/// link key exchange saw only a closed channel.
+pub const WIRE_VERSION: u64 = 4;
 
 /// The KEM in the session key schedule, named in the transcript.
 const KEM_NAME: &[u8] = b"ML-KEM-768";

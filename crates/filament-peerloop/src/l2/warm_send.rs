@@ -221,6 +221,61 @@ pub fn copy_link_frame(pid: &str, v: &Value) {
 }
 
 
+// ---- the transports the sessions riding each link hold ---------------------
+//
+// A warm send writes on the transport its link had when it started: a path
+// change happens under that transport (design 6.2) and never moves the send.
+// Only a cold direct adoption (two sessions dialled at once, `link_arbiter`)
+// installs another transport under a link, and the path it replaced is
+// retired once no session rides it (`Conn::retire_replaced_path`): a send
+// that started on it finishes on it.
+
+#[derive(Default)]
+struct Rides {
+    by_pid: HashMap<String, Vec<std::sync::Weak<Ride>>>,
+}
+
+#[cfg(not(feature = "sim"))]
+fn rides_table() -> &'static Mutex<Rides> {
+    static R: std::sync::OnceLock<Mutex<Rides>> = std::sync::OnceLock::new();
+    R.get_or_init(|| Mutex::new(Rides::default()))
+}
+
+#[cfg(feature = "sim")]
+fn rides_table() -> &'static Mutex<Rides> {
+    thread_local! {
+        static R: &'static Mutex<Rides> = Box::leak(Box::new(Mutex::new(Rides::default())));
+    }
+    R.with(|r| *r)
+}
+
+/// A session riding one transport of a link: held for as long as the
+/// session runs, so its transport is not retired under it (`rides`).
+pub struct Ride {
+    t: std::sync::Arc<dyn filament_transport::net::Transport>,
+}
+
+/// Register a session of ours riding `t` on link `pid`, for as long as the
+/// returned `Ride` is held.
+pub fn ride(pid: &str, t: std::sync::Arc<dyn filament_transport::net::Transport>) -> std::sync::Arc<Ride> {
+    let ride = std::sync::Arc::new(Ride { t });
+    let mut r = rides_table().lock().unwrap_or_else(|e| e.into_inner());
+    let list = r.by_pid.entry(pid.to_string()).or_default();
+    list.retain(|w| w.strong_count() > 0);
+    list.push(std::sync::Arc::downgrade(&ride));
+    ride
+}
+
+/// Does a session of ours still ride `t` on link `pid`? One that ended does
+/// not.
+pub fn rides(pid: &str, t: &std::sync::Arc<dyn filament_transport::net::Transport>) -> bool {
+    let mut r = rides_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = r.by_pid.get_mut(pid) else { return false };
+    list.retain(|w| w.strong_count() > 0);
+    list.iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .any(|ride| std::ptr::addr_eq(std::sync::Arc::as_ptr(&ride.t), std::sync::Arc::as_ptr(t)))
+}
 /// Tell the receiver this sender stopped streaming `id` on this link and will
 /// resume it elsewhere: keep the partial, release the stream.
 pub fn park_msg(id: &str) -> Value {
@@ -350,7 +405,9 @@ mod imp {
             // window; its transport acks only while its loop makes passes).
             let route = crate::daemon_ctl::link_route(route).await;
             // The session's own transport: its paths change under it
-            // (design 6.2), so the send never moves to another link.
+            // (design 6.2), so the send never moves to another link, and the
+            // transport is not retired while the send rides it (`ride`).
+            let _ride = super::ride(&pid, t.clone());
             run(t, pid, peer, ids, route, log, req).await;
         });
     }

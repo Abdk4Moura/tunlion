@@ -174,6 +174,17 @@ pub const ROUTE_WEBRTC: &str = "webrtc";
 pub const STALL_MS_DEFAULT: u64 = 6_000;
 
 /// Read the configured stall threshold (`TUNLION_STALL_MS`, default 6 s).
+/// The key a WebRTC offer from a relay-only peer connection carries
+/// ([`relay_only_offer`]).
+pub const RELAY_ONLY_OFFER: &str = "relay_only";
+
+/// Was this offer made by a relay-only peer connection: the peer committing
+/// the pair to the relay (its stall ladder's rescue), not an ordinary
+/// establishment? The one reader of [`RELAY_ONLY_OFFER`]. Pure.
+pub fn relay_only_offer(data: &serde_json::Value) -> bool {
+    data[RELAY_ONLY_OFFER].as_bool() == Some(true)
+}
+
 pub fn stall_ms() -> u64 {
     std::env::var("TUNLION_STALL_MS")
         .ok()
@@ -1720,6 +1731,9 @@ struct PcWorker {
     pc: std::sync::Weak<RTCPeerConnection>,
     state: Arc<Mutex<PeerSignalState>>,
     fps: Arc<Mutex<(Option<String>, Option<String>)>>,
+    /// The connection's link key exchange state: a description of another
+    /// link version is refused into it (`kex::description_version`).
+    kex: Arc<std::sync::Mutex<LinkKex>>,
     sio: Client,
     generation: u32,
     #[cfg(test)]
@@ -1902,7 +1916,8 @@ impl Peer {
         // complete fires vs stalls (used for CI capability-harness debugging).
         // Counted for as long as the peer connection exists (`live`); its
         // handlers go when it does.
-        let census = crate::live::AgentToken::new();
+        crate::live::install_ice_census();
+        let census = crate::live::AgentToken::new(&peer_id);
         pc.on_ice_gathering_state_change(Box::new(move |s| {
             let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
@@ -1941,6 +1956,11 @@ impl Peer {
                         let addr = c.address.clone();
                         let port = c.port;
                         crate::hooks::trace(&format!("[ice-candidate] type={} addr={} port={}", typ, addr, port));
+                        // Which ICE socket this candidate rides (its census
+                        // line says "ice socket bound port="): a host
+                        // candidate's own port, any other's local base.
+                        let socket = if c.typ == RTCIceCandidateType::Host { port } else { c.related_port };
+                        crate::hooks::debug(&format!("tunlion: peer connection socket peer={to} port={socket}"));
                         if silent_first {
                             return;
                         }
@@ -1998,6 +2018,7 @@ impl Peer {
             pc: Arc::downgrade(&pc),
             state: state.clone(),
             fps: fps.clone(),
+            kex: kex.clone(),
             sio: sio.clone(),
             generation,
             #[cfg(test)]
@@ -2021,12 +2042,15 @@ impl Peer {
             if silent_first {
                 crate::hooks::debug(&format!("tunlion: first offer to {peer_id} dropped (test hook)"));
             } else {
-                sio.emit(
-                    "signal",
-                    json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
-                )
-                .await
-                .ok();
+                let mut data = json!({ "type": "description", "link": kex::VERSION, "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) });
+                // A relay-only connection says so: the peer reads it as this
+                // end committing the pair to the relay (`relay_only_offer`),
+                // never as an ordinary establishment's offer that a direct
+                // connection overtook.
+                if relay_only {
+                    data[RELAY_ONLY_OFFER] = json!(true);
+                }
+                sio.emit("signal", json!({ "to": peer_id, "data": data })).await.ok();
             }
         } else {
             let tx = tx.clone();
@@ -2550,7 +2574,7 @@ impl PcWorker {
                         .sio
                         .emit(
                             "signal",
-                            json!({ "to": self.id, "data": { "type": "description", "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
+                            json!({ "to": self.id, "data": { "type": "description", "link": kex::VERSION, "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
                         )
                         .await;
                 }
@@ -2564,6 +2588,20 @@ impl PcWorker {
                 let desc: RTCSessionDescription =
                     serde_json::from_value(data["description"].clone())
                         .context("parse remote description")?;
+                // The answer of a peer of another link version: this end
+                // offered the key exchange, and that peer refuses the offer
+                // and closes the channel without a word. Its answer names its
+                // version (or, from a build before the field, does not), so
+                // the refusal is said and held here. The answer is still
+                // applied: the old end must read the offer to say why on its
+                // side. An offer needs no check: this end answers the key
+                // exchange, refuses another version there, and tells the
+                // offerer which (`kex::version_reply`).
+                if desc.sdp_type == RTCSdpType::Answer {
+                    if let Err(why) = kex::description_version(data["link"].as_u64()) {
+                        note_refusal(&self.id, &KexFailure::Refused(why), &self.kex);
+                    }
+                }
                 let is_offer = desc.sdp_type.to_string() == "offer";
                 let state = pc.signaling_state();
                 if desc.sdp_type == RTCSdpType::Offer && state != RTCSignalingState::Stable {
@@ -2627,7 +2665,7 @@ impl PcWorker {
                     self.sio
                         .emit(
                             "signal",
-                            json!({ "to": self.id, "data": { "type": "description", "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
+                            json!({ "to": self.id, "data": { "type": "description", "link": kex::VERSION, "pc": self.generation, "description": advertise_max_message_size(&ld) } }),
                         )
                         .await
                         .ok();
@@ -3182,7 +3220,18 @@ async fn key_channel(
         o.finish(&answer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)
     } else {
         let offer = read_kex_message(raw, buf).await?;
-        let (answer, keys) = kex::answer(&offer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)?;
+        let (answer, keys) = match kex::answer(&offer, fp_offerer, fp_answerer) {
+            Ok(v) => v,
+            Err(why @ kex::ChannelError::Version(_)) => {
+                // A peer of another version is told so before the link
+                // closes: it reads this end's version and says why, as this
+                // end does (the offerer of a build before VERSION 2 otherwise
+                // saw only a closed channel and called the device offline).
+                let _ = raw.write_data_channel(&Bytes::from(kex::version_reply()), false).await;
+                return Err(KexFailure::Refused(why));
+            }
+            Err(why) => return Err(KexFailure::Refused(why)),
+        };
         raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;
         Ok(keys)
     }
@@ -3200,16 +3249,23 @@ fn refuse_link(
     state: &std::sync::Mutex<LinkKex>,
     pc: &std::sync::Weak<RTCPeerConnection>,
 ) {
+    note_refusal(peer_id, why, state);
+    if let Some(pc) = pc.upgrade() {
+        tokio::spawn(async move {
+            let _ = pc.close().await;
+        });
+    }
+}
+
+/// Say and record why a link is refused (`Peer::refusal`, for `doctor` and
+/// the commands addressed to the peer), without closing it: a closed channel
+/// is not a refusal (nothing is said or recorded).
+fn note_refusal(peer_id: &str, why: &KexFailure, state: &std::sync::Mutex<LinkKex>) {
     let line = why.to_string();
     crate::hooks::trace(&format!("tunlion: CHANNEL-KX-REFUSED ({peer_id}: {line})"));
     if !matches!(why, KexFailure::Closed) {
         crate::hooks::say(&format!("tunlion: a link was refused: {line}"));
         state.lock().expect("kex state").refusal = Some(line);
-    }
-    if let Some(pc) = pc.upgrade() {
-        tokio::spawn(async move {
-            let _ = pc.close().await;
-        });
     }
 }
 
@@ -3860,7 +3916,7 @@ mod negotiation_off_loop_tests {
         let offerer = peer(false).await;
         let answerer = peer(true).await;
         let offer = offerer.raw_pc().local_description().await.expect("offer");
-        let signal = json!({ "type": "description", "pc": 1, "description": offer });
+        let signal = json!({ "type": "description", "link": kex::VERSION, "pc": 1, "description": offer });
         assert!(matches!(answerer.handle_signal(signal).await, Ok(SignalOutcome::Handled)));
         // Synchronous to the caller on the happy path: the answer is in force
         // when handle_signal returns, as it was when it ran inline.
@@ -3873,13 +3929,38 @@ mod negotiation_off_loop_tests {
         assert_eq!(answerer.negotiation_backlog(), 0);
     }
 
+    /// The answer of a build before the link version field (it ran version
+    /// 1) is held as a version refusal by the end that offered, and still
+    /// applied, so the old end reads the offer and says why on its side.
+    /// Without it the offerer learned nothing: the old end closed the channel
+    /// on the version 2 key exchange offer, and `add` said "the other device
+    /// disconnected" (mesh-matrix fleet_mixed, cross_join). An offer of the
+    /// build before is not refused here: the key exchange answers it.
+    #[tokio::test]
+    async fn an_answer_of_the_build_before_is_held_as_a_version_refusal() {
+        let offerer = peer(false).await;
+        let answerer = peer(true).await;
+        let offer = offerer.raw_pc().local_description().await.expect("offer");
+        let old_offer = json!({ "type": "description", "pc": 1, "description": offer });
+        assert!(matches!(answerer.handle_signal(old_offer).await, Ok(SignalOutcome::Handled)));
+        assert!(answerer.refusal().is_none(), "an offer is the key exchange's to refuse");
+        let answer = answerer.raw_pc().local_description().await.expect("the offer was answered");
+        let old_answer = json!({ "type": "description", "pc": 1, "description": answer });
+        assert!(matches!(offerer.handle_signal(old_answer).await, Ok(SignalOutcome::Handled)));
+        assert_eq!(
+            offerer.refusal().as_deref(),
+            Some("the other device runs version 1 of the link key exchange, this one runs 2; update both devices")
+        );
+        assert!(offerer.raw_pc().remote_description().await.is_some(), "the old answer is applied: the old end reads the offer");
+    }
+
     #[tokio::test]
     async fn glare_is_still_reported_to_the_caller() {
         // A polite peer holding its own local offer must hand a colliding
         // offer back to its owner, who rebuilds it as a responder.
         let other = peer(false).await;
         let offer = other.raw_pc().local_description().await.expect("offer");
-        let signal = json!({ "type": "description", "pc": 1, "description": offer });
+        let signal = json!({ "type": "description", "link": kex::VERSION, "pc": 1, "description": offer });
         let p = peer(true).await;
         let own = p.raw_pc().create_offer(None).await.expect("own offer");
         p.raw_pc().set_local_description(own).await.expect("have-local-offer");

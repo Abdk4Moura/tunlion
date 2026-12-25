@@ -47,7 +47,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONNECT, INVITE, OWNER_KEY, WHOSE }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONNECT, INVITE, OWNER_KEY, WHOSE, RULES, GROUPS }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -92,6 +92,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     LaunchedEffect(openedJoinCode) {
         if (openedJoinCode != null) navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
     }
+    // Debug demo only: the Rules screen opens on its composer.
+    var composeOnOpen by remember { mutableStateOf(false) }
+    // A rule to show expanded when Rules opens (a device's "From:" line).
+    var ruleOnOpen by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "send-code" -> navigation.navigate(Screen.SEND.name)
@@ -104,6 +108,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "whose" -> navigation.navigate(Screen.WHOSE.name)
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
+            "rules" -> navigation.navigate(Screen.RULES.name)
+            "rules-composer" -> { composeOnOpen = true; navigation.navigate(Screen.RULES.name) }
+            "groups" -> navigation.navigate(Screen.GROUPS.name)
+            "device-access" -> {
+                selectedDevice = status.devices.firstOrNull { it.name == "build-1" } ?: status.devices.firstOrNull()
+                navigation.navigate(Screen.DEVICE.name)
+            }
             "device" -> {
                 selectedDevice = status.devices.firstOrNull { it.name == "nas" } ?: status.devices.firstOrNull()
                 navigation.navigate(Screen.DEVICE.name)
@@ -349,6 +360,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.RECOVERY -> "Recovery words"
                     Screen.CONNECT, Screen.INVITE, Screen.WHOSE -> ""
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
+                    Screen.RULES -> AccessWords.TITLE
+                    Screen.GROUPS -> "Groups"
                     else -> "Tunlion"
                 }, style = TlType.heading, color = LocalTl.current.ink)
             }
@@ -416,6 +429,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             })
                             Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
                                 ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
+                                ActionRow(Icons.Outlined.Rule, AccessWords.TITLE, "Who can do what on your devices") { navigate(Screen.RULES) }
+                                ActionRow(Icons.Outlined.Workspaces, "Groups", "Which devices are in which group") { navigate(Screen.GROUPS) }
                             }
                             }
                         }
@@ -532,6 +547,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                         core.revokeCapability(device.name, action)
                                     }
                                 })
+                            if (device != null) DeviceAccessSection(core, device.name, onRule = { ruleOnOpen = it; navigate(Screen.RULES) })
                             pendingRemoval?.let { mode ->
                                 RemovalConfirmDialog(mode, device?.name ?: selectedDevice?.name.orEmpty(), busy,
                                     onDismiss = { pendingRemoval = null },
@@ -548,6 +564,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             requestNotifications()
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
+                        Screen.RULES -> {
+                            RulesScreen(core, onGroups = { navigate(Screen.GROUPS) }, openComposer = composeOnOpen, openRule = ruleOnOpen)
+                            LaunchedEffect(Unit) { composeOnOpen = false; ruleOnOpen = null }
+                        }
+                        Screen.GROUPS -> GroupsScreen(core, onDevice = { name ->
+                            status.devices.firstOrNull { it.name == name }?.let { selectedDevice = it; removalOutcome = null; capabilityOutcome = null; navigate(Screen.DEVICE) }
+                        })
                         Screen.OWNER_KEY -> OwnerKeyScreen(core, onSensitiveScreen,
                             onChanged = { scope.launch { ownerKey = core.ownerKey() } })
                         Screen.SETTINGS -> {

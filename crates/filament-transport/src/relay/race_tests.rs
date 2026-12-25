@@ -250,6 +250,7 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
                 None,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
+                Default::default(),
                 race_legs(pool, peer_relay, vec!["127.0.0.1".parse().unwrap()], BOUND),
             )
             .await
@@ -352,6 +353,7 @@ async fn a_link_on_a_lost_allocation_lives_on_and_reports_it() {
                 None,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
+                Default::default(),
                 race_legs(pool, peer_relay, vec!["127.0.0.1".parse().unwrap()], BOUND),
             )
             .await

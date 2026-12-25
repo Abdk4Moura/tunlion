@@ -26,7 +26,7 @@ import { bindingFrom, sameBinding, temporaryCaps, confirmCanon, PURPOSE } from '
 
 // No compatibility: a PAKE frame of any other version is a build without the
 // ML-KEM exchange, and pairing with it is refused.
-export const PAKE_VERSION = 3
+export const PAKE_VERSION = 4
 export const OLD_PEER = 'the other device runs a tunlion version without the current pairing key exchange; update both devices, then pair again'
 
 export const RESEND_FIRST_MS = 250

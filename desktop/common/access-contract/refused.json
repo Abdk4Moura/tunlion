@@ -1,0 +1,9 @@
+{
+ "ok": false,
+ "error": {
+  "code": "denied",
+  "exit": 4,
+  "message": "Shell on build-1 was refused by rule: guests never open a shell on servers.",
+  "rule": "86767daa40fa3b84d0041e7c93495b9fd766955afb48cbb207f0607a33d8c6de"
+ }
+}

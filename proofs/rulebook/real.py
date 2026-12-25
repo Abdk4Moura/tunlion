@@ -427,6 +427,26 @@ class LocalMesh:
 
     do_code_join = lambda self, st, d: self._code_join(st, d)
 
+    def do_cross_join(self, st, d):
+        """The spoken-code ceremony with a joiner on another build than the
+        owner: no question is ever asked; the owner's `add` ends, and its
+        words are the outcome (`join`)."""
+        owner, j = self.owner_of(st), self.devs[d]
+        self.run(j, ["set", "name", m.host_name(d)])
+        pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
+        got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
+        assert got, "add did not ask for words: " + buf[-300:]
+        self._answer(fa, "")
+        got, buf = self._read_until(fa, r"or open https://tunlion\.net/j#(\S+)", 20)
+        assert got, "add showed no code: " + buf[-300:]
+        time.sleep(HUMAN_SECS)
+        pj, fj = self._pty(j, ["join", got.group(1)])
+        ended, status, text = self._finish(pa, fa, 180)
+        self._finish(pj, fj, 20)
+        for fd in (fa, fj):
+            os.close(fd)
+        self.last.setdefault("join", {})[d] = self._classify(status if ended else 124, buf + text)
+
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
@@ -644,6 +664,11 @@ class LocalMesh:
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
+        # A peer of another build, refused at the link handshake (the channel
+        # key exchange's or the direct protocol's version refusal).
+        if ("of the link key exchange" in o or "another version of the direct link protocol" in o
+                or "without the current pairing key exchange" in o):
+            return "version"
         # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
         if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):
             return "offline"
@@ -731,6 +756,7 @@ class LocalMesh:
     def observe(self, st):
         obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
         obs["looks_empty"] = self._looks_leave_empty(st)
+        obs["join"] = dict(self.last.get("join", {}))
         up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND
@@ -839,7 +865,9 @@ class LocalMesh:
         with ThreadPoolExecutor(max_workers=2 * len(pairs)) as ex:
             l3 = {f"{a}>{b}": ex.submit(self._l3, a, b, names) for a, b in pairs}
             dns = {f"{a}>{b}": ex.submit(self._dns, a, b, names) for a, b in pairs}
-            return {k: f.result() for k, f in l3.items()}, {k: f.result() for k, f in dns.items()}
+            dns = {k: f.result() for k, f in dns.items()}
+            # A lane that cannot observe name resolution answers None: omitted, not compared.
+            return {k: f.result() for k, f in l3.items()}, {k: v for k, v in dns.items() if v is not None}
 
     def _watch_heal(self, st):
         """A heal is about to happen: note, for every online device that has
@@ -944,7 +972,7 @@ class LocalMesh:
                 rc, out = self.run(da, ["reach", name, "--timeout", "10", "--json"], timeout=40)
                 outcome = self._probe_exec(a, b)
                 views[f"{a}>{b}"] = {"devices": self._row_online(row), "reach": rc == 0,
-                                     "exec": outcome != "offline"}
+                                     "exec": outcome not in ("offline", "version")}
         return views
 
     @staticmethod

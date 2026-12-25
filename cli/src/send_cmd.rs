@@ -680,12 +680,7 @@ pub(crate) async fn send_cmd(
     // under gate L these initial emits are exactly what the shim drops.
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(room.clone());
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": room, "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    sess.join(&sio, &room).await;
 
     // C12: --to matching a remembered device switches to identity mode,
     // subscribe to its presence channel and wait for known-peer.
@@ -1682,7 +1677,7 @@ pub(crate) async fn send_cmd(
                         }
                         sess.invalidate();
                         if let Some(r) = sess.room.clone() {
-                            sess.emit(&sio, "join", json!({ "room": r, "name": display_name(), "uid": conn.my_uid })).await;
+                            sess.join(&sio, &r).await;
                         }
                         if !sess.channels.is_empty() {
                             let chans = sess.channels.clone();
@@ -1962,6 +1957,7 @@ pub(crate) async fn send_cmd(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         if !code_peer_event_allowed(
@@ -3794,6 +3790,11 @@ pub(crate) async fn send_cmd(
                                 ui::Tone::Dim,
                                 &crate::send_report::delivered_line(&o.name, renamed.as_deref()),
                             ));
+                            // gate 18: vanish here, with the delivery acked and
+                            // nothing closed, as a peer that loses power does.
+                            if crate::test_hooks::silent_after_delivery() {
+                                crate::platform::stop_self();
+                            }
                         }
                     }
                     // Keep the report current per file, so a send that fails

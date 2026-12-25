@@ -177,6 +177,10 @@ pub struct SimConfig {
     /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold a
     /// removal naming `node`? Answered in `SimOutcome::removal_probe_results`.
     pub removal_probes: Vec<(String, u64)>,
+    /// With `restart_node`: the name the node announces when it comes back
+    /// (its presence and the name its fleet hello claims), keeping its own
+    /// key: a returning device claiming another device's name.
+    pub restart_announces: Option<String>,
     /// With `fleet`: every daemon runs the overlay control plane (it signs and
     /// verifies `l3-announce` and decides each peer's route) on a recording
     /// endpoint with no data plane. Off, no daemon has an overlay.
@@ -1012,9 +1016,9 @@ struct RunningNode {
     ctl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>,
 }
 
-fn build_recv_env(spec: &NodeSpec, pid: u32) -> RecvEnv {
+fn build_recv_env(spec: &NodeSpec, pid: u32, announced: &str) -> RecvEnv {
     RecvEnv {
-        display_name: spec.name.clone(),
+        display_name: announced.to_string(),
         uid: spec.uid.clone(),
         interactive_allowed: false,
         interactive_requested: false,
@@ -1060,6 +1064,8 @@ struct NodeState {
     key_joined: Vec<String>,
     /// `SimConfig::removed`.
     removed: Vec<String>,
+    /// `SimConfig::restart_announces`.
+    restart_announces: Option<String>,
 }
 
 impl NodeState {
@@ -1251,6 +1257,7 @@ fn spawn_daemon(
     logs: Arc<Mutex<Vec<SimTraceEntry>>>,
     quiet_logs: bool,
     state: &NodeState,
+    announced: &str,
 ) -> RunningNode {
     net.register_node_identity(&spec.name, &spec.uid);
     let store = state.store(net, &spec.name);
@@ -1275,7 +1282,7 @@ fn spawn_daemon(
         access_dir: access_dir.clone(),
         meshes: state.meshes.clone(),
     });
-    let env = build_recv_env(spec, pid);
+    let env = build_recv_env(spec, pid, announced);
     let ports = RecvPorts::new(
         Arc::new(SimIdentity {
             base: NoIdentity,
@@ -1516,7 +1523,8 @@ fn restart_world_node(
             t.next_pid += 1;
             p
         };
-        r[pos] = spawn_daemon(net, &spec, pid, logs.clone(), quiet_logs, state);
+        let announced = state.restart_announces.clone().unwrap_or_else(|| spec.name.clone());
+        r[pos] = spawn_daemon(net, &spec, pid, logs.clone(), quiet_logs, state, &announced);
     }
     net.record_proto_event(name, ProtoEvent::PeerRestarted);
 }
@@ -1660,6 +1668,7 @@ impl SimWorld {
                 enrolled: config.enrolled.clone(),
                 key_joined: config.key_joined.clone(),
                 removed: config.removed.clone(),
+                restart_announces: config.restart_announces.clone(),
                 fleet: if config.fleet {
                     let names: Vec<String> = config
                         .nodes
@@ -1716,7 +1725,7 @@ impl SimWorld {
                         t.next_pid += 1;
                         p
                     };
-                    spawn_daemon(&net, spec, pid, logs.clone(), config.quiet_logs, &node_state)
+                    spawn_daemon(&net, spec, pid, logs.clone(), config.quiet_logs, &node_state, &spec.name)
                 })
                 .collect();
             let running = Arc::new(Mutex::new(initial_running));

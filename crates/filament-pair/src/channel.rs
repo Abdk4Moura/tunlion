@@ -65,7 +65,11 @@ const INFO_BEAT_OFFERER: &[u8] = b"tunlion-heartbeat-v1 offerer to answerer";
 const INFO_BEAT_ANSWERER: &[u8] = b"tunlion-heartbeat-v1 answerer to offerer";
 const MAGIC: [u8; 4] = *b"TLKX";
 /// The version of the exchange. No compatibility: any other is refused.
-pub const VERSION: u8 = 1;
+/// 2 since 2026-12-24 (owner decision): the link protocol of a build with
+/// the direct data lane (`filament-direct/2`). A build of version 1 linked
+/// over WebRTC as well as it did over direct QUIC, and the owner retired
+/// links between the two builds on every path; the key schedule is unchanged.
+pub const VERSION: u8 = 2;
 const OFFER: u8 = 1;
 const ANSWER: u8 = 2;
 const HEADER: usize = 6;
@@ -213,6 +217,28 @@ pub fn answer_with_coins(
     let keys = derive(&ss, ek, ct.as_slice(), fp_offerer, fp_answerer, false);
     ss.zeroize();
     Ok((frame(ANSWER, ct.as_slice()), keys))
+}
+
+/// The link version a WebRTC description signal names (`link`), checked
+/// before the description is applied: any other is refused as
+/// `Version(theirs)`. A description without the field is from a build before
+/// the field, which ran version 1. The offerer of the key exchange learns a
+/// peer's version here, from either role: from the key exchange it learns
+/// nothing when an old answerer closes the channel on its offer. Pure.
+pub fn description_version(link: Option<u64>) -> Result<(), ChannelError> {
+    match link {
+        Some(v) if v == u64::from(VERSION) => Ok(()),
+        Some(v) => Err(ChannelError::Version(u8::try_from(v).unwrap_or(u8::MAX))),
+        None => Err(ChannelError::Version(1)),
+    }
+}
+
+/// What an answerer sends an offerer of another version before it closes: an
+/// answer header with no body. Every version parses the version byte before
+/// the length (`parse`), so the offerer refuses it as `Version(VERSION)` and
+/// says which version this end runs, instead of seeing only a closed channel.
+pub fn version_reply() -> Vec<u8> {
+    frame(ANSWER, &[])
 }
 
 fn frame(ty: u8, body: &[u8]) -> Vec<u8> {

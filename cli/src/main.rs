@@ -32,6 +32,7 @@ mod auth_keys;
 mod access_target;
 mod owner_sign;
 mod grant_cmd;
+mod rules_cmd;
 mod freeze_cmd;
 mod own_device;
 mod history_cmd;
@@ -193,7 +194,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, record_is_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, record_is_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -465,6 +466,11 @@ mod test_hooks {
     pub fn drop_peer_left() -> bool {
         std::env::var("TUNLION_TEST_DROP_PEER_LEFT").is_ok()
     }
+    /// gate 18: the sender vanishes once its file is delivered: it stops
+    /// there, sending nothing more and closing nothing (a power loss).
+    pub fn silent_after_delivery() -> bool {
+        std::env::var("TUNLION_TEST_SILENT_AFTER_DELIVERY").is_ok()
+    }
     /// P4 silent-data-loss gate: the receiver finalizes the file INTACT but
     /// suppresses the outbound `delivery-ack`, faithfully simulating an ack that
     /// never reaches the sender on an otherwise-healthy link (the black-hole-on-
@@ -557,6 +563,7 @@ mod test_hooks {
     #[inline] pub fn churn_after_complete() -> bool { false }
     #[inline] pub fn drop_file_end() -> bool { false }
     #[inline] pub fn drop_peer_left() -> bool { false }
+    #[inline] pub fn silent_after_delivery() -> bool { false }
     #[inline] pub fn suppress_delivery_ack() -> bool { false }
     #[inline] pub fn premature_close_after_ack() -> bool { false }
     #[inline] pub fn premature_close_once() -> bool { false }
@@ -1331,7 +1338,13 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
 pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
-    let record = arr.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(peer));
+    // The record of the device the request is from: by its key when the
+    // request carries one (two records can go by one label), else by the
+    // label it was filed under.
+    let record = match device {
+        Some(k) => crate::device_names::record_in(arr, &crate::device_names::DeviceAddr::for_key(k)),
+        None => crate::device_names::record_in(arr, &crate::device_names::DeviceAddr::new(peer)),
+    };
     // The device key to judge: the one the caller knows, else the one the
     // record holds.
     let key = device.copied().or_else(|| record.and_then(filament_peerloop::recv::store::record_key));

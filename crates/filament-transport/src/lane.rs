@@ -2,7 +2,8 @@
 //! acks, closes, hellos, the key exchange) is never queued behind bulk data.
 //!
 //! A direct QUIC link gives data a stream of its own below the control stream
-//! (quinn sends a lower-priority stream only when no higher one has bytes).
+//! (quinn sends a lower-priority stream only when no higher one has bytes):
+//! every primary link has one (`has_data_lane`).
 //! A WebRTC link's channels all share one SCTP association send queue, so
 //! there bulk data is held to a share of that queue (`bulk_has_room`) and
 //! control and the heartbeat lane always find room in it.
@@ -12,15 +13,29 @@
 pub enum Lane {
     /// Control frames, and every frame of a one-shot worker stream.
     Control,
-    /// The data of one L2 stream (its sid) on a primary link: a lane of its
-    /// own, so data never names a lane without naming its stream.
+    /// The data of one L2 stream (its sid) on a link with a data lane
+    /// (`has_data_lane`): a lane of its own, so data never names a lane
+    /// without naming its stream.
     Data(u32),
 }
 
-/// The lane of a data frame of L2 stream `sid`: its own on a primary link;
-/// a worker carries data only, on its one stream.
-pub fn frame_lane(sid: u32, primary: bool) -> Lane {
-    if primary {
+/// Does a link carry a data lane beside its control stream? Every primary
+/// link does: the direct protocol (`filament-direct/2`) has no one-stream
+/// mode, and a build of the one-stream protocol is refused at the handshake
+/// (`direct::version_refusal`), never linked. (Linked, it read only the first
+/// stream and lost every frame sent on the second: in the mixed fleet the
+/// refusal of an exec rode the data lane, never arrived, and the exec said
+/// the peer was offline while the devices list and `reach` said online.)
+/// A worker carries data only, on a stream of its own. Pure.
+pub fn has_data_lane(primary: bool) -> bool {
+    primary
+}
+
+/// The lane of a data frame of L2 stream `sid`: its own on a link with a
+/// data lane (`has_data_lane`); a worker carries data only, on its one
+/// stream.
+pub fn frame_lane(sid: u32, data_lane: bool) -> Lane {
+    if data_lane {
         Lane::Data(sid)
     } else {
         Lane::Control
@@ -65,4 +80,11 @@ fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
     assert!(ends_a_stream("l2-close"), "a close follows its data");
     assert!(ends_a_stream("exec-close"));
     assert!(!ends_a_stream("exec-open"));
+}
+
+#[cfg(test)]
+#[test]
+fn every_primary_link_has_a_data_lane_and_a_worker_none() {
+    assert!(has_data_lane(true));
+    assert!(!has_data_lane(false), "a worker has one stream");
 }

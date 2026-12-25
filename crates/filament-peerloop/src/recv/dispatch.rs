@@ -115,7 +115,7 @@ use tasks::*;
 pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
-    retire_superseded_daemon_links, OwedArm, OwedStep,
+    retire_quiet_superseded, retire_superseded_daemon_links, ridden_links, OwedArm, OwedStep, Superseded,
     fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, redial_offer_binding, LinkedFleetOffer,
 };
 pub(crate) use gates::{consented_identity_peer, file_offer_gate};
@@ -664,12 +664,7 @@ async fn recv_run(
                                        // need the solo room for known-device discovery.
             let solo = format!("up-{}", fresh_secret());
             sess.room = Some(solo.clone());
-            sess.emit(
-                &sio,
-                "join",
-                json!({ "room": solo, "name": ports.env.display_name, "uid": my_uid }),
-            )
-            .await;
+            sess.join(&sio, &solo).await;
             // #211: the banner means SERVING, not "process started". Wait
             // (bounded) for the control socket to accept before announcing up;
             // a sibling `mint` that arms right after this line must not race a
@@ -782,12 +777,7 @@ async fn recv_run(
                 "  have a code? just type it here (like brave-otter-123) and press Enter",
             ));
             sess.room = Some(room.clone());
-            sess.emit(
-                &sio,
-                "join",
-                json!({ "room": room, "name": ports.env.display_name, "uid": my_uid }),
-            )
-            .await;
+            sess.join(&sio, &room).await;
             // C12: announce on every known device's presence channel
             if !devices.is_empty() {
                 let chans: Vec<String> = devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();
@@ -880,6 +870,8 @@ async fn recv_run(
     // of `l3_start`, i.e. only when there is a real endpoint to bind/dial.
     #[cfg(feature = "mesh")]
     let mut l3_status = L3Status::down("none", "L3 has not started");
+    #[cfg(feature = "mesh")]
+    let mut l3_last_ready: Option<L3Status> = None;
     #[cfg(not(feature = "mesh"))]
     let l3: Option<std::sync::Arc<dyn MeshTunnel>> = None;
     #[cfg(feature = "mesh")]
@@ -919,8 +911,11 @@ async fn recv_run(
                     };
                     match host.l3_start(&cidr, u32::from(filament_transport::direct::L3_MTU), identity, mode).await {
                         Ok(m) => {
-                            l3_status = L3Status::ready(l3_mode_word(m.is_userspace()))
-                                .with_v4_problem(m.native_v4_problem());
+                            l3_status = phases::l3_started_status(
+                                L3Status::ready(l3_mode_word(m.is_userspace())).with_v4_problem(m.native_v4_problem()),
+                                m.l3_live(),
+                                &mut l3_last_ready,
+                            );
                             if let Ok(text) = serde_json::to_string(&l3_status) {
                                 host.l3_state_report(&text);
                             }
@@ -1746,7 +1741,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]
-            l3_last_ready: None,
+            l3_last_ready,
             l3_status_json,
             #[cfg(feature = "mesh")]
             last_l3_tick,
@@ -2030,13 +2025,7 @@ fn lan_dial_plan(
         };
         crate::sim_rt::run_blocking(move || {
             let devices = host.secret_holders();
-            let stored: Vec<(String, Option<String>, Option<String>)> = devices
-                .iter()
-                .map(|(n, _)| {
-                    let (v6, v4) = store.devices_overlay(n);
-                    (n.clone(), v6, v4)
-                })
-                .collect();
+            let stored = crate::recv::store::recorded_overlays(&store.devices_records());
             let own = crate::lan_glue::Ownership::build(stored, live);
             let (only, extra) = match &beacon {
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),

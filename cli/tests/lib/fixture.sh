@@ -148,6 +148,29 @@ start_backend() {
   [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 }
 
+# $1 = the log of a listener the product bound on port 0 (`forward --lport 0`,
+# `forward --socks --port 0`), $2 = the gate it serves, $3 = what precedes the
+# port in the line that names it (default: the forward's `localhost:`). Prints
+# the port the listener took. The kernel picks it at the bind, so no two gates
+# and no outgoing connection of the job can hold the same one (a fixed port in
+# the ephemeral range was taken by this job's own connections). Waits, bounded,
+# for the listener to say where it is; prints nothing when it never does. A
+# bind still reported as taken fails loudly, naming the gate.
+# shellcheck source=wait_log.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wait_log.sh"
+listen_port() {
+  local log="$1" gate="$2" pre="${3:-localhost:}" p
+  # An event wait on the listener's own line (wait_log: no sleep, no poll).
+  wait_log "$log" 1 "${pre}[0-9]+|already in use" 20 || return 1
+  if grep -qs 'already in use' "$log"; then
+    echo "FATAL: $gate: a bind on a kernel-chosen port collided: $(grep -a 'already in use' "$log" | head -1)" >&2
+    return 1
+  fi
+  p=$(grep -aoE "${pre}[0-9]+" "$log" | head -1 | grep -oE '[0-9]+$')
+  [ -n "$p" ] && [ "$p" != "0" ] || return 1
+  echo "$p"
+}
+
 # $1 = config dir. Create an owner identity named alpha there.
 # shellcheck source=access.sh
 . "$(dirname "${BASH_SOURCE[0]}")/access.sh"

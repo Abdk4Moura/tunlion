@@ -21,6 +21,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// Is the binding named `name` a fleet binding (the fleet label over the
+/// fleet rendezvous secret) rather than a pairing? Decided by the binding's
+/// name, the one part that says so: no record holds a rendezvous secret, so
+/// the secret alone cannot. The one place a held binding is told apart; every
+/// dial of one asks this.
+pub(crate) fn is_fleet_binding(name: &str) -> bool {
+    name == FLEET_LINK_NAME
+}
+
 /// Grouped direct-QUIC race, offer buffering, and candidate gathering state on `Conn`.
 pub struct DirectRaceState {
     /// rung-1 (TUNLION_DIRECT): retired direct attempts awaiting terminal-drain
@@ -262,6 +271,11 @@ pub struct DirectPending {
     /// loses. Set with the race task finished means it won and its
     /// `DirectReady` is queued. See `direct_race_still_owed`.
     pub answered: Arc<AtomicBool>,
+    /// Set by the rung-1 race when the peer refused a handshake (another link
+    /// protocol version, no hybrid key exchange): the sentence, held as that
+    /// peer's refusal by `hold_direct_refusals`, so a command addressed to it
+    /// says why instead of "offline".
+    pub refused: direct::RefusalSlot,
     /// A path probe (`tick_path_prober`): a direct dial beside a link that
     /// carries nothing yet. Its winner is the link's transport when the link
     /// still has none; when a transport arrived meanwhile the winner is
@@ -1298,7 +1312,7 @@ impl Conn {
     /// link's rebuild, a ladder rung) asks this, so a sibling's direct path
     /// comes back the way it was made.
     pub(super) async fn redial_direct(&mut self, pid: &str, binding: &(String, String)) {
-        if binding.0 == FLEET_LINK_NAME {
+        if is_fleet_binding(&binding.0) {
             self.start_direct_fleet(pid, &binding.1).await;
         } else {
             self.start_direct(pid, &binding.1).await;
@@ -1552,7 +1566,7 @@ impl Conn {
         self.next_gen += 1;
         // The auth domain follows the binding being dialled: a probe of a
         // fleet sibling is a fleet dial, as its link was made.
-        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && name == FLEET_LINK_NAME);
+        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && is_fleet_binding(name));
         let auth = match intent {
             DirectIntent::Promote => DirectAuth::ephemeral(self.next_gen),
             _ if fleet => DirectAuth::fleet(self.next_gen),
@@ -1590,6 +1604,7 @@ impl Conn {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe,
                 cancel: cancel_emitter.clone(),
                 peer_relay: Default::default(),
@@ -1723,6 +1738,7 @@ impl Conn {
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
         let server_public_dialed = p.server_public_dialed.clone();
         let answered = p.answered.clone();
+        let refused = p.refused.clone();
         p.peer_server_public = peer_server_public;
         // #237 (mixed-fleet): a peer running an older build (no `proto` >= 2 in
         // its offer) gets a clear sentence instead of a hang or a mismatch. The
@@ -1850,6 +1866,7 @@ impl Conn {
                 peer_claimed,
                 server_public_dialed.clone(),
                 answered.clone(),
+                refused.clone(),
                 legs,
             )
             .await
@@ -2188,11 +2205,11 @@ impl Conn {
                         peer: existing.peer.take(),
                         source: existing.source,
                     });
-                    existing.transport = Some(t.clone());
+                    existing.carry_transport(t.clone());
                 }
                 Some(old) => existing.transport = Some(old),
                 None => {
-                    existing.transport = Some(t.clone());
+                    existing.carry_transport(t.clone());
                     // A WebRTC attempt that never connected lost the race to
                     // this direct connection, which both ends adopt alike: it
                     // is closed here, by each end's own adoption, instead of
@@ -2300,7 +2317,7 @@ impl Conn {
                 .chain(prior_key)
                 .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
-                self.cut_link(pid);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
@@ -2378,7 +2395,7 @@ impl Conn {
                 .and_then(|l| l.identity_device_pub)
                 .is_some_and(|dk| self.is_peer_cut(&dk))
             {
-                self.cut_link(pid);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
@@ -2533,7 +2550,39 @@ impl Conn {
     /// attempts stay pending and are returned by the next call. Also drops any
     /// pending whose Link already exists. LAN reservations are the exception:
     /// they have no signaling peer, so expiry retires them without a fallback.
+    /// Hold each refusal a direct race met (`DirectPending::refused`) as the
+    /// peer's, under the name its link or roster entry gives it, else the name
+    /// its binding dialed. A refused handshake meets the same peer on every
+    /// attempt, so it is held, like a refused link key exchange (`on_pc_state`).
+    fn hold_direct_refusals(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let refused: Vec<(String, String, (String, String))> = self
+            .direct_pending
+            .iter()
+            .filter_map(|(pid, p)| {
+                let why = p.refused.lock().expect("refusal slot").take()?;
+                Some((pid.clone(), why, p.secret.clone()))
+            })
+            .collect();
+        for (pid, why, binding) in refused {
+            let owner = self.refusal_owner(&pid, Some(&binding));
+            let dialed = binding.0;
+            let link = self.links.get(&pid);
+            let name = link
+                .map(|l| crate::conn::refused_name(l, &pid))
+                .or_else(|| self.roster.get(&pid).and_then(|v| v["name"].as_str()).map(str::to_string))
+                .unwrap_or(dialed);
+            let uid = self.roster.get(&pid).and_then(|v| v["uid"].as_str());
+            let held = crate::conn::HeldRefusal::on(link, uid, why, now, None).owned_by(owner);
+            self.hold_refusal(name, held);
+        }
+    }
+
     pub fn expired_direct(&mut self) -> Vec<(String, Value, (String, String))> {
+        self.hold_direct_refusals();
         let now = Instant::now();
         // A hold outlives its direct pending only until the build that takes
         // it. One whose pending ended (fallback, retirement, revocation) with no

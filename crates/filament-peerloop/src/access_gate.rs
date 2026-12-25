@@ -35,11 +35,14 @@ pub struct Verdict {
     /// published rides the shell grant). The refusal names that grant, so its
     /// remedy is that grant's. `None` otherwise.
     pub ended_on: Option<tunlion_access::Verb>,
+    /// For a refusal by a never: that never's name, so the refusal can link
+    /// to the rule (`error.rule`). `None` otherwise.
+    pub rule: Option<tunlion_objects::Hash>,
 }
 
 impl Verdict {
     pub fn refused(reason: Reason) -> Self {
-        Verdict { allowed: false, reason, until: None, ended: None, ended_on: None }
+        Verdict { allowed: false, reason, until: None, ended: None, ended_on: None, rule: None }
     }
 
     /// The refusal as one plain sentence for the initiator. Pure.
@@ -739,7 +742,13 @@ pub fn with_decider<R>(
             Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
             _ => None,
         });
-        Verdict { allowed, reason, until, ended, ended_on }
+        let rule = match (allowed, reason, ask) {
+            (false, Reason::Never, Ask::Use(verb)) => {
+                engine.never_rules(&me, &them, *verb).find_map(|n| crate::rules_view::name_of_never(store, n))
+            }
+            _ => None,
+        };
+        Verdict { allowed, reason, until, ended, ended_on, rule }
     })
 }
 
@@ -1667,7 +1676,7 @@ mod tests {
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None, rule: None });
         assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
         assert!(!m.ask(&use_ask(Verb::Files)).allowed);
     }
@@ -2026,9 +2035,9 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         let end = now() + 3600;
-        m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        m.owner(Object::Never { who: tunlion_objects::Grantee::All, verb: ObjVerb::Shell, on: tunlion_objects::Target::Device(me) });
         m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: Some(end) });
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None, ended_on: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None, ended_on: None, rule: None });
     }
 
     #[test]

@@ -719,7 +719,7 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
                 subtitle: String::new(),
             })
         }
-        Object::Never { device, verb } => Some(OwnerPrompt {
+        Object::Never { who: Grantee::All, verb, on: Target::Device(device) } => Some(OwnerPrompt {
             title: format!(
                 "Never let anyone use {} on {}",
                 match verb {
@@ -862,28 +862,28 @@ pub(crate) fn enrol_device_checked(
 pub(crate) type SharedSigner = Arc<dyn OwnerSigner>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use std::sync::Mutex;
 
     /// A software P-256 key standing in for the Keystore key.
-    struct SoftChip {
+    pub(crate) struct SoftChip {
         key: SigningKey,
-        prompts: Mutex<Vec<OwnerPrompt>>,
+        pub(crate) prompts: Mutex<Vec<OwnerPrompt>>,
         answer: Mutex<Option<OwnerSignError>>,
     }
 
     impl SoftChip {
-        fn new(seed: u8) -> SoftChip {
+        pub(crate) fn new(seed: u8) -> SoftChip {
             SoftChip {
                 key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(),
                 prompts: Mutex::new(Vec::new()),
                 answer: Mutex::new(None),
             }
         }
-        fn public(&self) -> [u8; 33] {
+        pub(crate) fn public(&self) -> [u8; 33] {
             self.key.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
         }
     }
@@ -900,7 +900,7 @@ mod tests {
     }
 
     /// A phone joined to a mesh rooted at `phrase`, enrolled by it.
-    fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
+    pub(crate) fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
         let dir = tempfile::tempdir().unwrap();
         let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
@@ -920,7 +920,7 @@ mod tests {
         (dir, me)
     }
 
-    fn words(p: &RecoveryPhrase) -> String {
+    pub(crate) fn words(p: &RecoveryPhrase) -> String {
         p.words().join(" ")
     }
 
@@ -1643,7 +1643,7 @@ mod tests {
         assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
         assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Never let anyone use a shell on"));
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
-        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { device, .. } if *device == laptop)));
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { on: Target::Device(device), .. } if *device == laptop)));
 
         // revoke: a grant the owner signed, named by the start of its name.
         let sk = phrase.signing_key();

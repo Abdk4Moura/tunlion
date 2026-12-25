@@ -265,16 +265,8 @@ async fn run(
     let mut sess = Session::new(&request.proposed_name, &uid());
     sess.room = Some(format!("enrollup-{}", crate::secret::fresh_secret()));
     sess.channels = vec![enroll_chan.clone()];
-    sess.emit(
-        &sio,
-        "join",
-        json!({
-            "room": sess.room.as_ref().expect("room set above"),
-            "name": request.proposed_name,
-            "uid": sess.uid,
-        }),
-    )
-    .await;
+    let room = sess.room.clone().expect("room set above");
+    sess.join(&sio, &room).await;
     sess.emit(&sio, "subscribe", json!({ "channels": [enroll_chan] }))
         .await;
 
@@ -324,6 +316,7 @@ async fn run(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for peer in peers {
                         conn.maybe_adopt(peer, false)

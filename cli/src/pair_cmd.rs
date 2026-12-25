@@ -112,6 +112,44 @@ pub(crate) static FOR_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// ceremony ends as an ordinary pairing and the command exits as queued.
 static ENROL_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The groups `add --for device --group` named: the joining device is put in
+/// them by the same signature as its enrolment.
+static ENROL_GROUPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set once, by `add`, before the ceremony starts.
+pub(crate) fn set_enrol_groups(groups: Vec<String>) {
+    let _ = ENROL_GROUPS.set(groups);
+}
+
+/// The records that put `device` in the groups `add --group` named: a
+/// `GroupMake` for each group named for the first time, then a `Tag` each.
+fn group_records(store: &tunlion_objects::Store, device: [u8; 32]) -> anyhow::Result<Vec<tunlion_objects::Object>> {
+    let names = ENROL_GROUPS.get().map(Vec::as_slice).unwrap_or(&[]);
+    let words = crate::access_target::Words::of(store);
+    let ids: Vec<tunlion_objects::GroupId> = names.iter().map(|g| words.group_or_new(g)).collect::<anyhow::Result<_>>()?;
+    let mut out = words.makes.take();
+    out.extend(ids.into_iter().map(|group| tunlion_objects::Object::Tag {
+        device,
+        group,
+        nonce: crate::access_target::new_nonce(),
+    }));
+    Ok(out)
+}
+
+/// The enrolment `enrol` with the records that put its device in its groups
+/// (`group_records`): the `Enrol` alone, or one batch of all of them, so one
+/// signature (one touch) makes the device a member and puts it in its
+/// groups, and no view ever holds it enrolled but in none of them. Pure.
+pub(crate) fn enrol_with_groups(enrol: tunlion_objects::Object, groups: Vec<tunlion_objects::Object>, me: [u8; 32]) -> tunlion_objects::Object {
+    use tunlion_objects::{BatchItem, Object};
+    if groups.is_empty() {
+        return enrol;
+    }
+    let mut items = vec![BatchItem { queued_by: me, object: enrol }];
+    items.extend(groups.into_iter().map(|object| BatchItem { queued_by: me, object }));
+    Object::Batch { items }
+}
+
 /// Set by `add --for KIND --via code --json`: a program shows the code (the
 /// desktop app's Make a code), so no terminal is needed, the code is one
 /// event line, and the result line names the outcome. That program holds
@@ -176,9 +214,33 @@ pub(crate) fn person_own_device_msg(who: &str) -> String {
     )
 }
 
+/// Why a claimed code's setup did not finish: the refusal of the ceremony's
+/// link when it was refused (another link protocol version says which, and
+/// waiting longer or trying again cannot help), else the other device left.
+/// The one decision for the fail-fast end of `add`. Pure.
+fn setup_failed(link_refused: Option<&str>) -> String {
+    match link_refused {
+        Some(why) => format!("the other device refused the link: {why}"),
+        None => "the other device disconnected before setup finished; keep `tunlion add` running on one device while the other runs `tunlion join <code>`, then try again".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod relationship_tests {
     use super::*;
+
+    /// A device of another link protocol version claimed the code: setup ends
+    /// with the refusal that says so, not with "the other device
+    /// disconnected" (mesh-matrix fleet_mixed: an old device joining an
+    /// upgraded mesh; `add` said "a link was refused: ... version 1 ..." and
+    /// then ended with the disconnect sentence).
+    #[test]
+    fn setup_that_failed_on_a_refused_link_says_the_refusal() {
+        let line = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+        let said = setup_failed(Some(line));
+        assert!(said.contains(line) && !said.contains("disconnected"), "{said}");
+        assert!(setup_failed(None).starts_with("the other device disconnected before setup finished"));
+    }
 
     /// A yes being signed is the owner's decision in flight, like the question
     /// before it and the ack after it: the fail-fast budget, which a person
@@ -632,6 +694,14 @@ fn seal_mesh_enrol_grant(
         auth.owner_device = true;
     }
     let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    let enrol_obj = match sign {
+        true => {
+            let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
+            let me = crate::overlay::overlay_pubkey_bytes()?;
+            Some(enrol_with_groups(enrol, group_records(ps.store(), dpub)?, me))
+        }
+        false => None,
+    };
     filament_peerloop::pair_host::seal_enrol_grant(
         &mut ps,
         &filament_peerloop::pair_host::GrantInputs {
@@ -639,7 +709,7 @@ fn seal_mesh_enrol_grant(
             k,
             device: dpub,
             cert_ttl: enrol_ttl,
-            enrol: sign.then(|| crate::device_names::enrol_named(dpub, until, name.unwrap_or_default())),
+            enrol: enrol_obj,
             owner_name: &display_name(),
             own_cert: local_device_cert().filter(|c| !c.is_self_cert()),
             self_device: crate::overlay::overlay_pubkey_bytes().ok(),
@@ -1328,12 +1398,9 @@ async fn pair_with_purpose(
     if code.is_none() {
         sess.room = Some(solo.clone());
     }
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": solo, "label": display_name(), "uid": my_uid }),
-    )
-    .await;
+    if let Some(room) = sess.room.clone() {
+        sess.join(&sio, &room).await;
+    }
     // A code that looks like a one-time TRANSFER code (word-word-NNN, 2-3 digit
     // trailing) typed into `pair`, which runs the PAKE pairing ceremony,
     // redirect clearly before the handshake stalls against a peer that isn't
@@ -1525,6 +1592,8 @@ async fn pair_with_purpose(
     let mut identity_exchange_window: Option<std::time::Instant> = None;
     // Peer signaling sid we run the PAKE with (set when the link is adopted).
     let mut pake_peer: Option<String> = None;
+    // Why the ceremony's link was refused, once it was (`setup_failed`).
+    let mut link_refused: Option<String> = None;
     let caps = pair_v2_caps();
     // Start our SPAKE2 ceremony immediately: identity = nameplate, password =
     // words. Both sides MUST pass identical password AND nameplate (spec §3.1).
@@ -2148,6 +2217,14 @@ async fn pair_with_purpose(
         if !active_temporary && Instant::now() > deadline {
             bail!("timed out, the code was never used (codes expire after 10 minutes)");
         }
+        // The ceremony's link refused (a device of another link protocol
+        // version): kept, because the link is gone by the time the fail-fast
+        // budget below ends the ceremony, and it is why setup failed.
+        // Before any PAKE frame (an old device closes on the first one) the
+        // partner is not known: any refused link of this ceremony is the one.
+        if link_refused.is_none() {
+            link_refused = conn.ceremony_refusal(pake_peer.as_deref());
+        }
         // Fail fast: the code was claimed but the ceremony didn't finish in
         // time, the peer disconnected or never connected.
         // A person deciding "is this one of mine" is not a stalled ceremony:
@@ -2167,9 +2244,7 @@ async fn pair_with_purpose(
                         bail!("{}", expose_unmet_msg(&unmet, &crate::device_names::DeviceAddr::new(who.as_str())));
                     }
                 }
-                bail!(
-                    "the other device disconnected before setup finished; keep `tunlion add` running on one device while the other runs `tunlion join <code>`, then try again"
-                );
+                bail!("{}", setup_failed(link_refused.as_deref()));
             }
         }
         sess.tick(&sio).await; // C30: converge every iteration (incl. ticks)
@@ -2278,6 +2353,7 @@ async fn pair_with_purpose(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, true).await?;
@@ -2415,12 +2491,7 @@ async fn pair_with_purpose(
                 ui::say(&step_line("Code accepted"));
                 sess.room = Some(room.clone()); // C30: desire moves with us
                 sess.touch();
-                sess.emit(
-                    &sio,
-                    "join",
-                    json!({ "room": room, "label": display_name(), "uid": my_uid }),
-                )
-                .await;
+                sess.join(&sio, &room).await;
             }
             Ev::PairError(v) => {
                 // Creator nameplate collision: re-mint a FRESH nameplate (and
@@ -2653,7 +2724,13 @@ async fn pair_with_purpose(
                             // admitted only until then, never for good.
                             let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
                             let object = crate::device_names::enrol_named(dpub, until, &who);
-                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
+                            let store = crate::owner_proof::open_initialized_store(
+                                &crate::settings::config_dir(),
+                                tunlion_owner_proof::OwnerVerifier::tunlion(),
+                            )?;
+                            let mut objects = vec![object];
+                            objects.extend(group_records(store.store(), dpub)?);
+                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(&objects, me)?;
                             sio.emit("signal", json!({ "to": from, "data": frame })).await.ok();
                             ui::say(&format!(
                                 "  {} {who} ({}) queued, not signed. {}",

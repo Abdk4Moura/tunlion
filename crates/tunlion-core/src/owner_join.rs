@@ -467,7 +467,7 @@ async fn run_owner_join(
     let mut sess = filament_peerloop::session::Session::new(&display_name, &my_uid);
     let solo = format!("pairc-{stamp:x}");
     sess.room = Some(solo.clone());
-    sess.emit(&sio, "join", json!({ "room": solo, "name": display_name, "uid": my_uid })).await;
+    sess.join(&sio, &solo).await;
     let mut my_words = filament_pair::words::mint_words();
     let mut my_nameplate = filament_pair::words::mint_pair_nameplate();
     sio.emit("pair-create", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
@@ -625,6 +625,7 @@ async fn run_owner_join(
             match ev {
                 Ev::Welcome(v) => {
                     conn.my_id = v["id"].as_str().unwrap_or_default().to_string();
+                    sess.note_issued(&v);
                     if let Some(peers) = v["peers"].as_array() {
                         for p in peers {
                             conn.maybe_adopt(p, true).await.map_err(|e| CoreError::Io(e.to_string()))?;

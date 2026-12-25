@@ -422,9 +422,9 @@ mod tests {
         let fr = item(2, Object::Freeze { device: [2; 32] });
         let gr = item(3, Object::Grant(Grant { accounts: None,
             intro: None,
-            from: Grantee::Group("laptops".into()),
+            from: Grantee::Group(tunlion_objects::test_group("laptops")),
             verb: GrantVerb::Use(Verb::Shell),
-            target: Target::Group("servers".into()),
+            target: Target::Group(tunlion_objects::test_group("servers")),
             until: None,
         }));
         let cred = item(4, Object::CredAdd {
@@ -433,7 +433,7 @@ mod tests {
         let spite = item(5, Object::Remove { device: me });
         let kr = item(6, Object::KeyRevoke { key_id: [6; 8], at: 1 });
         let ak = item(8, Object::AuthKey {
-            key_id: [8; 8], public: [8; 32], groups: vec!["ci".into()], uses: None, expires: 9, ephemeral: false,
+            key_id: [8; 8], public: [8; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 9, ephemeral: false,
         });
         let items = vec![x1, fr, gr, cred, spite, kr, ak];
         let protected: BTreeSet<DeviceKey> = [me].into();

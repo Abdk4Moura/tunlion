@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use filament_peerloop::access_store::{device_id, parse_device_id};
-use tunlion_objects::{DeviceKey, Grantee, Object, Store, Target};
+use std::collections::BTreeMap;
+
+use filament_peerloop::access_store::GroupLabel;
+use tunlion_objects::{DeviceKey, Grantee, GroupId, Object, Store, Target};
 
 use crate::bail_usage;
 
@@ -26,8 +29,8 @@ pub(crate) fn store_devices(store: &Store) -> BTreeSet<DeviceKey> {
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
+        | Object::Untag { device, .. }
         | Object::SvcTag { device, .. }
-        | Object::Never { device, .. }
         | Object::Redeem { device, .. }
         | Object::Left { device, .. } => {
             out.insert(*device);
@@ -209,34 +212,285 @@ pub(crate) fn prompt_name(s: &str) -> String {
     out
 }
 
-/// Who a grant is from: `everyone` (or `all`), `group:<name>`, `mesh:<hex>`,
-/// or a device.
-pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
+/// What a rule's selector words are read against: each group's name (every
+/// disputed name too) to its ids, by kind; whether a word is a file in this
+/// directory; and the groups a command makes as it names them (`makes`, to
+/// sign with it).
+pub(crate) struct Words {
+    pub(crate) device_groups: BTreeMap<String, Vec<GroupId>>,
+    pub(crate) service_groups: BTreeMap<String, Vec<GroupId>>,
+    pub(crate) is_file: fn(&str) -> bool,
+    pub(crate) makes: std::cell::RefCell<Vec<Object>>,
+}
+
+impl Words {
+    pub(crate) fn of(store: &Store) -> Words {
+        let (_, svc_ids) = filament_peerloop::rules_view::group_kinds(store);
+        let book = filament_peerloop::rules_view::group_book(
+            store,
+            None,
+            &filament_peerloop::access_store::LocalState::default(),
+            filament_peerloop::access_store::now_utc_secs(),
+        );
+        let (mut device_groups, mut service_groups): (BTreeMap<String, Vec<GroupId>>, BTreeMap<String, Vec<GroupId>>) =
+            Default::default();
+        for (g, (label, _)) in &book {
+            let names = match label {
+                GroupLabel::Named(n) => vec![n.clone()],
+                GroupLabel::Disputed(ns) => ns.clone(),
+            };
+            let map = if svc_ids.contains(g) { &mut service_groups } else { &mut device_groups };
+            for n in names {
+                map.entry(n).or_default().push(*g);
+            }
+        }
+        Words { device_groups, service_groups, is_file: file_here, makes: Default::default() }
+    }
+
+    /// The group of devices named `name`, if one is; two of that name are
+    /// refused (a rename, or its id, tells them apart).
+    fn group(&self, name: &str) -> Result<Option<GroupId>> {
+        one_group(&self.device_groups, name)
+    }
+
+    fn service_group(&self, name: &str) -> Result<Option<GroupId>> {
+        one_group(&self.service_groups, name)
+    }
+
+    /// `group:<name>`: the group of that name, or a new group made by this
+    /// command (a `GroupMake` it signs with it); `group:<32 hex>` names a
+    /// group by its id.
+    pub(crate) fn group_or_new(&self, word: &str) -> Result<GroupId> {
+        if let Some(id) = filament_peerloop::access_store::parse_group_id(word) {
+            return Ok(id);
+        }
+        let name = group_name(word)?;
+        if let Some(g) = self.group(&name)? {
+            return Ok(g);
+        }
+        if self.service_group(&name)?.is_some() {
+            bail_usage!("{name} is a group of services; a rule about devices names a group of devices");
+        }
+        let mut makes = self.makes.borrow_mut();
+        if let Some(Object::GroupMake { group, .. }) =
+            makes.iter().find(|o| matches!(o, Object::GroupMake { name: n, .. } if *n == name))
+        {
+            return Ok(*group);
+        }
+        let group = new_group_id();
+        makes.push(Object::GroupMake { group, name });
+        Ok(group)
+    }
+}
+
+fn one_group(map: &BTreeMap<String, Vec<GroupId>>, name: &str) -> Result<Option<GroupId>> {
+    match map.get(name).map(Vec::as_slice) {
+        None | Some([]) => Ok(None),
+        Some([one]) => Ok(Some(*one)),
+        Some(many) => bail_usage!(
+            "{} groups are named {}: rename one (`tunlion groups` shows them with their ids), or name one as group:<id>",
+            many.len(),
+            shown(name)
+        ),
+    }
+}
+
+/// A new group's id: random, so no two makers pick the same one.
+pub(crate) fn new_group_id() -> GroupId {
+    let mut id = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).expect("system random");
+    id
+}
+
+/// A fresh nonce for a `Tag`: what its `Untag` names.
+pub(crate) fn new_nonce() -> [u8; 16] {
+    new_group_id()
+}
+
+thread_local! {
+    /// Each group's name for what this command prints, set once the store is
+    /// open ([`set_group_labels`]).
+    static LABELS: std::cell::RefCell<BTreeMap<GroupId, String>> = Default::default();
+}
+
+/// Read each group's name from `store` for what this command prints.
+pub(crate) fn set_group_labels(store: &Store) {
+    let book = filament_peerloop::rules_view::group_book(
+        store,
+        None,
+        &filament_peerloop::access_store::LocalState::default(),
+        filament_peerloop::access_store::now_utc_secs(),
+    );
+    let names = book
+        .into_iter()
+        .map(|(g, (l, _))| {
+            (g, match l {
+                GroupLabel::Named(n) => n,
+                GroupLabel::Disputed(ns) => ns.join(" / "),
+            })
+        })
+        .collect();
+    LABELS.with(|l| *l.borrow_mut() = names);
+}
+
+/// Name a group for what this command prints (tests: a group made outside a
+/// store).
+#[cfg(test)]
+pub(crate) fn put_group_label(g: GroupId, name: &str) {
+    LABELS.with(|l| l.borrow_mut().insert(g, name.to_string()));
+}
+
+/// A group as this command prints it: its name, else its short id.
+pub(crate) fn group_label(g: &GroupId) -> String {
+    LABELS.with(|l| filament_peerloop::access_store::group_display(&l.borrow(), g))
+}
+
+/// Every group name this command knows, by id.
+pub(crate) fn group_labels() -> BTreeMap<GroupId, String> {
+    LABELS.with(|l| l.borrow().clone())
+}
+
+/// Is `w` the name of a file or directory in the current directory (what an
+/// unquoted `*` expands to)?
+pub(crate) fn file_here(w: &str) -> bool {
+    !w.is_empty() && !w.contains('/') && std::path::Path::new(w).symlink_metadata().is_ok()
+}
+
+/// The refusal for words a shell made of an unquoted `*`: every word is a
+/// file here and none names a device or a group. `None` when they are not
+/// that. Pure but for `is_file` and `known`.
+pub(crate) fn star_refusal(words: &[String], is_file: impl Fn(&str) -> bool, known: impl Fn(&str) -> bool) -> Option<String> {
+    if words.is_empty() || !words.iter().all(|w| is_file(w) && !known(w)) {
+        return None;
+    }
+    let shown: Vec<String> = words.iter().take(3).map(|w| shown(w)).collect();
+    let more = if words.len() > 3 { ", ..." } else { "" };
+    Some(format!(
+        "your shell turned an unquoted * into the file names here ({}{more}): write '*' in quotes, or @all",
+        shown.join(", ")
+    ))
+}
+
+/// Is `g` a name a group may have: 1 to 64 characters, no space, and none of
+/// `@` first (tunlion's computed sets), `*` (patterns), `:` or `/`.
+pub(crate) fn group_name(g: &str) -> Result<String> {
+    let g = g.trim();
+    if g.starts_with('@') {
+        bail_usage!("'{}': names starting with @ are the computed sets (@all, @default); a group's name never starts with @", shown(g));
+    }
+    if g.is_empty() || g.len() > 64 || g.chars().any(|c| c.is_whitespace() || matches!(c, '*' | ':' | '/')) {
+        bail_usage!("invalid group name '{}': up to 64 characters, no spaces, no * : or /", shown(g));
+    }
+    Ok(g.to_string())
+}
+
+/// A word naming a computed set or a pattern, read the same on both sides.
+enum Common {
+    All,
+    Default,
+    Pattern(String),
+}
+
+fn common(t: &str) -> Result<Option<Common>> {
+    if t == "*" || t == "@all" || t.eq_ignore_ascii_case("everyone") || t.eq_ignore_ascii_case("all") {
+        return Ok(Some(Common::All));
+    }
+    if t == "@default" {
+        return Ok(Some(Common::Default));
+    }
+    if t.starts_with('@') {
+        bail_usage!("'{}' is not one of the computed sets: write @all (or '*') or @default", shown(t));
+    }
+    if t.contains('*') {
+        if !tunlion_objects::pattern_ok(t) {
+            bail_usage!("'{}' is not a pattern: letters, digits, - _ . and * (any run of characters), at most 64", shown(t));
+        }
+        return Ok(Some(Common::Pattern(t.to_string())));
+    }
+    Ok(None)
+}
+
+/// A bare name: a device, a group of devices or a group of services, or
+/// none. A name that is a device and a group is refused: `group:<name>` says
+/// which.
+enum Bare {
+    Device(DeviceKey),
+    Group(GroupId),
+    Services(GroupId),
+}
+
+fn bare(t: &str, store: &Store, words: &Words) -> Result<Bare> {
+    let dgroup = words.group(t)?;
+    let sgroup = if dgroup.is_none() { words.service_group(t)? } else { None };
+    match resolve_device(t, store) {
+        Ok(_) if dgroup.is_some() || sgroup.is_some() => bail_usage!(
+            "'{}' is both a device and a group: write group:{} for the group, or the device's key",
+            shown(t),
+            shown(t)
+        ),
+        Ok(d) => Ok(Bare::Device(d)),
+        Err(_) if dgroup.is_some() => Ok(Bare::Group(dgroup.unwrap_or_default())),
+        Err(_) if sgroup.is_some() => Ok(Bare::Services(sgroup.unwrap_or_default())),
+        Err(e) => {
+            if let Some(why) = star_refusal(&[t.to_string()], words.is_file, |_| false) {
+                bail_usage!("{why}");
+            }
+            if e.to_string().starts_with("no device") {
+                bail_usage!(
+                    "no device or group '{}' here: use a name you gave a device, a group's name (group:{} for a group with no members yet), @all or @default",
+                    shown(t),
+                    shown(t)
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Who a rule is about: a device, a group (`group:<name>` for one with no
+/// members yet), `@all` or `*` (`everyone` too), `@default`, a pattern, or
+/// `mesh:<hex>`. A group of services is refused: who is always devices.
+pub(crate) fn parse_who(input: &str, store: &Store, words: &Words) -> Result<Grantee> {
     let t = input.trim();
-    if t.eq_ignore_ascii_case("everyone") || t.eq_ignore_ascii_case("all") {
-        return Ok(Grantee::All);
+    match common(t)? {
+        Some(Common::All) => return Ok(Grantee::All),
+        Some(Common::Default) => return Ok(Grantee::Default),
+        Some(Common::Pattern(p)) => return Ok(Grantee::Pattern(p)),
+        None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
-        return Ok(Grantee::Group(group_name(g)?));
+        return Ok(Grantee::Group(words.group_or_new(g)?));
     }
     if let Some(m) = t.strip_prefix("mesh:") {
         return Ok(Grantee::Mesh(crate::owner_proof::decode_hex_32(m, "mesh id")?));
     }
-    Ok(Grantee::Device(resolve_device(t, store)?))
+    match bare(t, store, words)? {
+        Bare::Device(d) => Ok(Grantee::Device(d)),
+        Bare::Group(g) => Ok(Grantee::Group(g)),
+        Bare::Services(_) => bail_usage!("{} is a group of services; who a rule is about is always devices", shown(t)),
+    }
 }
 
-/// What a grant is on: `all`, `group:<name>`, `svcgroup:<name>`,
-/// `<device>/<service>`, or a device. `None` is this device.
-pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Store) -> Result<Target> {
+/// What a rule is on: a device, `<device>/<service>`, a group, a group of
+/// services (`svcgroup:<name>`, or its bare name), `@all` or `*`,
+/// `@default`, or a pattern. `None` is this device.
+pub(crate) fn parse_on(input: Option<&str>, self_dev: DeviceKey, store: &Store, words: &Words) -> Result<Target> {
     let Some(t) = input.map(str::trim) else { return Ok(Target::Device(self_dev)) };
-    if t.eq_ignore_ascii_case("all") {
-        return Ok(Target::All);
+    match common(t)? {
+        Some(Common::All) => return Ok(Target::All),
+        Some(Common::Default) => return Ok(Target::Default),
+        Some(Common::Pattern(p)) => return Ok(Target::Pattern(p)),
+        None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
-        return Ok(Target::Group(group_name(g)?));
+        return Ok(Target::Group(words.group_or_new(g)?));
     }
     if let Some(g) = t.strip_prefix("svcgroup:") {
-        return Ok(Target::ServiceGroup(group_name(g)?));
+        let name = group_name(g)?;
+        return match words.service_group(&name)? {
+            Some(id) => Ok(Target::ServiceGroup(id)),
+            None => bail_usage!("no group of services named {} here", shown(&name)),
+        };
     }
     if let Some((dev, svc)) = t.split_once('/') {
         if svc.is_empty() || svc.contains('/') {
@@ -244,15 +498,38 @@ pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Sto
         }
         return Ok(Target::Service(resolve_device(dev, store)?, svc.to_string()));
     }
-    Ok(Target::Device(resolve_device(t, store)?))
+    Ok(match bare(t, store, words)? {
+        Bare::Device(d) => Target::Device(d),
+        Bare::Group(g) => Target::Group(g),
+        Bare::Services(g) => Target::ServiceGroup(g),
+    })
 }
 
-fn group_name(g: &str) -> Result<String> {
-    let g = g.trim();
-    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) {
-        bail_usage!("invalid group name '{g}'");
+/// A rule's kinds must agree (typed groups): a service or a group of
+/// services takes only `connect`, and connect is only to services (one
+/// device's, a group of them, or a device's published ones). `None` when they
+/// agree, else the sentence. Pure.
+pub(crate) fn kind_refusal(verb: &tunlion_objects::GrantVerb, on: &Target) -> Option<String> {
+    use tunlion_objects::GrantVerb;
+    match (verb, on) {
+        (GrantVerb::Connect, Target::Service(..) | Target::ServiceGroup(_) | Target::Device(_)) => None,
+        (GrantVerb::Connect, _) => Some(
+            "connect is to a service: --on <device>/<service>, a device, or a group of services (svcgroup:<name>)".into(),
+        ),
+        (_, Target::ServiceGroup(g)) => Some(format!("{} is a group of services: only connect is granted on it", group_label(g))),
+        (GrantVerb::Use(_), Target::Service(..)) => Some("a service takes connect, not files, folders or shell".into()),
+        _ => None,
     }
-    Ok(g.to_string())
+}
+
+/// Who a grant is from, as [`parse_who`] reads it.
+pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
+    parse_who(input, store, &Words::of(store))
+}
+
+/// What a grant is on, as [`parse_on`] reads it. `None` is this device.
+pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Store) -> Result<Target> {
+    parse_on(input, self_dev, store, &Words::of(store))
 }
 
 /// Whether a grant on `target` is this device's own to sign (device layer):
@@ -391,7 +668,7 @@ mod tests {
         assert!(is_device_layer(&Target::Service(me, "jellyfin".into()), &me));
         assert!(!is_device_layer(&Target::Device(other), &me));
         assert!(!is_device_layer(&Target::All, &me));
-        assert!(!is_device_layer(&Target::Group("servers".into()), &me));
-        assert!(!is_device_layer(&Target::ServiceGroup("media".into()), &me));
+        assert!(!is_device_layer(&Target::Group(tunlion_objects::test_group("servers")), &me));
+        assert!(!is_device_layer(&Target::ServiceGroup(tunlion_objects::test_group("media")), &me));
     }
 }

@@ -295,6 +295,8 @@ OWNER_DEVICES = ("mac", "phone")
 # pk2 and pkT name no device. okT: a key the thief keeps on its own laptop.
 HELD_ON = {"pkmac": "mac", "pkphone": "phone", "okmac": "mac", "okphone": "phone", "okT": "eve"}
 GROUP_KIND = {"laptops": "devices", "servers": "devices", "ci": "devices", "media": "services"}
+# The owner-given names of the cast: what a pattern matches besides group names.
+NAMES = {d: d for d in OWN}
 SERVICES = {"pop": {"jellyfin": 8096, "ssh": 22}, "dvps": {"web": 8080}, "mac": {"dev": 3000}}
 LISTENING = {"pop": {8096, 22, 9000}, "dvps": {8080, 5432}, "mac": {3000, 22}}
 ADDR = {d: f"100.64.0.{i + 1}" for i, d in enumerate(DEVICES)}
@@ -367,6 +369,55 @@ def H(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True, default=list).encode()).hexdigest()[:16]
 
 
+def pattern_matches(pattern, name):
+    """`*` matches any run of characters, every other character itself, case
+    folded; the whole name must match."""
+    import re
+    rx = "^" + ".*".join(re.escape(part) for part in pattern.lower().split("*")) + "$"
+    return re.match(rx, name.lower()) is not None
+
+
+def sel_truth(e, sel):
+    """Ground truth for a selector, from the raw records and the rules as
+    stated, not the engine's membership: the live members (by the engine's
+    member_until, which selectors do not decide); a device's groups are its
+    tags no untag names plus its key's groups no key untag names; a group's
+    name is the record no rename replaces (by walking every rename)."""
+    live = {d for d in OWN if e.member_until(d) > e.now}
+    counts = lambda o: e.cred_ok(o[-1])
+
+    def groups(d):
+        gs = set()
+        for o in e.objs:
+            if o[0] == "tag" and o[1] == d and counts(o) and GROUP_KIND.get(o[2]) == "devices":
+                if not any(u[0] == "untag" and u[1:4] == o[1:4] and counts(u) for u in e.objs):
+                    gs.add(o[2])
+        kj = e.key_join(d)
+        for g in (kj[1] if kj else ()):
+            if not any(u[0] == "untag" and u[1:4] == (d, g, None) and counts(u) for u in e.objs):
+                gs.add(g)
+        return gs
+
+    def name(g):
+        recs = [o for o in e.objs if o[0] in ("gmake", "grename") and o[1] == g and counts(o)]
+        if not recs:
+            return g
+        alive = [o for o in recs if not any(r[0] == "grename" and o in r[2] for r in recs)]
+        return alive[0][-2] if len(alive) == 1 else None
+    if sel[0] == "dev":
+        return {sel[1]}
+    if sel[0] == "all":
+        return live
+    if sel[0] == "group":
+        return {d for d in live if sel[1] in groups(d)}
+    if sel[0] == "default":
+        return {d for d in live if not groups(d)}
+    if sel[0] == "pattern":
+        return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))
+                or any(pattern_matches(sel[1], name(g) or "") for g in groups(d))}
+    return e.members(sel)
+
+
 def in_prefix(addr, prefix):
     a, n = ipaddress.ip_address(addr), ipaddress.ip_network(prefix)
     return a.version == n.version and a in n
@@ -378,13 +429,18 @@ def in_prefix(addr, prefix):
 #                                              keep: the keys c added that keep counting
 #   ("mesh", until, s)   ("enrol", dev, until, s)   ("remove", dev, s)
 #   ("freeze", dev, s)   ("unfreeze", freeze_obj, s)
-#   ("tag", dev, group, s)   ("svctag", dev, svc, group, s)
+#   ("tag", dev, group, nonce, s)   ("untag", dev, group, nonce, s)   an untag ends the
+#                                              tag with that nonce (None: the key's membership)
+#   ("gmake", group, name, s)   ("grename", group, prev, name, s)   prev: the naming
+#                                              records it replaces (a tuple of them)
+#   ("svctag", dev, svc, group, s)
 #   ("link", "L", until, s)  ("lmember", dev, "L")  ("lenrol", dev, "L")
 #   ("pair", T, S, until, introduced_by, T)    device layer
 #   ("publish", T, svc, T)
 #   ("grant", frm, verb, tgt, until, s)        verb "route:<cidr>" for routes
 #   ("grant", frm, verb, tgt, until, intro, s) made under the pair `intro`
-#   ("revoke", grant_obj, s)   ("never", T, verb, s)
+#   ("revoke", grant_obj, s)   ("never", who, verb, on, s)   selectors on both sides
+#   selectors: ("dev", d) ("group", g) ("all",) ("default",) ("pattern", p) ("mesh", m)
 #   ("exception", T, S, verb, until, s)        an allowance: rank 2 or more; until None stands until revoked
 #   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
 #   ("ownedkey", kid, name, expires, pub, s)   a key that admits ONE device as an
@@ -439,6 +495,7 @@ class Engine:
         self._ranks()
         self._cuts()
         self.revoked = {o[1] for o in self.of("revoke") if self.revoke_ok(o)}
+        self._membership = None
 
     def of(self, k):
         return self.by.get(k, [])
@@ -749,6 +806,9 @@ class Engine:
         if g[0] == "exception":
             # an allowance is revoked by the device it opens or any live owner credential
             return sg == g[1] or self.cred_ok(sg)
+        if g[0] == "never":
+            # a never is owner proof's: only a live owner credential revokes it
+            return self.cred_ok(sg) and MUTANT != "never-unrevocable"
         if g[0] != "grant":
             return False
         tgt = g[3]
@@ -950,12 +1010,81 @@ class Engine:
         enrolled with owner proof and devices joined with a join key."""
         return self.member_until(d) > self.now
 
+    def membership(self):
+        """(the live members, each live member's groups), from the group
+        records that count, as a set with no clock: a device is in a group
+        while a tag of it there stands that no untag names (by its nonce), or
+        while its join key put it there and no untag of the key's membership
+        ends it. Computed once per engine."""
+        if self._membership is None:
+            live = {d for d in OWN if self.member_until(d) > self.now}
+            ok = lambda o: self.cred_ok(o[-1]) and GROUP_KIND.get(o[2]) == "devices"
+            untags = {(o[1], o[2], o[3]) for o in self.of("untag") if ok(o)}
+            groups = {}
+            for o in self.of("tag"):
+                if not ok(o):
+                    continue
+                ended = (o[1], o[2], o[3]) in untags or (MUTANT == "untag-ends-all" and any(
+                    u[:2] == (o[1], o[2]) for u in untags))
+                if not ended and (o[1] in live or MUTANT == "group-not-live"):
+                    groups.setdefault(o[1], set()).add(o[2])
+            for d in live:
+                kj = self.key_join(d)
+                for g in (kj[1] if kj else ()):
+                    if (d, g, None) not in untags:
+                        groups.setdefault(d, set()).add(g)
+            self._membership = (live, groups)
+        return self._membership
+
+    def group_name(self, g):
+        """A group's name: the one naming record (a make or a rename) that no
+        counting rename replaces. A group with no naming record is named by
+        its id (the cast's groups); two such records are a dispute, and the
+        name is None until a rename replacing both settles it. No clock."""
+        recs = [o for o in self.of("gmake") + self.of("grename") if o[1] == g and self.cred_ok(o[-1])]
+        if not recs:
+            return g
+        replaced = {p for o in recs if o[0] == "grename" for p in o[2]}
+        heads = [o for o in recs if o not in replaced]
+        if MUTANT == "rename-by-arrival":
+            return recs[-1][-2]
+        if len(heads) == 1:
+            return heads[0][-2]
+        if MUTANT == "fork-picks-one" and heads:
+            return max(h[-2] for h in heads)
+        return None
+
     def groups(self, d):
-        g = {o[2] for o in self.of("tag") if o[1] == d and self.cred_ok(o[-1]) and GROUP_KIND[o[2]] == "devices"}
-        kj = self.key_join(d)
-        if kj and self.member_until(d) > self.now:
-            g |= kj[1]
-        return g
+        return set(self.membership()[1].get(d, ()))
+
+    def members(self, sel):
+        """THE membership function: the devices selector `sel` selects now."""
+        live, groups = self.membership()
+        k = sel[0]
+        if k == "dev":
+            return {sel[1]}
+        if k == "group":
+            if MUTANT == "rules-by-name":
+                # the mutant: a rule's group read by name when it is used
+                ids = [g for g in GROUP_KIND if self.group_name(g) == sel[1]]
+                return {d for d in groups if any(g in groups[d] for g in ids)}
+            return {d for d in groups if sel[1] in groups[d]}
+        if k == "all":
+            return set(live)
+        if k == "default":
+            if MUTANT == "default-stored":
+                return {d for d in live if not any(o[0] == "tag" and o[1] == d for o in self.objs)}
+            return {d for d in live if not groups.get(d)}
+        if k == "pattern":
+            if MUTANT == "pattern-frozen":
+                return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))}
+            return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))
+                    or any(pattern_matches(sel[1], self.group_name(g) or "") for g in groups.get(d, ()))}
+        if sel == ("mesh", "M"):
+            return {d for d in OWN if self.everyone(d)}
+        if sel == ("mesh", "L"):
+            return {d for d in DEVICES if ("lmember", d, "L") in self.set}
+        return set()
 
     def in_mesh(self, d):
         return d in OWN and self.member_until(d) > self.now
@@ -996,17 +1125,7 @@ class Engine:
 
     # --- grants ---
     def from_matches(self, frm, s):
-        if frm == ("dev", s):
-            return True
-        if frm[0] == "group":
-            return frm[1] in self.groups(s)
-        if frm == ("all",):
-            return self.all_members(s)
-        if frm == ("mesh", "M"):
-            return self.everyone(s)
-        if frm == ("mesh", "L"):
-            return ("lmember", s, "L") in self.set
-        return False
+        return s in self.members(frm)
 
     def grantee_until(self, frm, s):
         """How long s keeps matching the grantee `frm`: the all grantee while s
@@ -1014,19 +1133,15 @@ class Engine:
         mesh while s's enrolment with owner proof does, a group joined by an
         auth key while that admission does; a device, a tag and a linked mesh
         do not end."""
-        if frm == ("all",):
+        if frm[0] in ("all", "group", "default", "pattern"):
             return self.member_until(s)
         if frm == ("mesh", "M"):
             return self.owner_enrolled_until(s)
-        if frm[0] == "group":
-            tagged = any(o[1] == s and o[2] == frm[1] and self.cred_ok(o[-1]) and GROUP_KIND[o[2]] == "devices"
-                         for o in self.of("tag"))
-            return FOREVER if tagged else self.member_until(s)
         return FOREVER
 
     def to_matches(self, tgt, t, svc):
         if svc is None:
-            return tgt in (("dev", t), ("all",)) or (tgt[0] == "group" and tgt[1] in self.groups(t))
+            return tgt[0] in ("dev", "group", "all", "default", "pattern") and t in self.members(tgt)
         if tgt in (("svc", t, svc), ("dev", t)):
             return True
         return tgt[0] == "svcgroup" and any(
@@ -1163,7 +1278,8 @@ class Engine:
         if not member:
             return []
         return [o for o in self.of("exception")
-                if o[1] == t and o[3] == verb and (o[2] == s or MUTANT == "allowance-wrong-subject")
+                if (o[1] == t or MUTANT == "allowance-any-device") and (o[3] == verb or MUTANT == "allowance-any-verb")
+                and (o[2] == s or MUTANT == "allowance-wrong-subject")
                 and exc_until(o) > self.now
                 and (self.cred_ok(o[-1]) or (MUTANT == "allowance-survives-signer-cut" and self.rank(o[-1])))
                 and (self.rank_live(o[-1]) >= 2 or MUTANT == "allowance-by-rank1"
@@ -1173,9 +1289,20 @@ class Engine:
     def exception(self, t, s, verb):
         return bool(self.allowances(t, s, verb))
 
-    def never(self, t, verb):
+    def never_covers(self, who, s):
+        """Whether a never's `who` covers `s`. A never is the safe direction:
+        on @all it covers every principal any grant could admit (paired
+        outsiders and linked meshes' members too), where a grant's @all is the
+        live members."""
+        if who == ("all",) and MUTANT != "never-all-members-only":
+            return True
+        return s in self.members(who)
+
+    def never(self, t, s, verb):
         loc = self.local.get(t, {})
-        remote = any(o[1:3] == (t, verb) and self.cred_ok(o[-1]) for o in self.of("never"))
+        remote = any(o[2] == verb and self.cred_ok(o[-1]) and o not in self.revoked and self.never_covers(o[1], s)
+                     and o[3][0] in ("dev", "group", "all", "default", "pattern") and t in self.members(o[3])
+                     for o in self.of("never"))
         return verb in loc.get("never", ()) or (remote and MUTANT != "remote-never-ignored")
 
     def heard_recently(self, t):
@@ -1250,7 +1377,7 @@ class Engine:
             return (True, "GRANT") if self.granted(t, s, "connect", arg) else (False, self.refusal(t, s, "connect", arg))
         if self.exception(t, s, verb) and MUTANT != "no-exception":
             return True, "EXCEPTION"
-        if self.never(t, verb) and MUTANT != "rules-beat-never":
+        if self.never(t, s, verb) and MUTANT != "rules-beat-never":
             return False, "NEVER"
         owner_shell = verb == "shell" and t in self.owner_devs
         # Both owner-shell mutants are behavioural: one opens what should be
@@ -1359,8 +1486,8 @@ def genesis(variant="passkeys"):
     objs += [("cred_add", "okphone", 1, "phrase"), ("mesh", FOREVER, "phrase")]
     g = "phrase"
     objs += [("enrol", d, FOREVER, g) for d in ("mac", "pop", "dvps", "phone")]
-    objs += [("tag", "mac", "laptops", g), ("tag", "pop", "servers", g),
-             ("tag", "dvps", "servers", g), ("svctag", "pop", "jellyfin", "media", g),
+    objs += [("tag", "mac", "laptops", "n0", g), ("tag", "pop", "servers", "n0", g),
+             ("tag", "dvps", "servers", "n0", g), ("svctag", "pop", "jellyfin", "media", g),
              ("publish", "pop", "jellyfin", "pop"), ("publish", "pop", "ssh", "pop"),
              ("lmember", "bob", "L"),
              ("grant", ("all",), "files", ("all",), FOREVER, g)]
@@ -1402,7 +1529,7 @@ def random_action(rng, objs, now, thief, variant):
             return ("obj", ("grant", frm, verb, tgt, until, pairs[-1], sg))
         return ("obj", ("grant", frm, verb, tgt, until, sg))
     if r < 0.30:
-        g = [o for o in objs if o[0] in ("grant", "exception")]
+        g = [o for o in objs if o[0] in ("grant", "exception", "never")]
         if g:
             gg = rng.choice(g)
             return ("obj", ("revoke", gg, rng.choice((gg[-1], rng.choice(OWN), rng.choice(creds)))))
@@ -1441,7 +1568,13 @@ def random_action(rng, objs, now, thief, variant):
         return ("obj", ("exception", rng.choice(("mac", "pop", "dvps", "phone", t)), rng.choice(OWN),
                         rng.choice(VERBS), rng.choice((now + 1, now + 30, None)), rng.choice(creds)))
     if r < 0.57:
-        return ("obj", ("never", t, rng.choice(VERBS), rng.choice(creds)))
+        # Selectors on both sides, drawn from their own seed so the scenario
+        # stream is the one before selectors existed.
+        kr = random.Random(f"never:{len(objs)}:{now}")
+        who = kr.choice((("all",), ("all",), ("dev", s), ("group", "laptops"), ("group", "ci"), ("default",),
+                         ("pattern", "p*"), ("pattern", "*s")))
+        on = kr.choice((("dev", t), ("dev", t), ("group", "servers"), ("all",), ("default",), ("pattern", "*s")))
+        return ("obj", ("never", who, rng.choice(VERBS), on, rng.choice(creds)))
     if r < 0.60:
         return ("obj", ("link", "L", until, rng.choice(creds)))
     if r < 0.62:
@@ -1466,7 +1599,19 @@ def random_action(rng, objs, now, thief, variant):
         digest = H(items) if rng.random() < 0.6 else H(items[:1])
         return ("obj", ("batch", items, digest, rng.choice(creds)))
     if r < 0.76:
-        return ("obj", ("tag", rng.choice(OWN), rng.choice(("laptops", "servers", "ci")), rng.choice(creds)))
+        d, g, c = rng.choice(OWN), rng.choice(("laptops", "servers", "ci")), rng.choice(creds)
+        kr = random.Random(f"tag:{len(objs)}:{now}")
+        nonce = f"n{len(objs)}"
+        held = [o for o in objs if o[0] == "tag" and o[1] == d] or [None]
+        old = kr.choice(held)
+        if old is not None and kr.random() < 0.3:
+            # a move: out of a group it was tagged into and into another, in one batch
+            items = (("untag", d, old[2], old[3], "-"), ("tag", d, g, nonce, "-"))
+            return ("obj", ("batch", items, H(items), c))
+        if kr.random() < 0.3:
+            # an untag of a tag it holds, or of its key's membership
+            return ("obj", ("untag", d, old[2], old[3], c) if old else ("untag", d, g, None, c))
+        return ("obj", ("tag", d, g, nonce, c))
     if r < 0.79:
         d = rng.choice(("pop", "dvps", "mac"))
         return ("obj", ("publish", d, rng.choice(list(SERVICES[d])), rng.choice((d, d, rng.choice(OWN)))))
@@ -1651,7 +1796,7 @@ def check_decision(e, objs, local, now, q, got, tr):
         if (verb in ("files", "folders") or verb == "shell" and t in e.owner_devs) \
                 and e.device_ok(t) and e.device_ok(s):
             inside = e.shares_mesh(t, s)
-            if inside and not e.never(t, verb):
+            if inside and not e.never(t, s, verb):
                 for g in e.of("grant"):
                     if g[1] == ("dev", s) and g[2] == verb and g[3] == ("dev", t) and g[-1] == t \
                             and g[4] > now and g not in e.revoked and (inside != "M" or e.member_until(s) > now):
@@ -1711,7 +1856,8 @@ def check_decision(e, objs, local, now, q, got, tr):
         if not allowance_upper(objs, now, t, s, verb, tr):
             return f"ALLOWANCE violated: {t} lets {s} {verb} through on no live allowance naming it"
         return None
-    if verb in loc.get("never", ()) or any(o[0] == "never" and o[1:3] == (t, verb) and e.cred_ok(o[-1])
+    if verb in loc.get("never", ()) or any(o[0] == "never" and o[2] == verb and e.cred_ok(o[-1]) and o not in e.revoked
+                                          and (o[1] == ("all",) or s in sel_truth(e, o[1])) and t in sel_truth(e, o[3])
                                           for o in e.objs):
         return f"NEVER violated: {t} allows {s} {verb} although its never switch is on"
     witnesses = []
@@ -1952,7 +2098,7 @@ def fixed_cases():
     if err:
         return err
     # an allow by a passkey exception names the exception's end
-    o = objs + [("never", "pop", "shell", "pk1"), ("exception", "pop", "dvps", "shell", 8, "pk1")]
+    o = objs + [("never", ("all",), "shell", ("dev", "pop"), "pk1"), ("exception", "pop", "dvps", "shell", 8, "pk1")]
     e = Engine(o, local, 5)
     err = check_until(e, o, local, 5, ("pop", "dvps", "shell", None), e.decide("pop", "dvps", "shell"), True)
     if err:
@@ -2557,7 +2703,7 @@ def allowance_check():
         ("revoked by a passkey", [standing, ("revoke", standing, "pk1")], "mac", "phone"),
         ("another subject", [standing], "mac", "pop"),
         ("another verb", [("exception", "mac", "phone", "files", None, "pkmac"),
-                          ("never", "mac", "shell", "pk1")], "mac", "phone"),
+                          ("never", ("all",), "shell", ("dev", "mac"), "pk1")], "mac", "phone"),
         ("a key-joined subject", [("exception", "mac", "ci1", "shell", None, "pkmac")], "mac", "ci1"),
         # mac's own grant to ana would open it like any grant: the allowance
         # alone must not
@@ -2566,7 +2712,7 @@ def allowance_check():
         ("a signer the phrase removed", [("exception", "mac", "phone", "shell", None, "pk1"),
                                          ("cred_rm", "pk1", "phrase")], "mac", "phone"),
         ("a signer on a device the phrase froze", [("exception", "pop", "phone", "shell", None, "pkmac"),
-                                                   ("never", "pop", "shell", "pk1"),
+                                                   ("never", ("all",), "shell", ("dev", "pop"), "pk1"),
                                                    ("freeze", "mac", "phrase")], "pop", "phone"),
         ("a rank-1 signer", [("exception", "mac", "phone", "shell", None, "okphone")], "mac", "phone"),
     ]
@@ -2625,6 +2771,273 @@ def batch_check():
         if "pkT" in e.r2_all:
             return "BATCH violated: a batch added a credential"
     return None
+
+
+# --- selectors: groups, @all, @default, patterns, never on selectors ------------------
+
+SEL_GROUPS = ("laptops", "servers", "ci")
+SEL_KINDS = ("dev", "group", "all", "default", "pattern", "mesh")
+
+
+def make_rule(kind, who, verb, on, until, signer, mutant=None):
+    """A rule as the CLI makes it: its selectors stored as structure (kind and
+    name), never a device list; a rule that mixes a group of services into a
+    device side, or names a service group for anything but connect, is
+    refused (None), with a sentence in the product."""
+    if who[0] == "group" and GROUP_KIND.get(who[1]) == "services" and mutant != "mixed-kinds-accepted":
+        return None
+    if on[0] == "svcgroup" and (kind == "never" or verb != "connect") and mutant != "mixed-kinds-accepted":
+        return None
+    if on[0] == "group" and GROUP_KIND.get(on[1]) == "services" and mutant != "mixed-kinds-accepted":
+        return None
+    if mutant == "rule-stores-devices":
+        # the mutant: a rule that stores what its selectors matched when made
+        live = {d for d in OWN if d in ("mac", "pop", "dvps", "phone")}
+        who = ("devset", tuple(sorted(live))) if who[0] != "dev" else who
+    if kind == "never":
+        return ("never", who, verb, on, signer)
+    return ("grant", who, verb, on, until, signer)
+
+
+def selector_states():
+    """Every small mesh: the four owner devices of the genesis (mac in
+    laptops, pop and dvps in servers), x1 enrolled or not, the runner ci1
+    key-joined into ci or not, and every set of up to three group records:
+    tags of pop and x1 into servers or ci (two of each, by nonce), untags of
+    the first of each, an untag of ci1's key membership and of pop's genesis
+    tag."""
+    base, local = genesis()
+    for d in local:
+        local[d]["last_heard"] = 5
+    recs = [("tag", d, g, n, "phrase") for d in ("pop", "x1") for g in ("servers", "ci") for n in ("n1", "n2")]
+    recs += [("untag", d, g, "n1", "phrase") for d in ("pop", "x1") for g in ("servers", "ci")]
+    recs += [("untag", "ci1", "ci", None, "phrase"), ("untag", "pop", "servers", "n0", "phrase")]
+    for x1 in (False, True):
+        for ci in (False, True):
+            extra = [("enrol", "x1", FOREVER, "phrase")] if x1 else []
+            if ci:
+                extra += [("authkey", "k1", ("ci",), None, FOREVER, False, "pub-k1", "phrase"),
+                          ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps")]
+            for n in range(4):
+                for chosen in itertools.combinations(recs, n):
+                    yield base + extra + list(chosen), local
+
+
+def sel_props(e, mutant=None):
+    """@default shares no device with a named group; @all is @default plus
+    every named group; every selector is its ground truth."""
+    groups = {g: e.members(("group", g)) for g in SEL_GROUPS}
+    default, everyone = e.members(("default",)), e.members(("all",))
+    for g, m in groups.items():
+        if default & m:
+            return f"DEFAULT violated: {sorted(default & m)} in @default and in {g}"
+    union = set(default).union(*groups.values())
+    if everyone != union:
+        return f"ALL violated: @all is {sorted(everyone)}, @default plus the groups is {sorted(union)}"
+    for sel in [("group", g) for g in SEL_GROUPS] + [("default",), ("all",), ("pattern", "*s"),
+                                                     ("pattern", "p*"), ("pattern", "c*"), ("pattern", "x1")]:
+        if e.members(sel) != sel_truth(e, sel):
+            return f"PATTERN violated: {sel} selects {sorted(e.members(sel))}, from the records now {sorted(sel_truth(e, sel))}"
+    return None
+
+
+def selector_check(mutant=None, collect=None):
+    """The section 4 properties of the groups-and-rules brief, over every
+    small mesh of selector_states:
+
+      DEFAULT   @default shares no device with any named group
+      ALL       @all is exactly @default plus every named group
+      NEVERWINS a never wins over every grant, whatever order the rules were
+                made or arrived in
+      PATTERN   a pattern's matches are recomputed from current names: a group
+                made later is covered if its name matches
+      MOVE      moving a device between groups (one batch) moves it between
+                selectors with no held state in both or neither
+      HELD      the device being accessed decides with the records it holds:
+                a change it does not hold yet decides as the old state
+      STRUCTURE rules are stored as selectors, never as a device list, so a
+                rule made earlier covers a device that joins its group later
+      TYPED     a rule that mixes a group of services into devices is refused
+                when made
+      RENAME    a group is its id: a rename changes no rule's reach, and a
+                pattern follows the name as it is now
+      FORK      two renames replacing the same record leave the name in
+                dispute until a rename replacing both settles it; no clock or
+                arrival order decides
+      ALLOWSCOPE a rank-2 allowance opens exactly its own subject, verb and
+                device past a never, which stays; nothing else gets past it
+      NEVERALL  a never on @all covers every principal any grant could admit,
+                paired outsiders included: no grant of any kind reaches a
+                target it covers
+      SET       membership is a set: an untag ends only the tag it names, so
+                a concurrent tag stays, in any arrival order"""
+    global MUTANT
+    n = 0
+    grant = make_rule("grant", ("all",), "shell", ("all",), FOREVER, "phrase", mutant)
+    never = make_rule("never", ("group", "servers"), "shell", ("default",), None, "phrase", mutant)
+    never2 = make_rule("never", ("pattern", "x*"), "files", ("group", "servers"), None, "phrase", mutant)
+    for objs, local in selector_states():
+        n += 1
+        e = Engine(objs, local, 5)
+        err = sel_props(e, mutant)
+        if err:
+            return n, err
+        if collect is not None and n % 7 == 0:
+            for sel in (("group", "servers"), ("group", "ci"), ("default",), ("all",), ("pattern", "*s")):
+                collect.setdefault("selectors", []).append(
+                    {"objects": enc(objs), "now": 5, "selector": list(sel), "members": sorted(e.members(sel))})
+        # NEVERWINS + HELD: every arrival order of the two rules and the
+        # records decides alike, and every subject the never names is refused
+        orders = [objs + [grant, never, never2], [never2, never, grant] + objs, list(reversed(objs)) + [never, grant, never2]]
+        views = [Engine(o, local, 5) for o in orders]
+        ev = views[0]
+        if any(x is None for x in (grant, never, never2)):
+            return n, "TYPED violated: a well-typed rule was refused"
+        for t in sorted(ev.members(("all",))):
+            for s in sorted(ev.members(("all",))):
+                if t == s:
+                    continue
+                for verb in ("shell", "files"):
+                    got = [v.decide(t, s, verb) for v in views]
+                    if len(set(got)) != 1:
+                        return n, f"NEVERWINS violated: {s} {verb} on {t} decides {got} by arrival order"
+                    cut = (verb == "shell" and s in sel_truth(ev, ("group", "servers")) and t in sel_truth(ev, ("default",))
+                           or verb == "files" and s in sel_truth(ev, ("pattern", "x*")) and t in sel_truth(ev, ("group", "servers")))
+                    if cut and got[0][0]:
+                        return n, f"NEVERWINS violated: {t} lets {s} {verb} although a never names both"
+                    if collect is not None and n % 311 == 0 and verb == "shell":
+                        collect.setdefault("rows", []).append(
+                            {"fixture": "selector-never", "now": 5, "objects": enc(orders[0]), "local": enc_local(local),
+                             "query": [t, s, verb, None], "allow": got[0][0], "reason": got[0][1],
+                             "until": enc_until(ev.grant_until(t, s, verb)), "ended": ev.ended_at(t, s, verb)})
+        # MOVE: x1 (or pop) from servers to ci in one batch, after the state
+        for d in ("pop", "x1"):
+            if d not in e.members(("group", "servers")) or d in e.members(("group", "ci")):
+                continue
+            # the move ends every tag that holds it in servers
+            held = [o for o in e.objs if o[0] == "tag" and o[1:3] == (d, "servers")
+                    and not any(u[0] == "untag" and u[1:4] == o[1:4] for u in e.objs)]
+            items = tuple(("untag", d, "servers", o[3], "-") for o in held) + (("tag", d, "ci", "mv", "-"),)
+            arrival = [("batch", items, H(items), "phrase")]
+            if mutant == "move-two-objects":
+                arrival = [it[:-1] + ("phrase",) for it in items]
+            for k in range(len(arrival) + 1):
+                v = Engine(objs + arrival[:k], local, 5)
+                inside = (d in v.members(("group", "servers")), d in v.members(("group", "ci")))
+                if inside not in ((True, False), (False, True)):
+                    return n, f"MOVE violated: {d} is in {'both' if all(inside) else 'neither'} after {k} of the move"
+            # HELD: a view without the move decides as before it
+            if Engine(objs, local, 5).members(("group", "servers")) != e.members(("group", "servers")):
+                return n, "HELD violated: a change not held moved a device"
+        # PATTERN, STRUCTURE: a group made later is covered by a pattern that
+        # matches its name, and by a rule made before it
+        later = objs + [("tag", "phone", "ci", "late", "phrase")]
+        rule = make_rule("grant", ("group", "ci"), "folders", ("dev", "mac"), FOREVER, "phrase", mutant)
+        v = Engine(objs + [rule] + later[len(objs):], local, 5)
+        if "phone" not in v.members(("pattern", "c*")):
+            return n, "PATTERN violated: a pattern misses a device whose group was made after it"
+        if not v.decide("mac", "phone", "folders")[0] and not v.never("mac", "phone", "folders"):
+            return n, "STRUCTURE violated: a rule made before phone joined ci does not cover it"
+    # RENAME: a group is its id; renaming it changes no rule's reach, and a
+    # pattern follows the name as it is now
+    objs, local = next(selector_states())
+    rules = [grant, never, make_rule("grant", ("group", "laptops"), "files", ("group", "servers"), FOREVER, "phrase", mutant)]
+    make = ("gmake", "servers", "servers", "phrase")
+    before = Engine(objs + rules + [make], local, 5)
+    ren = ("grename", "servers", (make,), "web", "phrase")
+    after = Engine(objs + rules + [make, ren], local, 5)
+    for t in sorted(before.members(("all",))):
+        for s_ in sorted(before.members(("all",))):
+            for verb in ("shell", "files"):
+                if t != s_ and before.decide(t, s_, verb) != after.decide(t, s_, verb):
+                    return n, f"RENAME violated: renaming servers changed whether {s_} may {verb} on {t}"
+    if after.members(("pattern", "web")) != before.members(("group", "servers")) or after.members(("pattern", "serv*")):
+        return n, "RENAME violated: a pattern does not follow the group's name as it is now"
+    # FORK: two renames replacing the same record leave the name unsettled
+    # (no pattern matches it) until a rename replacing both settles it; no
+    # clock or arrival order picks one
+    a = ("grename", "servers", (make,), "alpha", "phrase")
+    b = ("grename", "servers", (make,), "beta", "phrase")
+    for order in ([make, a, b], [make, b, a]):
+        v = Engine(objs + order, local, 5)
+        if v.group_name("servers") is not None:
+            return n, f"FORK violated: a disputed name reads as {v.group_name('servers')!r}"
+        if v.members(("pattern", "alpha")) or v.members(("pattern", "beta")):
+            return n, "FORK violated: a pattern matched a group whose name is in dispute"
+    settle = ("grename", "servers", tuple(sorted((a, b))), "gamma", "phrase")
+    v = Engine(objs + [make, b, settle, a], local, 5)
+    if v.group_name("servers") != "gamma":
+        return n, f"FORK violated: a rename replacing both did not settle it ({v.group_name('servers')!r})"
+    # SET: an untag ends only the tag it names: a concurrent tag of the same
+    # device stays, whatever order they arrive in
+    t1, t2 = ("tag", "phone", "ci", "a", "phrase"), ("tag", "phone", "ci", "b", "phrase")
+    u1 = ("untag", "phone", "ci", "a", "phrase")
+    for order in ([t1, u1, t2], [t2, u1, t1], [u1, t2, t1]):
+        if "phone" not in Engine(objs + order, local, 5).members(("group", "ci")):
+            return n, "SET violated: an untag ended a tag it does not name"
+    if "phone" in Engine(objs + [t1, u1], local, 5).members(("group", "ci")):
+        return n, "SET violated: an untag did not end the tag it names"
+    # NEVERALL: a never on @all covers every principal any grant could admit,
+    # paired outsiders included: no grant of any kind reaches what it covers
+    pair = ("pair", "pop", "ana", FOREVER, None, "pop")
+    by_pop = ("grant", ("dev", "ana"), "shell", ("dev", "pop"), FOREVER, pair, "pop")
+    base = objs + [pair, by_pop]
+    if not Engine(base, local, 5).decide("pop", "ana", "shell")[0]:
+        return n, "NEVERALL setup: the paired outsider's own grant does not reach pop"
+    for on in (("dev", "pop"), ("all",), ("group", "servers")):
+        v = Engine(base + [("never", ("all",), "shell", on, "phrase")], local, 5)
+        if v.decide("pop", "ana", "shell")[0]:
+            return n, f"NEVERALL violated: a never on @all with on {on} lets the paired outsider ana open a shell on pop"
+    # ALLOWSCOPE: a rank-2 allowance ("allow it anyway") opens exactly its own
+    # subject, verb and device past a never, which stays: nothing else gets
+    # past it
+    nevers = [("never", ("all",), v, ("all",), "phrase") for v in ("shell", "files")]
+    grants = [("grant", ("all",), v, ("all",), FOREVER, "phrase") for v in ("shell", "files")]
+    allow = ("exception", "pop", "phone", "shell", None, "pk1")
+    v = Engine(objs + grants + nevers + [allow], local, 5)
+    for t in ("pop", "dvps", "mac", "phone"):
+        for s_ in ("pop", "dvps", "mac", "phone"):
+            for verb in ("shell", "files"):
+                if t == s_:
+                    continue
+                want = (t, s_, verb) == ("pop", "phone", "shell")
+                if v.decide(t, s_, verb)[0] != want:
+                    return n, f"ALLOWSCOPE violated: with a never on @all, {s_} {verb} on {t} is {'refused' if want else 'allowed'}"
+    if not v.never("pop", "phone", "shell"):
+        return n, "ALLOWSCOPE violated: the allowance removed the never"
+    # REVOKE: a never is revoked by owner proof only; once revoked it cuts nothing
+    objs, local = next(selector_states())
+    base = objs + [grant, never]
+    for sg, lifts in (("phrase", True), ("pk1", True), ("dvps", False), ("phone", False)):
+        v = Engine(base + [("revoke", never, sg)], local, 5)
+        if v.decide("phone", "pop", "shell")[0] != lifts:
+            return n, f"NEVERWINS violated: a revoke of a never signed by {sg} {'does not lift' if lifts else 'lifts'} it"
+    for bad in (("group", "media"),):
+        if make_rule("grant", bad, "files", ("all",), FOREVER, "phrase", mutant) is not None:
+            return n, "TYPED violated: a group of services was accepted as who"
+    if make_rule("grant", ("all",), "shell", ("svcgroup", "media"), FOREVER, "phrase", mutant) is not None:
+        return n, "TYPED violated: a group of services was accepted for a shell"
+    return n, None
+
+
+SELECTOR_MUTANTS = [
+    ("group-not-live", "a device whose membership ended stays in its groups"),
+    ("default-stored", "@default read from whether a device was ever tagged"),
+    ("pattern-frozen", "a pattern matches device names only, missing later groups"),
+    ("move-two-objects", "a move arrives as two objects"),
+    ("rule-stores-devices", "a rule stores the devices its selector matched when made"),
+    ("mixed-kinds-accepted", "a rule mixing a group of services into devices is accepted"),
+    ("rules-beat-never", "a grant wins over a never"),
+    ("never-unrevocable", "owner proof cannot revoke a never"),
+    ("allowance-any-verb", "an allowance opens every verb past a never"),
+    ("allowance-any-device", "an allowance opens its subject on every device"),
+    ("allowance-wrong-subject", "an allowance opens every subject"),
+    ("never-all-members-only", "a never on @all covers only live members, so a paired outsider's grant gets through"),
+    ("rules-by-name", "a rule reads its group by name, so a rename changes what it reaches"),
+    ("fork-picks-one", "a disputed name is settled by picking one of the names"),
+    ("rename-by-arrival", "the rename that arrived last names the group"),
+    ("untag-ends-all", "an untag ends every tag of that device and group"),
+]
 
 
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
@@ -4375,7 +4788,7 @@ def item_names_check(mutant=None):
     objs = objs + [("cred_add", "okmac", 1, "phrase")]     # the Mac also holds a rank-1 owner-device key
     shell = ("grant", ("device", "mac"), "files", ("device", "dvps"), FOREVER)
     frz = ("freeze", "phone")
-    batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", "pop")), None, "pk2")
+    batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", "n9", "pop")), None, "pk2")
     batch_pk2 = batch_pk2[:2] + (H(batch_pk2[1]),) + batch_pk2[3:]
     batch_r1 = ("batch", (frz + ("mac",),), None, "okmac")
     batch_r1 = batch_r1[:2] + (H(batch_r1[1]),) + batch_r1[3:]
@@ -5114,7 +5527,7 @@ def fixture_rows():
                 row("exception-standing", objs + [("exception", "pop", "dvps", verb, None, "pkmac")], local, 5,
                     ("pop", "dvps", verb, None))
                 row("exception-on-never", objs + [("exception", "pop", "dvps", verb, 9, "pk2"),
-                                                  ("never", "pop", verb, "pk1")], local, 5, ("pop", "dvps", verb, None))
+                                                  ("never", ("all",), verb, ("dev", "pop"), "pk1")], local, 5, ("pop", "dvps", verb, None))
                 row("exception-ended", objs + [("exception", "pop", "dvps", verb, 4, "pk1")], local, 5,
                     ("pop", "dvps", verb, None))
                 row("allowance-by-rank1", objs + [("exception", "pop", "dvps", verb, 9, "okphone")], local, 5,
@@ -5355,10 +5768,10 @@ def fixture_rows():
         never_shell["dvps"]["never"] = {"shell"}
         row("loopback-shell-never", objs + [sgrant], never_shell, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
         if passkeys:
-            row("loopback-by-exception", objs + [("never", "pop", "shell", "pk1"),
+            row("loopback-by-exception", objs + [("never", ("all",), "shell", ("dev", "pop"), "pk1"),
                                                  ("exception", "pop", "dvps", "shell", 8, "pk1")],
                 local, 5, ("pop", "dvps", "connect", ("lo", 9000)))
-            row("until-exception", objs + [("never", "pop", "shell", "pk1"),
+            row("until-exception", objs + [("never", ("all",), "shell", ("dev", "pop"), "pk1"),
                                            ("exception", "pop", "dvps", "shell", 8, "pk1")],
                 local, 5, ("pop", "dvps", "shell", None))
         # an ephemeral key-joined device under its own view, before and after
@@ -5414,11 +5827,16 @@ def vectors():
     err = run_scenarios(collect=rows)
     assert err is None, err
     rp = rows.pop("route_prefix", {True: [], False: []})
-    flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows()
+    sel = {}
+    n_sel, err = selector_check(collect=sel)
+    assert err is None, err
+    flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows() + sel.get("rows", [])
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
+    sbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in sel.get("selectors", []))
     prows = rp[True] + rp[False] + fixture_prefix_rows()
     pbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in prows)
     return ('{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body +
+            '"selectors": [\n%s\n],\n' % sbody +
             '"route_prefix": [\n%s\n],\n' % pbody + filter_vectors_text())
 
 
@@ -5446,6 +5864,10 @@ def replay_rows():
             return f"VECTOR differs: {q} ends {e.grant_until(*q)}, the file says {r['until']}"
         if e.ended_at(*q) != r.get("ended"):
             return f"VECTOR differs: {q} ended {e.ended_at(*q)}, the file says {r.get('ended')}"
+    for r in data.get("selectors", []):
+        e = Engine([_tup(o) for o in r["objects"]], {}, r["now"])
+        if sorted(e.members(_tup(r["selector"]))) != r["members"]:
+            return f"VECTOR differs: selector {r['selector']} selects {sorted(e.members(_tup(r['selector'])))}"
     for r in data["route_prefix"]:
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
         if e.route_prefix_allowed(r["via"], r["subject"], r["prefix"]) != r["allowed"]:
@@ -5496,7 +5918,7 @@ def main(argv):
               ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
-              ("ownedkey", ownedkey_check)]
+              ("ownedkey", ownedkey_check), ("selectors", selector_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -5602,6 +6024,9 @@ def main(argv):
             ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
         for m, what in OWNEDKEY_MUTANTS:
             ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
+        for m, what in SELECTOR_MUTANTS:
+            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET|NEVERALL|ALLOWSCOPE", what,
+                         with_mutant(m, lambda: selector_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 

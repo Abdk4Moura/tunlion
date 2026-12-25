@@ -240,11 +240,18 @@ class FleetHistories(unittest.TestCase):
         self.assertEqual([b["what"] for b in bad], ["owner_actions b"])
 
     def test_an_upgrade_changes_the_build_and_nothing_else(self):
+        # Owner decision 2026-12-24: two builds hold no link; each refuses the
+        # other with a version reason. Once both run one build again, what
+        # every consumer observes is what it was before either upgraded.
         s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
         t = m.apply(s, "upgrade", {"d": "b"})
         self.assertEqual(t.d("b").version, m.HEAD)
-        self.assertEqual(m.expect(t), m.expect(s), "what every consumer must observe does not depend on the build")
-        self.assertEqual(m.expect(t)["members"], ["a"], "a delegated device is still no member after the upgrade")
+        mixed = m.expect(t)
+        self.assertEqual((mixed["exec"]["a>b"], mixed["exec"]["b>a"]), ("version", "version"), "a link between builds is refused")
+        self.assertEqual((mixed["send"]["a>b"], mixed["send"]["b>a"]), ("version", "version"))
+        self.assertEqual(mixed["members"], ["a"], "a delegated device is still no member after the upgrade")
+        u = m.apply(t, "upgrade", {"d": "a"})
+        self.assertEqual(m.expect(u), m.expect(s), "on one build, what every consumer must observe does not depend on which")
         with self.assertRaises(m.Refused):
             m.apply(t, "upgrade", {"d": "b"})
 
@@ -589,3 +596,28 @@ class RemovedGroupMemberUnderPartition(unittest.TestCase):
         self.assertFalse(want["l3"]["c>b"])
         self.assertNotIn("b", want["names"]["c"])
         self.assertTrue(want["listing"]["c>b"], "still listed: it has not heard")
+
+
+class ScopedKnownRed(unittest.TestCase):
+    """A `known-red-at` entry holds for its journey, lane and step only, and
+    only while the recorded previous build is the one it names."""
+
+    def test_a_scoped_known_red_matches_only_its_case_and_expires_with_the_build(self):
+        import os
+        import tempfile
+        from . import previous
+        sha = "cae57b8f4bdfad73b983ee8877a926ec136ac8ca"
+        body = f"commit {sha}\nknown-red-at fleet_mixed userspace 16 cae57b8f the old build's race\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(body)
+        try:
+            self.assertTrue(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 15}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "root", {"step": 16}, path=f.name))
+            self.assertIsNone(previous.known_red_for("fleet_upgrade", "userspace", {"step": 16}, path=f.name))
+            with open(f.name, "w") as g:
+                g.write(body.replace(sha, "1" * 40))
+            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name),
+                              "the entry outlived the previous build it names")
+        finally:
+            os.unlink(f.name)

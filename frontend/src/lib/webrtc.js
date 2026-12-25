@@ -12,7 +12,7 @@
 //   failed       -> connection/transfer error
 import { routeOfCandidateTypes } from './routeKind.js'
 import { log } from './log.js'
-import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
+import { ChannelKex, openSealed, KEX_DEADLINE_MS, LINK_VERSION } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
 import { respondToChallenge } from './deviceKey.js'
 import { HEARTBEAT_LABEL, HEARTBEAT_CAPABILITY, HeartbeatLane } from './heartbeatLane.js'
@@ -557,7 +557,7 @@ export class PeerLink {
         this._makingOffer = true
         const offer = await this.pc.createOffer()
         await this.pc.setLocalDescription(offer)
-        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', link: LINK_VERSION, uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       } catch (err) {
         rlog.error('negotiation failed', this.id.slice(-6), err)
       } finally {
@@ -668,7 +668,7 @@ export class PeerLink {
       if (description.type === 'offer') {
         const answer = await this.pc.createAnswer() // explicit, for older Safari
         await this.pc.setLocalDescription(answer)
-        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', link: LINK_VERSION, uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
     } else if (data.type === 'candidate') {
       // Hold candidates until there's a remote description to attach them to.

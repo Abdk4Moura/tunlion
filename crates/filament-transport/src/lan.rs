@@ -813,22 +813,13 @@ fn bind_with(port: u16, pair: bool) -> Result<(Endpoint, u16)> {
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     sock.bind(&addr.into()).with_context(|| format!("bind lan listener on {port}"))?;
     let port = sock.local_addr()?.as_socket().map(|a| a.port()).unwrap_or(port);
-    let socket: std::net::UdpSocket = sock.into();
-    socket.set_nonblocking(true)?;
-    let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;
     let server = if pair { direct::server_config_lan()? } else { direct::server_config()? };
-    let mut ep = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server),
-        runtime.wrap_udp_socket(socket)?,
-        runtime,
-    )?;
-    ep.set_default_client_config(direct::client_config()?);
+    let ep = direct::counted_endpoint(sock.into(), Some(server))?;
     Ok((ep, port))
 }
 
 /// The ALPN the peer selected, if the handshake exposed one.
-fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+pub(crate) fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
     conn.handshake_data()
         .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|h| h.protocol)

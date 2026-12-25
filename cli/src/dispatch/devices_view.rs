@@ -90,7 +90,13 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
             // A row whose key no record holds (an owner's device known by its
             // signed Enrol) is not the record that happens to share its name.
             let is_record = key.is_none_or(|k| record_keys.contains(&k));
-            let (last_seen, v6, v4) = if is_record { devices_info(n).unwrap_or((0, None, None)) } else { (0, None, None) };
+            // The row's own record (by its key when it has one): two records
+            // can go by one label.
+            let filament_peerloop::recv::store::RecordFacts { last_seen, v6, v4 } = if is_record {
+                record_of(n.as_str(), *key).map(filament_peerloop::recv::store::record_facts).unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let addr = v6.clone().or_else(|| v4.clone()).unwrap_or_default();
             let mesh = crate::l3::device_host(n, mesh_name.as_deref());
             // What the gate enforces now: state, effective

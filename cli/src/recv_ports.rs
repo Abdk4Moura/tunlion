@@ -415,9 +415,6 @@ impl RecvStore for CliRecv {
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         crate::devices_store::store().read_snapshot_paths()
     }
-    fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
-        crate::device_view::devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
-    }
     fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
         crate::devices_store::store().sibling_dial_targets(now)
     }
@@ -590,7 +587,6 @@ impl RecvServers for CliRecv {
         shell_user: &mut Option<String>,
         sess: &mut Session,
         sio: &SignalClient,
-        my_uid: &str,
     ) -> bool {
         crate::fleet_support::apply_reconfigure(
             key,
@@ -598,7 +594,6 @@ impl RecvServers for CliRecv {
             shell_user,
             sess,
             sio,
-            my_uid,
         )
         .await
     }

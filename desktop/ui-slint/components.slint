@@ -173,11 +173,6 @@ export component Button inherits Rectangle {
     min-width: label.preferred-width + (icon != "" ? 14px + Space.s4 + 2px : 0px) + (quiet ? 0px : 2 * Space.s12);
     preferred-width: self.min-width;
     horizontal-stretch: 0;
-    border-radius: Radius.control;
-    border-width: quiet ? 0px : 1px;
-    border-color: primary ? Theme.ink : Theme.rule;
-    background: primary ? (ta.pressed ? Theme.ink.transparentize(15%) : Theme.ink) : quiet ? transparent : (ta.has-hover ? Theme.soft : Theme.surf);
-    opacity: enabled ? 1 : 0.5;
     accessible-role: button;
     accessible-label: spoken != "" ? spoken : text;
     accessible-enabled: enabled;
@@ -186,27 +181,38 @@ export component Button inherits Rectangle {
             clicked();
         }
     }
-    HorizontalLayout {
-        padding-left: root.quiet ? 0px : Space.s12;
-        padding-right: root.quiet ? 0px : Space.s12;
-        spacing: Space.s4 + 2px;
-        alignment: center;
-        if root.icon != "": VerticalLayout {
+    // The face carries the look and the dimming. Opacity on a component's
+    // root makes Slint copy the whole component into every place it is used
+    // (i-slint-compiler inlining.rs, component_requires_inlining); on a child
+    // it is one shared component, however many buttons there are.
+    Rectangle {
+        border-radius: Radius.control;
+        border-width: root.quiet ? 0px : 1px;
+        border-color: root.primary ? Theme.ink : Theme.rule;
+        background: root.primary ? (ta.pressed ? Theme.ink.transparentize(15%) : Theme.ink) : root.quiet ? transparent : (ta.has-hover ? Theme.soft : Theme.surf);
+        opacity: root.enabled ? 1 : 0.5;
+        HorizontalLayout {
+            padding-left: root.quiet ? 0px : Space.s12;
+            padding-right: root.quiet ? 0px : Space.s12;
+            spacing: Space.s4 + 2px;
             alignment: center;
-            Icon {
-                commands: root.icon;
-                filled: root.icon == Icons.dots;
-                tone: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+            if root.icon != "": VerticalLayout {
+                alignment: center;
+                Icon {
+                    commands: root.icon;
+                    filled: root.icon == Icons.dots;
+                    tone: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+                }
             }
-        }
-        label := Text {
-            text: root.text;
-            font-size: root.quiet ? TypeSize.small : TypeSize.body;
-            font-weight: root.primary ? 600 : 500;
-            color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            accessible-role: none;
+            label := Text {
+                text: root.text;
+                font-size: root.quiet ? TypeSize.small : TypeSize.body;
+                font-weight: root.primary ? 600 : 500;
+                color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
         }
     }
     ta := TouchArea {
@@ -570,11 +576,6 @@ export component Toggle inherits Rectangle {
     callback toggled(bool);
     width: Control.switch-width;
     height: Control.switch-height;
-    border-radius: self.height / 2;
-    border-width: 1px;
-    border-color: checked ? Theme.ink : Theme.rule;
-    background: checked ? Theme.ink : (ta.has-hover ? Theme.soft : Theme.surf);
-    opacity: enabled ? 1 : 0.5;
     accessible-role: switch;
     accessible-label: spoken;
     accessible-checkable: true;
@@ -585,14 +586,23 @@ export component Toggle inherits Rectangle {
             toggled(!checked);
         }
     }
-    knob := Rectangle {
-        x: root.checked ? root.width - self.width - 3px : 3px;
-        y: 3px;
-        width: root.height - 6px;
-        height: root.height - 6px;
-        border-radius: self.height / 2;
-        background: root.checked ? Theme.inv : Theme.sub;
+    // The look and the dimming on a child, not the root (see Button).
+    Rectangle {
+        border-radius: root.height / 2;
+        border-width: 1px;
+        border-color: root.checked ? Theme.ink : Theme.rule;
+        background: root.checked ? Theme.ink : (ta.has-hover ? Theme.soft : Theme.surf);
+        opacity: root.enabled ? 1 : 0.5;
         accessible-role: none;
+        knob := Rectangle {
+            x: root.checked ? root.width - self.width - 3px : 3px;
+            y: 3px;
+            width: root.height - 6px;
+            height: root.height - 6px;
+            border-radius: self.height / 2;
+            background: root.checked ? Theme.inv : Theme.sub;
+            accessible-role: none;
+        }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -631,45 +641,48 @@ export component TextField inherits Rectangle {
     height: Control.height;
     min-width: 120px;
     horizontal-stretch: 1;
-    border-radius: Radius.control;
-    border-width: 1px;
-    border-color: input.has-focus ? Theme.ink : Theme.rule;
-    background: Theme.surf;
-    opacity: enabled ? 1 : 0.5;
     accessible-role: text-input;
     accessible-label: spoken;
     accessible-value: text;
     accessible-placeholder-text: placeholder;
     accessible-enabled: enabled;
-    if root.text == "" && !input.has-focus: Text {
-        x: 10px;
-        width: parent.width - 20px;
-        height: parent.height;
-        text: root.placeholder;
-        font-size: TypeSize.body;
-        color: Theme.sub;
-        vertical-alignment: center;
-        overflow: elide;
-        accessible-role: none;
-    }
-    input := TextInput {
-        x: 10px;
-        width: parent.width - 20px;
-        height: parent.height;
-        text <=> root.text;
-        enabled: root.enabled;
-        single-line: true;
-        font-size: TypeSize.body;
-        color: Theme.ink;
-        selection-background-color: Theme.soft;
-        selection-foreground-color: Theme.ink;
-        vertical-alignment: center;
-        accessible-role: none;
-        accepted => {
-            root.accepted(self.text);
+    // The look and the dimming on a child, not the root (see Button).
+    Rectangle {
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.ink : Theme.rule;
+        background: Theme.surf;
+        opacity: root.enabled ? 1 : 0.5;
+        if root.text == "" && !input.has-focus: Text {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.placeholder;
+            font-size: TypeSize.body;
+            color: Theme.sub;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
         }
-        edited => {
-            root.edited(self.text);
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text <=> root.text;
+            enabled: root.enabled;
+            single-line: true;
+            font-size: TypeSize.body;
+            color: Theme.ink;
+            selection-background-color: Theme.soft;
+            selection-foreground-color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+            accepted => {
+                root.accepted(self.text);
+            }
+            edited => {
+                root.edited(self.text);
+            }
         }
     }
 }

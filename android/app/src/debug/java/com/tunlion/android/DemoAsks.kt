@@ -15,14 +15,14 @@ class DemoAsks {
     private val asks = mutableListOf(
         ask("enrol", "laptop", "3f9a21c0", "Add ci-box to your devices", listOf("Until you remove it"), null,
             listOf(27, 64, 41), "1m ago"),
-        ask("lockdown", "build-01", "b70e4d19", "Turn lockdown off on build-01", listOf("build-01 accepts shells and folders again."), null,
+        ask("lockdown", "build-1", "b70e4d19", "Turn lockdown off on build-1", listOf("build-1 accepts shells and folders again."), null,
             listOf(83, 15, 52), "3m ago"),
     )
     private var flooded = true
     private val history = mutableListOf(
         CoreOwnerAskHistoryRow("Add nas to your devices", "Accepted", 0, "Tue 8 Dec 19:12"),
         CoreOwnerAskHistoryRow("Make a join key", "Declined", 0, "Tue 8 Dec 11:40"),
-        CoreOwnerAskHistoryRow("Turn lockdown off on build-01", "Expired", 0, "Mon 7 Dec 22:05"),
+        CoreOwnerAskHistoryRow("Turn lockdown off on build-1", "Expired", 0, "Mon 7 Dec 22:05"),
         CoreOwnerAskHistoryRow("Freeze nas", "Not shown: asked too often", 0, "Mon 7 Dec 09:31"),
     )
 

@@ -13,6 +13,7 @@ pub(crate) mod names_facts;
 mod locks;
 pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
+pub(crate) mod launchd;
 mod service;
 mod install_service;
 pub(crate) use install_service::install_system_service;
@@ -20,6 +21,9 @@ mod overlay;
 pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// Whether the macOS network helper an install loaded serves.
+#[cfg(any(target_os = "macos", test))]
+mod helper_serves;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
 /// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.
@@ -42,7 +46,7 @@ pub use process::{
     Escalate, FORCED_STOP_NOTE, StopAsk, TreeSignal, ask_daemon_to_stop, boot_token,
     contain_with_daemon, die_with_daemon, escalate, own_process_group, owner_only_mode,
     process_exists, process_group_alive, process_is_detached, process_start_token, process_stopped,
-    signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone,
+    signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone, stop_self,
 };
 #[cfg(windows)]
 pub(crate) use process::listen_for_stop_request;

@@ -23,13 +23,8 @@ impl RecvLoop<'_> {
     ) {
         let RecvLoop {
             ref log,
-            ref mut ports,
             ref mut sio,
             ref mut sess,
-            run: RunArgs {
-                ref my_uid,
-                ..
-            },
             claim: CodeClaim {
                 ref mut claim_in_flight,
                 ref mut claim_held_room,
@@ -46,12 +41,7 @@ impl RecvLoop<'_> {
         ));
         sess.room = Some(room.clone()); // C30: desire moves; session repairs if the join dies
         sess.touch();
-        sess.emit(
-            &sio,
-            "join",
-            json!({ "room": room, "name": ports.env.display_name, "uid": my_uid }),
-        )
-        .await;
+        sess.join(&sio, &room).await;
     }
 
     /// `Ev::Synced(v)`.
@@ -493,6 +483,7 @@ impl RecvLoop<'_> {
         if let Some(id) = v["id"].as_str() {
             conn.my_id = id.to_string();
         }
+        sess.note_issued(&v);
         if let Some(peers) = v["peers"].as_array() {
             for p in peers {
                 let r = conn.maybe_adopt(p, true).await;
@@ -1412,7 +1403,7 @@ impl RecvLoop<'_> {
                     }
                     if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
                         if super::control_links::check_peer_cut(access_cache, &dk) {
-                            conn.cut_link(&from);
+                            conn.cut_link(&from, None);
                             return Ok(Step::NextPass);
                         }
                     }

@@ -30,6 +30,36 @@ def known_red(path: str = FILE) -> dict:
     return out
 
 
+def known_red_at(path: str = FILE) -> list:
+    """The scoped known reds: (journey, lane, step, previous, why) from the
+    file's `known-red-at <journey> <lane> <step> <previous> <why>` lines. An
+    entry names the previous build it holds for, so it stops matching once
+    `commit` moves past it, and the journey must pass then."""
+    out = []
+    with open(path) as f:
+        for l in f:
+            if l.startswith("known-red-at "):
+                _, journey, lane, step, prev, why = l.rstrip("\n").split(" ", 5)
+                out.append((journey, lane, int(step), prev, why))
+    return out
+
+
+def known_red_for(journey: str, lane: str, failure, path: str = FILE) -> str | None:
+    """Why `failure` (run_sequence's result) of `journey` in `lane` is known
+    red against the recorded previous build, or None when it is not: a
+    journey-wide `known-red`, or a `known-red-at` entry for exactly this lane
+    and step whose previous build is the recorded one. Pure over the file."""
+    whole = known_red(path)
+    if journey in whole:
+        return whole[journey]
+    step = failure.get("step") if isinstance(failure, dict) else None
+    now = commit(path)
+    for j, l, s, prev, why in known_red_at(path):
+        if j == journey and l == lane and s == step and now.startswith(prev):
+            return why
+    return None
+
+
 def binary_commit(binary: str) -> str | None:
     """The short commit a tunlion binary says it was built from (`--version`)."""
     out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30).stdout

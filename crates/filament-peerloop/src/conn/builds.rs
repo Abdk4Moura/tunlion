@@ -2363,13 +2363,17 @@ impl Conn {
         if !self.builds.builds.contains_key(pid)
             && self.links.get(pid).is_some_and(|l| l.generation == generation)
         {
-            // Nothing replaced the stuck link: the rebuild was declined. Say
-            // so, since the link's watchdog already fired and nothing else
-            // will move this ladder.
+            // Nothing replaced the stuck link: the rebuild was declined. The
+            // link's watchdog already fired and nothing else will move this
+            // ladder, so the rung ends it: a rung either rebuilds the stuck
+            // link or ends it. Left in place, a link that never proved its
+            // peer held its peer connection until shutdown.
             self.log.debug(&format!(
                 "tunlion: STALL-REBUILD-DECLINED peer={pid} attempts={attempts}: \
-                 no rebuild started for the stuck link"
+                 no rebuild started for the stuck link, ending its ladder"
             ));
+            self.end_stuck_ladder(pid, false, "declined");
+            return Ok(was_active);
         }
         if self.builds.builds.contains_key(pid) {
             if let Some((name, secret)) = &secret {
