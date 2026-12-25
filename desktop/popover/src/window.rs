@@ -706,12 +706,14 @@ fn render_device(ui: &AppWindow, s: &State) {
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
-    // Its groups: its own view (#964) where there is one, else what the join
-    // key it used says (`devices --json` membership, `join-keys --json`).
-    let groups = view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| {
-        let g = if d.groups.is_empty() { s.fleet.groups_of(&d.name) } else { d.groups.clone() };
-        g.join(", ")
-    });
+    // Its groups: `groups --json` (the groups whose members list it), the
+    // one membership tunlion computes; where the CLI has no `groups` yet, its
+    // own view (#964), else `devices --json` membership. Never the join keys
+    // it used: a device can leave a group its key named.
+    let groups = match s.access.groups.as_deref() {
+        Some(all) => tunlion_desktop_common::access::groups_of(all, &d.name).join(", "),
+        None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
+    };
     ui.set_device(device_item(&d, s.now));
     ui.set_device_status(wm::status_line(&d, s.now).into());
     let rtt = s.rtt.get(&d.name).copied();

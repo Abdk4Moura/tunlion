@@ -766,8 +766,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_show_rule(move |key| {
             c.select("rules");
+            // Opened, with the list's keyboard cursor on it.
             if let Some(ui) = c.ui.upgrade() {
-                ui.global::<Access>().set_open_rule(key);
+                ui.global::<Access>().set_open_rule(key.clone());
+                ui.global::<Access>().set_focus_rule(key);
             }
         });
     }
