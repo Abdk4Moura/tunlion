@@ -130,8 +130,8 @@ interface TunlionCore {
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
 
     // Groups and rules (access brief, section 6): the same JSON the CLI's `--json` prints, read by
-    // AccessJson. Until the core exposes them over FFI each answers the error shape, and the screens
-    // say so; nothing is computed here.
+    // AccessJson. The native core answers them over FFI (AccessCore); a core without them answers the
+    // error shape, and the screens say so. Nothing is computed here.
     /** `rules --json`. */
     suspend fun accessRules(): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
     /** `groups --json`. */

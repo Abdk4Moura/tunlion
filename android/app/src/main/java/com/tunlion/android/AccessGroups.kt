@@ -194,6 +194,7 @@ internal fun GroupChangeSheet(core: TunlionCore, data: AccessData, change: Acces
                 SectionLabel(AccessWords.PREVIEW)
                 Text(problem ?: line ?: "Working out the effect…", style = TlType.body, color = tl.ink)
             }
+            if (saving) SigningLine()
             Row(horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {
                 SecondaryButton("Cancel", enabled = !saving, modifier = Modifier.weight(1f)) { onDismiss() }
                 PrimaryButton(AccessWords.SAVE, saving, enabled = line != null, modifier = Modifier.weight(1f)) {

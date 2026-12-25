@@ -173,8 +173,73 @@ object AccessJson {
         }
     }
 
-    fun unavailable(message: String): String = JSONObject().put("ok", false)
-        .put("error", JSONObject().put("code", "unavailable").put("exit", 2).put("message", message)).toString()
+    fun unavailable(message: String): String = error("unavailable", 2, message)
+
+    /** The error shape: what a call that could not answer says, in the core's words. */
+    fun error(code: String, exit: Int, message: String): String = JSONObject().put("ok", false)
+        .put("error", JSONObject().put("code", code).put("exit", exit).put("message", message)).toString()
+
+    /** Each device the groups answer names, with its key (`devices`): how a change names a device. */
+    fun devices(json: String): List<AccessDeviceKey> {
+        val o = obj(json); requireOk(o)
+        val a = o.optJSONArray("devices") ?: JSONArray()
+        return (0 until a.length()).map { a.getJSONObject(it) }.map { AccessDeviceKey(it.optString("name"), it.optString("key")) }
+    }
+}
+
+/** A device's name as the core shows it, and its key (64 hex). */
+data class AccessDeviceKey(val name: String, val key: String)
+
+/**
+ * A change as the core's request (`access_preview` / `access_apply`): devices by their key and groups by
+ * their id, found in the groups answer the screens were drawn from when the screen only had the name.
+ * A name the answer does not hold, or holds twice, is a failure in words; nothing is guessed.
+ */
+object AccessRequest {
+    fun of(change: AccessChange, groupsJson: String): String {
+        val groups = AccessJson.groups(groupsJson)
+        val devices = AccessJson.devices(groupsJson)
+        fun key(name: String): String {
+            val hits = devices.filter { it.name == name }.map { it.key }.distinct()
+            return when (hits.size) {
+                1 -> hits[0]
+                0 -> throw AccessJson.Failure("$name is not one of the devices the core lists now. Read the rules again.")
+                else -> throw AccessJson.Failure("Two devices are called $name, so it can't be picked by name. Rename one first.")
+            }
+        }
+        fun groupId(name: String): String? = groups.filter { !it.computed && it.name == name && it.id.isNotEmpty() }.map { it.id }.distinct()
+            .let { if (it.size > 1) throw AccessJson.Failure("Two groups are called $name. Rename one first.") else it.firstOrNull() }
+        fun sel(s: AccessSelector): JSONObject {
+            val o = JSONObject().put("type", s.type)
+            when (s.type) {
+                "all", "default" -> Unit
+                "pattern" -> o.put("name", s.name)
+                "group", "service_group" -> o.put("id", s.id ?: groupId(s.name) ?: throw AccessJson.Failure("There is no group called ${s.name} now."))
+                "device" -> o.put("key", s.key ?: key(s.name))
+                "service" -> o.put("key", s.key ?: key(s.name)).put("service", s.service.orEmpty())
+                else -> throw AccessJson.Failure("A rule can't name a ${s.kindWord} here.")
+            }
+            return o
+        }
+        val o = JSONObject()
+        when (change) {
+            is AccessChange.Rule -> {
+                o.put("op", if (change.kind == "never") "never" else "grant").put("who", sel(change.who)).put("verb", change.verb).put("on", sel(change.on))
+                if (change.kind != "never") o.put("until", change.until ?: JSONObject.NULL)
+            }
+            is AccessChange.Revoke -> o.put("op", "revoke").put("rule", change.rule)
+            is AccessChange.Extend -> o.put("op", "extend").put("rule", change.rule).put("until", change.until)
+            is AccessChange.GroupAdd -> o.put("op", "group_add")
+                .put("group", groupId(change.group)?.let { JSONObject().put("id", it) } ?: JSONObject().put("name", change.group))
+                .put("devices", JSONArray().put(key(change.device)))
+            is AccessChange.GroupRemove -> o.put("op", "group_remove")
+                .put("group", JSONObject().put("id", groupId(change.group) ?: throw AccessJson.Failure("There is no group called ${change.group} now.")))
+                .put("devices", JSONArray().put(key(change.device)))
+            is AccessChange.Confirm, is AccessChange.Discard ->
+                throw IllegalArgumentException("a queued change is confirmed or discarded by its name, not by a request")
+        }
+        return o.toString()
+    }
 }
 
 /** The words the rules screens use, in the brief's and the designs' exact phrasing. Pure. */
@@ -192,6 +257,8 @@ object AccessWords {
     const val REFUSED = "Refused action"
     const val OTHERS = "On this device, others can"
     const val NOT_AVAILABLE = "Rules and groups are not available on this phone yet."
+    /** While a change waits on the chip key's prompt. */
+    const val SIGNING = "Confirm with your fingerprint. Nothing changes until you do."
     val VERBS = listOf("shell", "files", "folders", "connect")
 
     /** "open a shell", "send files", "open folders", "connect", "route 10.0.0.0/8": the one verb table

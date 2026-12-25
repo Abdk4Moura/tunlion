@@ -279,6 +279,7 @@ internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft
             else -> Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = Sp.s16),
                 verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
                 Effect(complete, clash, preview, previewProblem, d.kind == "never")
+                if (saving) SigningLine(Modifier.padding(horizontal = Sp.s16))
                 refused?.let { RefusalBox(it, data) }
                 failed?.let { Text(it, style = TlType.small, color = tl.bad, modifier = Modifier.padding(horizontal = Sp.s16)) }
             }

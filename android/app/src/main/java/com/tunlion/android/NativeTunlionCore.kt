@@ -622,6 +622,13 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
         }
 
+    // Rules and groups: the core's JSON, the same contract the fixtures and the CLI use.
+    private val access = AccessCore { session }
+    override suspend fun accessRules(): String = access.rules()
+    override suspend fun accessGroups(): String = access.groups()
+    override suspend fun accessPreview(change: AccessChange): String = access.preview(change)
+    override suspend fun accessApply(change: AccessChange): String = access.apply(change)
+
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = withContext(Dispatchers.IO) {
         try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.targetKey, it.counts) } }
         catch (cancelled: CancellationException) { throw cancelled }

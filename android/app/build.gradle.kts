@@ -73,6 +73,10 @@ android {
         it.environment("ACCESS_SHOTS_DIR", System.getenv("ACCESS_SHOTS_DIR") ?: "")
         it.environment("ACCESS_SHOTS_ONLY", System.getenv("ACCESS_SHOTS_ONLY") ?: "")
         it.inputs.property("accessShotsDir", System.getenv("ACCESS_SHOTS_DIR") ?: "")
+        // AccessCoreTest runs the access calls against the host build of this checkout's core over JNA
+        // (CORE_LIB_DIR: the directory holding libtunlion_core.so).
+        it.systemProperty("jna.library.path", System.getenv("CORE_LIB_DIR") ?: "")
+        it.inputs.property("coreLibDir", System.getenv("CORE_LIB_DIR") ?: "")
     }
 
     kotlinOptions {
@@ -136,6 +140,8 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // The desktop JNA jar carries the host's libjnidispatch (the app's @aar has only Android's).
+    testImplementation("net.java.dev.jna:jna:5.17.0")
     // Compose UI tests on the JVM (the access screens): Robolectric, no device.
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation(platform("androidx.compose:compose-bom:2025.04.01"))

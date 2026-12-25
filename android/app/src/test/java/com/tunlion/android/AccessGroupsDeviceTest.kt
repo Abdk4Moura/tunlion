@@ -31,11 +31,23 @@ class AccessGroupsDeviceTest {
             previews += change
             return AccessJsonTest.fixture(if (change is AccessChange.GroupRemove) "preview-group-remove.json" else "preview-group-add.json")
         }
-        override suspend fun accessApply(change: AccessChange): String { applied += change; return """{"ok":true}""" }
+        var applyHold: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        override suspend fun accessApply(change: AccessChange): String { applied += change; applyHold?.await(); return """{"ok":true}""" }
     }
 
     private fun settle() { repeat(6) { compose.mainClock.advanceTimeBy(200); ShadowLooper.idleMainLooper() }; compose.waitForIdle() }
     private fun show(content: @androidx.compose.runtime.Composable () -> Unit) { compose.setContent { TlTheme { Column { content() } } }; settle() }
+
+    @Test fun aGroupChangeWaitingOnTheFingerprintSaysSo() {
+        val core = Core().apply { applyHold = kotlinx.coroutines.CompletableDeferred() }
+        show { GroupsScreen(core, start = "servers") }
+        compose.onAllNodesWithText("Remove")[0].performClick(); settle()
+        compose.onNodeWithText(AccessWords.SAVE).performClick(); settle()
+        compose.onNodeWithText(AccessWords.SIGNING).assertExists()
+        core.applyHold!!.complete(Unit); settle()
+        compose.onNodeWithText(AccessWords.SIGNING).assertDoesNotExist()
+        assertTrue(core.applied.single() is AccessChange.GroupRemove)
+    }
 
     @Test fun aNewGroupFromTheDeviceViewPreviewsBeforeSaving() {
         val core = Core()

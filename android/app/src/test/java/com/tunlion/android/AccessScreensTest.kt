@@ -38,7 +38,8 @@ class AccessScreensTest {
             return when (change) { is AccessChange.GroupAdd -> AccessJsonTest.fixture("preview-group-add.json")
                 is AccessChange.GroupRemove -> AccessJsonTest.fixture("preview-group-remove.json"); else -> previewJson }
         }
-        override suspend fun accessApply(change: AccessChange): String { applied += change; return """{"ok":true}""" }
+        var applyHold: CompletableDeferred<Unit>? = null
+        override suspend fun accessApply(change: AccessChange): String { applied += change; applyHold?.await(); return """{"ok":true}""" }
     }
 
     private fun settle() { repeat(6) { compose.mainClock.advanceTimeBy(200); ShadowLooper.idleMainLooper() }; compose.waitForIdle() }
@@ -75,6 +76,16 @@ class AccessScreensTest {
         // Confirm is on the row itself: no expand stands between a queued rule and its one action.
         compose.onNodeWithText(AccessWords.CONFIRM).performClick(); settle()
         assertTrue(core.applied.single() is AccessChange.Confirm)
+    }
+
+    @Test fun aChangeWaitingOnTheFingerprintSaysSoUntilTheCoreAnswers() {
+        val core = FixtureCore().apply { applyHold = CompletableDeferred() }
+        show { RulesScreen(core, onGroups = {}) }
+        compose.onNodeWithText(AccessWords.CONFIRM).performClick(); settle()
+        compose.onNodeWithText(AccessWords.SIGNING).assertExists()
+        core.applyHold!!.complete(Unit); settle()
+        compose.onNodeWithText(AccessWords.SIGNING).assertDoesNotExist()
+        compose.onNodeWithText("Confirmed:", substring = true).assertExists()
     }
 
     @Test fun aRuleWithAnEndOffersExtendAndEndNow() {

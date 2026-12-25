@@ -328,11 +328,14 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
     val scope = rememberCoroutineScope()
     var expanded by rememberSaveable { mutableStateOf(openRule) }
     var busy by remember { mutableStateOf(false) }
+    var signing by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf(if (openComposer) RuleDraft() else null) }
     fun act(change: AccessChange, done: String) {
         if (busy) return
         busy = true
+        // Every change but a discard is signed by the chip key: its prompt is up until the core answers.
+        signing = change !is AccessChange.Discard
         scope.launch {
             try {
                 val o = AccessJson.outcome(core.accessApply(change))
@@ -341,11 +344,12 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
                 data.load()
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (_: Exception) { notice = "The change could not finish. Nothing is shown as done." }
-            finally { busy = false }
+            finally { busy = false; signing = false }
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s16)) {
         Text(AccessWords.SUB, style = TlType.body, color = tl.sub)
+        if (signing) SigningLine()
         notice?.let { NoticeLine(it) { notice = null } }
         data.refusal?.let { ref ->
             RefusedCard(ref, data.rules, onViewRule = { expanded = it.name }, onAdd = {
@@ -390,6 +394,14 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
     draft?.let { d ->
         ComposerSheet(core, data, d, now(), onDismiss = { draft = null }, onSaved = { line -> draft = null; notice = line; scope.launch { data.load() } })
     }
+}
+
+/** A change waiting on the chip key's fingerprint prompt: said, so the wait is never silent. */
+@Composable
+internal fun SigningLine(modifier: Modifier = Modifier) {
+    val tl = LocalTl.current
+    Text(AccessWords.SIGNING, style = TlType.small, color = tl.sub, modifier = modifier.testTag("signing").semantics {
+        liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite })
 }
 
 @Composable
