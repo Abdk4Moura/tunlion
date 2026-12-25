@@ -154,9 +154,11 @@ pub fn rule_rows(store: &Store, me: Option<&DeviceKey>, local: &LocalState, cloc
             GrantVerb::Use(v) => nevers
                 .iter()
                 .filter(|(_, o, _, counts, nw, nt)| {
+                    // A never on @all covers every principal, members or not.
+                    let everyone = matches!(o, Object::Never { who: Grantee::All, .. });
                     *counts
                         && matches!(o, Object::Never { verb, .. } if verb == v)
-                        && nw.intersection(&w).next().is_some()
+                        && (everyone || nw.intersection(&w).next().is_some())
                         && nt.intersection(&t).next().is_some()
                 })
                 .map(|(h, ..)| *h)

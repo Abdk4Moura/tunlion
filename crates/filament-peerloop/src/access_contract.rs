@@ -52,6 +52,15 @@ pub fn on_words(t: &Target, l: &Labels) -> String {
 /// "everyone may open a shell on servers", "guests never open a shell on
 /// servers". `verb` as `grant` takes it.
 pub fn rule_sentence(kind: RuleKind, who: &Grantee, verb: &str, on: &Target, l: &Labels) -> String {
+    // A never on @all covers paired people too, and says so.
+    if kind == RuleKind::Never && *who == Grantee::All {
+        let phrase = match verb {
+            "files" => "never sends files to",
+            "folders" => "never opens folders on",
+            _ => "never opens a shell on",
+        };
+        return crate::owner_words::shown(&format!("everyone, including paired people, {phrase} {}", on_words(on, l)));
+    }
     let phrase = match (kind, verb) {
         (RuleKind::Grant, "files") => "may send files to".to_string(),
         (RuleKind::Grant, "folders") => "may open folders on".into(),

@@ -1360,12 +1360,21 @@ impl<'a> Engine<'a> {
         self.local(t).never.contains(&verb) || self.never_rules(t, s, verb).next().is_some()
     }
 
+    /// Whether a never's `who` covers `s`. A never is the safe direction: on
+    /// `@all` it covers every principal any grant could admit (paired
+    /// outsiders and linked meshes' members too), where a grant's `@all` is
+    /// the live members of the mesh.
+    fn never_covers(&self, who: &Grantee, s: &str) -> bool {
+        matches!(who, Grantee::All) || self.grantee_matches(who, s)
+    }
+
     /// The signed nevers that refuse `verb` on `t` to `s` now: signed by a
-    /// live credential, `s` selected by their `who` and `t` by their `on`.
+    /// live credential, `s` covered by their `who` and `t` selected by their
+    /// `on`.
     pub fn never_rules<'b>(&'b self, t: &'b str, s: &'b str, verb: Verb) -> impl Iterator<Item = &'b Object> + 'b {
         self.objs.iter().filter(move |o| {
             matches!(o, Object::Never { who, verb: v, on, signer }
-                if *v == verb && self.cred_ok(signer) && self.grantee_matches(who, s) && self.to_matches(on, t, None))
+                if *v == verb && self.cred_ok(signer) && self.never_covers(who, s) && self.to_matches(on, t, None))
                 && !self.revoked_nevers.contains(o)
         })
     }
