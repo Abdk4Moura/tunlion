@@ -205,6 +205,8 @@ pub(crate) struct SimAcks {
     unacked: Mutex<BTreeMap<u64, (u64, u64)>>,
     next: AtomicU64,
     progress: Notify,
+    /// When the far end last acknowledged a frame (0: never).
+    last_ack_ms: AtomicU64,
 }
 
 impl SimAcks {
@@ -216,6 +218,7 @@ impl SimAcks {
 
     fn acked(&self, seq: u64) {
         self.unacked.lock().unwrap_or_else(|e| e.into_inner()).remove(&seq);
+        self.last_ack_ms.store(clock::now_ms(), Ordering::Release);
         self.progress.notify_waiters();
     }
 
@@ -223,10 +226,13 @@ impl SimAcks {
         self.unacked.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(_, len)| len).sum()
     }
 
-    /// When the oldest unacknowledged frame was sent (frames are numbered in
-    /// send order).
-    fn oldest_ms(&self) -> Option<u64> {
-        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).values().next().map(|(at, _)| *at)
+    /// Since when data has been waiting with no acknowledgement arriving:
+    /// the later of the oldest unacknowledged frame's send and the last ack.
+    /// None with nothing unacknowledged. A slow path whose acks keep coming
+    /// is never waiting long, however old its oldest frame in flight is.
+    fn waiting_since_ms(&self) -> Option<u64> {
+        let oldest = self.unacked.lock().unwrap_or_else(|e| e.into_inner()).values().next().map(|(at, _)| *at)?;
+        Some(oldest.max(self.last_ack_ms.load(Ordering::Acquire)))
     }
 }
 
@@ -1827,8 +1833,11 @@ impl Transport for SimTransport {
         // Data that fits the window but is never acknowledged: QUIC
         // retransmits it until its idle timeout ends the connection
         // (direct/handshake.rs `IDLE_TIMEOUT`, quinn's `max_idle_timeout`).
+        // Every ACK received resets that timer, so the bound runs from the
+        // last acknowledgement, not from the oldest frame's send: a slow
+        // path is not a stalled one.
         if self.dtls.is_none()
-            && self.acks.oldest_ms().is_some_and(|at| {
+            && self.acks.waiting_since_ms().is_some_and(|at| {
                 clock::now_ms().saturating_sub(at) >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64
             })
         {

@@ -13361,3 +13361,31 @@ async fn a_rescue_landing_over_an_idle_answering_link_parks() {
         assert_eq!(conn.links[pid].direct, parked, "answering={answering}");
     }
 }
+
+/// Slow is not stalled: a direct link whose data keeps moving, each byte
+/// inside the stall threshold, with a transfer in flight, never opens a stall
+/// episode, so a parked relay rescue never displaces it.
+#[tokio::test]
+async fn a_slow_link_that_keeps_moving_is_never_displaced() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-slow-moving";
+    let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::flowing());
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    assert!(conn.resil.rescue_parked.contains_key(pid), "premise: the rescue is parked");
+    // Slow: the last byte arrived just inside the stall threshold, and a
+    // transfer is in flight.
+    let slow = FakeQuic::with(net::stall_ms() - 1, None, true, false, false);
+    conn.links.get_mut(pid).unwrap().transport = Some(slow);
+    for pass in 0..5 {
+        conn.observe_heartbeats();
+        assert!(conn.detect_stall(pid, true, true).is_none(), "pass {pass}: a slow, moving link read as stalled");
+        conn.settle_rescue_holds();
+        assert!(!conn.rescue_may_displace(pid), "pass {pass}: a slow, moving link may be displaced");
+        assert!(conn.links[pid].direct, "pass {pass}: the parked relay displaced a slow, moving link");
+    }
+    assert!(conn.resil.rescue_parked.contains_key(pid), "the standby was dropped before its bound");
+}

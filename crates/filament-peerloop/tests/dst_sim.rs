@@ -1389,3 +1389,83 @@ async fn sim_direct_send_blocked_on_the_window_latches_dead_after_the_write_budg
     assert!(err.to_string().contains("made no progress"), "{err}");
     assert!(a.is_dead(), "the stalled write did not latch the link dead");
 }
+
+/// Slow is not stalled (exec-stream W3 shape: 2 MB over a slow data path).
+/// Every frame is acknowledged, slowly; the far end keeps talking. However
+/// long the whole send takes, a link whose data keeps getting acknowledged
+/// never latches dead: QUIC's idle timer is reset by every ACK it receives.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_slow_but_acknowledged_send_never_latches_dead() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(9);
+    // About 400 ms per frame one way: 2 MB in 16 KiB frames takes longer
+    // than the idle timeout end to end.
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 400, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; a.max_payload()];
+    let total = 2 * 1024 * 1024 / frame.len() as u64;
+    let started = tokio::time::Instant::now();
+    for i in 0..total {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("a slow send still progresses");
+        assert!(!a.is_dead(), "frame {i}: a slow, acknowledged link latched dead");
+    }
+    assert!(started.elapsed() > filament_transport::direct::IDLE_TIMEOUT, "premise: the send outlasts the idle timeout");
+    for _ in 0..40 {
+        // allowance: time (the last frames' acknowledgements arriving on the paused sim clock)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!a.is_dead(), "a slow, acknowledged link latched dead while its last frames landed");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
+}
+
+/// The window fills on a slow path, and acknowledgements keep arriving well
+/// inside the write budget: every write waits for room and gets it, and the
+/// link never latches dead, though the oldest frame in flight is older than
+/// the idle timeout by the time it is acknowledged.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_window_full_but_acknowledged_never_latches_dead() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(10);
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 2_000, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; 1024 * 1024];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit + 16 {
+        let before = tokio::time::Instant::now();
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("acks keep making room");
+        assert!(before.elapsed() < data_write_stall_budget(), "frame {i}: a write waited the whole budget");
+        assert!(!a.is_dead(), "frame {i}: a full but acknowledged window latched the link dead");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
+}
