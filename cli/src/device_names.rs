@@ -556,9 +556,6 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     // The daemon's answers about this device's access store, so this command
     // reads none of it itself (daemon_view.rs).
     crate::daemon_view::install(warm.as_ref());
-    // What the daemon was refused is part of why a device is not found: kept for
-    // the unknown-device answer (`identity_state::require_known_device`).
-    let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());
     // The names the verb's device was resolved with are the names it is shown
     // with ([`known_shown`]).
     let _ = LINKS.set(warm.clone());
@@ -577,24 +574,26 @@ pub(crate) fn known_shown() -> Vec<Known> {
     known_labelled(LINKS.get().and_then(|w| w.as_ref()))
 }
 
-/// The refusals the daemon held when this command started (name, reason, when).
-static DAEMON_REFUSALS: std::sync::OnceLock<Vec<(String, String, u64)>> = std::sync::OnceLock::new();
-
-/// The sentence for an unknown device when the daemon has been refused: this
-/// device may have been removed, which is not the same as a typo. Pure over
-/// the list; empty when there is nothing to say.
-pub(crate) fn refusal_note(refused: &[(String, String, u64)]) -> String {
-    match refused.first() {
+/// The sentence for an unknown device `name` when the device of that name
+/// refused this one: this device may have been removed, which is not the same
+/// as a typo. Another device's refusal says nothing about `name`. Pure; empty
+/// when there is nothing to say.
+pub(crate) fn refusal_note(name: &str, refused: Option<&filament_peerloop::refusal::Refused>) -> String {
+    match refused {
         None => String::new(),
-        Some((by, why, _)) => format!(
-            "\n  '{by}' refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)"
+        Some(r) => format!(
+            "\n  '{name}' refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)",
+            why = r.reason
         ),
     }
 }
 
-/// [`refusal_note`] for this command's daemon.
-pub(crate) fn daemon_refusal_note() -> String {
-    refusal_note(DAEMON_REFUSALS.get().map(Vec::as_slice).unwrap_or_default())
+/// [`refusal_note`] for `name`, from the refusals this command's daemon held
+/// when the command resolved its device names ([`links_for`]), through the
+/// one keyed decision (`l2::refusal_of`).
+pub(crate) fn daemon_refusal_note(name: &str) -> String {
+    let warm = LINKS.get().and_then(|w| w.as_ref());
+    refusal_note(name, crate::l2::refusal_of(warm, &DeviceAddr::new(name)).as_ref())
 }
 
 /// The one device list, labelled the way the listing labels it.
@@ -1240,8 +1239,9 @@ mod tests {
 
     #[test]
     fn an_unknown_device_says_so_when_this_device_was_refused() {
-        assert_eq!(refusal_note(&[]), "");
-        let said = refusal_note(&[("dovm (unverified)".into(), "device revoked".into(), 1)]);
+        assert_eq!(refusal_note("dovm", None), "");
+        let revoked = filament_peerloop::refusal::Refused { reason: "device revoked".into(), code: None, as_name: None };
+        let said = refusal_note("dovm", Some(&revoked));
         assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
     }
 

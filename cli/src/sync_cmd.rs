@@ -475,7 +475,7 @@ async fn sync_inner(
                     ));
                 }
                 crate::platform::member_stream::Opened::NoPath(why) => {
-                    return Err(fail(6, "unreachable", l2::key_member_unreachable(&peer, &[], &l2::member_cause(&why))));
+                    return Err(fail(6, "unreachable", l2::key_member_unreachable(&peer, None, &l2::member_cause(&why))));
                 }
             }
         }

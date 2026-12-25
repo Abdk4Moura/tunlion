@@ -2919,8 +2919,9 @@ impl Conn {
                 .map(|l| crate::conn::refused_name(l, &pid))
                 .or_else(|| self.roster.get(&pid).and_then(|v| v["name"].as_str()).map(str::to_string))
                 .unwrap_or(dialed);
-            let key = link.and_then(crate::access_gate::peer_device_key).map(hex::encode);
-            crate::conn::record_refusal(&mut self.refused, name, crate::conn::HeldRefusal { why, at: now, code: None, key });
+            let uid = self.roster.get(&pid).and_then(|v| v["uid"].as_str());
+            let held = crate::conn::HeldRefusal::on(link, uid, why, now, None);
+            self.hold_refusal(name, held);
         }
     }
 

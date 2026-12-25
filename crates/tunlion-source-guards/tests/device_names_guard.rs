@@ -37,7 +37,6 @@ const ADDRESS_BOUNDARY: &[(&str, &str, &str)] = &[
     ("cli/src/ctl.rs", "try_pty_reason", "peer"),
     ("cli/src/ctl.rs", "try_remote_lockdown", "peer"),
     ("cli/src/ctl.rs", "try_stream", "peer"),
-    ("cli/src/daemon_health.rs", "refusal_from", "peer"),
     ("cli/src/device_names.rs", "mount_peer_in", "peer"),
     ("cli/src/expose.rs", "is_keyword", "peer"),
     ("cli/src/expose.rs", "peer_name", "peer"),

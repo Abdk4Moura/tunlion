@@ -1248,8 +1248,10 @@ pub struct Conn {
     /// has neither): what it said, when, its typed code and the refusing
     /// device's key ([`HeldRefusal`]). `status` shows them until the peer
     /// links again, and a member's verb reads its peer's here (it has no cold
-    /// path that could hear the refusal itself).
-    pub refused: SimHashMap<String, HeldRefusal>,
+    /// path that could hear the refusal itself). Private: it is written by
+    /// [`Conn::hold_refusal`] and read only through the one currency decision
+    /// ([`refusal_is_current`]), so no reader sees a superseded refusal.
+    refused: SimHashMap<String, HeldRefusal>,
     pub direct: DirectRaceState,
     pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
@@ -2197,6 +2199,28 @@ impl Conn {
         ));
     }
 
+    /// Hold the refusal a peer gave this device under `name`
+    /// ([`record_refusal`]).
+    pub fn hold_refusal(&mut self, name: String, held: HeldRefusal) {
+        record_refusal(&mut self.refused, name, held);
+    }
+
+    /// The refused links `status` shows: the held refusals still current
+    /// against the proven links held now ([`crate::daemon_ctl::refused_json`]).
+    pub fn refused_json(&self) -> serde_json::Value {
+        crate::daemon_ctl::refused_json(&self.refused, &crate::daemon_ctl::proven_peers(self))
+    }
+
+    /// Drop the held refusals a proven link held now has superseded
+    /// ([`supersede_refusals`]). The daemon loop runs it every pass.
+    pub fn drop_superseded_refusals(&mut self) {
+        if self.refused.is_empty() {
+            return;
+        }
+        let linked = crate::daemon_ctl::proven_peers(self);
+        supersede_refusals(&mut self.refused, &linked);
+    }
+
     /// Why `pid`'s link was refused, while the link is held: its key exchange's
     /// refusal (another version, a peer without the exchange).
     pub fn link_refusal(&self, pid: &str) -> Option<String> {
@@ -2211,7 +2235,14 @@ impl Conn {
             Some(pid) => self.link_refusal(pid),
             None => self.links.keys().find_map(|pid| self.link_refusal(pid)),
         }
-        .or_else(|| self.refused.values().max_by_key(|h| h.at).map(|h| h.why.clone()))
+        .or_else(|| {
+            let linked = crate::daemon_ctl::proven_peers(self);
+            self.refused
+                .iter()
+                .filter(|(name, h)| refusal_is_current(name, h, &linked))
+                .max_by_key(|(_, h)| h.at)
+                .map(|(_, h)| h.why.clone())
+        })
     }
 
     /// Record the refusal of a cut or revoked key on `pid`'s link, once per
@@ -3937,8 +3968,7 @@ impl Conn {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let key = crate::access_gate::peer_device_key(l).map(hex::encode);
-                record_refusal(&mut self.refused, name, HeldRefusal { why, at: now, code: None, key });
+                record_refusal(&mut self.refused, name, HeldRefusal::on(Some(l), None, why, now, None));
             }
         }
         // C26: collect the announcement, print after the borrow ends so the
@@ -4935,14 +4965,68 @@ pub const REFUSED_KEEP: usize = 16;
 
 /// A refusal a peer gave this device: its words, when (unix seconds), the
 /// typed code its frame carried (a link-revoked frame carries one; a refused
-/// key exchange does not), and the refusing device's key when its link had
-/// proved one.
+/// key exchange does not), the refusing device's key when its link had
+/// proved one, and the install its uid named (`cli-<role>-<install>-...`),
+/// which is all a refusal before any proof can say of who refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRefusal {
     pub why: String,
     pub at: u64,
     pub code: Option<crate::refusal::Code>,
     pub key: Option<String>,
+    pub install: Option<String>,
+}
+
+impl HeldRefusal {
+    /// The refusal `why` given on `link` (None: the link is gone and only the
+    /// name it dialed is known), with the refusing device's key and install as
+    /// that link knows them. Every refusal is recorded through here.
+    pub fn on(link: Option<&Link>, uid: Option<&str>, why: String, at: u64, code: Option<crate::refusal::Code>) -> Self {
+        HeldRefusal {
+            why,
+            at,
+            code,
+            key: link.and_then(crate::access_gate::peer_device_key).map(hex::encode),
+            install: link.and_then(|l| l.uid.as_deref()).or(uid).and_then(install_of_uid).map(str::to_string),
+        }
+    }
+}
+
+/// The install a uid names: `cli-<role>-<install>-<process>` (or the pinned
+/// `cli-<role>-<install>` a test gives). None for any other uid. Pure.
+pub fn install_of_uid(uid: &str) -> Option<&str> {
+    let (_role, rest) = uid.strip_prefix("cli-")?.split_once('-')?;
+    rest.split('-').next().filter(|s| !s.is_empty())
+}
+
+/// A link this device holds now with a peer that proved who it is: the name
+/// it is listed under, its authenticated device key (hex) and the install its
+/// uid names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenPeer {
+    pub name: String,
+    pub key: Option<String>,
+    pub install: Option<String>,
+}
+
+/// Is the refusal held under `name` still this device's refusal: no proven
+/// link held now is from the device that gave it, by its name, its device key
+/// or its install. The one decision on a held refusal's currency: `status`
+/// lists only current ones and [`supersede_refusals`] drops the rest. A peer
+/// refused in an old build that upgraded and linked again is linked, not
+/// refused. Pure.
+pub fn refusal_is_current(name: &str, held: &HeldRefusal, linked: &[ProvenPeer]) -> bool {
+    !linked.iter().any(|p| {
+        p.name == name
+            || (held.key.is_some() && held.key == p.key)
+            || (held.install.is_some() && held.install == p.install)
+    })
+}
+
+/// Drop every held refusal [`refusal_is_current`] says a proven link has
+/// superseded, so it stays gone once that link drops again. Pure.
+pub fn supersede_refusals(map: &mut SimHashMap<String, HeldRefusal>, linked: &[ProvenPeer]) {
+    map.retain(|name, held| refusal_is_current(name, held, linked));
 }
 
 /// Record a refusal, keeping only the [`REFUSED_KEEP`] most recent, so a peer
@@ -4968,10 +5052,53 @@ mod refused_record_tests {
     fn the_refused_list_keeps_only_the_most_recent() {
         let mut m = SimHashMap::default();
         for i in 0..(REFUSED_KEEP as u64 + 10) {
-            record_refusal(&mut m, format!("sid-{i} (unverified)"), HeldRefusal { why: "why".into(), at: i, code: None, key: None });
+            record_refusal(&mut m, format!("sid-{i} (unverified)"), HeldRefusal::on(None, None, "why".into(), i, None));
         }
         assert_eq!(m.len(), REFUSED_KEEP);
         assert!(!m.contains_key("sid-0 (unverified)"), "the oldest went first");
         assert!(m.contains_key(&format!("sid-{} (unverified)", REFUSED_KEEP as u64 + 9)));
+    }
+
+    #[test]
+    fn an_install_is_read_from_its_uid() {
+        assert_eq!(install_of_uid("cli-r-023dbbdc-6595134e7dfdf"), Some("023dbbdc"));
+        assert_eq!(install_of_uid("cli-s-gate11"), Some("gate11"));
+        assert_eq!(install_of_uid("uid-alpha"), None);
+        assert_eq!(install_of_uid("cli-r-"), None);
+    }
+
+    /// The Mac on a new build was refused by dovm's and build-1's daemons while
+    /// they still ran the old link key exchange, held under their uid names
+    /// (unverified: a refusal comes before any proof). Both upgraded and linked
+    /// again, proven, under their device names, and the Mac kept both
+    /// refusals for good. A proven link from the same install supersedes the
+    /// refusal: it is gone from `status` and from the map, and stays gone once
+    /// that link drops.
+    #[test]
+    fn a_refusal_from_an_old_build_is_gone_once_the_same_install_links_proven() {
+        let mut m = SimHashMap::default();
+        let old = "cli-r-023dbbdc-6595134e7dfdf";
+        let why = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
+        record_refusal(&mut m, format!("{old} (unverified)"), HeldRefusal::on(None, Some(old), why.into(), 316, None));
+        let other = "cli-r-aed0e5fe-11aa";
+        record_refusal(&mut m, format!("{other} (unverified)"), HeldRefusal::on(None, Some(other), why.into(), 316, None));
+        let dovm = ProvenPeer { name: "dovm".into(), key: Some("ab".repeat(32)), install: Some("023dbbdc".into()) };
+        let shown: Vec<&String> = m.iter().filter(|(n, h)| refusal_is_current(n, h, std::slice::from_ref(&dovm))).map(|(n, _)| n).collect();
+        assert_eq!(shown, [&format!("{other} (unverified)")], "dovm linked again: only build-1's refusal is current");
+        supersede_refusals(&mut m, std::slice::from_ref(&dovm));
+        assert!(!m.contains_key(&format!("{old} (unverified)")), "the superseded refusal is still held");
+        assert!(m.contains_key(&format!("{other} (unverified)")), "another install's refusal is not dovm's to clear");
+        // The link drops: the refusal does not come back.
+        assert!(m.iter().all(|(n, h)| refusal_is_current(n, h, &[])) && m.len() == 1);
+        // A refusal that proved a key is superseded by that key, whatever the name.
+        let mut k = SimHashMap::default();
+        let held = HeldRefusal { key: Some("cd".repeat(32)), ..HeldRefusal::on(None, None, "device revoked".into(), 9, None) };
+        record_refusal(&mut k, "phone".into(), held);
+        let renamed = ProvenPeer { name: "phone-2".into(), key: Some("cd".repeat(32)), install: None };
+        let stranger = ProvenPeer { name: "laptop".into(), key: Some("ef".repeat(32)), install: None };
+        supersede_refusals(&mut k, &[stranger]);
+        assert_eq!(k.len(), 1, "another device's link supersedes nothing");
+        supersede_refusals(&mut k, &[renamed]);
+        assert!(k.is_empty());
     }
 }
