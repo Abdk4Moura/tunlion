@@ -1330,3 +1330,62 @@ fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
     let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
     assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
 }
+
+/// The sim's direct transport models the real one's unacknowledged data
+/// (sim/net.rs `SimAcks`). A small send that fits the window but is never
+/// acknowledged (a data black hole) ends the connection at QUIC's idle
+/// timeout, the same bound the real transport sets, while the far end keeps
+/// talking; one that is acknowledged leaves the link up.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_unacknowledged_data_ends_the_link_at_the_idle_timeout() {
+    use filament_transport::direct::IDLE_TIMEOUT;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    for blackholed in [false, true] {
+        let net = filament_peerloop::sim::SimNetwork::new(7);
+        if blackholed {
+            net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+        }
+        let (a, b) = net.direct_pair("alpha", "bravo");
+        a.send_frame(1, 0, &[0u8; 1024]).await.expect("a small send fits the window");
+        // The far end keeps talking (control is not black-holed), so only
+        // the unacknowledged data can end the link.
+        let mut waited = Duration::ZERO;
+        while waited < IDLE_TIMEOUT - Duration::from_secs(1) {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (the idle timeout lapsing is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            waited += Duration::from_secs(1);
+        }
+        assert!(!a.is_dead(), "blackholed={blackholed}: the link ended before the idle timeout");
+        for _ in 0..2 {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (past the idle timeout is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(a.is_dead(), blackholed, "blackholed={blackholed}: past the idle timeout");
+    }
+}
+
+/// A send that fills the direct link's flow-control window and makes no
+/// progress for the data write-stall budget latches the link dead, as the real
+/// transport's `write_stalled` does; the same bounds as the real transport.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_send_blocked_on_the_window_latches_dead_after_the_write_budget() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(8);
+    net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+    let (a, _b) = net.direct_pair("alpha", "bravo");
+    let frame = vec![0u8; a.max_payload()];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("within the window");
+    }
+    assert!(!a.is_dead(), "premise: a full window alone is no failure");
+    let started = tokio::time::Instant::now();
+    let err = a.send_frame(1, fit * frame.len() as u64, &frame).await.expect_err("a write past the window never progresses");
+    assert!(started.elapsed() >= data_write_stall_budget(), "gave up before the write budget: {:?}", started.elapsed());
+    assert!(err.to_string().contains("made no progress"), "{err}");
+    assert!(a.is_dead(), "the stalled write did not latch the link dead");
+}

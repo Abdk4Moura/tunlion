@@ -197,6 +197,11 @@ pub const fn initial_mtu() -> u16 {
 /// (the keepalive above is under a third of it).
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
 
+/// The per-stream flow-control window, both ways: how much data a direct
+/// link's sender may have unacknowledged before its writes block. The sim
+/// models its writes on it (`sim::net`).
+pub const STREAM_WINDOW: u32 = 16_777_216;
+
 /// The RTT a connection assumes before it has measured one (quinn's default,
 /// set here so [`release_bound`] reads the same value).
 pub const INITIAL_RTT: std::time::Duration = std::time::Duration::from_millis(333);
@@ -239,9 +244,9 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     // 2 Gbps × 1 ms RTT = ~250 KB BDP. Raise all windows well above that so
     // the pipe stays full and the congestion controller can probe beyond the
     // initial slow-start cwnd. 16 MB each is generous both ways.
-    tc.stream_receive_window(quinn::VarInt::from_u32(16_777_216));
+    tc.stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW));
     tc.receive_window(quinn::VarInt::from_u32(33_554_432));
-    tc.send_window(16_777_216_u64);
+    tc.send_window(u64::from(STREAM_WINDOW));
     // Congestion control: CUBIC. quinn 0.11's BBR pins the window of a link
     // that carries the L3 overlay at about its initial window (15 KB): measured
     // on a 20 ms path, the window stayed at 14,981 bytes for a whole transfer

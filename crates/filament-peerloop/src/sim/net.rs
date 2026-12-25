@@ -188,8 +188,46 @@ enum SimWireMsg {
         sid: u32,
         offset: u64,
         payload: Vec<u8>,
+        /// The sender's record of it, acknowledged when the far end's
+        /// transport receives it (`SimAcks`).
+        seq: u64,
+        acks: Arc<SimAcks>,
     },
     Close,
+}
+
+/// The data a sim transport sent that the far end's transport has not
+/// acknowledged, by frame: when it was sent and its size. QUIC acknowledges
+/// stream data at the transport, whatever the application does with it; a
+/// frame lost in a data black hole is never acknowledged.
+#[derive(Default)]
+pub(crate) struct SimAcks {
+    unacked: Mutex<BTreeMap<u64, (u64, u64)>>,
+    next: AtomicU64,
+    progress: Notify,
+}
+
+impl SimAcks {
+    fn sent(&self, len: u64) -> u64 {
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).insert(seq, (clock::now_ms(), len));
+        seq
+    }
+
+    fn acked(&self, seq: u64) {
+        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).remove(&seq);
+        self.progress.notify_waiters();
+    }
+
+    fn bytes(&self) -> u64 {
+        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(_, len)| len).sum()
+    }
+
+    /// When the oldest unacknowledged frame was sent (frames are numbered in
+    /// send order).
+    fn oldest_ms(&self) -> Option<u64> {
+        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).values().next().map(|(at, _)| *at)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +532,64 @@ impl SimNetwork {
     }
 
     /// `node`'s disk (created on first use; it outlives a restart).
+    /// Two connected direct transports between `a` and `b`, with their
+    /// readers running and their events discarded: for tests of the sim
+    /// transport's own rules.
+    pub fn direct_pair(self: &Arc<Self>, a: &str, b: &str) -> (Arc<dyn Transport>, Arc<dyn Transport>) {
+        let (a_tx, a_rx) = mpsc::channel(SIM_INBOX_CAP);
+        let (b_tx, b_rx) = mpsc::channel(SIM_INBOX_CAP);
+        let mut out = Vec::new();
+        for (me, far, out_tx, rx) in [(a, b, b_tx, a_rx), (b, a, a_tx, b_rx)] {
+            let dead = Arc::new(AtomicBool::new(false));
+            let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+            let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+            let data_heard_ms = Arc::new(AtomicU64::new(0));
+            let progress = filament_transport::heartbeat::LoopProgress::default();
+            let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let source = SourceId::next();
+            let transport = Arc::new(SimTransport {
+                source,
+                attempt: None,
+                answerer: me < far,
+                born_ms: clock::now_ms(),
+                lost: Arc::new(AtomicBool::new(false)),
+                dead: dead.clone(),
+                last_heard_ms: last_heard_ms.clone(),
+                last_idle_ms: last_idle_ms.clone(),
+                data_heard_ms: data_heard_ms.clone(),
+                out_tx: out_tx.clone(),
+                beat_acks: beat_acks.clone(),
+                progress: progress.clone(),
+                cb: None,
+                dtls: None,
+                acks: Arc::new(SimAcks::default()),
+            });
+            let (ev_tx, _ev_rx) = mpsc::unbounded_channel::<Ev>();
+            tokio::spawn(sim_transport_reader(
+                self.clone(),
+                Arc::from(me),
+                far.to_string(),
+                format!("sid-{far}"),
+                source,
+                dead,
+                last_heard_ms,
+                last_idle_ms,
+                data_heard_ms,
+                rx,
+                ev_tx.into(),
+                true,
+                out_tx,
+                beat_acks,
+                progress,
+            ));
+            out.push(transport as Arc<dyn Transport>);
+        }
+        let b_t = out.pop().expect("two ends");
+        let a_t = out.pop().expect("two ends");
+        (a_t, b_t)
+    }
+
     pub fn disk(&self, node: &str) -> Arc<crate::sim::store::SimDisk> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.disks.entry(node.to_string()).or_default().clone()
@@ -1333,6 +1429,7 @@ impl DirectBackend for SimDirectBackend {
                     progress: progress.clone(),
                     cb,
                     dtls: None,
+                    acks: Arc::new(SimAcks::default()),
                 });
                 let ev_tx = req.tx.clone();
                 let pid = if peer_sid.is_empty() {
@@ -1440,7 +1537,10 @@ async fn sim_transport_reader(
                 sid,
                 offset,
                 payload,
+                seq,
+                acks,
             } => {
+                acks.acked(seq);
                 // Data moving is what idle_ms measures, as on the real
                 // transports: a delivered data frame, never a heartbeat.
                 last_idle_ms.store(clock::now_ms(), Ordering::Release);
@@ -1585,6 +1685,8 @@ struct SimTransport {
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
+    /// The data this end sent that the far end has not acknowledged.
+    acks: Arc<SimAcks>,
 }
 
 #[async_trait]
@@ -1625,12 +1727,40 @@ impl Transport for SimTransport {
         if self.dead.load(Ordering::Acquire) {
             anyhow::bail!("sim transport closed");
         }
+        let len = payload.len() as u64;
+        if self.dtls.is_none() {
+            // Flow control, as the direct link's QUIC stream: a write waits
+            // while the unacknowledged data would exceed the stream window
+            // (direct/handshake.rs `STREAM_WINDOW`), and one that makes no
+            // progress for the data write-stall budget latches the link dead
+            // (direct.rs `write_progressing` / `write_stalled`). An ack
+            // restarts the clock, as a write that returns bytes does there.
+            let budget = filament_transport::direct::data_write_stall_budget();
+            loop {
+                let notified = self.acks.progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.acks.bytes() + len <= u64::from(filament_transport::direct::STREAM_WINDOW) {
+                    break;
+                }
+                if tokio::time::timeout(budget, notified).await.is_err() {
+                    self.dead.store(true, Ordering::Release);
+                    anyhow::bail!("sim direct write made no progress for {budget:?}: the peer is not acknowledging, link closed");
+                }
+                if self.dead.load(Ordering::Acquire) {
+                    anyhow::bail!("sim transport closed");
+                }
+            }
+        }
         self.last_idle_ms.store(clock::now_ms(), Ordering::Release);
+        let seq = self.acks.sent(len);
         self.out_tx
             .send(SimWireMsg::Frame {
                 sid,
                 offset,
                 payload: payload.to_vec(),
+                seq,
+                acks: self.acks.clone(),
             })
             .await
             .map_err(|_| anyhow!("sim peer receiver closed"))
@@ -1692,6 +1822,16 @@ impl Transport for SimTransport {
     /// simulated one must too, or a link kept across a Down verdict never ends.
     fn is_dead(&self) -> bool {
         if self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64) {
+            self.dead.store(true, Ordering::Release);
+        }
+        // Data that fits the window but is never acknowledged: QUIC
+        // retransmits it until its idle timeout ends the connection
+        // (direct/handshake.rs `IDLE_TIMEOUT`, quinn's `max_idle_timeout`).
+        if self.dtls.is_none()
+            && self.acks.oldest_ms().is_some_and(|at| {
+                clock::now_ms().saturating_sub(at) >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64
+            })
+        {
             self.dead.store(true, Ordering::Release);
         }
         self.dead.load(Ordering::Acquire)
@@ -1777,6 +1917,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             // binds its fleet proof to the link nonce instead.
             cb: Some(binding.clone()),
             dtls: Some(dtls),
+            acks: Arc::new(SimAcks::default()),
         });
         *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());
         me.connected.store(true, Ordering::Release);

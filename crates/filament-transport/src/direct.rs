@@ -348,7 +348,7 @@ pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -538,6 +538,13 @@ pub(crate) fn write_stall_budget(kind: u8) -> std::time::Duration {
     } else {
         std::time::Duration::from_secs(30)
     }
+}
+
+/// How long a data write may make no progress before the link is declared
+/// dead (`write_stall_budget` for a data frame). The sim models its writes on
+/// it (`sim::net`).
+pub fn data_write_stall_budget() -> std::time::Duration {
+    write_stall_budget(KIND_DATA)
 }
 
 /// How many data stall budgets a data write may wait for the shared send lock.
