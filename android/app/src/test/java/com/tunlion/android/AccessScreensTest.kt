@@ -50,11 +50,15 @@ class AccessScreensTest {
 
     @Test fun aRowExpandsToExactlyWhoAndWhatItMatchesNow() {
         show { RulesScreen(FixtureCore(), onGroups = {}) }
-        compose.onNodeWithText("Who (10)", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("@all · 10").assertDoesNotExist()
         compose.onNodeWithText("@all may open a shell on servers", substring = true).performClick(); settle()
-        compose.onNodeWithText("Who (10): build-1, dovm, guest-ipad, jane, mac, pixel, pop-os, web-1, web-2, work-macbook-pro").assertExists()
-        compose.onNodeWithText("On (2): build-1, dovm").assertExists()
-        compose.onNodeWithText("Overridden: guest-ipad").assertExists()
+        // Each side by name, every device it matches now; the one a never cuts is struck and said so.
+        compose.onNodeWithText("@all · 10").assertExists()
+        for (d in listOf("build-1", "dovm", "jane", "mac", "pixel", "pop-os", "web-1", "web-2", "work-macbook-pro"))
+            compose.onAllNodesWithText(d).assertCountEquals(if (d == "build-1" || d == "dovm") 2 else 1)
+        compose.onNodeWithContentDescription("guest-ipad, cut by a never rule").assertExists()
+        compose.onNodeWithText("On · 2").assertExists()
+        compose.onNodeWithText("Cut for guest-ipad: a never rule wins over this grant.").assertExists()
     }
 
     @Test fun aGrantCutByANeverSaysExceptAndANeverWinsOverEveryGrant() {
@@ -68,7 +72,7 @@ class AccessScreensTest {
         val core = FixtureCore()
         show { RulesScreen(core, onGroups = {}) }
         compose.onNodeWithText(AccessWords.QUEUED).assertExists()
-        compose.onNodeWithText("sam may open a shell on build-1", substring = true).performClick(); settle()
+        // Confirm is on the row itself: no expand stands between a queued rule and its one action.
         compose.onNodeWithText(AccessWords.CONFIRM).performClick(); settle()
         assertTrue(core.applied.single() is AccessChange.Confirm)
     }
@@ -107,9 +111,9 @@ class AccessScreensTest {
     @Test fun aRefusedActionLinksToItsRule() {
         show { RulesScreen(FixtureCore(refusal = f("refused.json")), onGroups = {}) }
         compose.onNodeWithText(AccessWords.REFUSED).assertExists()
-        compose.onNodeWithText("Who (1): guest-ipad").assertDoesNotExist()
+        compose.onNodeWithText("Cuts: @all may open a shell on servers, for guest-ipad.").assertDoesNotExist()
         compose.onNodeWithText("View rule").performClick(); settle()
-        compose.onNodeWithText("Who (1): guest-ipad").assertExists()
+        compose.onNodeWithText("Cuts: @all may open a shell on servers, for guest-ipad.").assertExists()
     }
 
     @Test fun aRefusalWithNoRuleOffersAddARulePrefilled() {

@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -60,9 +61,18 @@ internal class AccessData(private val core: TunlionCore) {
         loaded = true
     }
 
-    /** Every name the core reported: members of @all and of each group, and the devices rules name. */
-    fun deviceNames(extra: List<String> = emptyList()): List<String> =
-        (groups.flatMap { it.members } + rules.flatMap { it.whoMatches + it.onMatches } + extra).distinct().sorted()
+    /**
+     * Every device the core reported: members of device groups (never a service group's services), and the
+     * matches on rule sides that name devices.
+     */
+    fun deviceNames(extra: List<String> = emptyList()): List<String> {
+        fun devicesSide(t: String) = t != "service" && t != "service_group"
+        val fromGroups = groups.filter { it.kind == "devices" }.flatMap { it.members }
+        val fromRules = rules.flatMap { r ->
+            (if (devicesSide(r.who.type)) r.whoMatches else emptyList()) + (if (devicesSide(r.on.type)) r.onMatches else emptyList())
+        }
+        return (fromGroups + fromRules + extra).distinct().sorted()
+    }
 }
 
 @Composable
@@ -125,19 +135,116 @@ internal fun RuleSentence(r: AccessRule, modifier: Modifier = Modifier) {
     }, style = TlType.body, color = tl.ink, modifier = modifier)
 }
 
+/** It has an end and counts now: Extend and End now ride on its row. */
+private val AccessRule.ends: Boolean get() = until != null && !never && counts
+
+/** The words an open rule shows, so the screen and its tests read the same sentences. */
+internal object RuleWords {
+    const val WINS_ALWAYS = "Wins over every grant, whenever it was made."
+    const val CUTS_NOTHING = "Cuts nothing now. It still holds if a matching grant is made later."
+    const val NO_DEVICE = "No device now. It reaches any that comes to match."
+    const val SHOW_NEVER = "Show the never rule"
+    const val SHOW_GRANT = "Show that grant"
+    const val EXTEND = "Extend 1 hour"
+    const val END = "End now"
+    const val DISCARD = "Discard"
+    const val EMPTY_TITLE = "No rules yet"
+    const val EMPTY_LINE = "A rule is one sentence: who may do what, on which devices. Until there is one, each device allows only what it allows itself."
+    val EXAMPLES = listOf("laptops may open a shell on servers", "@all may send files to pixel", "guests never open a shell on servers")
+    const val ERROR_TITLE = "The rules could not be read"
+    const val ERROR_LINE = "Access still follows the rules each device holds; only this view is missing."
+    const val TRY_AGAIN = "Try again"
+
+    /** "Who", "Pattern web-*", "@all", "@default"; "On" likewise. */
+    fun head(sel: AccessSelector, plain: String): String = when (sel.type) {
+        "pattern" -> "Pattern ${sel.name}"
+        "all", "default" -> sel.shown
+        else -> plain
+    }
+
+    /** "Cut for guest-ipad: a never rule wins over this grant." */
+    fun cutLine(cut: List<String>): String =
+        "Cut for " + (if (cut.size <= 2) cut.joinToString(" and ") else "${cut.size} devices") + ": a never rule wins over this grant."
+
+    /** The grants a never cuts now. */
+    fun cuts(never: AccessRule, all: List<AccessRule>): List<AccessRule> = all.filter { never.name in it.overriddenBy && it.counts }
+
+    /** "Cuts: @all may open a shell on servers, for guest-ipad." */
+    fun cutsLine(never: AccessRule, all: List<AccessRule>): String {
+        val grants = cuts(never, all)
+        if (grants.isEmpty()) return CUTS_NOTHING
+        return "Cuts: " + grants.joinToString("; ") { g ->
+            AccessWords.shown(g) + ", for " + never.whoMatches.filter { it in g.whoMatches }.joinToString(", ")
+        } + "."
+    }
+
+    /** "In force until revoked · signed by mac", "In force, 3 h 25 min left · signed by mac". */
+    fun record(r: AccessRule, now: Long): String {
+        val state = when {
+            r.queued -> "Not in force: waits for owner proof"
+            r.until != null -> "In force, " + left(r.until, now)
+            else -> "In force until revoked"
+        }
+        return if (r.signedBy.isNotEmpty()) "$state · signed by ${r.signedBy}" else state
+    }
+
+    /** "3 h 25 min left", "40 min left", "ended". */
+    fun left(until: Long, now: Long): String {
+        val m = (until - now) / 60
+        return when {
+            m <= 0 -> "ended"
+            m < 60 -> "$m min left"
+            m % 60 == 0L -> "${m / 60} h left"
+            else -> "${m / 60} h ${m % 60} min left"
+        }
+    }
+}
+
+/** One side of an open rule: its head and count, then every device it matches now; a device a never cuts is struck. */
+@Composable
+private fun NameSide(head: String, names: List<String>, cut: List<String> = emptyList()) {
+    val tl = LocalTl.current
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("$head · ${names.size}", style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.sub)
+        if (names.isEmpty()) Text(RuleWords.NO_DEVICE, style = TlType.small, color = tl.sub)
+        else FlowRow(horizontalArrangement = Arrangement.spacedBy(Sp.s12), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            names.forEach { n ->
+                val gone = n in cut
+                Text(n, style = TlType.mono.copy(textDecoration = if (gone) TextDecoration.LineThrough else null),
+                    color = if (gone) tl.bad else tl.ink,
+                    modifier = if (gone) Modifier.semantics { contentDescription = "$n, cut by a never rule" } else Modifier)
+            }
+        }
+    }
+}
+
+/** A small text action on a rule row: a 40 dp target, semibold, ink (or the bad tone for End now). */
+@Composable
+private fun RowAction(text: String, enabled: Boolean, spoken: String, bad: Boolean = false, onClick: () -> Unit) {
+    val tl = LocalTl.current
+    Box(Modifier.heightIn(min = 40.dp).clip(Radii.control).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = spoken }.padding(horizontal = Sp.s8), contentAlignment = Alignment.Center) {
+        Text(text, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = if (!enabled) tl.sub else if (bad) tl.bad else tl.ink)
+    }
+}
+
 /**
- * One rule: its sentence and live counts; tapped, exactly who and what it matches now, and its
- * actions (Revoke; Extend and End now with an end; Discard and Confirm with fingerprint when queued).
+ * One rule: its sentence and live counts, then what the sentence alone does not say (a cut, a never's weight, an
+ * end, a wait for owner proof) with its one action in reach without opening it. Tapped, exactly who and what it
+ * matches now, by name, and the rule that cuts it or that it cuts.
  */
 @Composable
 internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, busy: Boolean, now: Long,
-    onToggle: () -> Unit, onAct: (AccessChange, String) -> Unit) {
+    onToggle: () -> Unit, onAct: (AccessChange, String) -> Unit, onShow: (String) -> Unit = {}) {
     val tl = LocalTl.current
     val except = AccessWords.except(r, all)
+    val cut = AccessWords.overriddenFor(r, all)
     Column(Modifier.fillMaxWidth().testTag("rule:${r.name}")
+        .background(if (expanded) tl.soft.copy(alpha = 0.5f) else androidx.compose.ui.graphics.Color.Transparent)
         .clickable(onClickLabel = if (expanded) "Hide matches" else "Show matches", role = Role.Button, onClick = onToggle)
         .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
-        .padding(horizontal = Sp.s16, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        .padding(start = Sp.s16, end = Sp.s16, top = 12.dp, bottom = if (r.queued || r.ends) 4.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {
             val counts = AccessWords.counts(r)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -145,31 +252,51 @@ internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, bu
                 if (counts.length > 9) Text(counts, style = TlType.mono, color = tl.sub)
                 if (except != null) Text(except, style = TlType.small, color = tl.bad)
                 if (r.never) Text(AccessWords.WINS, style = TlType.small, color = tl.sub)
-                if (r.until != null && !r.queued) Text(AccessWords.until(r.until, now), style = TlType.small, color = tl.accText)
-                if (r.queued) Text(AccessWords.QUEUED, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.warnText)
+                if (r.until != null && !r.queued) Text(AccessWords.until(r.until, now) + " · " + RuleWords.left(r.until, now),
+                    style = TlType.small, color = tl.ink)
+                if (r.queued) Text(AccessWords.QUEUED, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.accText)
             }
             if (counts.length <= 9) Text(counts, style = TlType.mono, color = tl.sub,
                 modifier = Modifier.semantics { contentDescription = "${AccessWords.devices(r.whoMatches.size)} to ${AccessWords.devices(r.onMatches.size)}" })
         }
+        // The one-tap actions: on the row, never behind the expand.
+        if (r.ends) Row(Modifier.offset(x = (-8).dp), horizontalArrangement = Arrangement.spacedBy(Sp.s4)) {
+            RowAction(RuleWords.EXTEND, !busy, "Extend by 1 hour: ${AccessWords.shown(r)}") {
+                onAct(AccessChange.Extend(r.name, maxOf(r.until ?: now, now) + 3600), "Extended by 1 hour.")
+            }
+            RowAction(RuleWords.END, !busy, "End now: ${AccessWords.shown(r)}", bad = true) {
+                onAct(AccessChange.Revoke(r.name), "Ended: ${AccessWords.shown(r)}.")
+            }
+        }
+        if (r.queued) Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(Sp.s8),
+            verticalAlignment = Alignment.CenterVertically) {
+            RowAction(RuleWords.DISCARD, !busy, "Discard queued rule: ${AccessWords.shown(r)}") {
+                onAct(AccessChange.Discard(r.name), "Discarded.")
+            }
+            Spacer(Modifier.weight(1f))
+            PrimaryButton(AccessWords.CONFIRM, busy, modifier = Modifier) { onAct(AccessChange.Confirm(r.name), "Confirmed: ${AccessWords.shown(r)}.") }
+        }
         AnimatedVisibility(expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                AccessWords.matchLines(r, all).forEach { Text(it, style = TlType.small, color = tl.sub) }
-                Row(horizontalArrangement = Arrangement.spacedBy(Sp.s8), verticalAlignment = Alignment.CenterVertically) {
-                    when {
-                        r.queued -> {
-                            QuietLink("Discard") { onAct(AccessChange.Discard(r.name), "Discarded.") }
-                            Spacer(Modifier.weight(1f))
-                            PrimaryButton(AccessWords.CONFIRM, busy, modifier = Modifier) { onAct(AccessChange.Confirm(r.name), "Confirmed: ${AccessWords.shown(r)}.") }
-                        }
-                        r.until != null && r.counts -> {
-                            SecondaryButton("Extend", enabled = !busy, spoken = "Extend by 1 hour", modifier = Modifier.weight(1f)) {
-                                onAct(AccessChange.Extend(r.name, maxOf(r.until, now) + 3600), "Extended by 1 hour.")
-                            }
-                            SecondaryButton("End now", enabled = !busy, destructive = true, modifier = Modifier.weight(1f)) {
-                                onAct(AccessChange.Revoke(r.name), "Ended: ${AccessWords.shown(r)}.")
-                            }
-                        }
-                        r.counts -> QuietLink("Revoke") { onAct(AccessChange.Revoke(r.name), "Revoked: ${AccessWords.shown(r)}.") }
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).background(tl.bg, Radii.card).border(1.dp, tl.rule, Radii.card)
+                .padding(Sp.s12), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
+                NameSide(RuleWords.head(r.who, "Who"), r.whoMatches, cut)
+                NameSide(RuleWords.head(r.on, "On"), r.onMatches)
+                if (cut.isNotEmpty()) Column {
+                    Text(RuleWords.cutLine(cut), style = TlType.small, color = tl.ink)
+                    AccessWords.overriding(r, all).firstOrNull()?.let { n ->
+                        RowAction(RuleWords.SHOW_NEVER, true, "Show the never rule: ${AccessWords.shown(n)}") { onShow(n.name) }
+                    }
+                }
+                if (r.never) Column {
+                    Text(RuleWords.cutsLine(r, all), style = TlType.small, color = tl.ink)
+                    RuleWords.cuts(r, all).firstOrNull()?.let { g ->
+                        RowAction(RuleWords.SHOW_GRANT, true, "Show that grant: ${AccessWords.shown(g)}") { onShow(g.name) }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(RuleWords.record(r, now), style = TlType.small, color = tl.sub, modifier = Modifier.weight(1f))
+                    if (r.counts) RowAction("Revoke", !busy, "Revoke: ${AccessWords.shown(r)}", bad = true) {
+                        onAct(AccessChange.Revoke(r.name), "Revoked: ${AccessWords.shown(r)}.")
                     }
                 }
             }
@@ -226,20 +353,35 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
                 draft = RuleDraft(verb = r?.verb, on = r?.on)
             })
         }
-        PrimaryButton("+ ${AccessWords.ADD}", enabled = data.problem == null && data.loaded) { draft = RuleDraft() }
+        val waiting = data.rules.any { it.queued }
         when {
             !data.loaded -> SecondaryText("Reading the rules…")
-            data.problem != null -> SecondaryText(data.problem.orEmpty())
+            data.problem != null -> Column(Modifier.fillMaxWidth().panel().testTag("rules-error").padding(Sp.s16),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(RuleWords.ERROR_TITLE, style = TlType.heading, color = tl.ink, modifier = Modifier.semantics { heading() })
+                Text(data.problem.orEmpty(), style = TlType.small, color = tl.sub)
+                Text(RuleWords.ERROR_LINE, style = TlType.small, color = tl.sub)
+                SecondaryButton(RuleWords.TRY_AGAIN, enabled = !busy, spoken = "Read the rules again", modifier = Modifier.padding(top = 6.dp)) {
+                    scope.launch { data.load() }
+                }
+            }
+            data.rules.isEmpty() -> Column(Modifier.fillMaxWidth().padding(top = Sp.s8), verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
+                Text(RuleWords.EMPTY_TITLE, style = TlType.heading, color = tl.ink, modifier = Modifier.semantics { heading() })
+                Text(RuleWords.EMPTY_LINE, style = TlType.small, color = tl.sub)
+                Column(Modifier.padding(vertical = 4.dp)) { RuleWords.EXAMPLES.forEach { Text(it, style = TlType.mono, color = tl.sub) } }
+                PrimaryButton("+ ${AccessWords.ADD}") { draft = RuleDraft() }
+            }
             else -> Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
-                SectionLabel("Who can do what · ${data.rules.size} " + if (data.rules.size == 1) "rule" else "rules", Modifier.padding(start = 4.dp))
-                Column(Modifier.fillMaxWidth().panel()) {
+                // A queued rule's Confirm is the screen's one primary action; then Add a rule steps back.
+                if (waiting) SecondaryButton("+ ${AccessWords.ADD}") { draft = RuleDraft() }
+                else PrimaryButton("+ ${AccessWords.ADD}") { draft = RuleDraft() }
+                SectionLabel("Who can do what · ${data.rules.size} " + if (data.rules.size == 1) "rule" else "rules", Modifier.padding(start = 4.dp, top = Sp.s8))
+                Column(Modifier.fillMaxWidth().panel().clip(Radii.panel)) {
                     data.rules.forEachIndexed { i, r ->
                         if (i > 0) Hairline()
                         RuleRow(r, data.rules, expanded == r.name, busy, now(), onToggle = { expanded = if (expanded == r.name) null else r.name },
-                            onAct = ::act)
+                            onAct = ::act, onShow = { expanded = it })
                     }
-                    if (data.rules.isEmpty()) Text("No rules yet. Devices reach only what you allow one at a time.",
-                        style = TlType.small, color = tl.sub, modifier = Modifier.padding(Sp.s16))
                 }
                 QuietLink("Groups") { onGroups() }
             }
