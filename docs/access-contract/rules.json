@@ -96,7 +96,8 @@
    "verb": "folders",
    "on": {
     "type": "device",
-    "name": "dovm"
+    "name": "dovm",
+    "key": "0bfeba714b655a514c35f64704be8928aa3e204286bff4207fd0712fc22bba85"
    },
    "until": 1796407200,
    "who_matches": [
@@ -117,12 +118,14 @@
    "kind": "grant",
    "who": {
     "type": "device",
-    "name": "sam"
+    "name": "sam",
+    "key": "584814c9d76787ad905570204655bdc1520ae648fe8bd2471146cba631bd8b17"
    },
    "verb": "shell",
    "on": {
     "type": "device",
-    "name": "build-1"
+    "name": "build-1",
+    "key": "e467ca709455c469dfb1bdc009305f896b09477e45bdeda58794c861d6a3a810"
    },
    "until": null,
    "who_matches": [

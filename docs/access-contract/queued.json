@@ -1,5 +1,12 @@
 {
- "ok": true,
+ "ok": false,
+ "error": {
+  "code": "queued",
+  "exit": 17,
+  "message": "Queued for owner approval: sam may open a shell on build-1. Confirm with tunlion pending confirm."
+ },
+ "action": "grant",
+ "summary": "sam may open a shell on build-1",
  "queued": true,
  "added": 1,
  "pending": 1,
