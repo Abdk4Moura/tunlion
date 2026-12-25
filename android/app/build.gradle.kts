@@ -75,7 +75,8 @@ android {
         it.inputs.property("accessShotsDir", System.getenv("ACCESS_SHOTS_DIR") ?: "")
         // AccessCoreTest runs the access calls against the host build of this checkout's core over JNA
         // (CORE_LIB_DIR: the directory holding libtunlion_core.so).
-        it.systemProperty("jna.library.path", System.getenv("CORE_LIB_DIR") ?: "")
+        // Unset, it is left alone: a harness that sets jna.library.path itself keeps its own.
+        System.getenv("CORE_LIB_DIR")?.let { dir -> it.systemProperty("jna.library.path", dir) }
         it.inputs.property("coreLibDir", System.getenv("CORE_LIB_DIR") ?: "")
     }
 
