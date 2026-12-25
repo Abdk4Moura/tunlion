@@ -1278,7 +1278,8 @@ class Engine:
         if not member:
             return []
         return [o for o in self.of("exception")
-                if o[1] == t and o[3] == verb and (o[2] == s or MUTANT == "allowance-wrong-subject")
+                if (o[1] == t or MUTANT == "allowance-any-device") and (o[3] == verb or MUTANT == "allowance-any-verb")
+                and (o[2] == s or MUTANT == "allowance-wrong-subject")
                 and exc_until(o) > self.now
                 and (self.cred_ok(o[-1]) or (MUTANT == "allowance-survives-signer-cut" and self.rank(o[-1])))
                 and (self.rank_live(o[-1]) >= 2 or MUTANT == "allowance-by-rank1"
@@ -2863,6 +2864,8 @@ def selector_check(mutant=None, collect=None):
       FORK      two renames replacing the same record leave the name in
                 dispute until a rename replacing both settles it; no clock or
                 arrival order decides
+      ALLOWSCOPE a rank-2 allowance opens exactly its own subject, verb and
+                device past a never, which stays; nothing else gets past it
       NEVERALL  a never on @all covers every principal any grant could admit,
                 paired outsiders included: no grant of any kind reaches a
                 target it covers
@@ -2985,6 +2988,23 @@ def selector_check(mutant=None, collect=None):
         v = Engine(base + [("never", ("all",), "shell", on, "phrase")], local, 5)
         if v.decide("pop", "ana", "shell")[0]:
             return n, f"NEVERALL violated: a never on @all with on {on} lets the paired outsider ana open a shell on pop"
+    # ALLOWSCOPE: a rank-2 allowance ("allow it anyway") opens exactly its own
+    # subject, verb and device past a never, which stays: nothing else gets
+    # past it
+    nevers = [("never", ("all",), v, ("all",), "phrase") for v in ("shell", "files")]
+    grants = [("grant", ("all",), v, ("all",), FOREVER, "phrase") for v in ("shell", "files")]
+    allow = ("exception", "pop", "phone", "shell", None, "pk1")
+    v = Engine(objs + grants + nevers + [allow], local, 5)
+    for t in ("pop", "dvps", "mac", "phone"):
+        for s_ in ("pop", "dvps", "mac", "phone"):
+            for verb in ("shell", "files"):
+                if t == s_:
+                    continue
+                want = (t, s_, verb) == ("pop", "phone", "shell")
+                if v.decide(t, s_, verb)[0] != want:
+                    return n, f"ALLOWSCOPE violated: with a never on @all, {s_} {verb} on {t} is {'refused' if want else 'allowed'}"
+    if not v.never("pop", "phone", "shell"):
+        return n, "ALLOWSCOPE violated: the allowance removed the never"
     # REVOKE: a never is revoked by owner proof only; once revoked it cuts nothing
     objs, local = next(selector_states())
     base = objs + [grant, never]
@@ -3009,6 +3029,9 @@ SELECTOR_MUTANTS = [
     ("mixed-kinds-accepted", "a rule mixing a group of services into devices is accepted"),
     ("rules-beat-never", "a grant wins over a never"),
     ("never-unrevocable", "owner proof cannot revoke a never"),
+    ("allowance-any-verb", "an allowance opens every verb past a never"),
+    ("allowance-any-device", "an allowance opens its subject on every device"),
+    ("allowance-wrong-subject", "an allowance opens every subject"),
     ("never-all-members-only", "a never on @all covers only live members, so a paired outsider's grant gets through"),
     ("rules-by-name", "a rule reads its group by name, so a rename changes what it reaches"),
     ("fork-picks-one", "a disputed name is settled by picking one of the names"),
@@ -6002,7 +6025,7 @@ def main(argv):
         for m, what in OWNEDKEY_MUTANTS:
             ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
         for m, what in SELECTOR_MUTANTS:
-            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET|NEVERALL", what,
+            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET|NEVERALL|ALLOWSCOPE", what,
                          with_mutant(m, lambda: selector_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1

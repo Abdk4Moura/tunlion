@@ -550,8 +550,8 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
     let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     let row = match find_grant(&rows, &grant) {
         Ok(r) => r.clone(),
-        // Not a grant: a never, which only owner proof ends.
-        Err(e) => match crate::rules_cmd::find_never(&ps, &me, &grant)? {
+        // Not a grant: a never or an allowance.
+        Err(e) => match crate::rules_cmd::find_never(&ps, &me, &grant)?.or(crate::rules_cmd::find_allowance(&ps, &me, &grant)?) {
             Some((name, text)) => {
                 let object = Object::Revoke { grant: name };
                 if let Some(signed) = through_the_ceremony(

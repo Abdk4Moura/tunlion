@@ -341,8 +341,9 @@ pub fn preview(
                 }
                 asks.insert((None, verb_name(*verb).into()));
             }
-            // A name changes only what patterns reach, which may be anyone.
-            Object::GroupMake { .. } | Object::GroupRename { .. } => {
+            // A name changes only what patterns reach, which may be anyone;
+            // a revoke ends a grant, a never or an allowance, of anyone.
+            Object::GroupMake { .. } | Object::GroupRename { .. } | Object::Revoke { .. } => {
                 for x in &everyone {
                     for y in &everyone {
                         pairs.insert((*x, *y));
@@ -493,4 +494,40 @@ pub fn group_book(
     crate::access_store::group_labels(store, |pk| {
         engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
     })
+}
+
+/// One allowance ("allow it anyway"): it opens `verb` on `device` to
+/// `subject` past a never, which stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowanceRow {
+    /// What `revoke` takes (a batch item by its item name).
+    pub name: Hash,
+    pub device: DeviceKey,
+    pub subject: DeviceKey,
+    pub verb: Verb,
+    pub until: Option<u64>,
+    pub signer: PublicKey,
+}
+
+/// The allowances that open something now (live: signed at rank 2 or more
+/// by a key that counts, not revoked, not ended, for a member).
+pub fn live_allowances(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> Vec<AllowanceRow> {
+    let Some((b, now)) = bridge_with(store, me, local, clock_now, &[]) else { return Vec::new() };
+    let engine = b.engine(now);
+    let mut out = Vec::new();
+    for (h, s) in store.iter() {
+        let items: Vec<(Hash, &Object)> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| (Signed::item_name(&i.object, &s.signer), &i.object)).collect(),
+            o => vec![(*h, o)],
+        };
+        for (name, o) in items {
+            let Object::Exception { device, subject, verb, until } = o else { continue };
+            let signer = tunlion_access::Signer::Credential(crate::access_store::cred_id(&s.signer));
+            let a = crate::access_store::convert_allowance(device, subject, *verb, *until, signer);
+            if engine.allowance_live(&a) {
+                out.push(AllowanceRow { name, device: *device, subject: *subject, verb: *verb, until: *until, signer: s.signer.clone() });
+            }
+        }
+    }
+    out
 }

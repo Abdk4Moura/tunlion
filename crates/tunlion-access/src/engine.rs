@@ -1356,6 +1356,12 @@ impl<'a> Engine<'a> {
         self.allowances(t, s, verb).next().is_some()
     }
 
+    /// Whether the allowance `a` opens what it names now: the same rule a
+    /// decision asks ([`Engine::decide`] lets it past a never).
+    pub fn allowance_live(&self, a: &Allowance) -> bool {
+        self.allowances(&a.device, &a.subject, a.verb).any(|x| x == a)
+    }
+
     fn never(&self, t: &str, s: &str, verb: Verb) -> bool {
         self.local(t).never.contains(&verb) || self.never_rules(t, s, verb).next().is_some()
     }

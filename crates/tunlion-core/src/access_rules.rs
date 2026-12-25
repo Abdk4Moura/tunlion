@@ -71,10 +71,10 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
     let now = now_utc_secs();
     let names = namer(dir, &ps, &me, now);
     let l = Labels { device: &names, groups: group_names(&ps, &me, now) };
-    let mut out: Vec<Value> = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now)
-        .iter()
-        .map(|r| contract::rule_json(r, &signed_by(&names, &ps, &r.signer), &l))
-        .collect();
+    let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
+    let mut out: Vec<Value> = rows.iter().map(|r| contract::rule_json(r, &signed_by(&names, &ps, &r.signer), &l)).collect();
+    let allowances = rules_view::live_allowances(ps.store(), Some(&me), ps.local_state(), now);
+    let top = contract::with_allowances(&mut out, &rows, &allowances, &|pk| signed_by(&names, &ps, pk), &l);
     for (name, object, queued_by) in pending(dir)? {
         let (kind, who, verb, on, until) = match &object {
             Object::Grant(g) => (rules_view::RuleKind::Grant, g.from.clone(), filament_peerloop::owner_words::grant_verb_name(&g.verb), g.target.clone(), g.until),
@@ -105,7 +105,7 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
             "state": "queued",
         }));
     }
-    Ok(json!({ "ok": true, "rules": out }).to_string())
+    Ok(json!({ "ok": true, "rules": out, "allowances": top }).to_string())
 }
 
 /// `groups --json`.
@@ -206,6 +206,27 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
                 return Err(usage("a group's name: up to 64 characters, no spaces, no @ first, no * : or /"));
             }
             contract::plan_rename(ps.store(), Some(me), ps.local_state(), now, g, new, &l).map_err(usage)?
+        }
+        "revoke" => {
+            // A grant, a never or an allowance, by the name `rules` shows (or
+            // its first 6 or more characters): "End now".
+            let want = req["name"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if want.len() < 6 {
+                return Err(usage("name the rule by its name or its first 6 or more characters"));
+            }
+            let mut hits: Vec<(tunlion_objects::Hash, String)> = rules_view::rule_rows(ps.store(), Some(me), ps.local_state(), now)
+                .iter()
+                .filter(|r| r.state != "revoked" && hash_id(&r.name).starts_with(&want))
+                .map(|r| (r.name, contract::rule_sentence(r.kind, &r.who, &r.verb, &r.on, &l)))
+                .collect();
+            hits.extend(rules_view::live_allowances(ps.store(), Some(me), ps.local_state(), now).iter().filter(|a| hash_id(&a.name).starts_with(&want)).map(|a| {
+                (a.name, format!("{} allowed anyway to {} {}", names(&a.subject), filament_peerloop::owner_words::verb_words(&a.verb), names(&a.device)))
+            }));
+            match hits.as_slice() {
+                [(h, s)] => (vec![Object::Revoke { grant: *h }], format!("End: {s}")),
+                [] => return Err(usage(format!("no rule named {want} counts here"))),
+                _ => return Err(usage(format!("{want} names several rules: give more of the name"))),
+            }
         }
         other => return Err(usage(format!("unknown change {other:?}"))),
     };
@@ -413,6 +434,54 @@ mod tests {
         assert!(v(&preview(d, &never).unwrap())["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os"));
         // A bad request is a usage error, not a signature.
         assert!(matches!(preview(d, r#"{"op":"grant","who":{"type":"group","name":"servers"}}"#), Err(CoreError::Usage(_))));
+    }
+
+    /// An allowance ("allow it anyway") is listed next to the never it opens,
+    /// opens exactly its subject, verb and device, and ends with End now.
+    #[test]
+    fn an_allowance_is_listed_beside_its_never_and_ends_on_revoke() {
+        let (dir, me, chip, phrase, dovm, pop) = phone();
+        let d = dir.path();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mut ps = PersistentAccessStore::open(d).unwrap();
+        for o in [
+            Object::Grant(filament_peerloop::owner_plan::grant_object(Grantee::All, tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell), Target::All, None, None, None)),
+            Object::Never { who: Grantee::All, verb: tunlion_objects::Verb::Shell, on: Target::All },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        drop(ps);
+        let shell = |t: &DeviceKey, s: &DeviceKey| {
+            let ps = PersistentAccessStore::open(d).unwrap();
+            filament_peerloop::access_store::decide(ps.store(), t, ps.local_state(), s, &tunlion_access::Ask::Use(tunlion_access::Verb::Shell), now_utc_secs()).0
+        };
+        assert!(!shell(&dovm, &pop), "the never wins");
+        // The chip key (rank 2) allows pop a shell on dovm anyway.
+        let allow = Object::Exception { device: dovm, subject: pop, verb: tunlion_objects::Verb::Shell, until: None };
+        let prompt = OwnerPrompt { title: "allow".into(), detail: String::new(), subtitle: String::new() };
+        let signed = owner_key::sign_owner_object(d, allow, &chip, prompt).unwrap();
+        PersistentAccessStore::open(d).unwrap().insert_signed(&signed).unwrap();
+        assert!(shell(&dovm, &pop), "the allowance opens its own subject, verb and device");
+        assert!(!shell(&pop, &dovm) && !shell(&me, &pop), "and nothing else");
+        let r = v(&rules(d).unwrap());
+        let name = hash_id(&signed.hash());
+        let never = r["rules"].as_array().unwrap().iter().find(|x| x["kind"] == "never").unwrap().clone();
+        let beside = never["allowances"].as_array().unwrap();
+        assert_eq!(beside.len(), 1, "{never}");
+        assert_eq!(beside[0]["name"], name.as_str());
+        assert_eq!(beside[0]["subject"], "pop-os");
+        assert_eq!(beside[0]["device"], "dovm");
+        assert_eq!(beside[0]["verb"], "shell");
+        assert_eq!(beside[0]["until"], Value::Null);
+        assert_eq!(r["allowances"].as_array().unwrap().len(), 1);
+        // End now: the chip key signs the revoke.
+        let end = json!({"op": "revoke", "name": name}).to_string();
+        assert!(v(&preview(d, &end).unwrap())["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os" && c["on"] == "dovm"));
+        apply(d, &end, &chip).unwrap();
+        assert!(!shell(&dovm, &pop), "ended");
+        assert!(v(&rules(d).unwrap())["allowances"].as_array().unwrap().is_empty());
     }
 
     /// One queued change is confirmed or discarded by its name.
