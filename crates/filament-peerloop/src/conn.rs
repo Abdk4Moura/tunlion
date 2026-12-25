@@ -648,6 +648,16 @@ pub struct Link {
     pub host: Arc<dyn HostServices>,
 }
 
+/// A daemon link a proven replacement superseded: the link is the one whose
+/// transport is `transport_id`, the replacement the one on `by` whose
+/// transport is `by_transport_id` (`recv::dispatch::supersede`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Supersession {
+    pub transport_id: u64,
+    pub by: String,
+    pub by_transport_id: u64,
+}
+
 impl Link {
     /// The link carries `t` from now on. A DIFFERENT transport gets a new
     /// `transport_id` (never reused): everything keyed by it (the overlay
@@ -1424,6 +1434,16 @@ impl StoreView {
 
 impl Conn {
     /// Moves whenever a link's verdict changes or a link leaves.
+    /// Is the link installed on `pid` now the one a proof superseded? Only
+    /// that link, on that transport: a new link or a new transport on the
+    /// same pid is a link of its own (`recv::dispatch::supersede`).
+    pub fn is_superseded(&self, pid: &str) -> bool {
+        self.resil
+            .superseded
+            .get(pid)
+            .is_some_and(|s| self.links.get(pid).is_some_and(|l| l.transport_id == s.transport_id))
+    }
+
     pub fn link_epoch(&self) -> u64 {
         self.link_epoch
     }
@@ -2051,7 +2071,7 @@ fn with_link_observations<R>(
     let observed: Vec<(&str, &Link, Option<String>)> = conn
         .links
         .iter()
-        .filter(|(pid, _)| !conn.resil.superseded.contains_key(pid.as_str()))
+        .filter(|(pid, _)| !conn.is_superseded(pid))
         .map(|(pid, l)| {
             (
                 pid.as_str(),
@@ -3569,6 +3589,8 @@ impl Conn {
         if old.is_some() {
             self.link_epoch += 1;
         }
+        // A supersession is about this link only: it ends with it.
+        self.resil.superseded.remove(pid);
         if let Some(l) = old.as_ref() {
             if let Some(t) = l.transport.as_ref() {
                 crate::recv::forget_control_writer(t);

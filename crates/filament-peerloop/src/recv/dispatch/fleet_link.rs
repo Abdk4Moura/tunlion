@@ -272,16 +272,54 @@ pub fn retire_superseded_daemon_links(
             )
         })
         .collect();
-    let moved = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub);
-    for old in &moved {
-        conn.resil.superseded.insert(old.clone(), proven.to_string());
-    }
-    if !moved.is_empty() {
-        // The route and placements are derived again without them.
-        conn.bump_link_epoch();
-    }
+    let moved: Vec<String> = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub)
+        .into_iter()
+        .filter(|old| supersede(conn, old, proven))
+        .collect();
     let retired = retire_quiet_superseded(conn, ridden);
     Superseded { moved, retired }
+}
+
+/// Mark link `old` superseded by the proven link `by` of the same device.
+/// THE list of what a superseded link keeps and what moves at the proof;
+/// returns whether it was marked (both links installed).
+///
+/// Keeps, until no session rides it (`retire_quiet_superseded`):
+/// - the link itself: its transport, peer connection and heartbeat verdict;
+/// - its L2 mux and every stream already on it (exec, shell, forward, mount);
+/// - a warm send registered on it, and a sync task on it (cancelled when the
+///   link is retired);
+/// - its access gate: the sessions on it stay gated by the link's own
+///   principal and the store, and a cut still drops it at once (Refused);
+/// - its L3 binding facts (`l3_verified`, `l3_seen`) and its L3 name entry:
+///   facts about that link's channel and the device's name and address, the
+///   same on both links; the route already passes the link by, and both go
+///   with the link;
+/// - its part in `list-warm` and `devices` online (`proven_peer`): online is
+///   about the device, which answers on it.
+///
+/// Moves to the replacement at the proof:
+/// - the overlay route and every new placement and reach: `Conn::is_superseded`
+///   takes it out of `with_link_observations` (route_link, warm placement,
+///   reach), and the link epoch moves so the route is derived again now;
+/// - its L3 datagram pump and its fleet state (pending, verified, standing,
+///   deferred offers, unlisted hellos): the receive loop ends and forgets
+///   them for every link in `Superseded::moved`.
+///
+/// A supersession names the exact link: its transport and the replacement's.
+/// A new link or transport on either pid is a link of its own, and the mark
+/// ends with the link (`Conn::unlink`).
+pub fn supersede(conn: &mut Conn, old: &str, by: &str) -> bool {
+    let (Some(transport_id), Some(by_transport_id)) =
+        (conn.links.get(old).map(|l| l.transport_id), conn.links.get(by).map(|l| l.transport_id))
+    else {
+        return false;
+    };
+    conn.resil
+        .superseded
+        .insert(old.to_string(), crate::conn::Supersession { transport_id, by: by.to_string(), by_transport_id });
+    conn.bump_link_epoch();
+    true
 }
 
 /// Retire each superseded daemon link that no session rides: make before
@@ -294,12 +332,14 @@ pub fn retire_superseded_daemon_links(
 /// The one decision for when a superseded link ends; called at every proof
 /// and on every upkeep pass. Returns the retired sids.
 pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec<String> {
-    let mut entries: Vec<(String, String)> =
-        conn.resil.superseded.iter().map(|(old, by)| (old.clone(), by.clone())).collect();
-    entries.sort();
+    let mut entries: Vec<(String, crate::conn::Supersession)> =
+        conn.resil.superseded.iter().map(|(old, s)| (old.clone(), s.clone())).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut retired = Vec::new();
-    for (old, by) in entries {
-        if !conn.links.contains_key(&old) || !conn.links.contains_key(&by) {
+    for (old, s) in entries {
+        let by = s.by.clone();
+        let replacement_here = conn.links.get(&by).is_some_and(|l| l.transport_id == s.by_transport_id);
+        if !conn.is_superseded(&old) || !replacement_here {
             conn.resil.superseded.remove(&old);
             conn.bump_link_epoch();
             continue;

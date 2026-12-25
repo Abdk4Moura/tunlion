@@ -13504,3 +13504,42 @@ async fn the_overlay_route_moves_to_the_replacement_at_proof_while_a_session_rid
     }
     assert_eq!(st.routed(&key), Some("new-1"), "the overlay route stayed on the superseded link the session keeps");
 }
+
+/// A link superseded by a proof is THAT link: a new link on the same pid (a
+/// new generation after a restart, a re-join or a rebuild) is not superseded.
+/// It carries the route and new placements, and the sweep never retires it.
+/// Keyed by pid alone, the mark outlived its link and the next generation on
+/// that pid was excluded from routing and retired as a replacement
+/// (pty-resume R1/R2, fuzz root-2 owned_join).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn a_new_link_on_a_superseded_pid_is_not_superseded() {
+    use crate::recv::dispatch::{retire_quiet_superseded, retire_superseded_daemon_links};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str| {
+        let mut l = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l.announced_device_pub = Some(key);
+        l
+    };
+    conn.links.insert("old-2".into(), link("old-2"));
+    conn.links.insert("new-2".into(), link("new-2"));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let ridden: std::collections::HashSet<String> = ["old-2".to_string()].into_iter().collect();
+    assert!(retire_superseded_daemon_links(&mut conn, "new-2", &key, &ridden).retired.is_empty(), "premise: kept for its session");
+    // That link ends, and a new link to the device opens on the same pid.
+    conn.drop_link("old-2", DropReason::Refused);
+    let mut fresh = link("old-2");
+    fresh.transport_id = crate::conn::next_transport_id();
+    conn.links.insert("old-2".into(), fresh);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let bound = |p: &str| (p == "old-2").then_some(key);
+    assert_eq!(l3_route_link(&conn, &key, &bound).as_deref(), Some("old-2"), "the new link on the pid was excluded as superseded");
+    let none = std::collections::HashSet::new();
+    assert!(retire_quiet_superseded(&mut conn, &none).is_empty(), "the new link on the pid was retired as superseded");
+    assert!(conn.links.contains_key("old-2"));
+}

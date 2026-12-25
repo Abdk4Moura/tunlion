@@ -33,10 +33,9 @@ pub struct ResilienceState {
     pub rescue_hold: SimHashMap<String, RescueHold>,
     /// Relay-rescue candidates kept as standbys (see `settle_rescue_holds`).
     pub rescue_parked: SimHashMap<String, (super::builds::BuiltPeer, Instant, bool)>,
-    /// Earlier daemon links a proven replacement superseded, each with the
-    /// link that superseded it: retired once no session rides them
-    /// (`recv::dispatch::retire_quiet_superseded`).
-    pub superseded: SimHashMap<String, String>,
+    /// Earlier daemon links a proven replacement superseded, by pid: the
+    /// exact links (`recv::dispatch::supersede`, `Conn::is_superseded`).
+    pub superseded: SimHashMap<String, crate::conn::Supersession>,
     /// P1 (GAP-4): peers this session has COMMITTED to the relay route after the
     /// direct ladder exhausted (rung d). Once a pid is in here, we stop dialing /
     /// answering direct-QUIC for it (the direct path is what just failed and would
