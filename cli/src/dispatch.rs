@@ -149,7 +149,7 @@ pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(Str
 /// directory empty (guard `a_look_leaves_a_fresh_directory_empty`).
 fn is_a_look(cmd: &Cmd) -> bool {
     match cmd {
-        Cmd::Status { .. } | Cmd::Grants | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
+        Cmd::Status { .. } | Cmd::Grants | Cmd::Rules | Cmd::Groups | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
         Cmd::Devices { action, .. } => action.is_none(),
         Cmd::Pending { action } => action.is_none(),
         Cmd::Owner { action } => action.is_none(),
@@ -1263,6 +1263,7 @@ pub(crate) async fn async_main() -> Result<()> {
             withdraw,
             nearby,
             expect_key,
+            groups,
         } => {
             // The inverse of minting lives on the verb that mints: `add` hands
             // out an invitation, `add --withdraw` takes it back.
@@ -1351,6 +1352,18 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 (None, f) => f,
             };
+            // Groups at join: only a device of yours is enrolled, so only it
+            // joins groups with its enrolment.
+            if !groups.is_empty() {
+                if matches!(for_.as_deref(), None | Some("person") | Some("runner") | Some("")) {
+                    return Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::Usage,
+                        "--group puts one of your devices in groups as it joins: give it with --for device and the group's name",
+                    ));
+                }
+                let groups = groups.iter().map(|g| crate::access_target::group_name(g)).collect::<Result<Vec<_>>>()?;
+                crate::pair_cmd::set_enrol_groups(groups);
+            }
             // A bare `add` offers an ordinary pair, which confers no lasting
             // access: there is no invitation to reuse. Refuse rather than
             // ignore the flag, because a silently single-use artifact is the
@@ -2172,15 +2185,20 @@ pub(crate) async fn async_main() -> Result<()> {
             doctor::doctor_cmd(&server, device.map(crate::device_names::DeviceAddr::new), watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
-        Cmd::Grant { from, verb, on, until, auth } => {
-            crate::grant_cmd::grant_cmd(from, verb, on, until, auth, ui_caps.json || cli.json, cli.yes).await
+        Cmd::Grant { from, verb, more, on, until, preview, auth } => {
+            crate::grant_cmd::grant_cmd(from, verb, more, on, until, preview, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Rules => crate::rules_cmd::rules_cmd(ui_caps.json || cli.json),
+        Cmd::Groups => crate::rules_cmd::groups_cmd(ui_caps.json || cli.json),
+        Cmd::Group { group, action, devices, preview, auth } => {
+            crate::rules_cmd::group_cmd(group, action, devices, preview, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
         Cmd::Revoke { grant, auth } => {
             crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Never { device, verb, off, auth } => {
-            crate::grant_cmd::never_cmd(device, verb, off, auth, ui_caps.json || cli.json, cli.yes).await
+        Cmd::Never { who, verb, more, on, off, preview, auth } => {
+            crate::grant_cmd::never_cmd(who, verb, more, on, off, preview, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Freeze { device, auth } => {
             crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await

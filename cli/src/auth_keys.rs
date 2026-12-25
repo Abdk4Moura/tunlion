@@ -279,6 +279,14 @@ pub(crate) async fn key_create_cmd(
     let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
     let root = *ps.store().root();
     let token = AuthKeyToken::generate(&root)?;
+    // The key names its groups by id: a group named here for the first time
+    // is made in the same signature.
+    let words = crate::access_target::Words::of(ps.store());
+    let mut group_ids: Vec<tunlion_objects::GroupId> =
+        groups.iter().map(|g| words.group_or_new(g)).collect::<Result<_>>()?;
+    group_ids.sort();
+    group_ids.dedup();
+    let makes = words.makes.take();
     let object = match &owned_name {
         Some(name) => Object::OwnedKey {
             key_id: token.key_id,
@@ -289,11 +297,20 @@ pub(crate) async fn key_create_cmd(
         None => Object::AuthKey {
             key_id: token.key_id,
             public: token.public_key()?,
-            groups: groups.clone(),
+            groups: group_ids,
             uses,
             expires: expires_at,
             ephemeral,
         },
+    };
+    let object = if makes.is_empty() {
+        object
+    } else {
+        let me = crate::overlay::overlay_pubkey_bytes()?;
+        let mut items: Vec<tunlion_objects::BatchItem> =
+            makes.into_iter().map(|o| tunlion_objects::BatchItem { queued_by: me, object: o }).collect();
+        items.push(tunlion_objects::BatchItem { queued_by: me, object });
+        Object::Batch { items }
     };
     // Without a terminal (`--json`, the desktop app) and with no proof
     // named on the command line, only the Secure Enclave key signs: it asks a
@@ -771,7 +788,7 @@ mod tests {
             ps.insert_signed(&sign(Object::AuthKey {
                 key_id: token.key_id,
                 public: token.public_key().unwrap(),
-                groups: vec!["ci".into()],
+                groups: vec![tunlion_objects::test_group("ci")],
                 uses: None,
                 expires: u64::MAX / 2,
                 ephemeral: false,

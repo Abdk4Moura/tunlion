@@ -1074,6 +1074,7 @@ pub(super) async fn manage_cold_link(
                     reason: v["reason"].as_str().unwrap_or("device revoked").to_string(),
                     code: v["code"].as_str().and_then(crate::refusal::Code::from_wire).or(Some(crate::refusal::Code::CertRevoked)),
                     as_name: None,
+                    rule: None,
                 };
                 let _ = tx.send(None);
                 match &fwd {

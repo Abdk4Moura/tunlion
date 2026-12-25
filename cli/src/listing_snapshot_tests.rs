@@ -74,7 +74,7 @@ pub(crate) fn fixture_with(
     ps.insert_signed(&by_phrase(Object::AuthKey {
         key_id: tok.key_id,
         public: tok.public_key().unwrap(),
-        groups: vec!["ci".into()],
+        groups: vec![tunlion_objects::test_group("ci")],
         uses: None,
         expires: now + 86_400,
         ephemeral: true,

@@ -744,12 +744,31 @@ fn verb() -> Option<String> {
     VERB.lock().ok().and_then(|v| v.clone())
 }
 
+/// The rule an access refusal of this command named: `Some(Some(name))` for
+/// the never that refused it, `Some(None)` for a refusal no rule allows (no
+/// grant), `None` when the command met no access refusal.
+static REFUSAL_RULE: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// Note the rule an access refusal named, for the `--json` envelope's
+/// `error.rule`.
+pub(crate) fn note_refusal_rule(rule: Option<String>) {
+    if let Ok(mut g) = REFUSAL_RULE.lock() {
+        *g = Some(rule);
+    }
+}
+
 /// The `--json` failure envelope: `{"ok":false,"verb":..,"error":{code,exit,message}}`.
+/// An access refusal adds `rule`: the never that refused it, or null.
 /// `detail` carries the raw error chain when it differs from the message.
 pub(crate) fn json_error(kind: ExitKind, message: &str, detail: Option<&str>) -> Value {
     let mut error = json!({ "code": kind.token(), "exit": kind.code(), "message": message });
     if let Some(d) = detail.filter(|d| *d != message) {
         error["detail"] = json!(d);
+    }
+    if kind == ExitKind::Denied {
+        if let Some(rule) = REFUSAL_RULE.lock().ok().and_then(|g| g.clone()) {
+            error["rule"] = json!(rule);
+        }
     }
     let mut v = json!({ "ok": false, "error": error });
     if let Some(verb) = verb() {

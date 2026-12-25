@@ -353,6 +353,8 @@ pub struct Refusal {
     /// When a grant the device held ended (UTC seconds), for a refusal that is
     /// the end of one: the fact the words say, as a value.
     pub ended_at: Option<u64>,
+    /// The never that refused it, by name (`tunlion rules` lists it).
+    pub rule: Option<String>,
 }
 
 /// Refusal codes an owner's approval can lift, so an ask is worth offering:
@@ -450,6 +452,7 @@ impl Refusal {
             as_name,
             reinvite: None,
             request: None,
+            rule: None,
             ended_at: None,
         }
     }
@@ -471,6 +474,7 @@ impl Refusal {
             as_name,
             reinvite,
             request: None,
+            rule: None,
             ended_at: Some(at),
         }
     }
@@ -516,6 +520,7 @@ impl Refusal {
         }
         let code = code_for_engine_reason(v.reason);
         let mut r = Refusal::new(code, as_name);
+        r.rule = v.rule.as_ref().map(crate::access_store::hash_id);
         r.reason = match code {
             // The canonical words stay first: initiators match on them. The
             // "not granted" and "revoked" sentences name the shell; any other
@@ -535,6 +540,9 @@ impl Refusal {
     /// Add the code and name to an outgoing refusal frame.
     pub fn annotate(&self, frame: &mut Value) {
         frame["code"] = json!(self.code.as_wire());
+        if let Some(rule) = &self.rule {
+            frame["rule"] = json!(rule);
+        }
         if let Some(n) = &self.as_name {
             frame["as"] = json!(n);
         }
@@ -584,12 +592,14 @@ pub struct Refused {
     pub reason: String,
     pub code: Option<Code>,
     pub as_name: Option<String>,
+    /// The never that refused it, by name, when the refusing device said.
+    pub rule: Option<String>,
 }
 
 impl Refused {
     /// Words with no typed code (a close that carried none).
     pub fn plain(reason: impl Into<String>) -> Refused {
-        Refused { reason: reason.into(), code: None, as_name: None }
+        Refused { reason: reason.into(), code: None, as_name: None, rule: None }
     }
 
     /// From a link-revoked frame (`reason` is the words); `None` for a frame
@@ -599,12 +609,13 @@ impl Refused {
             reason: frame["reason"].as_str().unwrap_or("this device was cut off").to_string(),
             code: frame["code"].as_str().and_then(Code::from_wire),
             as_name: frame["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            rule: frame["rule"].as_str().map(str::to_string),
         }
     }
 
     /// Words and their typed code, as a sender that knows the cause makes them.
     pub fn coded(reason: impl Into<String>, code: Code) -> Refused {
-        Refused { reason: reason.into(), code: Some(code), as_name: None }
+        Refused { reason: reason.into(), code: Some(code), as_name: None, rule: None }
     }
 
     /// From a close/refusal frame: `err` is the words, `code` and `as` the typed
@@ -615,6 +626,7 @@ impl Refused {
             reason: reason.to_string(),
             code: frame["code"].as_str().and_then(Code::from_wire),
             as_name: frame["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            rule: frame["rule"].as_str().map(str::to_string),
         })
     }
 }
@@ -629,6 +641,9 @@ impl Refused {
         if let Some(n) = &self.as_name {
             f["as"] = json!(n);
         }
+        if let Some(r) = &self.rule {
+            f["rule"] = json!(r);
+        }
         f
     }
 
@@ -639,6 +654,9 @@ impl Refused {
         }
         if let Some(n) = &self.as_name {
             reply["as"] = json!(n);
+        }
+        if let Some(r) = &self.rule {
+            reply["rule"] = json!(r);
         }
     }
 }

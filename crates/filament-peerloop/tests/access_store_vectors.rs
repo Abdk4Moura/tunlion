@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 47);
+    assert_eq!(objs.len(), 54);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -133,7 +133,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
         sign_as(Object::Enrol { device: dvps, until: None, name: None }, 1),
-        sign_as(Object::Tag { device: dvps, group: "laptops".into() }, 1),
+        sign_as(Object::Tag { device: dvps, group: [0x11; 16], nonce: [0; 16] }, 1),
         sign_as(
             Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
             11,
@@ -239,7 +239,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
             &sign_as(
                 Object::Grant(Grant { accounts: None,
                     intro: None,
-                    from: Grantee::Group("ci".into()),
+                    from: Grantee::Group(tunlion_objects::test_group("ci")),
                     verb: GrantVerb::Use(ObjVerb::Folders),
                     target: Target::Device(pop),
                     until: None,
@@ -460,8 +460,10 @@ fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
-        "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
+        "group" => Grantee::Group(tunlion_objects::test_group(a[1].as_str().unwrap())),
         "all" => Grantee::All,
+        "default" => Grantee::Default,
+        "pattern" => Grantee::Pattern(a[1].as_str().unwrap().to_string()),
         "mesh" => {
             let name = a[1].as_str().unwrap();
             match OWN_MESH.with(|m| m.get()) {
@@ -478,12 +480,14 @@ fn parse_target(v: &Json) -> Target {
     match a[0].as_str().unwrap() {
         "dev" => Target::Device(model_device_key(a[1].as_str().unwrap())),
         "all" => Target::All,
-        "group" => Target::Group(a[1].as_str().unwrap().to_string()),
+        "group" => Target::Group(tunlion_objects::test_group(a[1].as_str().unwrap())),
         "svc" => Target::Service(
             model_device_key(a[1].as_str().unwrap()),
             a[2].as_str().unwrap().to_string(),
         ),
-        "svcgroup" => Target::ServiceGroup(a[1].as_str().unwrap().to_string()),
+        "svcgroup" => Target::ServiceGroup(tunlion_objects::test_group(a[1].as_str().unwrap())),
+        "default" => Target::Default,
+        "pattern" => Target::Pattern(a[1].as_str().unwrap().to_string()),
         other => panic!("unexpected target {other}"),
     }
 }
@@ -518,14 +522,24 @@ fn model_service_port(dev: &str, svc: &str) -> u16 {
     }
 }
 
-fn sort_groups_cbor(mut gs: Vec<String>) -> Vec<String> {
-    gs.sort_by(|a, b| {
-        let ea = tunlion_objects::cbor::encode(&tunlion_objects::cbor::Value::Text(a.clone()));
-        let eb = tunlion_objects::cbor::encode(&tunlion_objects::cbor::Value::Text(b.clone()));
-        ea.cmp(&eb)
-    });
-    gs.dedup();
-    gs
+fn sort_groups_cbor(gs: Vec<String>) -> Vec<tunlion_objects::GroupId> {
+    let mut ids: Vec<tunlion_objects::GroupId> = gs.iter().map(|g| tunlion_objects::test_group(g)).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// The model names its groups by their ids (`laptops`, `servers`, `ci`,
+/// `media`): in the store each is made with that name, by the phrase.
+fn cast_group_makes() -> Vec<Vec<u8>> {
+    let (pk, kp) = model_signer("phrase");
+    ["laptops", "servers", "ci", "media"]
+        .iter()
+        .map(|g| {
+            let o = Object::GroupMake { group: tunlion_objects::test_group(g), name: g.to_string() };
+            Signed::sign(o, pk.clone(), |m| kp.sign(m).as_ref().to_vec()).encode()
+        })
+        .collect()
 }
 
 fn build_model_signed(v: &Json) -> Option<Signed> {
@@ -558,10 +572,12 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             Object::CredRm { key: target_pk, keep }
         }
         "mesh" => Object::Mesh { window: 24, until: Some(a[1].as_u64().unwrap()) },
+        // The model's NAMES: each of the cast is named by the owner as itself
+        // (what a name pattern matches besides group names).
         "enrol" => Object::Enrol {
             device: model_device_key(a[1].as_str().unwrap()),
             until: Some(a[2].as_u64().unwrap()),
-            name: None,
+            name: Some(a[1].as_str().unwrap().to_string()),
         },
         "remove" => Object::Remove { device: model_device_key(a[1].as_str().unwrap()) },
         "freeze" => Object::Freeze { device: model_device_key(a[1].as_str().unwrap()) },
@@ -571,12 +587,21 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
         }
         "tag" => Object::Tag {
             device: model_device_key(a[1].as_str().unwrap()),
-            group: a[2].as_str().unwrap().to_string(),
+            group: tunlion_objects::test_group(a[2].as_str().unwrap()),
+            nonce: tunlion_objects::test_group(a[3].as_str().unwrap()),
+        },
+        "untag" => Object::Untag {
+            device: model_device_key(a[1].as_str().unwrap()),
+            group: tunlion_objects::test_group(a[2].as_str().unwrap()),
+            of: match a[3].as_str() {
+                Some(n) => tunlion_objects::Ends::Tag(tunlion_objects::test_group(n)),
+                None => tunlion_objects::Ends::Key,
+            },
         },
         "svctag" => Object::SvcTag {
             device: model_device_key(a[1].as_str().unwrap()),
             service: a[2].as_str().unwrap().to_string(),
-            group: a[3].as_str().unwrap().to_string(),
+            group: tunlion_objects::test_group(a[3].as_str().unwrap()),
         },
         "link" => Object::Link {
             mesh: model_hash(a[1].as_str().unwrap()),
@@ -610,8 +635,9 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             Object::Revoke { grant: inner.hash() }
         }
         "never" => Object::Never {
-            device: model_device_key(a[1].as_str().unwrap()),
+            who: parse_grantee(&a[1]),
             verb: parse_obj_verb(a[2].as_str().unwrap()),
+            on: parse_target(&a[3]),
         },
         "exception" => Object::Exception {
             device: model_device_key(a[1].as_str().unwrap()),
@@ -771,11 +797,12 @@ fn access_vectors_replay_through_bridge_store() {
         let root = owner_fingerprint(&gen_pk);
         OWN_MESH.with(|m| m.set(Some(root)));
 
-        let raws: Vec<Vec<u8>> = objs
+        let mut raws: Vec<Vec<u8>> = objs
             .iter()
             .filter_map(build_model_signed)
             .map(|s| s.encode())
             .collect();
+        raws.extend(cast_group_makes());
         let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
         let mut store = Store::new(root);
         let _ = store.insert_many(&refs, &verifier);
@@ -868,11 +895,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 582, "expected all 582 vector rows replayed, got {replayed}");
+    assert_eq!(replayed, 724, "expected all 724 vector rows replayed, got {replayed}");
     assert_eq!(linked_mesh_checked, 43, "expected 43 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 39, "expected 39 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 151, "expected 151 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

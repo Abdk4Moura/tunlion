@@ -165,6 +165,98 @@ pub fn parse_device_id(s: &str) -> Option<DeviceKey> {
     raw.try_into().ok()
 }
 
+/// A group's id as the engine names it (32 hex characters).
+pub fn group_id(g: &tunlion_objects::GroupId) -> String {
+    hex::encode(g)
+}
+
+/// A group id from its 32 hex characters.
+pub fn parse_group_id(s: &str) -> Option<tunlion_objects::GroupId> {
+    hex::decode(s).ok()?.try_into().ok()
+}
+
+/// What a group is called now: the one naming record nothing replaces, or a
+/// dispute (two or more such records, until a rename replacing them all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupLabel {
+    Named(String),
+    Disputed(Vec<String>),
+}
+
+/// Each named group's label and the naming records nothing replaces (what a
+/// rename names as `prev`), from the `GroupMake`s and `GroupRename`s whose
+/// signer `counts` (top level, or batch items by their item names). A rename
+/// replaces every record it names; no clock or arrival order decides. Pure.
+pub fn group_labels(
+    store: &Store,
+    counts: impl Fn(&PublicKey) -> bool,
+) -> BTreeMap<tunlion_objects::GroupId, (GroupLabel, Vec<Hash>)> {
+    let mut recs: Vec<(Hash, tunlion_objects::GroupId, String, Vec<Hash>)> = Vec::new();
+    for (h, s) in store.iter() {
+        if !counts(&s.signer) {
+            continue;
+        }
+        let items: Vec<(Hash, &Object)> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| (Signed::item_name(&i.object, &s.signer), &i.object)).collect(),
+            o => vec![(*h, o)],
+        };
+        for (name_hash, o) in items {
+            match o {
+                Object::GroupMake { group, name } => recs.push((name_hash, *group, name.clone(), Vec::new())),
+                Object::GroupRename { group, prev, name } => recs.push((name_hash, *group, name.clone(), prev.clone())),
+                _ => {}
+            }
+        }
+    }
+    let replaced: BTreeSet<(tunlion_objects::GroupId, Hash)> =
+        recs.iter().flat_map(|(_, g, _, prev)| prev.iter().map(move |p| (*g, *p))).collect();
+    let mut heads: BTreeMap<tunlion_objects::GroupId, Vec<(Hash, String)>> = BTreeMap::new();
+    for (h, g, name, _) in &recs {
+        if !replaced.contains(&(*g, *h)) {
+            heads.entry(*g).or_default().push((*h, name.clone()));
+        }
+    }
+    heads
+        .into_iter()
+        .map(|(g, mut hs)| {
+            hs.sort();
+            hs.dedup();
+            let mut names: Vec<String> = hs.iter().map(|(_, n)| n.clone()).collect();
+            names.sort();
+            names.dedup();
+            let label = if hs.len() == 1 { GroupLabel::Named(names.remove(0)) } else { GroupLabel::Disputed(names) };
+            (g, (label, hs.into_iter().map(|(h, _)| h).collect()))
+        })
+        .collect()
+}
+
+/// Each group's name for display, as the live credentials in `engine` name
+/// it: its name, or every disputed name joined with " / ". Pure.
+pub fn group_display_names(store: &Store, engine: &Engine) -> BTreeMap<tunlion_objects::GroupId, String> {
+    group_labels(store, |pk| engine.cred_ok(&AccessSigner::Credential(cred_id(pk))))
+        .into_iter()
+        .map(|(g, (l, _))| {
+            (g, match l {
+                GroupLabel::Named(n) => n,
+                GroupLabel::Disputed(ns) => ns.join(" / "),
+            })
+        })
+        .collect()
+}
+
+/// A group for display: its name from `names`, else its short id. Pure.
+pub fn group_display(names: &BTreeMap<tunlion_objects::GroupId, String>, g: &tunlion_objects::GroupId) -> String {
+    names.get(g).cloned().unwrap_or_else(|| group_id(g)[..8].to_string())
+}
+
+/// [`group_display`] for a group the engine names by its hex id.
+pub fn group_display_hex(names: &BTreeMap<tunlion_objects::GroupId, String>, g: &str) -> String {
+    match parse_group_id(g) {
+        Some(id) => group_display(names, &id),
+        None => g.to_string(),
+    }
+}
+
 pub fn hash_id(h: &Hash) -> String {
     hex::encode(h)
 }
@@ -599,23 +691,123 @@ fn world_after(
             .collect(),
         departure_window: crate::test_hooks::ephemeral_unheard_secs().min(i64::MAX as u64) as i64,
         device_groups,
+        names: BTreeMap::new(),
+        group_names: BTreeMap::new(),
         listening: BTreeMap::new(),
         interfaces: BTreeMap::new(),
         overlays: Vec::new(),
         window: DEFAULT_FAIL_CLOSED_WINDOW,
     };
-    if !mesh_windows.is_empty() {
-        let probe = Engine::new(objects, local, &world, now.min(i64::MAX as u64) as i64);
-        if let Some(w) = mesh_windows
-            .into_iter()
-            .filter(|(signer, _)| probe.cred_ok(signer))
-            .map(|(_, w)| w.min(i64::MAX as u64) as i64)
-            .min()
-        {
-            world.window = w;
+    // A probe without names or the mesh's window: neither decides which
+    // credentials count, which is all it is asked.
+    let probe = Engine::new(objects, local, &world, now.min(i64::MAX as u64) as i64);
+    let window = mesh_windows
+        .into_iter()
+        .filter(|(signer, _)| probe.cred_ok(signer))
+        .map(|(_, w)| w.min(i64::MAX as u64) as i64)
+        .min();
+    let names = signed_names(store, &probe);
+    let counts = |pk: &PublicKey| probe.cred_ok(&AccessSigner::Credential(cred_id(pk)));
+    let group_names = group_labels(store, counts)
+        .into_iter()
+        .filter_map(|(g, (label, _))| match label {
+            GroupLabel::Named(n) => Some((group_id(&g), n)),
+            GroupLabel::Disputed(_) => None,
+        })
+        .collect();
+    if let Some(w) = window {
+        world.window = w;
+    }
+    world.names = names;
+    world.group_names = group_names;
+    world
+}
+
+/// The bridge of `store`, at the effective time, with `extra` added as if a
+/// live owner credential had signed them: what a preview of owner-proof
+/// changes decides from, before anything is signed. `None` when no owner
+/// credential counts here (nothing could sign them). The objects are
+/// converted exactly as held ones are.
+pub fn bridge_with(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+    extra: &[Object],
+) -> Option<(BridgeOutput, u64)> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let mut b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    if extra.is_empty() {
+        return Some((b, now));
+    }
+    let creds = credential_keys(store);
+    let signer = {
+        let e = b.engine(now);
+        creds.iter().find(|pk| e.cred_ok(&AccessSigner::Credential(cred_id(pk))))?.clone()
+    };
+    let accepted = BTreeSet::new();
+    let mut windows = Vec::new();
+    for o in extra {
+        match o {
+            // A name as it will be: a rename replaces every record that names
+            // the group now, so it is the group's one name.
+            Object::GroupMake { group, name } | Object::GroupRename { group, name, .. } => {
+                b.world.group_names.insert(group_id(group), name.clone());
+            }
+            _ => {
+                let converted =
+                    convert_object(store, o, &signer, &creds, &mut b.world.device_groups, &mut windows, &accepted, None)?;
+                b.objects.push(converted);
+            }
         }
     }
-    world
+    Some((b, now))
+}
+
+/// The owner-given name of each device, from the `Enrol`s and `Rename`s a live
+/// credential signed (at the top level or in a batch) and the names owned keys
+/// gave: what a name pattern in a rule matches. The rule of
+/// [`owner_given_names`], over signers that count in `engine`.
+fn signed_names(store: &Store, engine: &Engine) -> BTreeMap<String, String> {
+    let counts = |pk: &PublicKey| engine.cred_ok(&AccessSigner::Credential(cred_id(pk)));
+    let mut enrols = Vec::new();
+    let mut renames = Vec::new();
+    let mut devices = BTreeSet::new();
+    for (h, s) in store.iter() {
+        if !counts(&s.signer) {
+            continue;
+        }
+        let items: Vec<&Object> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| &i.object).collect(),
+            o => vec![o],
+        };
+        for o in items {
+            match o {
+                Object::Enrol { device, name, .. } => {
+                    devices.insert(*device);
+                    if let Some(n) = name {
+                        enrols.push((*h, *device, n.clone()));
+                    }
+                }
+                Object::Rename { device, name, at } => {
+                    devices.insert(*device);
+                    renames.push((*h, *device, name.clone(), *at));
+                }
+                _ => {}
+            }
+        }
+    }
+    let enrolled: Vec<DeviceKey> = devices.into_iter().collect();
+    let mut names = given_names(&enrolled, enrols, renames);
+    let owned: Vec<(DeviceKey, String, u64)> = store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, at, .. } => engine.owned_name(&device_id(device)).map(|n| (*device, n.clone(), *at)),
+            _ => None,
+        })
+        .collect();
+    owned_key_names(&mut names, owned, &BTreeSet::new());
+    names.into_iter().map(|(k, v)| (device_id(&k), v)).collect()
 }
 
 fn signer_for(pk: &PublicKey, kind: Kind, creds: &BTreeSet<PublicKey>) -> Option<AccessSigner> {
@@ -636,7 +828,7 @@ fn to_time(t: Option<Time>) -> i64 {
     t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(FOREVER)
 }
 
-fn convert_verb(v: Verb) -> AccessVerb {
+pub fn convert_verb(v: Verb) -> AccessVerb {
     match v {
         Verb::Files => AccessVerb::Files,
         Verb::Folders => AccessVerb::Folders,
@@ -648,12 +840,14 @@ fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
     AccessPrefix::new(p.addr(), p.len())
 }
 
-fn convert_grantee(g: &Grantee) -> AccessGrantee {
+pub fn convert_grantee(g: &Grantee) -> AccessGrantee {
     match g {
         Grantee::Device(dk) => AccessGrantee::Device(device_id(dk)),
-        Grantee::Group(name) => AccessGrantee::Group(name.clone()),
+        Grantee::Group(g) => AccessGrantee::Group(group_id(g)),
         Grantee::All => AccessGrantee::All,
         Grantee::Mesh(h) => AccessGrantee::Mesh(hash_id(h)),
+        Grantee::Default => AccessGrantee::Default,
+        Grantee::Pattern(p) => AccessGrantee::Pattern(p.clone()),
     }
 }
 
@@ -664,13 +858,15 @@ fn convert_accounts(a: &tunlion_objects::Accounts) -> tunlion_access::Accounts {
     }
 }
 
-fn convert_target(t: &Target) -> AccessTarget {
+pub fn convert_target(t: &Target) -> AccessTarget {
     match t {
         Target::Device(dk) => AccessTarget::Device(device_id(dk)),
         Target::All => AccessTarget::All,
-        Target::Group(name) => AccessTarget::Group(name.clone()),
+        Target::Group(g) => AccessTarget::Group(group_id(g)),
         Target::Service(dk, svc) => AccessTarget::Service(device_id(dk), svc.clone()),
-        Target::ServiceGroup(name) => AccessTarget::ServiceGroup(name.clone()),
+        Target::ServiceGroup(g) => AccessTarget::ServiceGroup(group_id(g)),
+        Target::Default => AccessTarget::Default,
+        Target::Pattern(p) => AccessTarget::Pattern(p.clone()),
     }
 }
 
@@ -760,6 +956,15 @@ fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Op
     }
 }
 
+/// The never a revoke names: a held never, or a never item of a held batch
+/// (by its item name), as signed by its signer.
+fn resolve_never(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessObject> {
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Never { who, verb, on } = object else { return None };
+    let signer = signer_for(signer_pk, Kind::Never, creds)?;
+    Some(AccessObject::Never { who: convert_grantee(who), verb: convert_verb(*verb), on: convert_target(on), signer })
+}
+
 /// A redeem's proof under one auth key's public key: an Ed25519 check,
 /// made once per process for the same bytes. The answer is a fact about
 /// immutable inputs (the key, the signed message, the proof), and every
@@ -837,20 +1042,27 @@ fn convert_object(
             freeze: resolve_freeze(store, freeze, creds)?,
             signer,
         }),
-        Object::Tag { device, group } => {
-            device_groups.insert(group.clone());
-            Some(AccessObject::Tag {
-                device: device_id(device),
-                group: group.clone(),
-                signer,
-            })
+        Object::Tag { device, group, nonce } => {
+            device_groups.insert(group_id(group));
+            Some(AccessObject::Tag { device: device_id(device), group: group_id(group), nonce: hex::encode(nonce), signer })
+        }
+        Object::Untag { device, group, of } => {
+            device_groups.insert(group_id(group));
+            let of = match of {
+                tunlion_objects::Ends::Tag(n) => Some(hex::encode(n)),
+                tunlion_objects::Ends::Key => None,
+            };
+            Some(AccessObject::Untag { device: device_id(device), group: group_id(group), of, signer })
         }
         Object::SvcTag { device, service, group } => Some(AccessObject::SvcTag {
             device: device_id(device),
             service: service.clone(),
-            group: group.clone(),
+            group: group_id(group),
             signer,
         }),
+        // A group's name is a label the bridge reads (`group_labels`), never
+        // authority: the engine sees ids.
+        Object::GroupMake { .. } | Object::GroupRename { .. } => None,
         // A name is never authority: the engine never sees it.
         Object::MeshName { .. } | Object::Rename { .. } => None,
         Object::Link { mesh, until, .. } => Some(AccessObject::Link {
@@ -874,13 +1086,17 @@ fn convert_object(
         Object::Revoke { grant } => Some(AccessObject::Revoke {
             of: match resolve_grant(store, grant, creds) {
                 Some(g) => Revoked::Grant(g),
-                None => Revoked::Allowance(resolve_allowance(store, grant, creds)?),
+                None => match resolve_allowance(store, grant, creds) {
+                    Some(a) => Revoked::Allowance(a),
+                    None => Revoked::Never(Box::new(resolve_never(store, grant, creds)?)),
+                },
             },
             signer,
         }),
-        Object::Never { device, verb } => Some(AccessObject::Never {
-            device: device_id(device),
+        Object::Never { who, verb, on } => Some(AccessObject::Never {
+            who: convert_grantee(who),
             verb: convert_verb(*verb),
+            on: convert_target(on),
             signer,
         }),
         Object::Exception { device, subject, verb, until } => {
@@ -888,11 +1104,11 @@ fn convert_object(
         }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } => {
             for g in groups {
-                device_groups.insert(g.clone());
+                device_groups.insert(group_id(g));
             }
             Some(AccessObject::AuthKey {
                 key_id: key_id_str(key_id),
-                groups: groups.clone(),
+                groups: groups.iter().map(group_id).collect(),
                 uses: uses.map(|u| u.min(u32::MAX as u64) as u32),
                 expires: to_time(Some(*expires)),
                 ephemeral: *ephemeral,
@@ -951,6 +1167,14 @@ fn convert_object(
                 // batch are refused at Store::insert, and this guards again.
                 if matches!(item, Object::Genesis { .. } | Object::CredAdd { .. } | Object::CredRm { .. }) {
                     return None;
+                }
+                // A name is a label the bridge reads, never an engine object:
+                // it is no reason to drop what it was signed with.
+                if matches!(
+                    item,
+                    Object::GroupMake { .. } | Object::GroupRename { .. } | Object::Rename { .. } | Object::MeshName { .. }
+                ) {
+                    continue;
                 }
                 // All-or-nothing (A11): if any item cannot convert yet (e.g. a
                 // Revoke/Unfreeze whose target has not arrived), stage side
@@ -1075,7 +1299,7 @@ fn mesh_members_with_self(
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let member = |d: &DeviceKey| {
         let id = device_id(d);
-        engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_join(&id).is_some() && engine.in_mesh(&id)))
+        engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_until(&id).is_some() && engine.in_mesh(&id)))
     };
     if !member(me) {
         return (false, BTreeSet::new());
@@ -2068,9 +2292,11 @@ fn scope_of(g: &Grant) -> Option<Scope> {
 fn grantee_id(g: &Grantee) -> String {
     match g {
         Grantee::Device(d) => device_id(d),
-        Grantee::Group(name) => format!("group:{name}"),
+        Grantee::Group(g) => format!("group:{}", group_id(g)),
         Grantee::All => "all".into(),
         Grantee::Mesh(h) => format!("mesh:{}", hash_id(h)),
+        Grantee::Default => "@default".into(),
+        Grantee::Pattern(p) => format!("pattern:{p}"),
     }
 }
 
@@ -2078,9 +2304,11 @@ fn target_id(t: &Target) -> String {
     match t {
         Target::Device(d) => device_id(d),
         Target::All => "all".into(),
-        Target::Group(name) => format!("group:{name}"),
+        Target::Group(g) => format!("group:{}", group_id(g)),
         Target::Service(d, service) => format!("service:{}:{service}", device_id(d)),
-        Target::ServiceGroup(name) => format!("services:{name}"),
+        Target::ServiceGroup(g) => format!("services:{}", group_id(g)),
+        Target::Default => "@default".into(),
+        Target::Pattern(p) => format!("pattern:{p}"),
     }
 }
 
@@ -2526,7 +2754,7 @@ fn redeemed_by(store: &Store, key_id: &KeyId, peer: &DeviceKey) -> bool {
 }
 
 /// The groups of the auth keys `peer` redeemed. Pure.
-fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<String> {
+fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<tunlion_objects::GroupId> {
     store
         .of_kind(Kind::AuthKey)
         .filter_map(|(_, s)| match &s.object {
@@ -2613,7 +2841,7 @@ fn scope_by_engine(engine: &Engine, peer: &DeviceKey) -> GossipPeerScope {
     let pid = device_id(peer);
     if engine.owner_enrolled(&pid) {
         GossipPeerScope::OwnerEnrolled
-    } else if engine.key_join(&pid).is_some() && engine.in_mesh(&pid) {
+    } else if engine.key_until(&pid).is_some() && engine.in_mesh(&pid) {
         GossipPeerScope::KeyJoined(*peer)
     } else {
         GossipPeerScope::Outsider(*peer)
@@ -6492,7 +6720,7 @@ mod tests {
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: tunlion_objects::test_group("touched"), nonce: [0; 16] }, 0x01)).unwrap();
             let shell = Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
@@ -6504,13 +6732,13 @@ mod tests {
             ps.insert_signed(&granted).unwrap();
             ps.insert_signed(&by_passkey(Object::Revoke { grant: granted.hash() }, 0x01)).unwrap();
             ps.insert_signed(&by_passkey(Object::Grant(Grant { verb: GrantVerb::Use(Verb::Files), ..shell }), 0x01)).unwrap();
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into() }, 0x05)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: tunlion_objects::test_group("verified"), nonce: [0; 16] }, 0x05)).unwrap();
         }
         let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
 
         // The current policy (UV required) opens it, without the touch-only tag.
         let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
-        let groups: Vec<String> = ps
+        let groups: Vec<tunlion_objects::GroupId> = ps
             .store()
             .of_kind(Kind::Tag)
             .filter_map(|(_, s)| match &s.object {
@@ -6518,7 +6746,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(groups, ["verified"], "the touch-only tag is ignored, the verified one kept");
+        assert_eq!(groups, [tunlion_objects::test_group("verified")], "the touch-only tag is ignored, the verified one kept");
         assert_eq!(ps.store().of_kind(Kind::Revoke).count(), 1, "the touch-only revocation still stands");
         let grants: Vec<GrantVerb> = ps
             .store()
@@ -6786,13 +7014,13 @@ mod tests {
         .unwrap();
         assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is a primary device");
         assert_eq!(shell(&ps), (true, Reason::Grant), "a primary device takes a shell grant like any device");
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into() })).unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into() })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: tunlion_objects::test_group("owners"), nonce: [0; 16] })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: tunlion_objects::test_group("others"), nonce: [0; 16] })).unwrap();
         let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
         let engine = Engine::new(&b.objects, &b.local, &b.world, 2500);
         assert!(engine.target_has_owner_device(&tunlion_access::Target::All));
-        assert!(engine.target_has_owner_device(&tunlion_access::Target::Group("owners".into())));
-        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Group("others".into())));
+        assert!(engine.target_has_owner_device(&tunlion_access::Target::Group(group_id(&tunlion_objects::test_group("owners")))));
+        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Group(group_id(&tunlion_objects::test_group("others")))));
         assert!(!engine.target_has_owner_device(&tunlion_access::Target::Device(device_id(&mac))));
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -7065,19 +7293,19 @@ mod tests {
             .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None, name: None }))
             .unwrap();
         pstore
-            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: mac_dev, group: "laptops".into() }))
+            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: mac_dev, group: tunlion_objects::test_group("laptops"), nonce: [0; 16] }))
             .unwrap();
         pstore
-            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: srv_dev, group: "servers".into() }))
+            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: srv_dev, group: tunlion_objects::test_group("servers"), nonce: [0; 16] }))
             .unwrap();
 
         let shell_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant { accounts: None,
                 intro: None,
-                from: Grantee::Group("laptops".into()),
+                from: Grantee::Group(tunlion_objects::test_group("laptops")),
                 verb: GrantVerb::Use(Verb::Shell),
-                target: Target::Group("servers".into()),
+                target: Target::Group(tunlion_objects::test_group("servers")),
                 until: None,
             }),
         );
@@ -7120,7 +7348,7 @@ mod tests {
                 Object::AuthKey {
                     key_id,
                     public: ak_pub,
-                    groups: vec!["ci".into()],
+                    groups: vec![tunlion_objects::test_group("ci")],
                     uses: Some(1),
                     expires: 10_000,
                     ephemeral: false,
@@ -7146,7 +7374,7 @@ mod tests {
                 &srv_kp,
                 Object::Grant(Grant { accounts: None,
                     intro: None,
-                    from: Grantee::Group("ci".into()),
+                    from: Grantee::Group(tunlion_objects::test_group("ci")),
                     verb: GrantVerb::Connect,
                     target: Target::Service(srv_dev, "metrics".into()),
                     until: None,
@@ -7184,7 +7412,7 @@ mod tests {
 
         // Never blocks shell, then an allowance overrides it until its end.
         pstore
-            .insert_signed(&sign_phrase(&phrase, Object::Never { device: srv_dev, verb: Verb::Shell }))
+            .insert_signed(&sign_phrase(&phrase, Object::Never { who: tunlion_objects::Grantee::All, verb: Verb::Shell, on: tunlion_objects::Target::Device(srv_dev) }))
             .unwrap();
         let b2 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
         let eng2 = Engine::new(&b2.objects, &b2.local, &b2.world, 2500);
@@ -7468,7 +7696,7 @@ mod tests {
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
             sign_phrase(&phrase, Object::Enrol { device: dev(0), until: None, name: None }),
             sign_phrase(&phrase, Object::Enrol { device: dev(1), until: None, name: None }),
-            sign_phrase(&phrase, Object::AuthKey { key_id: grp_id, public: grp_pub, groups: vec!["g".into()], uses: None, expires: 10_000, ephemeral: false }),
+            sign_phrase(&phrase, Object::AuthKey { key_id: grp_id, public: grp_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false }),
             sign_phrase(&phrase, Object::OwnedKey { key_id: own_id, public: own_pub, name: "owned".into(), expires: 10_000 }),
             redeem(&grp_kp, grp_id, dev(2)),
             redeem(&own_kp, own_id, dev(3)),
@@ -7815,7 +8043,7 @@ mod tests {
             Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
         );
         let key = |key_id, public, group: &str| {
-            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![group.into()] })
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group(group)] })
         };
         let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
             let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
@@ -7860,7 +8088,7 @@ mod tests {
         );
         let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
         let key = |key_id, public| {
-            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec!["g".into()] })
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("g")] })
         };
         let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
             let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
@@ -7928,7 +8156,7 @@ mod tests {
         // b joined with a group key, admitted by c: a key member.
         let (gk_kp, gk_pub) = gen_ed25519();
         let gk_id: KeyId = [0x51; 8];
-        let group_key = sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec!["g".into()], uses: None, expires: 10_000, ephemeral: false });
+        let group_key = sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false });
         let proof: [u8; 64] = gk_kp.sign(&redeem_bytes(&gk_id, &b_dev, 1, 50)).as_ref().try_into().unwrap();
         let joined = sign_ed(&_c_kp, Object::Redeem { key_id: gk_id, device: b_dev, nonce: 1, at: 50, proof });
         let open = |tag: &str| {
@@ -8037,7 +8265,7 @@ mod tests {
         // says never advances A's last_heard.
         let (gk_kp, gk_pub) = gen_ed25519();
         let gk_id: KeyId = [0x52; 8];
-        a.insert_signed(&sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec!["g".into()], uses: None, expires: 10_000, ephemeral: false }))
+        a.insert_signed(&sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false }))
             .unwrap();
         let proof: [u8; 64] = gk_kp.sign(&redeem_bytes(&gk_id, &c_dev, 1, 50)).as_ref().try_into().unwrap();
         a.insert_signed(&sign_ed(&a_kp, Object::Redeem { key_id: gk_id, device: c_dev, nonce: 1, at: 50, proof })).unwrap();
@@ -8861,7 +9089,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: a_dev, group: "servers".into() }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: a_dev, group: tunlion_objects::test_group("servers"), nonce: [0; 16] }))
             .unwrap();
         ps.insert_signed(&sign_ed(&a_kp, Object::Pair { subject: outsider_dev, until: Some(9000), introduced_by: None }))
             .unwrap();
@@ -8961,7 +9189,7 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "ci".into() } },
+                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: tunlion_objects::test_group("ci"), nonce: [0; 16] } },
                     BatchItem { queued_by: a_dev, object: Object::Revoke { grant: missing_grant } },
                 ],
             },
@@ -8991,15 +9219,15 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "late-ci".into() } },
+                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: tunlion_objects::test_group("late-ci"), nonce: [0; 16] } },
                     BatchItem { queued_by: a_dev, object: Object::Revoke { grant: grant_hash } },
                 ],
             },
         ))
         .unwrap();
-        assert!(!ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
+        assert!(!ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains(&group_id(&tunlion_objects::test_group("late-ci"))));
         ps.insert_signed(&real_grant).unwrap();
-        assert!(ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
+        assert!(ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains(&group_id(&tunlion_objects::test_group("late-ci"))));
     }
 
     /// A device enrolled only by an owner key held on a device that is then
@@ -9033,7 +9261,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
             }),
             sign_ed(&okmac_kp, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
             }),
         ] {
             ps.insert_signed(&o).unwrap();
@@ -9116,7 +9344,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
             }),
             sign_ed(&okmac_kp, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
             }),
         ] {
             ps2.insert_signed(&o).unwrap();
@@ -9169,7 +9397,7 @@ mod tests {
             // the guest's enrolment ends at 60; the clock below is 100
             sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60), name: None }),
             sign_phrase(&phrase, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
             }),
         ] {
             ps.insert_signed(&o).unwrap();
@@ -9756,7 +9984,7 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: "laptops".into() } },
+                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: tunlion_objects::test_group("laptops"), nonce: [0; 16] } },
                     BatchItem { queued_by: srv, object: Object::Grant(shell.clone()) },
                 ],
             },
@@ -9777,7 +10005,7 @@ mod tests {
             Object::Batch {
                 items: vec![
                     BatchItem { queued_by: phone, object: Object::Freeze { device: mac } },
-                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: "x".into() } },
+                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: tunlion_objects::test_group("x"), nonce: [0; 16] } },
                 ],
             },
         );

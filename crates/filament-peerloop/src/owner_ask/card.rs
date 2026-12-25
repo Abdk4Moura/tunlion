@@ -349,14 +349,24 @@ impl Words<'_, '_> {
             Object::AuthKey { groups, uses, expires, .. } => {
                 // Every group as signed, or no card: a group is never dropped
                 // or rewritten while it stays in the signed object.
-                if groups.is_empty() || !groups.iter().all(|g| shows_as_signed(g)) {
+                // Each group by the one clean name this store settles for it,
+                // else by its id as signed: never a guess, never dropped.
+                if groups.is_empty() {
                     return Err(NotShown::Unsupported);
                 }
+                let labels = crate::access_store::group_labels(self.view.store, |_| true);
+                let named: Vec<String> = groups
+                    .iter()
+                    .map(|g| match labels.get(g) {
+                        Some((crate::access_store::GroupLabel::Named(n), _)) if shows_as_signed(n) => n.clone(),
+                        _ => format!("group {}", &crate::access_store::group_id(g)[..8]),
+                    })
+                    .collect();
                 let uses = match uses {
                     Some(n) => format!("{n} use{}", if *n == 1 { "" } else { "s" }),
                     None => "reusable".to_string(),
                 };
-                let shown: Vec<String> = groups.iter().map(|g| isolate(g)).collect();
+                let shown: Vec<String> = named.iter().map(|g| isolate(g)).collect();
                 let line = format!("For {}, {uses}, until {}", shown.join(", "), self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
@@ -595,12 +605,17 @@ mod tests {
             let k = Object::AuthKey {
                 key_id: [1; 8],
                 public: [2; 32],
-                groups: vec!["build".into(), label.into()],
+                groups: vec![tunlion_objects::test_group("build"), tunlion_objects::test_group(label)],
                 uses: Some(1),
                 expires: THU_1535,
                 ephemeral: false,
             };
-            assert_eq!(card(&ask(k)), Err(NotShown::Unsupported), "group {label:?}");
+            // A group is signed by its id: the card names it by the name this
+            // store settles for it, else by that id, and never shows words
+            // the signed object does not hold.
+            let shown = card(&ask(k)).expect("a key shows by its groups' ids").detail.join(" ");
+            assert!(shown.starts_with("For group "), "{shown}");
+            assert!(label.is_empty() || !shown.contains(label), "group {label:?}: {shown}");
         }
         // A plain label still shows, word for word.
         assert_eq!(card(&ask(cred(Some(ASKER)))).unwrap().title, "Add an owner key on work-laptop: Touch ID");
@@ -622,6 +637,9 @@ mod tests {
     }
 
     fn table2() -> Vec<(&'static str, Signed, Result<AskCardText, NotShown>)> {
+        // A group this store has no name for shows by its id, as signed.
+        let short = |n: &str| crate::access_store::group_id(&tunlion_objects::test_group(n))[..8].to_string();
+        let key_line = format!("For group {}, group {}, 1 use, until Thu 10 Dec 15:35", short("build"), short("ci"));
         let freeze_until = "This is final: to use \"Mac mini\" (44444444) again, you add it back as a new device.";
         vec![
             (
@@ -685,12 +703,12 @@ mod tests {
                 ask(Object::AuthKey {
                     key_id: [1; 8],
                     public: [2; 32],
-                    groups: vec!["build".into(), "ci".into()],
+                    groups: vec![tunlion_objects::test_group("build"), tunlion_objects::test_group("ci")],
                     uses: Some(1),
                     expires: THU_1535,
                     ephemeral: false,
                 }),
-                golden("Make a join key", &["For build, ci, 1 use, until Thu 10 Dec 15:35"], None),
+                golden("Make a join key", &[&key_line], None),
             ),
             (
                 "batch of two",
