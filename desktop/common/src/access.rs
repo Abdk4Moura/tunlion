@@ -1,0 +1,824 @@
+//! Rules and groups as the window shows them, read from the CLI's
+//! `rules --json`, `groups --json` and `--preview --json` (the access brief,
+//! section 6; fixtures in docs/access-contract). Nothing here works out who a
+//! selector matches: every match list is the CLI's, computed by the one
+//! membership function in the core. This only turns those lists into words
+//! and builds the argv the window runs.
+//!
+//! Pure, so it is tested here.
+
+use serde::Serialize;
+use serde_json::Value;
+
+/// One side of a rule: `{"type": "group", "name": "servers"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sel {
+    /// device, group, all, default, pattern, mesh, service, service_group.
+    pub kind: String,
+    pub name: String,
+    /// A service's name (`jellyfin`), for `service` only.
+    pub service: String,
+}
+
+impl Sel {
+    pub fn of(v: &Value) -> Sel {
+        let s = |k: &str| crate::safe_text(v[k].as_str().unwrap_or_default());
+        Sel { kind: s("type"), name: s("name"), service: s("service") }
+    }
+
+    pub fn all() -> Sel {
+        Sel { kind: "all".into(), ..Sel::default() }
+    }
+
+    pub fn default_set() -> Sel {
+        Sel { kind: "default".into(), ..Sel::default() }
+    }
+
+    pub fn named(kind: &str, name: &str) -> Sel {
+        Sel { kind: kind.into(), name: name.into(), service: String::new() }
+    }
+
+    /// As a rule's sentence shows it: `@all`, `@default`, `servers`,
+    /// `web-*`, `jellyfin on nas`.
+    pub fn word(&self) -> String {
+        match self.kind.as_str() {
+            "all" => "@all".into(),
+            "default" => "@default".into(),
+            "service" if !self.service.is_empty() => format!("{} on {}", self.service, self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// As the CLI takes it on the command line (section 5): `@all` (never a
+    /// bare `*`, which a shell would expand), `@default`, or the name.
+    pub fn arg(&self) -> String {
+        match self.kind.as_str() {
+            "all" => "@all".into(),
+            "default" => "@default".into(),
+            "service" if !self.service.is_empty() => format!("{}/{}", self.name, self.service),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// The kind, as a picker labels it: "laptops (group)".
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "all" => "@all (everyone)".into(),
+            "default" => "@default (ungrouped)".into(),
+            "group" => format!("{} (group)", self.name),
+            "pattern" => format!("{} (pattern)", self.name),
+            "device" => format!("{} (device)", self.name),
+            _ => self.word(),
+        }
+    }
+
+    /// A set tunlion computes, or a pattern: its matches are named in the
+    /// row, as the design draws `web-1, web-2 → pop-os`.
+    fn names_shown(&self) -> bool {
+        matches!(self.kind.as_str(), "pattern" | "default")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// What `revoke` (and `pending confirm`) takes.
+    pub name: String,
+    pub never: bool,
+    pub who: Sel,
+    pub verb: String,
+    pub on: Sel,
+    /// Unix seconds; None: until revoked.
+    pub until: Option<u64>,
+    pub who_matches: Vec<String>,
+    pub on_matches: Vec<String>,
+    /// Never-rules that cut this grant now, by name.
+    pub overridden_by: Vec<String>,
+    pub sentence: String,
+    pub signed_by: String,
+    /// counts, queued, ended, revoked.
+    pub state: String,
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(crate::safe_text)).collect()
+}
+
+/// `rules --json`. None: the CLI has no such command, or said no.
+pub fn rules(v: &Value) -> Option<Vec<Rule>> {
+    if v["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    Some(
+        v["rules"]
+            .as_array()?
+            .iter()
+            .filter_map(|r| {
+                Some(Rule {
+                    name: r["name"].as_str()?.to_string(),
+                    never: r["kind"].as_str() == Some("never"),
+                    who: Sel::of(&r["who"]),
+                    verb: r["verb"].as_str()?.to_string(),
+                    on: Sel::of(&r["on"]),
+                    until: r["until"].as_u64(),
+                    who_matches: names(&r["who_matches"]),
+                    on_matches: names(&r["on_matches"]),
+                    overridden_by: names(&r["overridden_by"]),
+                    sentence: crate::clean_line(r["sentence"].as_str().unwrap_or_default()),
+                    signed_by: r["signed_by"].as_str().unwrap_or_default().to_string(),
+                    state: r["state"].as_str().unwrap_or("counts").to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub name: String,
+    pub kind: String,
+    /// @default and @all: tunlion computes them; read-only.
+    pub computed: bool,
+    pub members: Vec<String>,
+    /// The rules that name it, by name.
+    pub rules: Vec<String>,
+}
+
+/// `groups --json`. None: the CLI has no such command, or said no.
+pub fn groups(v: &Value) -> Option<Vec<Group>> {
+    if v["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    Some(
+        v["groups"]
+            .as_array()?
+            .iter()
+            .filter_map(|g| {
+                let name = g["name"].as_str()?.to_string();
+                Some(Group {
+                    computed: g["computed"].as_bool().unwrap_or(name.starts_with('@')),
+                    name,
+                    kind: g["kind"].as_str().unwrap_or("devices").to_string(),
+                    members: names(&g["members"]),
+                    rules: names(&g["rules"]),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// One device gaining or losing one verb on one device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub device: String,
+    pub on: String,
+    pub verb: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Preview {
+    pub gains: Vec<Change>,
+    pub loses: Vec<Change>,
+    pub sentence: String,
+    /// What the new rule's sides match now, when the CLI says (optional).
+    pub who_matches: Option<Vec<String>>,
+    pub on_matches: Option<Vec<String>>,
+}
+
+/// The CLI's own sentence for a refusal, or a plain one.
+pub fn refusal(v: &Value) -> String {
+    v.pointer("/error/message").and_then(Value::as_str).map(crate::clean_line).unwrap_or_else(|| "tunlion could not work out the effect.".into())
+}
+
+/// `... --preview --json`: the effect, or why there is none.
+pub fn preview(v: &Value) -> Result<Preview, String> {
+    if v["ok"].as_bool() != Some(true) {
+        return Err(refusal(v));
+    }
+    let ch = |k: &str| -> Vec<Change> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| Some(Change { device: c["device"].as_str()?.into(), on: c["on"].as_str()?.into(), verb: c["verb"].as_str()?.into() }))
+            .collect()
+    };
+    let opt = |k: &str| v.get(k).filter(|x| x.is_array()).map(names);
+    Ok(Preview { gains: ch("gains"), loses: ch("loses"), sentence: v["sentence"].as_str().unwrap_or_default().into(), who_matches: opt("who_matches"), on_matches: opt("on_matches") })
+}
+
+/// The verb as a rule's sentence says it.
+pub fn verb_phrase(verb: &str) -> String {
+    match verb {
+        "shell" => "open a shell".into(),
+        "files" => "send files".into(),
+        "folders" => "open folders".into(),
+        "connect" => "connect".into(),
+        v => match v.strip_prefix("route:") {
+            Some(cidr) => format!("route {cidr}"),
+            None => v.to_string(),
+        },
+    }
+}
+
+/// The word between the verb and its target: "send files to", "open a
+/// shell on".
+pub fn prep(verb: &str) -> &'static str {
+    match verb {
+        "files" | "connect" => "to",
+        v if v.starts_with("route:") => "via",
+        _ => "on",
+    }
+}
+
+/// The verbs the composer offers, in its order.
+pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
+
+/// The words between the two sides: "may open a shell on"; a never rule's
+/// "never" is its own tag, so here only "open a shell on".
+pub fn middle(r: &Rule) -> String {
+    let v = format!("{} {}", verb_phrase(&r.verb), prep(&r.verb));
+    if r.never { v } else { format!("may {v}") }
+}
+
+/// The rule as one sentence, as every row draws it: "@all may open a shell
+/// on servers", "guests never open a shell on servers".
+pub fn sentence(r: &Rule) -> String {
+    let kind = if r.never { "never" } else { "may" };
+    format!("{} {kind} {} {} {}", r.who.word(), verb_phrase(&r.verb), prep(&r.verb), r.on.word())
+}
+
+fn plural(n: usize) -> String {
+    if n == 1 { "1 device".into() } else { format!("{n} devices") }
+}
+
+fn side_words(sel: &Sel, matches: &[String], left: bool) -> String {
+    if sel.names_shown() && !matches.is_empty() && matches.len() <= 3 {
+        return matches.join(", ");
+    }
+    if left { plural(matches.len()) } else { matches.len().to_string() }
+}
+
+/// The live match counts on a row: "5 devices → 2", "web-1, web-2 → pop-os".
+pub fn reach(r: &Rule) -> String {
+    format!("{} → {}", side_words(&r.who, &r.who_matches, true), side_words(&r.on, &r.on_matches, false))
+}
+
+/// The never-rules that cut a grant now, as its row says it: "except
+/// guests (never)". Empty when none does.
+pub fn except(r: &Rule, all: &[Rule]) -> String {
+    let who: Vec<String> = r.overridden_by.iter().filter_map(|n| all.iter().find(|x| &x.name == n)).map(|x| x.who.word()).collect();
+    if who.is_empty() { String::new() } else { format!("except {} (never)", who.join(", ")) }
+}
+
+/// The devices a grant is cut for: the never-rules' matches that are on
+/// its own who side.
+pub fn overridden_for(r: &Rule, all: &[Rule]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for x in r.overridden_by.iter().filter_map(|n| all.iter().find(|x| &x.name == n)) {
+        for d in &x.who_matches {
+            if r.who_matches.contains(d) && !out.contains(d) {
+                out.push(d.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The expanded row: exactly who and what the rule matches now.
+pub fn detail(r: &Rule, all: &[Rule]) -> Vec<String> {
+    let list = |v: &[String]| if v.is_empty() { "none now".to_string() } else { v.join(", ") };
+    let mut who = format!("Who ({}): {}", r.who_matches.len(), list(&r.who_matches));
+    if r.who.kind == "pattern" {
+        who = format!("Pattern {} matches {} now: {}", r.who.name, plural(r.who_matches.len()), list(&r.who_matches));
+    }
+    let mut on = format!("On ({}): {}", r.on_matches.len(), list(&r.on_matches));
+    if r.on.kind == "default" {
+        on = format!("@default matches {} now: {}", plural(r.on_matches.len()), list(&r.on_matches));
+    }
+    let mut out = vec![who, on];
+    let cut = overridden_for(r, all);
+    if !cut.is_empty() {
+        out.push(format!("Overridden for: {}", cut.join(", ")));
+    }
+    if r.never {
+        out.push("Wins over every grant.".into());
+    }
+    out
+}
+
+/// "until Fri 18:00" within the week, "until 11 Dec 18:00" after it.
+pub fn until_words(t: u64, now: u64) -> String {
+    use chrono::TimeZone;
+    let Some(at) = chrono::Local.timestamp_opt(t as i64, 0).single() else { return String::new() };
+    if t <= now {
+        return format!("ended {}", at.format("%H:%M"));
+    }
+    if t - now < 6 * 86_400 {
+        format!("until {}", at.format("%a %H:%M"))
+    } else {
+        format!("until {}", at.format("%-d %b %H:%M"))
+    }
+}
+
+/// The rules the list shows: those that count, then those waiting for
+/// owner proof. Ended and revoked ones are history, not rules.
+pub fn shown(all: &[Rule]) -> Vec<&Rule> {
+    let mut v: Vec<&Rule> = all.iter().filter(|r| r.state == "counts").collect();
+    v.extend(all.iter().filter(|r| r.state == "queued"));
+    v
+}
+
+/// The composer's end choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Until {
+    Revoked,
+    Hour,
+    /// The end of the working week: Friday 18:00, local.
+    Friday,
+}
+
+pub const UNTILS: [Until; 3] = [Until::Revoked, Until::Hour, Until::Friday];
+
+impl Until {
+    pub fn at(self, now: u64) -> Option<u64> {
+        match self {
+            Until::Revoked => None,
+            Until::Hour => Some(now + 3600),
+            Until::Friday => Some(next_friday_six(now)),
+        }
+    }
+
+    pub fn label(self, now: u64) -> String {
+        match self {
+            Until::Revoked => "until revoked".into(),
+            Until::Hour => "for 1 hour".into(),
+            Until::Friday => until_words(next_friday_six(now), now),
+        }
+    }
+}
+
+/// The next Friday 18:00 local, today when it is Friday before 18:00.
+fn next_friday_six(now: u64) -> u64 {
+    use chrono::{Datelike, TimeZone};
+    let Some(n) = chrono::Local.timestamp_opt(now as i64, 0).single() else { return now + 86_400 };
+    for d in 0..8 {
+        let day = n.date_naive() + chrono::Duration::days(d);
+        if day.weekday() != chrono::Weekday::Fri {
+            continue;
+        }
+        if let Some(t) = day.and_hms_opt(18, 0, 0).and_then(|x| chrono::Local.from_local_datetime(&x).single()) {
+            let t = t.timestamp() as u64;
+            if t > now {
+                return t;
+            }
+        }
+    }
+    now + 7 * 86_400
+}
+
+/// The composer's sentence, picked word by word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub never: bool,
+    pub who: Sel,
+    pub verb: String,
+    pub on: Sel,
+    /// Unix seconds; never-rules have no end.
+    pub until: Option<u64>,
+}
+
+impl Draft {
+    /// Ready to preview: both sides named.
+    pub fn complete(&self) -> bool {
+        !self.who.arg().trim().is_empty() && !self.on.arg().trim().is_empty() && !self.verb.is_empty()
+    }
+
+    pub fn sentence(&self) -> String {
+        let kind = if self.never { "never" } else { "may" };
+        format!("{} {kind} {} {} {}", self.who.word(), verb_phrase(&self.verb), prep(&self.verb), self.on.word())
+    }
+}
+
+/// `grant WHO VERB --on WHAT [--until T] [--preview] --json`, or `never ...`
+/// (which has no end). The selectors are whole argv items: nothing passes
+/// through a shell.
+pub fn draft_args(d: &Draft, preview: bool) -> Vec<String> {
+    let mut a = vec![if d.never { "never" } else { "grant" }.to_string(), d.who.arg(), d.verb.clone(), "--on".into(), d.on.arg()];
+    if let (false, Some(t)) = (d.never, d.until) {
+        a.extend(["--until".into(), t.to_string()]);
+    }
+    if preview {
+        a.push("--preview".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// The same grant, ending an hour after its end (or now), for Extend; the
+/// old one is revoked after it.
+pub fn extend_args(r: &Rule, now: u64) -> Vec<Vec<String>> {
+    let d = Draft { never: false, who: r.who.clone(), verb: r.verb.clone(), on: r.on.clone(), until: Some(r.until.unwrap_or(now).max(now) + 3600) };
+    vec![draft_args(&d, false), revoke_args(&r.name)]
+}
+
+pub fn revoke_args(name: &str) -> Vec<String> {
+    vec!["revoke".into(), name.into(), "--json".into()]
+}
+
+/// A queued rule, confirmed with owner proof or discarded: that one item.
+pub fn pending_args(confirm: bool, name: &str) -> Vec<String> {
+    vec!["pending".into(), if confirm { "confirm" } else { "discard" }.into(), name.into(), "--json".into()]
+}
+
+/// `group NAME add|remove DEVICE [--preview] --json`. Groups are made on
+/// first use, so Create a group is an add.
+pub fn group_args(group: &str, add: bool, device: &str, preview: bool) -> Vec<String> {
+    let mut a = vec!["group".into(), group.into(), if add { "add" } else { "remove" }.into(), device.into()];
+    if preview {
+        a.push("--preview".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// A new group's name: why it cannot be one, or None. Names people make
+/// never start with @ (that mark is for sets tunlion computes).
+pub fn group_name_problem(name: &str, taken: &[Group]) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Some("Name the group.".into());
+    }
+    if n.starts_with('@') {
+        return Some("Names you make never start with @.".into());
+    }
+    if n.contains('*') || n.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("Use letters, digits and dashes only.".into());
+    }
+    if taken.iter().any(|g| g.name == n) {
+        return Some(format!("{n} already exists: open it to add devices."));
+    }
+    None
+}
+
+/// The effect in words: "mac, pixel, pop-os gain open a shell on dovm,
+/// build-1." One sentence per verb and set of targets, gains first.
+pub fn effect_words(p: &Preview) -> String {
+    let mut out = vec![];
+    for (changes, one, many) in [(&p.gains, "gains", "gain"), (&p.loses, "loses", "lose")] {
+        // Per verb, each device's targets in the order the CLI gave them.
+        let mut per: Vec<(String, String, Vec<String>)> = vec![];
+        for c in changes.iter() {
+            match per.iter_mut().find(|(v, d, _)| *v == c.verb && *d == c.device) {
+                Some((_, _, ons)) => {
+                    if !ons.contains(&c.on) {
+                        ons.push(c.on.clone());
+                    }
+                }
+                None => per.push((c.verb.clone(), c.device.clone(), vec![c.on.clone()])),
+            }
+        }
+        let mut lines: Vec<(String, Vec<String>, Vec<String>)> = vec![];
+        for (verb, dev, ons) in per {
+            match lines.iter_mut().find(|(v, o, _)| *v == verb && *o == ons) {
+                Some((_, _, devs)) => devs.push(dev),
+                None => lines.push((verb, ons, vec![dev])),
+            }
+        }
+        for (verb, ons, devs) in lines {
+            let word = if devs.len() == 1 { one } else { many };
+            out.push(format!("{} {word} {} {} {}.", devs.join(", "), verb_phrase(&verb), prep(&verb), ons.join(", ")));
+        }
+    }
+    if out.is_empty() { "No device gains or loses access.".into() } else { out.join(" ") }
+}
+
+/// A group change's effect, as the device view says it: "If added to
+/// laptops: build-1 gains open folders on dovm (until Fri 18:00)." The end
+/// is the rule's that names the group, when exactly one says it.
+pub fn group_effect(p: &Preview, group: &str, add: bool, rules: &[Rule], now: u64) -> String {
+    let mut words = effect_words(p);
+    let ends: Vec<u64> = rules
+        .iter()
+        .filter(|r| !r.never && r.state == "counts" && r.who.kind == "group" && r.who.name == group)
+        .filter(|r| p.gains.iter().chain(&p.loses).any(|c| c.verb == r.verb && r.on_matches.contains(&c.on)))
+        .filter_map(|r| r.until)
+        .collect();
+    if let [t] = ends[..] {
+        if let Some(stem) = words.strip_suffix('.') {
+            words = format!("{stem} ({}).", until_words(t, now));
+        }
+    }
+    format!("If {} {group}: {words}", if add { "added to" } else { "removed from" })
+}
+
+/// One "On this device, others can" line, and the rule it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Other {
+    /// "open a shell", "never open a shell".
+    pub what: String,
+    /// "5 devices", "guests (1 device)".
+    pub who: String,
+    /// "From rule: @all may open a shell on servers".
+    pub from: String,
+    pub never: bool,
+    pub rule: String,
+}
+
+/// What others may (and may never) do on `device`, from the rules that
+/// reach it now.
+pub fn others_can(all: &[Rule], device: &str) -> Vec<Other> {
+    all.iter()
+        .filter(|r| r.state == "counts" && r.on_matches.iter().any(|d| d == device))
+        .map(|r| {
+            let n = plural(r.who_matches.len());
+            Other {
+                what: if r.never { format!("never {}", verb_phrase(&r.verb)) } else { verb_phrase(&r.verb) },
+                who: if r.never || matches!(r.who.kind.as_str(), "group" | "pattern") { format!("{} ({n})", r.who.word()) } else { n },
+                from: format!("From rule: {}", sentence(r)),
+                never: r.never,
+                rule: r.name.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The named groups a device is in; empty means it is in @default.
+pub fn groups_of(all: &[Group], device: &str) -> Vec<String> {
+    all.iter().filter(|g| !g.computed && g.members.iter().any(|m| m == device)).map(|g| g.name.clone()).collect()
+}
+
+/// How a computed set is made, for its read-only view.
+pub fn computed_line(name: &str) -> &'static str {
+    match name {
+        "@default" => "Computed: devices in no named group. It changes by itself as devices join or leave groups.",
+        "@all" => "Computed: every live member of your mesh, @default plus every named group.",
+        _ => "Computed by tunlion.",
+    }
+}
+
+/// One row of "Who can do what", as the window draws it. The field names
+/// are the Slint struct's (`RuleRow` in ui/access/model.slint), so the live
+/// preview feeds the same rows to the interpreter as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RuleRow {
+    pub key: String,
+    pub who: String,
+    pub never: bool,
+    /// "may open a shell on"; a never's "open a shell on".
+    pub middle: String,
+    pub on: String,
+    /// "except guests (never)".
+    pub except: String,
+    /// "until Fri 18:00", or "".
+    pub until: String,
+    /// "5 devices → 2".
+    pub reach: String,
+    pub queued: bool,
+    /// It has an end: Extend and End now.
+    pub ends: bool,
+    /// The expanded lines: exactly who and what it matches now.
+    pub detail: Vec<String>,
+    pub spoken: String,
+}
+
+pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
+    let until = r.until.filter(|_| !r.never).map(|t| until_words(t, now)).unwrap_or_default();
+    let except = except(r, all);
+    let reach = reach(r);
+    let mut spoken = sentence(r);
+    for part in [&except, &until] {
+        if !part.is_empty() {
+            spoken.push_str(", ");
+            spoken.push_str(part);
+        }
+    }
+    spoken.push_str(&format!(", reaches {}", reach.replace(" → ", " on ")));
+    if r.state == "queued" {
+        spoken.push_str(", queued, needs owner proof");
+    }
+    RuleRow {
+        key: r.name.clone(),
+        who: r.who.word(),
+        never: r.never,
+        middle: middle(r),
+        on: r.on.word(),
+        except,
+        ends: r.until.is_some() && !r.never && r.state == "counts",
+        until,
+        reach,
+        queued: r.state == "queued",
+        detail: detail(r, all),
+        spoken,
+    }
+}
+
+/// The list's rows, in the list's order.
+pub fn rule_rows(all: &[Rule], now: u64) -> Vec<RuleRow> {
+    shown(all).into_iter().map(|r| rule_row(r, all, now)).collect()
+}
+
+/// The rules that name a group, as rows.
+pub fn group_rule_rows(group: &Group, all: &[Rule], now: u64) -> Vec<RuleRow> {
+    let by_name = all.iter().filter(|r| group.rules.contains(&r.name));
+    let by_sel = all.iter().filter(|r| {
+        let names = |s: &Sel| match (s.kind.as_str(), group.name.as_str()) {
+            ("all", "@all") | ("default", "@default") => true,
+            ("group", g) => s.name == g,
+            _ => false,
+        };
+        names(&r.who) || names(&r.on)
+    });
+    let mut seen: Vec<&str> = vec![];
+    by_name
+        .chain(by_sel)
+        .filter(|r| r.state == "counts" || r.state == "queued")
+        .filter(|r| {
+            let new = !seen.contains(&r.name.as_str());
+            seen.push(&r.name);
+            new
+        })
+        .map(|r| rule_row(r, all, now))
+        .collect()
+}
+
+/// "On this device, others can", as the Slint struct `OtherRow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct OtherRow {
+    pub what: String,
+    pub who: String,
+    pub from: String,
+    pub never: bool,
+    pub rule: String,
+}
+
+pub fn other_rows(all: &[Rule], device: &str) -> Vec<OtherRow> {
+    others_can(all, device).into_iter().map(|o| OtherRow { what: o.what, who: o.who, from: o.from, never: o.never, rule: o.rule }).collect()
+}
+
+/// A member of the group on show, as the Slint struct `MemberRow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MemberRow {
+    pub name: String,
+    pub removable: bool,
+}
+
+pub fn member_rows(g: &Group) -> Vec<MemberRow> {
+    g.members.iter().map(|m| MemberRow { name: m.clone(), removable: !g.computed }).collect()
+}
+
+/// The line under a group's name in its view.
+pub fn group_line(g: &Group) -> String {
+    if g.computed {
+        computed_line(&g.name).to_string()
+    } else {
+        "Named device group. Changes require owner proof once.".into()
+    }
+}
+
+/// What a picker offers, in order: the named groups, then @all and
+/// @default, then devices; the who side ends with "a pattern…".
+pub fn sel_choices(groups: &[Group], devices: &[String], who: bool) -> Vec<Sel> {
+    let mut v: Vec<Sel> = groups.iter().filter(|g| !g.computed).map(|g| Sel::named("group", &g.name)).collect();
+    v.push(Sel::all());
+    v.push(Sel::default_set());
+    let mut devs: Vec<&String> = devices.iter().collect();
+    devs.sort();
+    devs.dedup();
+    v.extend(devs.into_iter().map(|d| Sel::named("device", d)));
+    if who {
+        v.push(Sel::named("pattern", ""));
+    }
+    v
+}
+
+/// A picker's label for a choice; an empty pattern is the "a pattern…" entry.
+pub fn choice_label(s: &Sel) -> String {
+    if s.kind == "pattern" && s.name.is_empty() { "a pattern…".into() } else { s.label() }
+}
+
+/// Every device the window knows by name: `@all`'s members and every name a
+/// rule matches (a paired person is in no group).
+pub fn known_devices(groups: &[Group], rules: &[Rule]) -> Vec<String> {
+    let mut v: Vec<String> = groups.iter().filter(|g| g.name == "@all").flat_map(|g| g.members.clone()).collect();
+    for r in rules {
+        for n in r.who_matches.iter().chain(&r.on_matches) {
+            if !v.contains(n) {
+                v.push(n.clone());
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: &str = include_str!("../../../docs/access-contract/rules.json");
+    const GROUPS: &str = include_str!("../../../docs/access-contract/groups.json");
+    const PREVIEW: &str = include_str!("../../../docs/access-contract/preview-grant.json");
+    const ADD: &str = include_str!("../../../docs/access-contract/preview-group-add.json");
+    const ERROR: &str = include_str!("../../../docs/access-contract/error.json");
+
+    fn all() -> Vec<Rule> {
+        rules(&serde_json::from_str(RULES).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_rule_reads_as_its_sentence_with_live_counts() {
+        let r = all();
+        let rows: Vec<(String, String)> = shown(&r).iter().map(|x| (sentence(x), reach(x))).collect();
+        assert_eq!(rows[0], ("@all may open a shell on servers".into(), "10 devices → 2".into()));
+        assert_eq!(rows[1], ("guests never open a shell on servers".into(), "1 device → 2".into()));
+        assert_eq!(rows[2], ("web-* may send files to @default".into(), "web-1, web-2 → pixel, pop-os".into()));
+        assert_eq!(rows[3].1, "3 devices → 1");
+        assert_eq!(r[4].state, "queued");
+        assert_eq!(shown(&r).last().unwrap().name, r[4].name, "queued rules come after those that count");
+    }
+
+    #[test]
+    fn a_grant_cut_by_a_never_says_so_and_who_it_is_cut_for() {
+        let r = all();
+        assert_eq!(except(&r[0], &r), "except guests (never)");
+        assert_eq!(except(&r[2], &r), "");
+        let d = detail(&r[0], &r);
+        assert_eq!(d[0], "Who (10): build-1, dovm, guest-ipad, jane, mac, pixel, pop-os, web-1, web-2, work-macbook-pro");
+        assert_eq!(d[1], "On (2): build-1, dovm");
+        assert_eq!(d[2], "Overridden for: guest-ipad");
+        assert_eq!(detail(&r[1], &r).last().unwrap(), "Wins over every grant.");
+        assert!(detail(&r[2], &r)[0].starts_with("Pattern web-* matches 2 devices now"));
+    }
+
+    #[test]
+    fn the_composer_builds_argv_without_a_shell_star() {
+        let d = Draft { never: false, who: Sel::all(), verb: "shell".into(), on: Sel::named("group", "servers"), until: None };
+        assert_eq!(draft_args(&d, true), ["grant", "@all", "shell", "--on", "servers", "--preview", "--json"]);
+        let n = Draft { never: true, until: Some(5), who: Sel::named("group", "guests"), ..d.clone() };
+        assert_eq!(draft_args(&n, false), ["never", "guests", "shell", "--on", "servers", "--json"], "a never has no end");
+        let t = Draft { until: Some(1800000000), on: Sel::default_set(), ..d };
+        assert_eq!(draft_args(&t, false), ["grant", "@all", "shell", "--on", "@default", "--until", "1800000000", "--json"]);
+        assert_eq!(pending_args(true, "ab"), ["pending", "confirm", "ab", "--json"]);
+        assert_eq!(group_args("laptops", true, "build-1", true), ["group", "laptops", "add", "build-1", "--preview", "--json"]);
+    }
+
+    #[test]
+    fn extend_regrants_an_hour_past_the_end_then_revokes_the_old() {
+        let r = all();
+        let steps = extend_args(&r[3], 1796394900);
+        assert_eq!(steps[0], ["grant", "laptops", "folders", "--on", "dovm", "--until", &(1796407200u64 + 3600).to_string(), "--json"]);
+        assert_eq!(steps[1], ["revoke", &r[3].name, "--json"]);
+    }
+
+    #[test]
+    fn the_effect_is_said_before_saving() {
+        let p = preview(&serde_json::from_str(PREVIEW).unwrap()).unwrap();
+        assert_eq!(effect_words(&p), "mac, pixel, pop-os gain open a shell on build-1, dovm.");
+        assert_eq!(preview(&serde_json::from_str(ERROR).unwrap()).unwrap_err(), "refused: that rule was signed by another device and needs owner proof (tunlion pending confirm)");
+        assert_eq!(effect_words(&Preview::default()), "No device gains or loses access.");
+        let add = preview(&serde_json::from_str(ADD).unwrap()).unwrap();
+        assert_eq!(group_effect(&add, "laptops", true, &all(), 1796394900).split(" (until").next().unwrap(), "If added to laptops: build-1 gains open folders on dovm");
+        assert!(group_effect(&add, "laptops", true, &all(), 1796394900).ends_with(").") );
+    }
+
+    #[test]
+    fn on_this_device_others_can_names_the_rule_it_comes_from() {
+        let o = others_can(&all(), "build-1");
+        assert_eq!((o[0].what.as_str(), o[0].who.as_str(), o[0].from.as_str()), ("open a shell", "10 devices", "From rule: @all may open a shell on servers"));
+        assert_eq!((o[1].what.as_str(), o[1].who.as_str()), ("never open a shell", "guests (1 device)"));
+        assert!(o.iter().all(|x| !x.from.contains("sam")), "a queued rule is not access yet");
+    }
+
+    #[test]
+    fn groups_and_computed_sets() {
+        let g = groups(&serde_json::from_str(GROUPS).unwrap()).unwrap();
+        assert_eq!(groups_of(&g, "build-1"), ["servers"]);
+        assert!(groups_of(&g, "pop-os").is_empty(), "in @default only");
+        assert!(g.iter().find(|x| x.name == "@default").unwrap().computed);
+        assert_eq!(group_name_problem("@x", &g).unwrap(), "Names you make never start with @.");
+        assert!(group_name_problem("servers", &g).is_some());
+        assert!(group_name_problem("kids", &g).is_none());
+        assert!(group_name_problem("a b", &g).is_some());
+    }
+
+    #[test]
+    fn rows_carry_the_words_the_window_draws() {
+        let r = all();
+        let rows = rule_rows(&r, 1796394900);
+        assert_eq!((rows[0].who.as_str(), rows[0].middle.as_str(), rows[0].on.as_str()), ("@all", "may open a shell on", "servers"));
+        assert_eq!(rows[0].except, "except guests (never)");
+        assert_eq!((rows[1].never, rows[1].middle.as_str()), (true, "open a shell on"));
+        assert!(rows[3].ends && rows[3].until.starts_with("until "), "{:?}", rows[3]);
+        assert!(rows[4].queued && !rows[4].ends);
+        let g = groups(&serde_json::from_str(GROUPS).unwrap()).unwrap();
+        let servers = g.iter().find(|x| x.name == "servers").unwrap();
+        assert_eq!(group_rule_rows(servers, &r, 1796394900).len(), 2);
+        let all_set = g.iter().find(|x| x.name == "@all").unwrap();
+        assert!(member_rows(all_set).iter().all(|m| !m.removable), "@all is read-only");
+        assert_eq!(group_rule_rows(all_set, &r, 1796394900).len(), 1, "the rule that names @all");
+        let j = serde_json::to_value(&rows[0]).unwrap();
+        assert!(j.get("never").is_some() && j.get("detail").is_some());
+    }
+}

@@ -7,6 +7,11 @@
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
 import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+import { Access, RuleRow, OtherRow, MemberRow } from "access/model.slint";
+import { RulesPage } from "access/rules.slint";
+import { GroupsPage } from "access/groups.slint";
+import { DeviceAccess } from "access/device.slint";
+export { Access, RuleRow, OtherRow, MemberRow }
 
 export struct DeviceItem {
     // What selecting it selects: its name, "this", or a group's `group:...`.
@@ -1457,7 +1462,7 @@ export component AppWindow inherits Window {
     property <bool> choosing-dev;
     property <bool> choosing-len;
     property <string> name-draft: set-name;
-    property <bool> is-device: sel != "requests" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
+    property <bool> is-device: sel != "requests" && sel != "rules" && sel != "groups" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
     property <[string]> what-words: ["ask to send files", "open folders", "open a shell", "connect to a service"];
     property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
 
@@ -1474,6 +1479,14 @@ export component AppWindow inherits Window {
                 }
                 if (e.text == "2") {
                     root.select("activity");
+                    return accept;
+                }
+                if (e.text == "3") {
+                    root.select("rules");
+                    return accept;
+                }
+                if (e.text == "4") {
+                    root.select("groups");
                     return accept;
                 }
                 if (e.text == "f" || e.text == "k") {
@@ -1501,6 +1514,10 @@ export component AppWindow inherits Window {
                 }
                 if (root.menu-open) {
                     root.menu-open = false;
+                    return accept;
+                }
+                if (Access.composing && root.sel == "rules") {
+                    Access.compose(false);
                     return accept;
                 }
                 if (root.filter != "") {
@@ -1595,6 +1612,24 @@ export component AppWindow inherits Window {
                     selected: root.sel == "requests";
                     clicked => {
                         root.select("requests");
+                    }
+                }
+                // Rules and Groups (the access brief, 7): their counts are
+                // quiet; nothing there waits on the person.
+                NavItem {
+                    text: "Rules";
+                    hint: Access.live ? "" + Access.rules.length : "";
+                    selected: root.sel == "rules";
+                    clicked => {
+                        root.select("rules");
+                    }
+                }
+                NavItem {
+                    text: "Groups";
+                    hint: Access.live ? "" + Access.group-count : "";
+                    selected: root.sel == "groups";
+                    clicked => {
+                        root.select("groups");
                     }
                 }
                 NavItem {
@@ -1891,6 +1926,8 @@ export component AppWindow inherits Window {
                             }
 
                             // Activity.
+                            if root.sel == "rules": RulesPage { }
+                            if root.sel == "groups": GroupsPage { }
                             if root.sel == "activity": VerticalLayout {
                                 PageHead {
                                     title: "Activity";
@@ -1948,6 +1985,7 @@ export component AppWindow inherits Window {
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                 }
+                                if Access.live: DeviceAccess { }
                                 SectionLabel {
                                     text: "WHO CAN DO WHAT HERE";
                                     spoken: "Who can do what here";
@@ -2238,6 +2276,7 @@ export component AppWindow inherits Window {
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                 }
+                                if Access.live: DeviceAccess { }
                                 // Locked down (#1089): one warning line, and
                                 // the way back in place (C4).
                                 if root.device-lock: HorizontalLayout {

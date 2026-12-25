@@ -1,0 +1,251 @@
+// Small pieces the access pages share.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Tag, Words, Mark, Icons } from "@tunlion";
+import { Access, RuleRow } from "model.slint";
+
+export component Hairline inherits Rectangle {
+    height: 1px;
+    background: Theme.rule;
+    accessible-role: none;
+}
+
+// The outcome of the last change, in its tone.
+export component SaidLine inherits Text {
+    visible: Access.said != "";
+    height: Access.said != "" ? self.preferred-height : 0px;
+    text: Access.said;
+    font-size: TypeSize.small;
+    font-weight: Access.said-kind == 1 ? 600 : 400;
+    color: Access.said-kind == 1 ? Theme.ok : Access.said-kind == 2 ? Theme.bad : Theme.sub;
+    wrap: word-wrap;
+    accessible-role: AccessibleRole.text;
+    accessible-label: Access.said;
+}
+
+// "Preview before saving": the effect a change would have, then Save with
+// the owner proof, or Cancel. Nothing changes before Save.
+export component ChangeBox inherits Rectangle {
+    in property <string> title: "Preview before saving";
+    border-radius: Radius.card;
+    border-width: 1px;
+    border-color: Access.change-state == 3 ? Theme.bad : Theme.acc;
+    background: Theme.surf;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.title;
+    VerticalLayout {
+        padding: Space.s12;
+        spacing: Space.s8;
+        Text {
+            text: root.title;
+            font-size: TypeSize.label;
+            font-weight: 600;
+            color: Theme.sub;
+            accessible-role: none;
+        }
+        if Access.change-state == 1: HorizontalLayout {
+            spacing: Space.s8;
+            Mark {
+                size: 14px;
+                pulse: true;
+            }
+            Text {
+                text: "Working out the effect…";
+                color: Theme.sub;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        if Access.change-state >= 2: Text {
+            text: Access.change-effect;
+            color: Access.change-state == 3 ? Theme.bad : Theme.ink;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: Access.change-effect;
+        }
+        HorizontalLayout {
+            spacing: Space.s8;
+            alignment: start;
+            Button {
+                text: "Save with " + Words.proof;
+                kind: ButtonKind.primary;
+                icon: Icons.touch;
+                enabled: Access.change-state == 2 && !Access.busy;
+                clicked => {
+                    Access.save-change();
+                }
+            }
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Access.cancel-change();
+                }
+            }
+        }
+    }
+}
+
+// One rule as a sentence: who in bold, the verb, the target in bold, a
+// never as its own tag; on the right its live counts. Pressing it shows
+// exactly who and what it matches. A queued rule and a rule with an end
+// carry their actions on the row.
+export component RuleLine inherits Rectangle {
+    in property <RuleRow> rule;
+    in property <bool> open;
+    // In a group's view: the sentence and counts only.
+    in property <bool> compact;
+    callback toggle();
+    min-height: 40px;
+    accessible-role: list-item;
+    accessible-label: rule.spoken;
+    accessible-expandable: !compact;
+    accessible-expanded: open;
+    accessible-action-default => {
+        root.toggle();
+    }
+    VerticalLayout {
+        padding-top: Space.s8;
+        padding-bottom: Space.s8;
+        spacing: Space.s4;
+        head := HorizontalLayout {
+            spacing: Space.s4;
+            Text {
+                text: root.rule.who;
+                font-weight: 600;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if root.rule.never: VerticalLayout {
+                alignment: center;
+                Tag {
+                    text: "never";
+                    tone: Theme.bad;
+                }
+            }
+            Text {
+                text: root.rule.middle;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            Text {
+                text: root.rule.on;
+                font-weight: 600;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if root.rule.except != "": Text {
+                text: " " + root.rule.except;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if root.rule.until != "": Text {
+                text: " " + root.rule.until;
+                color: Theme.acc;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if root.rule.queued: VerticalLayout {
+                alignment: center;
+                padding-left: Space.s4;
+                Tag {
+                    text: "Queued · needs owner proof";
+                    tone: Theme.acc;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.rule.reach;
+                font-family: Words.mono;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if !root.compact && !root.rule.queued: Button {
+                kind: ButtonKind.quiet;
+                height: 20px;
+                text: root.open ? "Hide" : "Matches";
+                spoken: (root.open ? "Hide matches: " : "Show matches: ") + root.rule.spoken;
+                clicked => {
+                    root.toggle();
+                }
+            }
+        }
+        if root.open && !root.compact: VerticalLayout {
+            spacing: Space.s2;
+            padding-left: Space.s12;
+            for l in root.rule.detail: Text {
+                text: l;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        if !root.compact && (root.rule.queued || root.rule.ends || root.open): HorizontalLayout {
+            spacing: Space.s8;
+            alignment: start;
+            if root.rule.queued: Button {
+                text: "Discard";
+                spoken: "Discard queued rule: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.discard(root.rule.key);
+                }
+            }
+            if root.rule.queued: Button {
+                text: "Confirm with " + Words.proof;
+                kind: ButtonKind.primary;
+                icon: Icons.touch;
+                spoken: "Confirm with " + Words.proof + ": " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.confirm(root.rule.key);
+                }
+            }
+            if root.rule.ends: Button {
+                text: "Extend";
+                spoken: "Extend by 1 hour: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.extend(root.rule.key);
+                }
+            }
+            if root.rule.ends: Button {
+                text: "End now";
+                spoken: "End now: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.end-now(root.rule.key);
+                }
+            }
+            if root.open && !root.rule.queued: Button {
+                text: "Revoke";
+                kind: ButtonKind.quiet;
+                spoken: "Revoke: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.revoke(root.rule.key);
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        // The head only: the buttons below take their own presses.
+        height: head.height + Space.s8;
+        y: 0px;
+        enabled: !root.compact;
+        mouse-cursor: root.compact ? default : pointer;
+        clicked => {
+            root.toggle();
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+}

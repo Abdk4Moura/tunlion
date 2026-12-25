@@ -1,0 +1,236 @@
+// The composer (brief 7.2): a sentence of slots, each a picker; the effect
+// from `--preview --json` before Save; Save asks for the owner proof once.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Words, Mark, Icons, SelectList, TextField } from "@tunlion";
+import { Access } from "model.slint";
+
+// One slot of the sentence: its word, and a press opens its picker.
+component Slot inherits Button {
+    in property <int> index;
+    in property <string> name;
+    in property <string> word;
+    text: word;
+    icon: Access.slot == index ? Icons.chev-down : Icons.chev-right;
+    spoken: name + ": " + word + (Access.slot == index ? ", choices shown" : ", change");
+    clicked => {
+        Access.slot = Access.slot == index ? -1 : index;
+    }
+}
+
+component Joiner inherits Text {
+    color: Theme.sub;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+export component Composer inherits Rectangle {
+    border-radius: Radius.card;
+    border-width: 1px;
+    border-color: Theme.rule;
+    background: Theme.surf;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "New rule";
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (Access.slot != -1) {
+                    Access.slot = -1;
+                } else {
+                    Access.compose(false);
+                }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Space.s16;
+            spacing: Space.s8;
+            VerticalLayout {
+                spacing: Space.s2;
+                Text {
+                    text: "New rule";
+                    font-size: TypeSize.heading;
+                    font-weight: 650;
+                    color: Theme.ink;
+                    accessible-role: AccessibleRole.text;
+                }
+                Text {
+                    text: "Pick words to build a sentence";
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                }
+            }
+            HorizontalLayout {
+                spacing: Space.s4;
+                alignment: start;
+                Slot {
+                    index: 0;
+                    name: "Who";
+                    word: Access.who-word;
+                }
+                Slot {
+                    index: 1;
+                    name: "Allow or never";
+                    word: Access.never ? "never" : "may";
+                }
+                Slot {
+                    index: 2;
+                    name: "Verb";
+                    word: Access.verb-word;
+                }
+                Joiner {
+                    text: Access.prep;
+                }
+                Slot {
+                    index: 3;
+                    name: "Target";
+                    word: Access.on-word;
+                }
+                if !Access.never: Slot {
+                    index: 4;
+                    name: "Until";
+                    word: Access.until-word;
+                }
+            }
+            if Access.slot == 0: SelectList {
+                choices: Access.who-choices;
+                picked: Access.who;
+                spoken: "Who";
+                take-focus: true;
+                chosen(i) => {
+                    Access.pick(0, i);
+                }
+                dismissed => {
+                    Access.slot = -1;
+                }
+            }
+            if Access.slot == 1: SelectList {
+                choices: Access.kind-choices;
+                picked: Access.never ? 1 : 0;
+                spoken: "Allow or never";
+                take-focus: true;
+                chosen(i) => {
+                    Access.pick(1, i);
+                }
+                dismissed => {
+                    Access.slot = -1;
+                }
+            }
+            if Access.slot == 2: SelectList {
+                choices: Access.verb-choices;
+                picked: Access.verb;
+                spoken: "Verb";
+                take-focus: true;
+                chosen(i) => {
+                    Access.pick(2, i);
+                }
+                dismissed => {
+                    Access.slot = -1;
+                }
+            }
+            if Access.slot == 3: SelectList {
+                choices: Access.on-choices;
+                picked: Access.on;
+                spoken: "Target";
+                take-focus: true;
+                chosen(i) => {
+                    Access.pick(3, i);
+                }
+                dismissed => {
+                    Access.slot = -1;
+                }
+            }
+            if Access.slot == 4: SelectList {
+                choices: Access.until-choices;
+                picked: Access.until;
+                spoken: "Until";
+                take-focus: true;
+                chosen(i) => {
+                    Access.pick(4, i);
+                }
+                dismissed => {
+                    Access.slot = -1;
+                }
+            }
+            if Access.patterning: VerticalLayout {
+                spacing: Space.s4;
+                TextField {
+                    text <=> Access.pattern;
+                    placeholder: "a pattern, like web-*";
+                    spoken: "Pattern: devices and groups whose names match";
+                    edited(t) => {
+                        Access.pattern-edited(t);
+                    }
+                }
+                if Access.matches != "": Text {
+                    text: Access.matches;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Theme.rule;
+            }
+            Text {
+                text: "Effect before saving";
+                font-size: TypeSize.label;
+                font-weight: 600;
+                color: Theme.sub;
+                accessible-role: none;
+            }
+            if Access.effect-state == 0: Text {
+                text: "Pick who and where to see who gains or loses access.";
+                color: Theme.sub;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            if Access.effect-state == 1: HorizontalLayout {
+                spacing: Space.s8;
+                alignment: start;
+                Mark {
+                    size: 14px;
+                    pulse: true;
+                }
+                Text {
+                    text: "Working out the effect…";
+                    color: Theme.sub;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            if Access.effect-state >= 2: Text {
+                text: Access.effect;
+                color: Access.effect-state == 3 ? Theme.bad : Theme.ink;
+                font-weight: Access.effect-state == 2 ? 600 : 400;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+                accessible-label: "Effect before saving: " + Access.effect;
+            }
+            Text {
+                text: "Saves as a signed mesh rule with " + Words.proof + ".";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+            }
+            HorizontalLayout {
+                spacing: Space.s8;
+                alignment: end;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        Access.compose(false);
+                    }
+                }
+                Button {
+                    text: "Confirm with " + Words.proof;
+                    kind: ButtonKind.primary;
+                    icon: Icons.touch;
+                    enabled: Access.effect-state == 2 && !Access.busy;
+                    clicked => {
+                        Access.save();
+                    }
+                }
+            }
+        }
+    }
+}

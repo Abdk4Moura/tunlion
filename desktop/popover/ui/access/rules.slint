@@ -1,0 +1,83 @@
+// Rules: "Who can do what" (brief 7.1). Every rule is a sentence with its
+// live matches; a row opens to show exactly who and what it reaches.
+import { Theme, Space, TypeSize, Button, ButtonKind, Icons, SectionLabel } from "@tunlion";
+import { Access } from "model.slint";
+import { RuleLine, SaidLine, Hairline } from "parts.slint";
+import { Composer } from "composer.slint";
+
+export component RulesPage inherits VerticalLayout {
+    spacing: Space.s4;
+    HorizontalLayout {
+        spacing: Space.s8;
+        VerticalLayout {
+            spacing: Space.s4;
+            horizontal-stretch: 1;
+            Text {
+                text: "Rules";
+                font-size: TypeSize.display;
+                font-weight: 650;
+                color: Theme.ink;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: "Who can do what on your devices. Every rule shows who it reaches right now.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                wrap: word-wrap;
+            }
+        }
+        if Access.live && !Access.composing: VerticalLayout {
+            alignment: start;
+            Button {
+                text: "+ Add a rule";
+                kind: ButtonKind.primary;
+                clicked => {
+                    Access.compose(true);
+                }
+            }
+        }
+    }
+    SaidLine { }
+    if !Access.live: Text {
+        text: Access.missing;
+        color: Theme.sub;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+    if Access.composing: VerticalLayout {
+        padding-top: Space.s12;
+        Composer { }
+    }
+    if Access.live: SectionLabel {
+        text: "Who can do what · " + Access.rules.length + (Access.rules.length == 1 ? " rule" : " rules");
+        spoken: "Who can do what, " + Access.rules.length + " rules";
+    }
+    if Access.live: Hairline { }
+    VerticalLayout {
+        accessible-role: list;
+        accessible-label: "Who can do what";
+        for r in Access.rules: RuleLine {
+            rule: r;
+            open: Access.open-rule == r.key;
+            toggle => {
+                Access.open-rule = Access.open-rule == r.key ? "" : r.key;
+            }
+        }
+    }
+    if Access.live && Access.rules.length == 0: Text {
+        text: "No rules yet. Devices reach only what each device allows itself.";
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+    if Access.live && !Access.composing: HorizontalLayout {
+        padding-top: Space.s8;
+        alignment: start;
+        Button {
+            text: "+ Add a rule";
+            kind: ButtonKind.quiet;
+            clicked => {
+                Access.compose(true);
+            }
+        }
+    }
+}

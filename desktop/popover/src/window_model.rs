@@ -74,9 +74,7 @@ pub struct Device {
 /// needed cleaning is addressed by its cleaned form, so it fails safe (no
 /// such device) rather than reaching a look-alike. Pure.
 pub fn safe_text(raw: &str) -> String {
-    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
-    cleaned.trim().chars().take(64).collect()
+    tunlion_desktop_common::safe_text(raw)
 }
 
 /// The characters [`safe_text`] removes from `raw`, as code points
