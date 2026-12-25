@@ -129,26 +129,34 @@ pub(crate) fn refused_links(warm: Option<&Value>) -> Option<Vec<(String, String,
 }
 
 /// The refusal `peer` gave this device, as the daemon recorded it in its
-/// `list-warm` reply: the entry listed under `peer`'s name, or the one whose
-/// refusing device key is `key` (the key the CLI resolves `peer` to). Its
-/// typed code comes with it, so a caller tells a policy refusal from a refused
-/// key exchange without reading the words. None when no daemon answered or
-/// that peer refused nothing. Pure.
+/// `list-warm` reply, keyed by the target's identity ([`refusal_is_from`]).
+/// Its typed code comes with it, so a caller tells a policy refusal from a
+/// refused key exchange without reading the words. None when no daemon
+/// answered or that peer refused nothing. Verbs ask through
+/// `l2::refusal_of`. Pure.
 pub(crate) fn refusal_from(
     warm: Option<&Value>,
     peer: &str,
     key: Option<&[u8; 32]>,
 ) -> Option<filament_peerloop::refusal::Refused> {
-    let key_hex = key.map(hex::encode);
-    let r = warm?["refused"].as_array()?.iter().find(|r| {
-        r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer))
-            || (key_hex.is_some() && r["key"].as_str() == key_hex.as_deref())
-    })?;
+    let r = warm?["refused"].as_array()?.iter().find(|r| refusal_is_from(r, peer, key))?;
     Some(filament_peerloop::refusal::Refused {
         reason: r["reason"].as_str()?.to_string(),
         code: r["code"].as_str().and_then(filament_peerloop::refusal::Code::from_wire),
         as_name: None,
     })
+}
+
+/// Is the held refusal `r` (a `list-warm` entry) one that the device a verb
+/// targets gave: when both the entry and the target carry a device key, the
+/// keys decide (one device is one key, whatever it is called); else the
+/// entry's PROVED name is the target's (an unverified entry is named by its
+/// uid, which no target is called). Pure.
+fn refusal_is_from(r: &Value, peer: &str, key: Option<&[u8; 32]>) -> bool {
+    match (r["key"].as_str(), key) {
+        (Some(held), Some(k)) => held.eq_ignore_ascii_case(&hex::encode(k)),
+        _ => r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer)),
+    }
 }
 
 /// The lines `status` prints for refused links, one per peer. Pure.
@@ -478,6 +486,14 @@ mod tests {
         assert_eq!(refusal_from(Some(&warm), "old-laptop", None).unwrap().code, None);
         // Another peer's refusal is not this peer's.
         assert!(refusal_from(Some(&warm), "bravo", Some(&[0xcd; 32])).is_none());
+        // A device that goes by the refusing device's name but holds another key
+        // is another device.
+        assert!(refusal_from(Some(&warm), "alpha", Some(&[0xcd; 32])).is_none());
+        // An unverified entry names a uid, never a device a verb targets.
+        let uid = json!({ "ok": true, "links": [], "refused": [
+            { "name": "cli-r-023dbbdc-6595134e7dfdf (unverified)", "reason": "version 1", "at": 5 },
+        ] });
+        assert!(refusal_from(Some(&uid), "dovm", None).is_none());
         assert!(refusal_from(None, "alpha", Some(&key)).is_none(), "no daemon answered");
     }
 

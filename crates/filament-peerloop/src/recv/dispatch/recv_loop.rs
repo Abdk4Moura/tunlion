@@ -511,6 +511,9 @@ impl RecvLoop<'_> {
         self.cert_renewal().await;
         self.note_link_attempts();
         self.link_sync();
+        // A refusal a proven link from the same device superseded is gone
+        // (conn::refusal_is_current).
+        self.conn.drop_superseded_refusals();
         self.regreet_enrolled().await;
         self.object_gossip();
         self.mount_health().await;
