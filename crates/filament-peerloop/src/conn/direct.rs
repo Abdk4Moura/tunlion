@@ -2553,11 +2553,11 @@ impl Conn {
                         identity_binding: existing.identity_binding,
                         identity_state: existing.identity_state,
                     });
-                    existing.transport = Some(t.clone());
+                    existing.carry_transport(t.clone());
                 }
                 Some(old) => existing.transport = Some(old),
                 None => {
-                    existing.transport = Some(t.clone());
+                    existing.carry_transport(t.clone());
                     // A WebRTC attempt that never connected lost the race to
                     // this direct connection, which both ends adopt alike: it
                     // is closed here, by each end's own adoption, instead of

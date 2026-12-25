@@ -649,6 +649,21 @@ pub struct Link {
 }
 
 impl Link {
+    /// The link carries `t` from now on. A DIFFERENT transport gets a new
+    /// `transport_id` (never reused): everything keyed by it (the overlay
+    /// route, the datagram pump's binding, a proof's epoch, the heartbeat
+    /// verdict) sees a new transport, whatever path attached it. The same
+    /// transport attached again keeps its id. The one writer of a newly
+    /// attached transport; returns whether it was a different one.
+    pub fn carry_transport(&mut self, t: Arc<dyn Transport>) -> bool {
+        let same = self.transport.as_ref().is_some_and(|old| Arc::ptr_eq(old, &t));
+        if !same {
+            self.transport_id = next_transport_id();
+        }
+        self.transport = Some(t);
+        !same
+    }
+
     /// The device key the identity machine holds for this link, whether or not
     /// it is proven on this link. NOT an authenticated key: a decision asks
     /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use
@@ -1970,6 +1985,23 @@ pub fn link_reaches_in(
 /// The link that carries device `key`'s overlay host route now
 /// ([`crate::link_manager::route_link`] over every link as placement observes
 /// it); `bound` is each link's verified announce binding.
+/// Is this signal the peer's relay rescue for a direct link this end holds
+/// with no WebRTC peer, so that this end builds the answering relay beside it?
+/// Only an offer the peer made relay-only (`net::relay_only_offer`): an
+/// ordinary establishment offer that a direct connection overtook arrives on
+/// the same direct link, and answering it built a relay for a peer
+/// connection the peer had already freed, which then displaced the healthy
+/// direct link (mesh-matrix fleet_mixed step 18). Pure.
+pub(crate) fn offer_rescues_direct_link(
+    data: &Value,
+    is_offer: bool,
+    direct: bool,
+    has_peer: bool,
+    build_pending: bool,
+) -> bool {
+    is_offer && direct && !has_peer && !build_pending && net::relay_only_offer(data)
+}
+
 pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
     with_link_observations(conn, &[], &|_| false, |links| {
         let pid = crate::link_manager::route_link(key, links, bound);
@@ -2571,11 +2603,7 @@ impl Conn {
         claim_active: bool,
     ) -> bool {
         if let Some(l) = self.link_mut(pid) {
-            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t));
-            if !same {
-                l.transport_id = next_transport_id();
-            }
-            l.transport = Some(t.clone());
+            l.carry_transport(t.clone());
             l.presence = Presence::Ready;
         }
         self.note_link_connected(pid);
@@ -4593,7 +4621,7 @@ impl Conn {
             // once per connection. Build the answering side beside the
             // incumbent, the same make-before-break the escalating end runs;
             // `deliver_sdp_signal` stages the offer into that build.
-            if is_offer && link.direct && link.peer.is_none() && !self.build_pending(from) {
+            if offer_rescues_direct_link(&data, is_offer, link.direct, link.peer.is_some(), self.build_pending(from)) {
                 let info = self
                     .roster
                     .get(from)

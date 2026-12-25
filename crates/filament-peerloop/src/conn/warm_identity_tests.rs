@@ -13194,3 +13194,111 @@ async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed
     let other = crate::conn::ProvenPeer { name: "dev-b".into(), key: Some("cd".repeat(32)), install: None };
     assert!(crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&other)));
 }
+
+/// A WebRTC offer arriving on a direct link that holds no WebRTC peer is the
+/// peer's relay rescue only when the peer marks it relay-only: the peer's
+/// ordinary establishment offer (its WebRTC build that lost the race to the
+/// direct connection, delivered after this end adopted the direct one) builds
+/// nothing beside the direct link. Read as a rescue, it built an answering
+/// relay for a peer connection the peer had already freed; that relay
+/// replaced the healthy direct link once it went idle, and the device read
+/// offline until a fresh link came up (mesh-matrix fleet_mixed step 18,
+/// userspace lane).
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_relay_only_offer_builds_a_rescue_beside_the_direct_link() {
+    for relay_only in [false, true] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-offer-beside-direct";
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", FakeQuic::flowing()));
+        conn.observe_heartbeats();
+        conn.observe_heartbeats();
+        let mut offer = json!({ "type": "description", "pc": 2, "description": { "type": "offer", "sdp": "" } });
+        if relay_only {
+            offer["relay_only"] = json!(true);
+        }
+        test_inline::set(false);
+        let _ = conn.ensure_responder(pid, &offer).await;
+        test_inline::set(true);
+        assert_eq!(
+            conn.resil.relay_committed.contains(pid),
+            relay_only,
+            "relay_only={relay_only}: committed to a relay the peer did not ask for, or ignored one it did"
+        );
+        assert_eq!(
+            conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
+            relay_only,
+            "relay_only={relay_only}: an answering relay build beside the direct link"
+        );
+        assert!(conn.links[pid].direct, "the direct link stays");
+    }
+}
+
+/// The overlay route rides a link's transport, identified by its
+/// `transport_id`. A direct connection adopted in place on a link whose WebRTC
+/// transport already carried the route is a new transport, so the route
+/// moves onto it. It kept the WebRTC transport's id, so the route stayed on
+/// the transport the adoption replaced, which then closed: the device was
+/// unreachable over the overlay while its link was Up. Which happened first
+/// (the WebRTC link carrying the route, or the direct adoption) decided it
+/// (mesh-matrix fleet_mixed step 11, upgrade b, user lane).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn a_direct_adopted_in_place_carries_the_overlay_route() {
+    use crate::recv::l3_route::{plan, RouteState};
+    let host = Arc::new(TestHost { devices: vec![("peer".into(), "pair-secret".into())], ..TestHost::default() });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-route-adopt";
+    let key = key_of("peer");
+    let webrtc: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    let mut link = relay_link(pid, "peer", "peer", webrtc.clone());
+    link.announced_device_pub = Some(key);
+    conn.links.insert(pid.into(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let bound: std::collections::HashMap<String, [u8; 32]> = [(pid.to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    let moves = plan(&conn, &bound, &mut st);
+    assert_eq!(moves.len(), 1, "premise: the WebRTC link carries the route");
+    assert!(Arc::ptr_eq(&moves[0].t, &webrtc));
+    st.installed(&moves[0]);
+    let before = conn.links[pid].transport_id;
+
+    // The direct connection wins after that and is adopted onto the same pid.
+    let attempt = net::AttemptId::next();
+    conn.direct_pending.insert(pid.into(), direct_pending_with(attempt, ("peer", "pair-secret")));
+    let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+    assert!(matches!(conn.adopt_direct(pid, quic.clone(), "direct-quic"), DirectAdoption::Adopted { .. }));
+    conn.links.get_mut(pid).unwrap().announced_device_pub = Some(key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let moves = plan(&conn, &bound, &mut st);
+    assert!(
+        moves.iter().any(|m| m.pid == pid && Arc::ptr_eq(&m.t, &quic)),
+        "the route stayed on the transport the adoption replaced"
+    );
+    assert_ne!(conn.links[pid].transport_id, before, "a transport adopted in place kept the id of the one it replaced");
+}
+
+/// Guard: a link takes a new transport through ONE decision,
+/// `Link::carry_transport` (a different transport, a new `transport_id`); the
+/// in-place direct adoption, ChannelReady and `mark_ready` all go through it.
+/// And the relay rescue beside a direct link is built on ONE decision,
+/// `offer_rescues_direct_link`.
+#[test]
+fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
+    let conn_src = tunlion_source_scan::source!("../conn.rs");
+    assert_eq!(
+        conn_src.matches("transport_id = next_transport_id()").count(),
+        1,
+        "a transport id is renewed outside Link::carry_transport"
+    );
+    assert!(conn_src.contains("if offer_rescues_direct_link(&data, is_offer"), "the beside-direct relay is built on another decision");
+    for (file, src) in [
+        ("conn/direct.rs", tunlion_source_scan::source!("direct.rs")),
+        ("recv/dispatch/handlers/channel_ready.rs", tunlion_source_scan::source!("../recv/dispatch/handlers/channel_ready.rs")),
+    ] {
+        assert!(!src.contains("transport_id = "), "{file} renews a transport id itself");
+        assert!(!src.contains(".transport = Some(t"), "{file} attaches a new transport without Link::carry_transport");
+    }
+}

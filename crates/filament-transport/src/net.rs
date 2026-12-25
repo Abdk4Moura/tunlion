@@ -174,6 +174,17 @@ pub const ROUTE_WEBRTC: &str = "webrtc";
 pub const STALL_MS_DEFAULT: u64 = 6_000;
 
 /// Read the configured stall threshold (`TUNLION_STALL_MS`, default 6 s).
+/// The key a WebRTC offer from a relay-only peer connection carries
+/// ([`relay_only_offer`]).
+pub const RELAY_ONLY_OFFER: &str = "relay_only";
+
+/// Was this offer made by a relay-only peer connection: the peer committing
+/// the pair to the relay (its stall ladder's rescue), not an ordinary
+/// establishment? The one reader of [`RELAY_ONLY_OFFER`]. Pure.
+pub fn relay_only_offer(data: &serde_json::Value) -> bool {
+    data[RELAY_ONLY_OFFER].as_bool() == Some(true)
+}
+
 pub fn stall_ms() -> u64 {
     std::env::var("TUNLION_STALL_MS")
         .ok()
@@ -2148,12 +2159,15 @@ impl Peer {
             if silent_first {
                 crate::hooks::debug(&format!("tunlion: first offer to {peer_id} dropped (test hook)"));
             } else {
-                sio.emit(
-                    "signal",
-                    json!({ "to": peer_id, "data": { "type": "description", "link": kex::VERSION, "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
-                )
-                .await
-                .ok();
+                let mut data = json!({ "type": "description", "link": kex::VERSION, "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) });
+                // A relay-only connection says so: the peer reads it as this
+                // end committing the pair to the relay (`relay_only_offer`),
+                // never as an ordinary establishment's offer that a direct
+                // connection overtook.
+                if relay_only {
+                    data[RELAY_ONLY_OFFER] = json!(true);
+                }
+                sio.emit("signal", json!({ "to": peer_id, "data": data })).await.ok();
             }
         } else {
             let tx = tx.clone();
