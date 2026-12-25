@@ -83,5 +83,47 @@
     "work-macbook-pro"
    ]
   }
+ ],
+ "devices": [
+  {
+   "name": "build-1",
+   "key": "e467ca709455c469dfb1bdc009305f896b09477e45bdeda58794c861d6a3a810"
+  },
+  {
+   "name": "dovm",
+   "key": "0bfeba714b655a514c35f64704be8928aa3e204286bff4207fd0712fc22bba85"
+  },
+  {
+   "name": "guest-ipad",
+   "key": "bfe899f7fa45284240534f2caf64a53948ef8b9f92469ec913010fd93d723f53"
+  },
+  {
+   "name": "jane",
+   "key": "0354ad79ee46d2353870e0adb3f2955949337fca087518a98cf2be983c541f7d"
+  },
+  {
+   "name": "mac",
+   "key": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598"
+  },
+  {
+   "name": "pixel",
+   "key": "756a8ed0fb43c3ebeec00340fb6aa3c36b47bd1ff01fe69cbfe0bed11ed8ccb7"
+  },
+  {
+   "name": "pop-os",
+   "key": "d0a59b1eac8f1e35e89a97a0c8183a40d20f9835dcd4eeceda17fc2f0a791d6f"
+  },
+  {
+   "name": "web-1",
+   "key": "01e1050054304b6e4118fe2d1510f98f2d3e69f3c2f6c1acd8411ceb9e515184"
+  },
+  {
+   "name": "web-2",
+   "key": "1318631109d9e8f8f243d126833059def0d18b3fb87361194da6bb6cb7a66b07"
+  },
+  {
+   "name": "work-macbook-pro",
+   "key": "9615d8f658305e3f7b9b83b5b55b4db15afea79c39f626c7ce3bcc038d7e6c40"
+  }
  ]
 }

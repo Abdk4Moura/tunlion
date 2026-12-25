@@ -303,7 +303,16 @@ pub fn preview(
     let everyone: BTreeSet<DeviceKey> =
         keys(&eb.members(Selector::All)).union(&keys(&ea.members(Selector::All))).copied().collect();
     let mut asks: BTreeSet<(Option<DeviceKey>, String)> = BTreeSet::new();
-    for o in extra {
+    // A revoke touches the pairs of the rule it ends (held, or an item of a
+    // held batch).
+    let touched: Vec<&Object> = extra
+        .iter()
+        .map(|o| match o {
+            Object::Revoke { grant } => store.named(grant).map(|(r, _)| r).unwrap_or(o),
+            _ => o,
+        })
+        .collect();
+    for o in touched {
         match o {
             Object::Grant(g) => {
                 let w: BTreeSet<DeviceKey> = who_matches(&eb, &g.from).union(&who_matches(&ea, &g.from)).copied().collect();

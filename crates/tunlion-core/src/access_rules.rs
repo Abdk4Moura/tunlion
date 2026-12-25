@@ -132,7 +132,10 @@ fn random16() -> [u8; 16] {
 /// `{"op":"grant","who":<selector>,"verb":"shell","on":<selector>,"until":<unix>|null}`,
 /// `{"op":"never","who":..,"verb":..,"on":..}`,
 /// `{"op":"group_add"|"group_remove","group":{"id":<32 hex>}|{"name":<new>},"devices":[<64 hex>..]}`,
-/// `{"op":"group_rename","group":{"id":<32 hex>},"name":<new>}`.
+/// `{"op":"group_rename","group":{"id":<32 hex>},"name":<new>}`,
+/// `{"op":"revoke","rule":<64 hex>}` (a grant or a never, by its name),
+/// `{"op":"extend","rule":<64 hex>,"until":<unix>}` (a grant again with a
+/// new end, and the old one revoked, in one signature).
 fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &Value) -> Result<(Vec<Object>, String, String), CoreError> {
     let names = namer(dir, ps, me, now);
     let l = Labels { device: &names, groups: group_names(ps, me, now) };
@@ -206,6 +209,33 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
                 return Err(usage("a group's name: up to 64 characters, no spaces, no @ first, no * : or /"));
             }
             contract::plan_rename(ps.store(), Some(me), ps.local_state(), now, g, new, &l).map_err(usage)?
+        }
+        "revoke" | "extend" => {
+            let want = req["rule"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            let rows = rules_view::rule_rows(ps.store(), Some(me), ps.local_state(), now);
+            let row = rows
+                .iter()
+                .find(|r| hash_id(&r.name) == want)
+                .ok_or_else(|| usage("name the rule by its full name, as the rules list gives it"))?;
+            if row.state == "revoked" {
+                return Err(CoreError::Refused(format!("that rule ({}) is already revoked; nothing was signed", &want[..12])));
+            }
+            let s = contract::rule_sentence(row.kind, &row.who, &row.verb, &row.on, &l);
+            if op == "revoke" {
+                (vec![Object::Revoke { grant: row.name }], format!("Revoke: {s}"))
+            } else {
+                let until = req["until"].as_u64().ok_or_else(|| usage("a new end is a time (Unix seconds)"))?;
+                if until <= now {
+                    return Err(usage("that end has already passed"));
+                }
+                let old = filament_peerloop::access_store::grant_rows(ps.store(), Some(me), ps.local_state(), now)
+                    .into_iter()
+                    .find(|g| g.name == row.name)
+                    .ok_or_else(|| usage("a never has no end to move: revoke it"))?;
+                let new = tunlion_objects::Grant { until: Some(until), ..old.grant };
+                // One signature: the grant with its new end, and the old one revoked.
+                (vec![Object::Grant(new), Object::Revoke { grant: row.name }], format!("Extend: {s}"))
+            }
         }
         other => return Err(usage(format!("unknown change {other:?}"))),
     };
@@ -438,5 +468,70 @@ mod tests {
         let r = v(&rules(d).unwrap());
         assert!(r["rules"].as_array().unwrap().iter().any(|x| x["kind"] == "never" && x["state"] == "counts"));
         assert!(pending_discard(d, "abcdef").is_err());
+    }
+
+    /// The groups answer names each device with its key, which a change
+    /// request names it by.
+    #[test]
+    fn the_groups_answer_names_each_device_with_its_key() {
+        let (dir, me, _chip, _p, dovm, pop) = phone();
+        let g = v(&groups(dir.path()).unwrap());
+        let devices = g["devices"].as_array().expect("devices");
+        for (name, key) in [("dovm", dovm), ("pop-os", pop)] {
+            let row = devices.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} in {g}"));
+            assert_eq!(row["key"], filament_peerloop::access_store::device_id(&key));
+        }
+        assert!(devices.iter().any(|x| x["key"] == filament_peerloop::access_store::device_id(&me)), "this phone too");
+    }
+
+    fn rules_in(d: &Path, verb: &str, state: &str) -> Vec<Value> {
+        v(&rules(d).unwrap())["rules"].as_array().unwrap().iter().filter(|x| x["verb"] == verb && x["state"] == state).cloned().collect()
+    }
+
+    /// A rule ends by its name, a grant or a never, behind one prompt, and
+    /// its preview says who loses; a grant with an end gets a new one in one
+    /// signature. A revoked rule cannot be revoked twice.
+    #[test]
+    fn a_rule_ends_or_gets_a_new_end_by_its_name() {
+        let (dir, _me, chip, _p, _dovm, pop) = phone();
+        let d = dir.path();
+        let servers = filament_peerloop::access_store::group_id(&tunlion_objects::test_group("servers"));
+        let pop_id = filament_peerloop::access_store::device_id(&pop);
+        let end = now_utc_secs() + 3600;
+        let grant = json!({"op": "grant", "who": {"type": "device", "key": pop_id}, "verb": "files", "on": {"type": "group", "id": servers}, "until": end}).to_string();
+        apply(d, &grant, &chip).unwrap();
+        let first = rules_in(d, "files", "counts");
+        assert_eq!(first.len(), 1);
+        let name = first[0]["name"].as_str().unwrap().to_string();
+
+        let extend = json!({"op": "extend", "rule": name, "until": end + 3600}).to_string();
+        let p = v(&preview(d, &extend).unwrap());
+        assert_eq!(p["sentence"], "Extend: pop-os may send files to servers");
+        let prompts = chip.prompts.lock().unwrap().len();
+        apply(d, &extend, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), prompts + 1, "one prompt");
+        let now = rules_in(d, "files", "counts");
+        assert_eq!(now.len(), 1, "the new end replaces the old: {now:?}");
+        assert_eq!(now[0]["until"], end + 3600);
+        assert_ne!(now[0]["name"], name.as_str());
+        assert_eq!(rules_in(d, "files", "revoked").len(), 1);
+
+        let next = now[0]["name"].as_str().unwrap().to_string();
+        let revoke = json!({"op": "revoke", "rule": next}).to_string();
+        let p = v(&preview(d, &revoke).unwrap());
+        assert_eq!(p["sentence"], "Revoke: pop-os may send files to servers");
+        assert!(p["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os" && c["on"] == "dovm" && c["verb"] == "files"), "{p}");
+        assert!(p["gains"].as_array().unwrap().is_empty(), "{p}");
+        apply(d, &revoke, &chip).unwrap();
+        assert!(rules_in(d, "files", "counts").is_empty());
+        assert!(matches!(apply(d, &revoke, &chip), Err(CoreError::Refused(_))), "revoked twice");
+
+        // A never ends the same way; it has no end to move.
+        let never = json!({"op": "never", "who": {"type": "device", "key": pop_id}, "verb": "shell", "on": {"type": "group", "id": servers}}).to_string();
+        apply(d, &never, &chip).unwrap();
+        let n = rules_in(d, "shell", "counts")[0]["name"].as_str().unwrap().to_string();
+        assert!(matches!(preview(d, &json!({"op": "extend", "rule": n, "until": end}).to_string()), Err(CoreError::Usage(_))));
+        apply(d, &json!({"op": "revoke", "rule": n}).to_string(), &chip).unwrap();
+        assert!(rules_in(d, "shell", "counts").is_empty());
     }
 }

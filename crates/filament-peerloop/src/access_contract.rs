@@ -267,7 +267,10 @@ pub fn groups_json(
         .collect();
     out.push(json!({"name": "@default", "kind": "devices", "computed": true, "members": names(&default, l)}));
     out.push(json!({"name": "@all", "kind": "devices", "computed": true, "members": names(&all, l)}));
-    json!({ "ok": true, "groups": out })
+    // Each device's name with its key: a change request names a device by its key.
+    let mut devices: Vec<Value> = all.iter().map(|d| json!({"name": (l.device)(d), "key": device_id(d)})).collect();
+    devices.sort_by(|a, b| (a["name"].as_str(), a["key"].as_str()).cmp(&(b["name"].as_str(), b["key"].as_str())));
+    json!({ "ok": true, "groups": out, "devices": devices })
 }
 
 /// A change's preview: `{ok, gains, loses, sentence}`, and for a rule the
