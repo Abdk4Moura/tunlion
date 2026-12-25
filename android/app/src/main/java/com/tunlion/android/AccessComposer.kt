@@ -220,7 +220,7 @@ private fun nextOpen(slot: String, d: RuleDraft): String? {
  * preview has come back. Each pick moves to the next blank, so the rule is written left to right.
  */
 @Composable
-internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft, now: Long,
+internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft, now: Long?,
     onDismiss: () -> Unit, onSaved: (String) -> Unit) {
     val tl = LocalTl.current
     val scope = rememberCoroutineScope()
@@ -231,8 +231,9 @@ internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft
     var saving by remember { mutableStateOf(false) }
     var refused by remember { mutableStateOf<AccessOutcome.Refused?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
-    val untils = remember(now) { AccessWords.untilChoices(now) }
-    val untilWord = untils.firstOrNull { it.second == d.until }?.first ?: AccessWords.until(d.until, now)
+    // Ends are set against the core's clock; without it only "until revoked" can be offered.
+    val untils = remember(now) { if (now == null) listOf("until revoked" to null) else AccessWords.untilChoices(now) }
+    val untilWord = untils.firstOrNull { it.second == d.until }?.first ?: if (now == null) "until a set time" else AccessWords.until(d.until, now)
     val clash = kindProblem(data, d)
     val complete = d.who != null && d.verb != null && d.on != null && clash == null
     val change = if (complete) AccessChange.Rule(d.kind, d.who!!, d.verb!!, d.on!!, if (d.kind == "never") null else d.until) else null

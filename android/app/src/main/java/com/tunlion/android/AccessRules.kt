@@ -48,10 +48,14 @@ internal class AccessData(private val core: TunlionCore) {
     /** The core's words when it could not answer (null: it answered). */
     var problem by mutableStateOf<String?>(null)
     var loaded by mutableStateOf(false)
+    /** The core's clock at the last read: ends and time left are worded against it, never the phone's. */
+    var now by mutableStateOf<Long?>(null)
 
     suspend fun load() {
         try {
-            rules = AccessJson.rules(core.accessRules())
+            val r = core.accessRules()
+            rules = AccessJson.rules(r)
+            now = AccessJson.now(r)
             groups = AccessJson.groups(core.accessGroups())
             refusal = AccessJson.refusal(core.accessLastRefusal())
             problem = null
@@ -118,20 +122,23 @@ internal fun NeverTag() {
         modifier = Modifier.background(tl.badBg, Radii.badge).padding(horizontal = 5.dp, vertical = 1.dp))
 }
 
-/** A rule's sentence with its subject and target in bold: "@all may open a shell on servers". */
+/**
+ * A rule's sentence in the core's words (the CLI's `sentence`, one wording for both apps):
+ * "everyone may open a shell on servers", "everyone, including paired people, never opens a shell on servers".
+ * A never's "never" carries the bad tone.
+ */
 @Composable
 internal fun RuleSentence(r: AccessRule, modifier: Modifier = Modifier) {
     val tl = LocalTl.current
+    val text = AccessWords.shown(r)
+    val at = if (r.never) Regex("""\bnever\b""").find(text) else null
     // One flowing line, so a long name wraps like a sentence, never into columns.
     Text(buildAnnotatedString {
-        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(r.who.shown) }
-        if (r.never) {
-            append(" ")
-            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = tl.bad, background = tl.badBg)) { append("\u00a0never\u00a0") }
-            append(" ")
-        } else append(" may ")
-        append(AccessWords.verb(r.verb) + " " + AccessWords.prep(r.verb) + " ")
-        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(r.on.shown) }
+        if (at == null) append(text) else {
+            append(text.substring(0, at.range.first))
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = tl.bad, background = tl.badBg)) { append(at.value) }
+            append(text.substring(at.range.last + 1))
+        }
     }, style = TlType.body, color = tl.ink, modifier = modifier)
 }
 
@@ -156,9 +163,11 @@ internal object RuleWords {
     const val TRY_AGAIN = "Try again"
 
     /** "Who", "Pattern web-*", "@all", "@default"; "On" likewise. */
-    fun head(sel: AccessSelector, plain: String): String = when (sel.type) {
+    fun head(sel: AccessSelector, plain: String, never: Boolean = false): String = when (sel.type) {
         "pattern" -> "Pattern ${sel.name}"
-        "all", "default" -> sel.shown
+        // A never on @all covers paired people too, not only the members listed.
+        "all" -> if (never) "${sel.shown}, including paired people" else sel.shown
+        "default" -> sel.shown
         else -> plain
     }
 
@@ -179,10 +188,11 @@ internal object RuleWords {
     }
 
     /** "In force until revoked · signed by mac", "In force, 3 h 25 min left · signed by mac". */
-    fun record(r: AccessRule, now: Long): String {
+    fun record(r: AccessRule, now: Long?): String {
         val state = when {
             r.queued -> "Not in force: waits for owner proof"
-            r.until != null -> "In force, " + left(r.until, now)
+            r.until != null && now != null -> "In force, " + left(r.until, now)
+            r.until != null -> "In force until a set end"
             else -> "In force until revoked"
         }
         return if (r.signedBy.isNotEmpty()) "$state · signed by ${r.signedBy}" else state
@@ -234,7 +244,7 @@ private fun RowAction(text: String, enabled: Boolean, spoken: String, bad: Boole
  * matches now, by name, and the rule that cuts it or that it cuts.
  */
 @Composable
-internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, busy: Boolean, now: Long,
+internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, busy: Boolean, now: Long?,
     onToggle: () -> Unit, onAct: (AccessChange, String) -> Unit, onShow: (String) -> Unit = {}) {
     val tl = LocalTl.current
     val except = AccessWords.except(r, all)
@@ -252,16 +262,25 @@ internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, bu
                 if (counts.length > 9) Text(counts, style = TlType.mono, color = tl.sub)
                 if (except != null) Text(except, style = TlType.small, color = tl.bad)
                 if (r.never) Text(AccessWords.WINS, style = TlType.small, color = tl.sub)
-                if (r.until != null && !r.queued) Text(AccessWords.until(r.until, now) + " · " + RuleWords.left(r.until, now),
+                if (r.until != null && !r.queued && now != null) Text(AccessWords.until(r.until, now) + " · " + RuleWords.left(r.until, now),
                     style = TlType.small, color = tl.ink)
                 if (r.queued) Text(AccessWords.QUEUED, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.accText)
             }
             if (counts.length <= 9) Text(counts, style = TlType.mono, color = tl.sub,
                 modifier = Modifier.semantics { contentDescription = "${AccessWords.devices(r.whoMatches.size)} to ${AccessWords.devices(r.onMatches.size)}" })
         }
+        // Allowances: one person let through this never anyway, each with End now; the never stays.
+        r.allowances.forEach { a ->
+            Row(Modifier.fillMaxWidth().testTag("allowance:${a.name}"), verticalAlignment = Alignment.CenterVertically) {
+                Text(AccessWords.allowedAnyway(a, now), style = TlType.small, color = tl.ink, modifier = Modifier.weight(1f))
+                RowAction(RuleWords.END, !busy, "End now: ${a.subject} allowed anyway on ${a.device}", bad = true) {
+                    onAct(AccessChange.Revoke(a.name), "Ended: ${a.subject} is no longer allowed anyway on ${a.device}.")
+                }
+            }
+        }
         // The one-tap actions: on the row, never behind the expand.
         if (r.ends) Row(Modifier.offset(x = (-8).dp), horizontalArrangement = Arrangement.spacedBy(Sp.s4)) {
-            RowAction(RuleWords.EXTEND, !busy, "Extend by 1 hour: ${AccessWords.shown(r)}") {
+            if (now != null) RowAction(RuleWords.EXTEND, !busy, "Extend by 1 hour: ${AccessWords.shown(r)}") {
                 onAct(AccessChange.Extend(r.name, maxOf(r.until ?: now, now) + 3600), "Extended by 1 hour.")
             }
             RowAction(RuleWords.END, !busy, "End now: ${AccessWords.shown(r)}", bad = true) {
@@ -279,7 +298,7 @@ internal fun RuleRow(r: AccessRule, all: List<AccessRule>, expanded: Boolean, bu
         AnimatedVisibility(expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).background(tl.bg, Radii.card).border(1.dp, tl.rule, Radii.card)
                 .padding(Sp.s12), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
-                NameSide(RuleWords.head(r.who, "Who"), r.whoMatches, cut)
+                NameSide(RuleWords.head(r.who, "Who", r.never), r.whoMatches, cut)
                 NameSide(RuleWords.head(r.on, "On"), r.onMatches)
                 if (cut.isNotEmpty()) Column {
                     Text(RuleWords.cutLine(cut), style = TlType.small, color = tl.ink)
@@ -321,7 +340,7 @@ internal fun RefusedCard(refusal: AccessRefusal, rules: List<AccessRule>, onView
 
 /** The Rules screen: "Who can do what". */
 @Composable
-internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: Boolean = false, now: () -> Long = { System.currentTimeMillis() / 1000 },
+internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: Boolean = false, now: (() -> Long)? = null,
     openRule: String? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
@@ -383,7 +402,7 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
                 Column(Modifier.fillMaxWidth().panel().clip(Radii.panel)) {
                     data.rules.forEachIndexed { i, r ->
                         if (i > 0) Hairline()
-                        RuleRow(r, data.rules, expanded == r.name, busy, now(), onToggle = { expanded = if (expanded == r.name) null else r.name },
+                        RuleRow(r, data.rules, expanded == r.name, busy, now?.invoke() ?: data.now, onToggle = { expanded = if (expanded == r.name) null else r.name },
                             onAct = ::act, onShow = { expanded = it })
                     }
                 }
@@ -392,7 +411,7 @@ internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: 
         }
     }
     draft?.let { d ->
-        ComposerSheet(core, data, d, now(), onDismiss = { draft = null }, onSaved = { line -> draft = null; notice = line; scope.launch { data.load() } })
+        ComposerSheet(core, data, d, now?.invoke() ?: data.now, onDismiss = { draft = null }, onSaved = { line -> draft = null; notice = line; scope.launch { data.load() } })
     }
 }
 

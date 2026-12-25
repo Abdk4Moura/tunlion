@@ -52,7 +52,7 @@ class AccessScreensTest {
     @Test fun aRowExpandsToExactlyWhoAndWhatItMatchesNow() {
         show { RulesScreen(FixtureCore(), onGroups = {}) }
         compose.onNodeWithText("@all · 10").assertDoesNotExist()
-        compose.onNodeWithText("@all may open a shell on servers", substring = true).performClick(); settle()
+        compose.onNodeWithText("everyone may open a shell on servers", substring = true).performClick(); settle()
         // Each side by name, every device it matches now; the one a never cuts is struck and said so.
         compose.onNodeWithText("@all · 10").assertExists()
         for (d in listOf("build-1", "dovm", "jane", "mac", "pixel", "pop-os", "web-1", "web-2", "work-macbook-pro"))
@@ -86,6 +86,27 @@ class AccessScreensTest {
         core.applyHold!!.complete(Unit); settle()
         compose.onNodeWithText(AccessWords.SIGNING).assertDoesNotExist()
         compose.onNodeWithText("Confirmed:", substring = true).assertExists()
+    }
+
+    @Test fun endsAreWordedByTheCoresClockNotThePhones() {
+        show { RulesScreen(FixtureCore(), onGroups = {}) }
+        compose.onNodeWithText("3 h 25 min left", substring = true).assertExists()
+    }
+
+    @Test fun anAllowanceUnderANeverShowsWithEndNow() {
+        val core = object : TunlionCore by FixtureCore() {
+            val applied = mutableListOf<AccessChange>()
+            override suspend fun accessRules() = """{"ok":true,"now":1796394900,"rules":[{"name":"n1","kind":"never","who":{"type":"all"},"verb":"shell",
+                "on":{"type":"device","name":"dovm","key":"${"d".repeat(64)}"},"until":null,"who_matches":["mac"],"on_matches":["dovm"],"overridden_by":[],
+                "sentence":"everyone, including paired people, never opens a shell on dovm","signed_by":"mac","state":"counts",
+                "allowances":[{"name":"a1","device":"dovm","subject":"pop-os","verb":"shell","until":1796398500,"signed_by":"mac"}]}]}"""
+            override suspend fun accessApply(change: AccessChange): String { applied += change; return """{"ok":true}""" }
+        }
+        show { RulesScreen(core, onGroups = {}) }
+        compose.onNodeWithText("everyone, including paired people, never opens a shell on dovm").assertExists()
+        compose.onNodeWithText("allowed anyway for pop-os on dovm until", substring = true).assertExists()
+        compose.onNodeWithContentDescription("End now: pop-os allowed anyway on dovm").performClick(); settle()
+        assertEquals(AccessChange.Revoke("a1"), core.applied.single())
     }
 
     @Test fun aRuleWithAnEndOffersExtendAndEndNow() {
@@ -122,9 +143,9 @@ class AccessScreensTest {
     @Test fun aRefusedActionLinksToItsRule() {
         show { RulesScreen(FixtureCore(refusal = f("refused.json")), onGroups = {}) }
         compose.onNodeWithText(AccessWords.REFUSED).assertExists()
-        compose.onNodeWithText("Cuts: @all may open a shell on servers, for guest-ipad.").assertDoesNotExist()
+        compose.onNodeWithText("Cuts: everyone may open a shell on servers, for guest-ipad.").assertDoesNotExist()
         compose.onNodeWithText("View rule").performClick(); settle()
-        compose.onNodeWithText("Cuts: @all may open a shell on servers, for guest-ipad.").assertExists()
+        compose.onNodeWithText("Cuts: everyone may open a shell on servers, for guest-ipad.").assertExists()
     }
 
     @Test fun aRefusalWithNoRuleOffersAddARulePrefilled() {

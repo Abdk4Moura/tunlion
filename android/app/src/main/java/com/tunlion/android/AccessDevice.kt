@@ -43,7 +43,7 @@ import kotlinx.coroutines.launch
  * and "On this device, others can", each line with the rule it comes from.
  */
 @Composable
-internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> Long = { System.currentTimeMillis() / 1000 },
+internal fun DeviceAccessSection(core: TunlionCore, device: String, now: (() -> Long)? = null,
     onRule: ((String) -> Unit)? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
@@ -86,6 +86,6 @@ internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> L
         onDismiss = { picking = false }, newGroup = { picking = false; creating = true }, what = "group") { g -> picking = false; change = AccessChange.GroupAdd(g, device) }
     if (creating) CreateGroupSheet(data, onDismiss = { creating = false }, fixedFirst = device) { g, dev -> creating = false; change = AccessChange.GroupAdd(g, dev) }
     change?.let { c ->
-        GroupChangeSheet(core, data, c, now(), onDismiss = { change = null }) { line -> change = null; notice = line; scope.launch { data.load() } }
+        GroupChangeSheet(core, data, c, now?.invoke() ?: data.now, onDismiss = { change = null }) { line -> change = null; notice = line; scope.launch { data.load() } }
     }
 }

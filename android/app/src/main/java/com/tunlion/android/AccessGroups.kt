@@ -40,7 +40,7 @@ import kotlinx.coroutines.launch
 
 /** The Groups screen: each named group, @default and @all; members, rules naming it, Add and Remove. */
 @Composable
-internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> Long = { System.currentTimeMillis() / 1000 },
+internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: (() -> Long)? = null,
     onDevice: ((String) -> Unit)? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
@@ -63,7 +63,7 @@ internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> L
                     data.groups.forEach { g -> AccessChip(g.name, selected = g.name == name) { picked = g.name } }
                     AccessChip("+ Create a group") { creating = true }
                 }
-                data.groups.firstOrNull { it.name == name }?.let { g -> GroupView(g, data, now(), onDevice, onAdd = { adding = true },
+                data.groups.firstOrNull { it.name == name }?.let { g -> GroupView(g, data, now?.invoke() ?: data.now, onDevice, onAdd = { adding = true },
                     onRemove = { dev -> change = AccessChange.GroupRemove(g.name, dev) }) }
             }
         }
@@ -73,14 +73,14 @@ internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> L
         onDismiss = { adding = false }) { dev -> adding = false; change = AccessChange.GroupAdd(group.name, dev) }
     if (creating) CreateGroupSheet(data, onDismiss = { creating = false }) { g, dev -> creating = false; picked = g; change = AccessChange.GroupAdd(g, dev) }
     change?.let { c ->
-        GroupChangeSheet(core, data, c, now(), onDismiss = { change = null }) { line ->
+        GroupChangeSheet(core, data, c, now?.invoke() ?: data.now, onDismiss = { change = null }) { line ->
             change = null; notice = line; scope.launch { data.load() }
         }
     }
 }
 
 @Composable
-private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onDevice: ((String) -> Unit)?, onAdd: () -> Unit, onRemove: (String) -> Unit) {
+private fun GroupView(g: AccessGroup, data: AccessData, now: Long?, onDevice: ((String) -> Unit)?, onAdd: () -> Unit, onRemove: (String) -> Unit) {
     val tl = LocalTl.current
     Column(Modifier.fillMaxWidth().testTag("group:${g.name}"), verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
@@ -167,7 +167,7 @@ internal fun CreateGroupSheet(data: AccessData, onDismiss: () -> Unit, fixedFirs
 
 /** A membership change: its preview first, then Save with fingerprint. */
 @Composable
-internal fun GroupChangeSheet(core: TunlionCore, data: AccessData, change: AccessChange, now: Long,
+internal fun GroupChangeSheet(core: TunlionCore, data: AccessData, change: AccessChange, now: Long?,
     onDismiss: () -> Unit, onSaved: (String) -> Unit) {
     val tl = LocalTl.current
     val scope = rememberCoroutineScope()

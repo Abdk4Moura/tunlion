@@ -91,7 +91,7 @@ class AccessShots(private val state: String, private val theme: String) {
         }
         settle()
         when (state) {
-            "rule-open" -> compose.onNodeWithText("@all may open a shell", substring = true).performClick()
+            "rule-open" -> compose.onNodeWithText("everyone may open a shell", substring = true).performClick()
             "device" -> { compose.onNodeWithText("+ group").performClick(); settle(); compose.onNodeWithText("laptops").performClick() }
             "composer-pick" -> {
                 compose.onNodeWithContentDescription("Who: not chosen").performClick(); settle()

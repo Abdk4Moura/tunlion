@@ -121,20 +121,20 @@ pub fn rules(v: &Value) -> Option<Vec<Rule>> {
         v["rules"]
             .as_array()?
             .iter()
-            .filter_map(|r| {
+            .filter_map(|row| {
                 Some(Rule {
-                    name: r["name"].as_str()?.to_string(),
-                    never: r["kind"].as_str() == Some("never"),
-                    who: Sel::of(&r["who"]),
-                    verb: r["verb"].as_str()?.to_string(),
-                    on: Sel::of(&r["on"]),
-                    until: r["until"].as_u64(),
-                    who_matches: names(&r["who_matches"]),
-                    on_matches: names(&r["on_matches"]),
-                    overridden_by: names(&r["overridden_by"]),
-                    sentence: crate::clean_line(r["sentence"].as_str().unwrap_or_default()),
-                    signed_by: r["signed_by"].as_str().unwrap_or_default().to_string(),
-                    state: r["state"].as_str().unwrap_or("counts").to_string(),
+                    name: row["name"].as_str()?.to_string(),
+                    never: row["kind"].as_str() == Some("never"),
+                    who: Sel::of(&row["who"]),
+                    verb: row["verb"].as_str()?.to_string(),
+                    on: Sel::of(&row["on"]),
+                    until: row["until"].as_u64(),
+                    who_matches: names(&row["who_matches"]),
+                    on_matches: names(&row["on_matches"]),
+                    overridden_by: names(&row["overridden_by"]),
+                    sentence: crate::clean_line(row["sentence"].as_str().unwrap_or_default()),
+                    signed_by: row["signed_by"].as_str().unwrap_or_default().to_string(),
+                    state: row["state"].as_str().unwrap_or("counts").to_string(),
                 })
             })
             .collect(),
@@ -267,9 +267,14 @@ pub fn middle(r: &Rule) -> String {
     if r.never { v } else { format!("may {v}") }
 }
 
-/// The rule as one sentence, as every row draws it: "@all may open a shell
-/// on servers", "guests never open a shell on servers".
+/// The rule as one sentence, as every row draws it: the core's own words
+/// (the CLI's `sentence`), "everyone may open a shell on servers", "everyone,
+/// including paired people, never opens a shell on servers"; worded here only
+/// when the core gave none.
 pub fn sentence(r: &Rule) -> String {
+    if !r.sentence.is_empty() {
+        return r.sentence.clone();
+    }
     let kind = if r.never { "never" } else { "may" };
     format!("{} {kind} {} {} {}", r.who.word(), verb_phrase(&r.verb), prep(&r.verb), r.on.word())
 }
@@ -699,7 +704,24 @@ pub fn cuts_of(n: &Rule, all: &[Rule]) -> (Vec<String>, String) {
     (keys, w)
 }
 
+/// A row's three parts from the core's sentence: who, the middle ("may open
+/// a shell on"; a never's "opens a shell on", its never drawn as a tag) and
+/// on. None when the sentence does not have that shape.
+fn sentence_parts(r: &Rule) -> Option<(String, String, String)> {
+    let s = r.sentence.as_str();
+    let (who, rest) = if r.never {
+        let i = s.find(" never ")?;
+        (s[..i].trim_end_matches(','), &s[i + " never ".len()..])
+    } else {
+        let i = s.find(" may ")?;
+        (&s[..i], &s[i + 1..])
+    };
+    let (k, len) = [" to ", " on ", " through "].iter().filter_map(|p| rest.find(p).map(|k| (k, p.len()))).min()?;
+    Some((who.to_string(), rest[..k + len - 1].to_string(), rest[k + len..].to_string()))
+}
+
 pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
+    let (who, middle, on) = sentence_parts(r).unwrap_or_else(|| (r.who.word(), middle(r), r.on.word()));
     let until = r.until.filter(|_| !r.never).map(|t| until_words(t, now)).unwrap_or_default();
     let except = except(r, all);
     let reach = reach(r);
@@ -716,10 +738,10 @@ pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
     }
     RuleRow {
         key: r.name.clone(),
-        who: r.who.word(),
+        who,
         never: r.never,
-        middle: middle(r),
-        on: r.on.word(),
+        middle,
+        on,
         except,
         ends: r.until.is_some() && !r.never && r.state == "counts",
         until,
@@ -733,7 +755,7 @@ pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
         cut_by: r.overridden_by.iter().find(|n| all.iter().any(|x| &x.name == *n)).cloned().unwrap_or_default(),
         cuts: cuts_of(r, all).0,
         cuts_words: cuts_of(r, all).1,
-        who_head: head(&r.who, "Who"),
+        who_head: if r.never && r.who.kind == "all" { "@all, including paired people".into() } else { head(&r.who, "Who") },
         on_head: head(&r.on, "On"),
         signed_by: r.signed_by.clone(),
         left: r.until.filter(|_| !r.never).map(|t| left_words(t, now)).unwrap_or_default(),
@@ -923,7 +945,7 @@ mod tests {
     fn every_rule_reads_as_its_sentence_with_live_counts() {
         let r = all();
         let rows: Vec<(String, String)> = shown(&r).iter().map(|x| (sentence(x), reach(x))).collect();
-        assert_eq!(rows[0], ("@all may open a shell on servers".into(), "10 devices → 2".into()));
+        assert_eq!(rows[0], ("everyone may open a shell on servers".into(), "10 devices → 2".into()));
         assert_eq!(rows[1], ("guests never open a shell on servers".into(), "1 device → 2".into()));
         assert_eq!(rows[2], ("web-* may send files to @default".into(), "web-1, web-2 → pixel, pop-os".into()));
         assert_eq!(rows[3].1, "3 devices → 1");
@@ -982,7 +1004,7 @@ mod tests {
     #[test]
     fn on_this_device_others_can_names_the_rule_it_comes_from() {
         let o = others_can(&all(), "build-1");
-        assert_eq!((o[0].what.as_str(), o[0].who.as_str(), o[0].from.as_str()), ("open a shell", "9 devices", "From rule: @all may open a shell on servers"), "guest-ipad is cut by the never");
+        assert_eq!((o[0].what.as_str(), o[0].who.as_str(), o[0].from.as_str()), ("open a shell", "9 devices", "From rule: everyone may open a shell on servers"), "guest-ipad is cut by the never");
         assert_eq!((o[1].what.as_str(), o[1].who.as_str()), ("never open a shell", "guests (1 device)"));
         assert!(o.iter().all(|x| !x.from.contains("sam")), "a queued rule is not access yet");
     }
@@ -999,11 +1021,32 @@ mod tests {
         assert!(group_name_problem("a b", &g).is_some());
     }
 
+    /// A never on @all covers paired people too: its row says so in the
+    /// core's words, its who side says so, and a paired person's grant it
+    /// cuts says "except @all (never)".
+    #[test]
+    fn a_never_on_all_reads_everyone_including_paired_people() {
+        let v = serde_json::json!({"ok": true, "rules": [
+            {"name": "n1", "kind": "never", "who": {"type": "all"}, "verb": "shell", "on": {"type": "device", "name": "build-1", "key": "k"},
+             "until": null, "who_matches": ["dovm", "mac"], "on_matches": ["build-1"], "overridden_by": [],
+             "sentence": "everyone, including paired people, never opens a shell on build-1", "signed_by": "mac", "state": "counts"},
+            {"name": "g1", "kind": "grant", "who": {"type": "device", "name": "sam", "key": "s"}, "verb": "shell", "on": {"type": "device", "name": "build-1", "key": "k"},
+             "until": null, "who_matches": [], "on_matches": ["build-1"], "overridden_by": ["n1"],
+             "sentence": "sam may open a shell on build-1", "signed_by": "mac", "state": "counts"}]});
+        let r = rules(&v).unwrap();
+        let rows = rule_rows(&r, 1796394900);
+        let never = rows.iter().find(|x| x.key == "n1").unwrap();
+        assert_eq!((never.who.as_str(), never.middle.as_str(), never.on.as_str()), ("everyone, including paired people", "opens a shell on", "build-1"));
+        assert_eq!(never.who_head, "@all, including paired people");
+        assert_eq!(sentence(&r[0]), "everyone, including paired people, never opens a shell on build-1");
+        assert_eq!(rows.iter().find(|x| x.key == "g1").unwrap().except, "except @all (never)");
+    }
+
     #[test]
     fn rows_carry_the_words_the_window_draws() {
         let r = all();
         let rows = rule_rows(&r, 1796394900);
-        assert_eq!((rows[0].who.as_str(), rows[0].middle.as_str(), rows[0].on.as_str()), ("@all", "may open a shell on", "servers"));
+        assert_eq!((rows[0].who.as_str(), rows[0].middle.as_str(), rows[0].on.as_str()), ("everyone", "may open a shell on", "servers"));
         assert_eq!(rows[0].except, "except guests (never)");
         assert_eq!((rows[1].never, rows[1].middle.as_str()), (true, "open a shell on"));
         assert!(rows[3].ends && rows[3].until.starts_with("until "), "{:?}", rows[3]);
@@ -1014,7 +1057,7 @@ mod tests {
         let all_set = g.iter().find(|x| x.name == "@all").unwrap();
         assert!(member_rows(all_set).iter().all(|m| !m.removable), "@all is read-only");
         assert_eq!(group_rule_rows(all_set, &r, 1796394900).len(), 1, "the rule that names @all");
-        assert_eq!(rows[1].cuts_words, "Cuts: @all may open a shell on servers, for guest-ipad");
+        assert_eq!(rows[1].cuts_words, "Cuts: everyone may open a shell on servers, for guest-ipad");
         assert_eq!(rows[1].cuts, [r[0].name.clone()]);
         assert_eq!(rows[0].cut_by, r[1].name);
         assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("Pattern web-*", "@default"));

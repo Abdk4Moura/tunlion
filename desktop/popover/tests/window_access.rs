@@ -44,16 +44,35 @@ case "$1" in
 esac
 "#;
 
-/// Let timers and the worker threads run until `f` holds.
+thread_local! {
+    /// Each worker the window starts reports here when its result is in.
+    static WORKERS: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn watch_workers() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    pop::watch_workers(tx);
+    WORKERS.with(|w| *w.borrow_mut() = Some(rx));
+}
+
+/// Run the window's timers until `f` holds; when they alone do not get
+/// there, wait for the next worker's result (an event, never a sleep).
 fn until(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..600 {
+    loop {
+        // The window polls each worker's channel every 10 ms and some
+        // results wait on a 250 ms timer: 400 ms of mock time covers both.
+        for _ in 0..20 {
+            if f() {
+                return;
+            }
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        }
         if f() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        let next = WORKERS.with(|w| w.borrow().as_ref().expect("watch_workers first").recv_timeout(std::time::Duration::from_secs(30)));
+        next.unwrap_or_else(|_| panic!("timed out waiting for {what}: no worker finished in 30 s"));
     }
-    panic!("timed out waiting for {what}");
 }
 
 fn changes(d: &Path) -> Vec<String> {
@@ -131,6 +150,7 @@ fn pick(ui: &pop::AppWindow, slot: i32, label: &str) {
 #[test]
 fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     i_slint_backend_testing::init_no_event_loop();
+    watch_workers();
     let fake = Fake::new();
 
     // The list: every rule a sentence with its live counts; a grant cut by a
@@ -141,7 +161,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     assert!(g.get_live());
     let rows: Vec<_> = g.get_rules().iter().collect();
     assert_eq!(rows.len(), 5);
-    assert_eq!((rows[0].who.as_str(), rows[0].middle.as_str(), rows[0].on.as_str(), rows[0].reach.as_str()), ("@all", "may open a shell on", "servers", "10 devices → 2"));
+    assert_eq!((rows[0].who.as_str(), rows[0].middle.as_str(), rows[0].on.as_str(), rows[0].reach.as_str()), ("everyone", "may open a shell on", "servers", "10 devices → 2"));
     assert_eq!(rows[0].except.as_str(), "except guests (never)");
     assert!(rows[4].queued);
     let sam = rows[4].key.to_string();

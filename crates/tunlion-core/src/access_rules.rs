@@ -105,7 +105,8 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
             "state": "queued",
         }));
     }
-    Ok(json!({ "ok": true, "rules": out }).to_string())
+    // The core's clock: what a client words every end and time left against.
+    Ok(json!({ "ok": true, "now": now, "rules": out }).to_string())
 }
 
 /// `groups --json`.
@@ -482,6 +483,17 @@ mod tests {
             assert_eq!(row["key"], filament_peerloop::access_store::device_id(&key));
         }
         assert!(devices.iter().any(|x| x["key"] == filament_peerloop::access_store::device_id(&me)), "this phone too");
+    }
+
+    /// The rules answer carries the core's clock, so a phone words every end
+    /// and time left against it, never its own wall clock.
+    #[test]
+    fn the_rules_answer_carries_the_cores_clock() {
+        let (dir, ..) = phone();
+        let before = now_utc_secs();
+        let r = v(&rules(dir.path()).unwrap());
+        let now = r["now"].as_u64().expect("now");
+        assert!(now >= before && now <= now_utc_secs(), "{now}");
     }
 
     fn rules_in(d: &Path, verb: &str, state: &str) -> Vec<Value> {

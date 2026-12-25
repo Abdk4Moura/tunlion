@@ -188,12 +188,14 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     crate::access_target::set_group_labels(ps.store());
-    let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
+    let now = now_utc_secs();
+    let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
     let queued = queued_rows(&ps, &me)?;
     if json_out {
         let mut all: Vec<Value> = rows.iter().map(|r| rule_json(&ps, r)).collect();
         all.extend(queued);
-        ui::json_out(&json!({ "ok": true, "rules": all }));
+        // The CLI's clock beside the rows, as the core gives it: clients word ends against it.
+        ui::json_out(&json!({ "ok": true, "now": now, "rules": all }));
         return Ok(());
     }
     if rows.is_empty() && queued.is_empty() {

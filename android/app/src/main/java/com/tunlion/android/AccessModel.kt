@@ -70,11 +70,16 @@ data class AccessRule(
     val signedBy: String,
     /** counts, queued, ended, revoked. */
     val state: String,
+    /** A never's live allowances: one person, one device, one verb let through anyway; the never stays. */
+    val allowances: List<AccessAllowance> = emptyList(),
 ) {
     val never: Boolean get() = kind == "never"
     val queued: Boolean get() = state == "queued"
     val counts: Boolean get() = state == "counts"
 }
+
+/** "Allow it anyway": [subject] may [verb] on [device] past a never, until [until] (null: until ended). [name] ends it. */
+data class AccessAllowance(val name: String, val subject: String, val device: String, val verb: String, val until: Long?, val signedBy: String)
 
 /** `name` is the name as shown: while two renames dispute it, both, joined with " / ". `id` is "" for @default and @all. */
 data class AccessGroup(val name: String, val kind: String, val members: List<String>, val rules: List<String>, val computed: Boolean, val id: String = "")
@@ -129,9 +134,18 @@ object AccessJson {
                 if (r.isNull("until") || !r.has("until")) null else r.optLong("until"),
                 strings(r.optJSONArray("who_matches")), strings(r.optJSONArray("on_matches")),
                 strings(r.optJSONArray("overridden_by")), r.optString("sentence"), r.optString("signed_by"),
-                r.optString("state", "counts"))
+                r.optString("state", "counts"), allowances(r.optJSONArray("allowances")))
         }
     }
+
+    private fun allowances(a: JSONArray?): List<AccessAllowance> = if (a == null) emptyList() else (0 until a.length()).map {
+        val x = a.getJSONObject(it)
+        AccessAllowance(x.optString("name"), x.optString("subject"), x.optString("device"), x.optString("verb"),
+            if (x.isNull("until") || !x.has("until")) null else x.optLong("until"), x.optString("signed_by"))
+    }
+
+    /** The core's clock when it answered (`now`, Unix seconds): what every end and time left is worded against. */
+    fun now(json: String): Long? = obj(json).let { o -> if (o.has("now") && !o.isNull("now")) o.optLong("now") else null }
 
     fun groups(json: String): List<AccessGroup> {
         val o = obj(json); requireOk(o)
@@ -275,8 +289,12 @@ object AccessWords {
     /** "may open a shell on" or "never open a shell on". */
     fun middle(r: AccessRule): String = (if (r.never) "never " else "may ") + verb(r.verb) + " " + prep(r.verb)
 
-    /** The sentence as the row draws it: "@all may open a shell on servers". */
-    fun shown(r: AccessRule): String = "${r.who.shown} ${middle(r)} ${r.on.shown}"
+    /** The rule's sentence: the core's own (`sentence`, the CLI's words), so both apps say a rule one way. */
+    fun shown(r: AccessRule): String = r.sentence.ifBlank { "${r.who.shown} ${middle(r)} ${r.on.shown}" }
+
+    /** "allowed anyway for pop-os on dovm until Fri 18:00". */
+    fun allowedAnyway(a: AccessAllowance, now: Long?, tz: TimeZone = TimeZone.getDefault()): String =
+        "allowed anyway for ${a.subject} on ${a.device} " + (if (a.until == null) "until ended" else if (now == null) "until a set time" else until(a.until, now, tz))
 
     fun devices(n: Int): String = if (n == 1) "1 device" else "$n devices"
 
@@ -349,11 +367,11 @@ object AccessWords {
      * [device] and its [current] named groups, when given, put its move between @default and the named groups first
      * (brief 7.3), as access.rs group_effect does: "build-1 leaves @default." or "build-1 joins @default."
      */
-    fun groupEffect(add: Boolean, group: String, p: AccessPreview, rules: List<AccessRule>, now: Long, tz: TimeZone = TimeZone.getDefault(),
+    fun groupEffect(add: Boolean, group: String, p: AccessPreview, rules: List<AccessRule>, now: Long?, tz: TimeZone = TimeZone.getDefault(),
         device: String = "", current: List<String>? = null): String {
         val untilFor = { g: AccessGain ->
             rules.firstOrNull { it.counts && !it.never && it.who.type == "group" && it.who.name == group && it.verb == g.verb && g.on in it.onMatches && it.until != null }
-                ?.until?.let { until(it, now, tz) }
+                ?.until?.let { u -> now?.let { until(u, it, tz) } }
         }
         val named = current?.filter { !it.startsWith("@") }
         val move = when {

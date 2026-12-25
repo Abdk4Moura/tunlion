@@ -23,7 +23,7 @@ class AccessJsonTest {
         assertEquals(5, rules.size)
         val all = rules[0]
         assertEquals("@all", all.who.shown)
-        assertEquals("@all may open a shell on servers", AccessWords.shown(all))
+        assertEquals("everyone may open a shell on servers", AccessWords.shown(all))
         assertEquals(listOf("build-1", "dovm"), all.onMatches)
         assertTrue(rules[1].never)
         assertTrue(rules[4].queued)
@@ -123,5 +123,35 @@ class AccessJsonTest {
         assertTrue(AccessWords.groupNameProblem("@x", emptyList()) != null)
         assertTrue(AccessWords.groupNameProblem("servers", listOf("servers")) != null)
         assertNull(AccessWords.groupNameProblem("phones", listOf("servers")))
+    }
+
+    /** A never on @all with a grant to a paired person it cuts, and an allowance it lets through anyway. */
+    private val neverAll = """{"ok":true,"now":$NOW,"rules":[
+        {"name":"n1","kind":"never","who":{"type":"all"},"verb":"shell","on":{"type":"device","name":"dovm","key":"${"d".repeat(64)}"},
+         "until":null,"who_matches":["mac","pop-os"],"on_matches":["dovm"],"overridden_by":[],
+         "sentence":"everyone, including paired people, never opens a shell on dovm","signed_by":"mac","state":"counts",
+         "allowances":[{"name":"a1","device":"dovm","device_key":"${"d".repeat(64)}","subject":"pop-os","subject_key":"${"e".repeat(64)}","verb":"shell","until":${NOW + 3600},"signed_by":"mac"}]},
+        {"name":"g1","kind":"grant","who":{"type":"device","name":"sam","key":"${"f".repeat(64)}"},"verb":"shell","on":{"type":"device","name":"dovm","key":"${"d".repeat(64)}"},
+         "until":null,"who_matches":[],"on_matches":["dovm"],"overridden_by":["n1"],
+         "sentence":"sam may open a shell on dovm","signed_by":"mac","state":"counts"}]}"""
+
+    @Test fun aNeverOnAllCoversPairedPeopleAndSaysSo() {
+        val r = AccessJson.rules(neverAll)
+        assertEquals("everyone, including paired people, never opens a shell on dovm", AccessWords.shown(r[0]))
+        assertEquals("@all, including paired people", RuleWords.head(r[0].who, "Who", r[0].never))
+        assertEquals("@all", RuleWords.head(r[0].who, "Who"))
+        assertEquals("a paired person's grant", "except @all (never)", AccessWords.except(r[1], r))
+    }
+
+    @Test fun aNeversAllowancesAreReadAndWorded() {
+        val a = AccessJson.rules(neverAll)[0].allowances.single()
+        assertEquals(AccessAllowance("a1", "pop-os", "dovm", "shell", NOW + 3600, "mac"), a)
+        assertEquals("allowed anyway for pop-os on dovm until Fri 15:35", AccessWords.allowedAnyway(a, NOW, UTC))
+        assertEquals("allowed anyway for pop-os on dovm until ended", AccessWords.allowedAnyway(a.copy(until = null), NOW, UTC))
+    }
+
+    @Test fun timesAreWordedAgainstTheCoresClock() {
+        assertEquals(NOW, AccessJson.now(fixture("rules.json")))
+        assertNull(AccessJson.now("""{"ok":true,"rules":[]}"""))
     }
 }
