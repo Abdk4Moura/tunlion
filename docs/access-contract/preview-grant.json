@@ -1,0 +1,37 @@
+{
+ "ok": true,
+ "gains": [
+  {
+   "device": "mac",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "mac",
+   "on": "dovm",
+   "verb": "shell"
+  },
+  {
+   "device": "pixel",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "pixel",
+   "on": "dovm",
+   "verb": "shell"
+  },
+  {
+   "device": "pop-os",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "pop-os",
+   "on": "dovm",
+   "verb": "shell"
+  }
+ ],
+ "loses": [],
+ "sentence": "everyone may open a shell on servers"
+}

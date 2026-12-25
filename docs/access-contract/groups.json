@@ -1,0 +1,74 @@
+{
+ "ok": true,
+ "groups": [
+  {
+   "name": "guests",
+   "kind": "devices",
+   "members": [
+    "guest-ipad"
+   ],
+   "rules": [
+    "86767daa40fa3b84d0041e7c93495b9fd766955afb48cbb207f0607a33d8c6de"
+   ]
+  },
+  {
+   "name": "laptops",
+   "kind": "devices",
+   "members": [
+    "jane",
+    "mac",
+    "work-macbook-pro"
+   ],
+   "rules": [
+    "95c90bcae9b811211ab591cfecb9444ffcc3adc8b1208cc40699c8ccf4981a25"
+   ]
+  },
+  {
+   "name": "servers",
+   "kind": "devices",
+   "members": [
+    "build-1",
+    "dovm"
+   ],
+   "rules": [
+    "2cd77c666e2988fba94a7a2e00da3e42a09bd512c676e934bfd5e27162196aa4",
+    "86767daa40fa3b84d0041e7c93495b9fd766955afb48cbb207f0607a33d8c6de"
+   ]
+  },
+  {
+   "name": "web",
+   "kind": "devices",
+   "members": [
+    "web-1",
+    "web-2"
+   ],
+   "rules": []
+  },
+  {
+   "name": "@default",
+   "kind": "devices",
+   "computed": true,
+   "members": [
+    "pixel",
+    "pop-os"
+   ]
+  },
+  {
+   "name": "@all",
+   "kind": "devices",
+   "computed": true,
+   "members": [
+    "build-1",
+    "dovm",
+    "guest-ipad",
+    "jane",
+    "mac",
+    "pixel",
+    "pop-os",
+    "web-1",
+    "web-2",
+    "work-macbook-pro"
+   ]
+  }
+ ]
+}
