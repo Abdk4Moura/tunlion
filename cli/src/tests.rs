@@ -6045,3 +6045,21 @@ fn each_devices_row_reads_its_own_record_when_two_share_a_label() {
         "each JSON row's own last contact and address"
     );
 }
+
+/// A request names its device's key as well as its label. When a reset
+/// device's old record (revoked) and its replacement go by one label, the
+/// replacement's request is judged on ITS record, found by its key, not on
+/// the first record with the label.
+#[test]
+fn a_request_is_judged_on_the_record_of_its_key_when_two_share_a_label() {
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    let _cfg = scratch_config_dir("request-bar-by-key");
+    let (old, new) = ([0x65; 32], [0x66; 32]);
+    let arr = vec![
+        json!({ LABEL_FIELD: "box", "deviceKey": hex::encode(old), "secret": "f".repeat(64), "certRevoked": true }),
+        json!({ LABEL_FIELD: "box", "deviceKey": hex::encode(new), "secret": "a".repeat(64) }),
+    ];
+    let now = crate::identity::now_secs();
+    assert_eq!(crate::request_bar_in(&arr, "box", Some(&new), now), None, "the replacement is not the revoked record");
+    assert!(crate::request_bar_in(&arr, "box", Some(&old), now).is_some(), "the old device is still revoked");
+}
