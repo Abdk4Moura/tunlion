@@ -72,8 +72,8 @@ impl Core {
         }) else {
             return Ok(None);
         };
-        let record_name = entry.record["recordName"].as_str().unwrap_or(name).to_string();
-        let (last_seen, v6, v4) = store.devices_info(&record_name).unwrap_or((0, None, None));
+        // The entry's own record: two records can go by one label.
+        let filament_peerloop::recv::store::RecordFacts { last_seen, v6, v4 } = filament_peerloop::recv::store::record_facts(&entry.record);
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
         let key = filament_peerloop::recv::store::record_key(&entry.record).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {

@@ -1379,21 +1379,17 @@ mod tests {
     }
 }
 
-/// The overlay addresses and last-seen `addr` shows for a device: derived
-/// from its key when the resolver knows one (an address is the hash of the
-/// key, so no pairing record is needed), else the record's stored ones. Pure.
-pub(crate) fn addr_facts(
-    key: Option<[u8; 32]>,
-    record: Option<(u64, Option<String>, Option<String>)>,
-) -> (u64, Option<String>, Option<String>) {
-    let (seen, v6, v4) = record.unwrap_or((0, None, None));
+/// The overlay addresses `addr` shows for a device: derived from its key when
+/// the resolver knows one (an address is the hash of the key, so no pairing
+/// record is needed), else the record's stored ones. When it was last seen and
+/// how it is reached are not here: they are the `devices` row's. Pure.
+pub(crate) fn addr_facts(key: Option<[u8; 32]>, stored: Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
     match key {
         Some(k) => (
-            seen,
             Some(filament_overlay::addr_from_pubkey(&k).to_string()),
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
-        None => (seen, v6, v4),
+        None => stored.unwrap_or((None, None)),
     }
 }
 
@@ -1490,8 +1486,7 @@ mod addr_tests {
     #[test]
     fn a_device_known_only_by_key_has_an_address() {
         let key = [9u8; 32];
-        let (seen, v6, v4) = addr_facts(Some(key), None);
-        assert_eq!(seen, 0);
+        let (v6, v4) = addr_facts(Some(key), None);
         assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
         assert!(v4.is_some());
         // And the name it is asked by resolves to that key: its signed name,
@@ -1558,6 +1553,35 @@ impl DeviceAddr {
     pub(crate) fn address_form(&self) -> &str {
         address_form(&self.0)
     }
+
+    /// The address of the device with `key`: its key name.
+    pub(crate) fn for_key(key: &[u8; 32]) -> DeviceAddr {
+        DeviceAddr(filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name)
+    }
+}
+
+/// The stored record of `device`, from `records`: THE way from a device to its
+/// record. A device the resolver addresses by its key name is found by the
+/// key its record holds, never by a label (two records can go by one label,
+/// and a key name is no record's label); an address that is not a key name
+/// is the label of a record (one no link has proven a key for, or one picked
+/// from the pairing list), found by that label. A record lookup takes a
+/// `DeviceAddr`, so a name-shaped string cannot reach one
+/// (`crates/tunlion-source-guards/tests/device_record_guard.rs`). Pure.
+pub(crate) fn record_in<'a>(records: &'a [serde_json::Value], device: &DeviceAddr) -> Option<&'a serde_json::Value> {
+    let address = device.0.as_str();
+    if filament_peerloop::device_ref::DeviceRef::is_key_name(address) {
+        return records.iter().find(|r| {
+            record_key(r).is_some_and(|k| filament_peerloop::device_ref::DeviceRef::for_key(&k, None).key_name == address)
+        });
+    }
+    records.iter().find(|r| filament_peerloop::recv::store::record_label(r) == Some(address))
+}
+
+/// [`record_in`] over the records as every reader lists them (the listing's
+/// snapshot inside a scope, else the store).
+pub(crate) fn device_record(device: &DeviceAddr) -> Option<serde_json::Value> {
+    record_in(&crate::listing_snapshot::device_records(), device).cloned()
 }
 
 /// The ADDRESS a device goes by in something a program reads, not a person:

@@ -117,15 +117,19 @@ pub(crate) fn devices_touch_at(
     crate::devices_store::store().devices_touch_at(name, v6, v4, now)
 }
 
-/// Read the `lastSeen` timestamp and overlay addresses for a known device.
-pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<String>)> {
-    if let Some(record) = crate::listing_snapshot::record(name) {
-        let d = record?;
-        let v6 = d["overlayV6"].as_str().map(str::to_string);
-        let v4 = d["overlayV4"].as_str().map(str::to_string);
-        return Some((d["lastSeen"].as_u64().unwrap_or(0), v6, v4));
+/// When a device was last seen, in the words every surface says it ("just
+/// now", "5m ago"): `devices` and `addr` read this one sentence. Pure.
+pub(crate) fn seen_ago(last_seen: u64, now: u64) -> String {
+    let ago = now.saturating_sub(last_seen);
+    if ago < 60 {
+        "just now".to_string()
+    } else if ago < 3600 {
+        format!("{}m ago", ago / 60)
+    } else if ago < 86400 {
+        format!("{}h ago", ago / 3600)
+    } else {
+        format!("{}d ago", ago / 86400)
     }
-    crate::devices_store::store().devices_info(name)
 }
 
 /// How long this device's certificate has left, in the words of what actually
@@ -484,20 +488,10 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             } else {
                 list_tier(cert.as_ref(), same_owner.is_some(), owner_enrolled, invited_as_person)
             };
-            let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
+            // The row's own record: two records can go by one label.
+            let last_seen = filament_peerloop::recv::store::record_facts(own_record).last_seen;
             let online = presence(warm, device_key);
-            let last_seen = (last_seen > 0).then(|| {
-                let ago = now.saturating_sub(last_seen);
-                if ago < 60 {
-                    "just now".to_string()
-                } else if ago < 3600 {
-                    format!("{}m ago", ago / 60)
-                } else if ago < 86400 {
-                    format!("{}h ago", ago / 3600)
-                } else {
-                    format!("{}d ago", ago / 86400)
-                }
-            });
+            let last_seen = (last_seen > 0).then(|| seen_ago(last_seen, now));
             // #240: this tier is reached whenever a device has no stored
             // certificate, which every code-flow pairing does. The row used to
             // say "promote to continue" and print `tunlion devices promote

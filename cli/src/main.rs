@@ -193,7 +193,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, record_is_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, record_is_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -1340,7 +1340,13 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
 pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
-    let record = arr.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(peer));
+    // The record of the device the request is from: by its key when the
+    // request carries one (two records can go by one label), else by the
+    // label it was filed under.
+    let record = match device {
+        Some(k) => crate::device_names::record_in(arr, &crate::device_names::DeviceAddr::for_key(k)),
+        None => crate::device_names::record_in(arr, &crate::device_names::DeviceAddr::new(peer)),
+    };
     // The device key to judge: the one the caller knows, else the one the
     // record holds.
     let key = device.copied().or_else(|| record.and_then(filament_peerloop::recv::store::record_key));
