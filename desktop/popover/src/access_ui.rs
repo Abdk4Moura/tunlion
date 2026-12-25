@@ -53,6 +53,13 @@ pub(super) struct AccessState {
     pub change_for: Option<Vec<String>>,
     pub busy: bool,
     pub said: (i32, String),
+    /// The open slot's filter, as typed.
+    pub query: String,
+    pub problem: String,
+    /// The effect's sides apart, and a refused Save's message.
+    pub gains: String,
+    pub loses: String,
+    pub refusal: String,
 }
 
 impl AccessState {
@@ -60,12 +67,16 @@ impl AccessState {
         ax::known_devices(self.groups.as_deref().unwrap_or_default(), self.rules.as_deref().unwrap_or_default())
     }
 
-    fn who_list(&self) -> Vec<ax::Sel> {
-        ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), true)
+    /// The pickers' lists, narrowed by the query (the open slot's only;
+    /// the other keeps its whole list).
+    fn who_list(&self, slot: i32) -> Vec<ax::Sel> {
+        let all = ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), true);
+        if slot == 0 { ax::narrow(&all, &self.query) } else { all }
     }
 
-    fn on_list(&self) -> Vec<ax::Sel> {
-        ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), false)
+    fn on_list(&self, slot: i32) -> Vec<ax::Sel> {
+        let all = ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), false);
+        if slot == 3 { ax::narrow(&all, &self.query) } else { all }
     }
 
     /// Named groups first, then @default and @all.
@@ -174,10 +185,31 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 
     // The composer.
     g.set_composing(a.composing);
-    let who = a.who_list();
-    let on = a.on_list();
+    let slot = g.get_slot();
+    let who = a.who_list(slot);
+    let on = a.on_list(slot);
     g.set_who_choices(sel_choices(&who));
     g.set_on_choices(sel_choices(&on));
+    let notes = |v: &[ax::Sel]| {
+        ModelRc::new(VecModel::from(
+            v.iter()
+                .map(|x| match (x.kind.as_str(), x.name.is_empty()) {
+                    ("pattern", _) if a.who.as_ref() == Some(x) && !a.matches.is_empty() => SharedString::from(a.matches.as_str()),
+                    ("pattern", false) => "no match yet".into(),
+                    _ => ax::choice_note(x, &groups).into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+    };
+    g.set_who_notes(notes(&who));
+    g.set_on_notes(notes(&on));
+    g.set_pick_problem(a.problem.clone().into());
+    g.set_gains(a.gains.clone().into());
+    g.set_loses(a.loses.clone().into());
+    g.set_refusal(a.refusal.clone().into());
+    if g.get_query().as_str() != a.query {
+        g.set_query(a.query.clone().into());
+    }
     g.set_verb_choices(choices(ax::VERBS.iter().map(|v| (v.to_string(), ax::verb_phrase(v)))));
     g.set_until_choices(choices(ax::UNTILS.iter().map(|u| (String::new(), u.label(s.now)))));
     let at = |list: &[ax::Sel], x: &Option<ax::Sel>| x.as_ref().and_then(|x| list.iter().position(|c| c == x || (c.kind == "pattern" && x.kind == "pattern"))).map_or(-1, |i| i as i32);
@@ -223,6 +255,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     // A change waiting for Save.
     g.set_change_at(a.change.as_ref().map_or("", |m| m.at).into());
     g.set_change_group(a.change.as_ref().map(|m| m.group.clone()).unwrap_or_default().into());
+    g.set_change_add(a.change.as_ref().is_some_and(|m| m.add));
     g.set_change_state(a.change_effect.0);
     g.set_change_effect(a.change_effect.1.clone().into());
 
@@ -258,7 +291,11 @@ fn ask_effect(c: &Ctx) {
         let mut s = c.st.borrow_mut();
         let now = s.now;
         s.access.asked += 1;
-        match s.access.draft(now) {
+        let problem = s.access.draft(now).and_then(|d| ax::kind_problem(&d, s.access.groups.as_deref().unwrap_or_default()));
+        s.access.problem = problem.clone().unwrap_or_default();
+        s.access.gains.clear();
+        s.access.loses.clear();
+        match s.access.draft(now).filter(|_| problem.is_none()) {
             Some(d) => {
                 s.access.effect = (1, String::new());
                 Some(ax::draft_args(&d, true))
@@ -289,6 +326,7 @@ fn ask_effect(c: &Ctx) {
             match v.flatten().map(|v| ax::preview(&v)) {
                 Some(Ok(p)) => {
                     s.access.effect = (2, ax::effect_words(&p));
+                    (s.access.gains, s.access.loses) = ax::effect_parts(&p);
                     let mut save = argv.clone();
                     save.retain(|a| a != "--preview");
                     s.access.effect_for = Some(save);
@@ -434,23 +472,34 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             {
                 let mut s = c.st.borrow_mut();
                 let a = &mut s.access;
+                // `i` is a row of the list as shown: narrowed when the slot
+                // was filtered. The Slint side moves to the next slot.
                 match slot {
                     0 => {
-                        if let Some(w) = a.who_list().get(i).cloned() {
+                        if let Some(w) = a.who_list(0).get(i).cloned() {
                             a.patterning = w.kind == "pattern";
+                            if a.patterning && !w.name.is_empty() {
+                                a.pattern = w.name.clone();
+                            }
                             a.who = Some(if a.patterning { ax::Sel::named("pattern", a.pattern.trim()) } else { w });
                         }
                     }
                     1 => a.never = i == 1,
                     2 => a.verb = i.min(ax::VERBS.len() - 1),
-                    3 => a.on = a.on_list().get(i).cloned(),
+                    3 => a.on = a.on_list(3).get(i).cloned(),
                     _ => a.until = i.min(ax::UNTILS.len() - 1),
                 }
-            }
-            if let Some(ui) = c.ui.upgrade() {
-                ui.global::<Access>().set_slot(-1);
+                a.query.clear();
+                a.refusal.clear();
             }
             ask_effect(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_query_edited(move |q| {
+            c.st.borrow_mut().access.query = q.to_string();
+            redraw(&c);
         });
     }
     {
@@ -478,7 +527,11 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             // Only the sentence whose effect is shown is saved.
             let Some(argv) = c.st.borrow().access.effect_for.clone() else { return };
             let words = c.st.borrow().access.draft(c.st.borrow().now).map(|d| d.sentence()).unwrap_or_default();
+            c.st.borrow_mut().access.refusal.clear();
             run_steps(&c, vec![argv], move |c, r| {
+                if let common::grants::Outcome::Refused(why) = &r {
+                    c.st.borrow_mut().access.refusal = why.clone();
+                }
                 if said(c, &r, format!("Saved: {words}.")) {
                     let mut s = c.st.borrow_mut();
                     s.access.composing = false;

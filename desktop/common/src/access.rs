@@ -757,7 +757,8 @@ pub fn group_line(g: &Group) -> String {
 /// What a picker offers, in order: the named groups, then @all and
 /// @default, then devices; the who side ends with "a pattern…".
 pub fn sel_choices(groups: &[Group], devices: &[String], who: bool) -> Vec<Sel> {
-    let mut v: Vec<Sel> = groups.iter().filter(|g| !g.computed).map(|g| Sel::named("group", &g.name)).collect();
+    // Who is always devices; a service group is a target only.
+    let mut v: Vec<Sel> = groups.iter().filter(|g| !g.computed && (!who || g.kind != "services")).map(|g| Sel::named("group", &g.name)).collect();
     v.push(Sel::all());
     v.push(Sel::default_set());
     let mut devs: Vec<&String> = devices.iter().collect();
@@ -788,6 +789,69 @@ pub fn known_devices(groups: &[Group], rules: &[Rule]) -> Vec<String> {
     }
     v.sort();
     v
+}
+
+/// The choices whose name holds `query` (any case). A query with a `*` is a
+/// pattern, offered first as one.
+pub fn narrow(all: &[Sel], query: &str) -> Vec<Sel> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return all.to_vec();
+    }
+    let mut v: Vec<Sel> = vec![];
+    if q.contains('*') && all.iter().any(|s| s.kind == "pattern") {
+        v.push(Sel::named("pattern", query.trim()));
+    }
+    v.extend(all.iter().filter(|s| !(s.kind == "pattern" && s.name.is_empty())).filter(|s| s.word().to_lowercase().contains(&q) || choice_label(s).to_lowercase().contains(&q)).cloned());
+    v
+}
+
+/// A choice's live reach, beside it in the picker: "3 devices", "pixel,
+/// pop-os"; "" for one device. From `groups --json`'s members only.
+pub fn choice_note(s: &Sel, groups: &[Group]) -> String {
+    let members = |name: &str| groups.iter().find(|g| g.name == name).map(|g| g.members.clone());
+    let m = match s.kind.as_str() {
+        "group" => members(&s.name),
+        "all" => members("@all"),
+        "default" => members("@default"),
+        _ => None,
+    };
+    match m {
+        Some(m) if s.kind == "default" && !m.is_empty() && m.len() <= 3 => m.join(", "),
+        Some(m) if groups.iter().any(|g| g.name == s.name && g.kind == "services") => if m.len() == 1 { "1 service".into() } else { format!("{} services", m.len()) },
+        Some(m) => plural(m.len()),
+        None => String::new(),
+    }
+}
+
+/// A sentence whose sides are the wrong kind, in plain words; None when it
+/// fits. The CLI refuses such a rule too; this says so before asking.
+pub fn kind_problem(d: &Draft, groups: &[Group]) -> Option<String> {
+    let kind = |s: &Sel| match s.kind.as_str() {
+        "group" => groups.iter().find(|g| g.name == s.name).map(|g| g.kind.clone()),
+        "service" | "service_group" => Some("services".into()),
+        _ => Some("devices".into()),
+    };
+    if kind(&d.who).as_deref() == Some("services") {
+        return Some(format!("{} is a group of services; who must be devices.", d.who.word()));
+    }
+    let on = kind(&d.on)?;
+    if d.verb == "connect" && on == "devices" && d.on.kind == "group" {
+        return Some(format!("{} is a group of devices; connect needs a service or a service group.", d.on.word()));
+    }
+    if d.verb != "connect" && on == "services" {
+        return Some(format!("{} is a group of services, and {} needs devices. Pick a device or a device group, or choose connect.", d.on.word(), verb_phrase(&d.verb)));
+    }
+    None
+}
+
+/// The effect's two sides apart: (gains, loses), each "" when none.
+pub fn effect_parts(p: &Preview) -> (String, String) {
+    let one = |gains: bool| {
+        let q = Preview { gains: if gains { p.gains.clone() } else { vec![] }, loses: if gains { vec![] } else { p.loses.clone() }, ..Preview::default() };
+        if q.gains.is_empty() && q.loses.is_empty() { String::new() } else { effect_words(&q) }
+    };
+    (one(true), one(false))
 }
 
 #[cfg(test)]
@@ -906,5 +970,31 @@ mod tests {
         assert_eq!(left_words(1000 + 45 * 60, 1000), "45 min left");
         let j = serde_json::to_value(&rows[0]).unwrap();
         assert!(j.get("never").is_some() && j.get("detail").is_some());
+    }
+
+    #[test]
+    fn the_composer_narrows_choices_and_refuses_a_kind_clash() {
+        let r = all();
+        let g = groups(&serde_json::from_str(GROUPS).unwrap()).unwrap();
+        let who = sel_choices(&g, &known_devices(&g, &r), true);
+        assert!(who.iter().all(|s| s.name != "web-services"), "who is devices only");
+        let on = sel_choices(&g, &known_devices(&g, &r), false);
+        assert!(on.iter().any(|s| s.name == "web-services"));
+        let lap = narrow(&who, "lap");
+        assert_eq!(lap.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["laptops"]);
+        let star = narrow(&who, "web-*");
+        assert_eq!((star[0].kind.as_str(), star[0].name.as_str()), ("pattern", "web-*"), "a typed pattern comes first");
+        assert_eq!(narrow(&who, "").len(), who.len());
+        let d = Draft { never: false, who: Sel::named("group", "laptops"), verb: "shell".into(), on: Sel::named("group", "web-services"), until: None };
+        assert_eq!(kind_problem(&d, &g).unwrap(), "web-services is a group of services, and open a shell needs devices. Pick a device or a device group, or choose connect.");
+        let c = Draft { verb: "connect".into(), on: Sel::named("group", "servers"), ..d.clone() };
+        assert_eq!(kind_problem(&c, &g).unwrap(), "servers is a group of devices; connect needs a service or a service group.");
+        assert_eq!(kind_problem(&Draft { on: Sel::named("group", "servers"), ..d }, &g), None);
+        assert_eq!(choice_note(&Sel::named("group", "laptops"), &g), "3 devices");
+        assert_eq!(choice_note(&Sel::default_set(), &g), "pixel, pop-os");
+        assert_eq!(choice_note(&Sel::all(), &g), "10 devices");
+        assert_eq!(choice_note(&Sel::named("device", "dovm"), &g), "");
+        let p = preview(&serde_json::from_str(include_str!("../../../docs/access-contract/preview-never.json")).unwrap()).unwrap();
+        assert_eq!(effect_parts(&p), (String::new(), "guest-ipad loses open a shell on build-1, dovm.".to_string()));
     }
 }

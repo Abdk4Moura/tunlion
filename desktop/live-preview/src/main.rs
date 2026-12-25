@@ -28,7 +28,7 @@ impl Platform for Headless {
 const W: f32 = 1040.0;
 const H: f32 = 900.0;
 const NOW: u64 = 1796394900;
-pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "queued", "group", "group-default", "group-create", "device", "this"];
+pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "composer-filter", "composer-clash", "composer-refused", "queued", "group", "group-default", "group-create", "device", "this"];
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
@@ -85,6 +85,8 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
         ("Access", "group-count", json!(named)),
         ("Access", "who-choices", choices(&ax::sel_choices(&groups, &devices, true))),
         ("Access", "on-choices", choices(&ax::sel_choices(&groups, &devices, false))),
+        ("Access", "who-notes", J::Array(ax::sel_choices(&groups, &devices, true).iter().map(|x| json!(ax::choice_note(x, &groups))).collect())),
+        ("Access", "on-notes", J::Array(ax::sel_choices(&groups, &devices, false).iter().map(|x| json!(ax::choice_note(x, &groups))).collect())),
         ("Access", "verb-choices", J::Array(ax::VERBS.iter().map(|v| json!({"value": v, "label": ax::verb_phrase(v)})).collect())),
         ("Access", "until-choices", J::Array(ax::UNTILS.iter().map(|u| json!({"value": "", "label": u.label(NOW)})).collect())),
     ];
@@ -152,11 +154,42 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
             p.push(("Access", "until-word", json!("until revoked")));
             p.push(("Access", "effect-state", json!(2)));
             p.push(("Access", "effect", json!(ax::effect_words(&pv))));
+            let (gains, loses) = ax::effect_parts(&pv);
+            p.push(("Access", "gains", json!(gains)));
+            p.push(("Access", "loses", json!(loses)));
             if name == "composer-pattern" {
                 p.push(("Access", "patterning", json!(true)));
                 p.push(("Access", "pattern", json!("web-*")));
                 p.push(("Access", "matches", json!("Pattern web-* matches 2 devices now (web-1, web-2).")));
                 p.push(("Access", "slot", json!(0)));
+            }
+        }
+        "composer-filter" => {
+            p.push(("", "sel", json!("rules")));
+            p.push(("Access", "composing", json!(true)));
+            p.push(("Access", "slot", json!(0)));
+            p.push(("Access", "query", json!("lap")));
+            let who = ax::narrow(&ax::sel_choices(&groups, &devices, true), "lap");
+            p.push(("Access", "who-choices", choices(&who)));
+            p.push(("Access", "who-notes", J::Array(who.iter().map(|x| json!(ax::choice_note(x, &groups))).collect())));
+        }
+        "composer-clash" | "composer-refused" => {
+            p.push(("", "sel", json!("rules")));
+            p.push(("Access", "composing", json!(true)));
+            let d = ax::Draft { never: false, who: ax::Sel::named("group", "laptops"), verb: "shell".into(), on: ax::Sel::named("group", if name == "composer-clash" { "web-services" } else { "servers" }), until: None };
+            p.push(("Access", "who-word", json!(d.who.word())));
+            p.push(("Access", "verb-word", json!(ax::verb_phrase(&d.verb))));
+            p.push(("Access", "on-word", json!(d.on.word())));
+            if name == "composer-clash" {
+                p.push(("Access", "pick-problem", json!(ax::kind_problem(&d, &groups).unwrap_or_default())));
+            } else {
+                let pv = ax::preview(&read(c, "preview-grant.json")).unwrap();
+                p.push(("Access", "effect-state", json!(2)));
+                p.push(("Access", "effect", json!(ax::effect_words(&pv))));
+                let (g, l) = ax::effect_parts(&pv);
+                p.push(("Access", "gains", json!(g)));
+                p.push(("Access", "loses", json!(l)));
+                p.push(("Access", "refusal", json!(ax::refusal(&read(c, "refused.json")))));
             }
         }
         "group" => group_view(&mut p, "servers"),

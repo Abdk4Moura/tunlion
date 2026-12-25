@@ -216,7 +216,7 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     let ui = page("R/groups");
     let g = ui.global::<pop::Access>();
     let tabs: Vec<_> = g.get_group_tabs().iter().map(|c| c.label.to_string()).collect();
-    assert_eq!(tabs, ["guests", "laptops", "servers", "web", "@default", "@all"]);
+    assert_eq!(tabs, ["guests", "laptops", "servers", "web", "web-services", "@default", "@all"]);
     g.invoke_pick_group(1);
     let add: Vec<_> = g.get_add_choices().iter().map(|c| c.label.to_string()).collect();
     let i = add.iter().position(|d| d == "build-1").unwrap();

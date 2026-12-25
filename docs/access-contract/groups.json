@@ -45,6 +45,14 @@
    "rules": []
   },
   {
+   "name": "web-services",
+   "kind": "services",
+   "members": [
+    "jellyfin on nas"
+   ],
+   "rules": []
+  },
+  {
    "name": "@default",
    "kind": "devices",
    "computed": true,

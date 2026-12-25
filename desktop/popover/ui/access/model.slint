@@ -105,6 +105,20 @@ export global Access {
     // "Pattern web-* matches 2 devices now (web-1, web-2).", when the CLI says.
     in property <string> matches;
 
+    // Type to filter the open slot's choices; a `*` offers it as a pattern.
+    in-out property <string> query;
+    callback query-edited(string);
+    // Each choice's live reach, beside it ("3 devices", "pixel, pop-os").
+    in property <[string]> who-notes;
+    in property <[string]> on-notes;
+    // The picked words do not fit together, in a plain sentence; while it
+    // is set, no effect is asked.
+    in property <string> pick-problem;
+    // The effect's two sides apart ("" when none).
+    in property <string> gains;
+    in property <string> loses;
+    // Save was refused: the CLI's message in full.
+    in property <string> refusal;
     callback compose(bool);
     callback pick(int, int);
     callback pattern-edited(string);
@@ -146,6 +160,8 @@ export global Access {
     in property <string> change-at;
     // The group a waiting move names ("+ group (laptops)").
     in property <string> change-group;
+    // The waiting move adds the device to change-group (false: removes it).
+    in property <bool> change-add;
     in property <string> change-effect;
     in property <int> change-state;
     callback save-change();
