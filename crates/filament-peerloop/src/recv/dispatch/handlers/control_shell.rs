@@ -516,7 +516,10 @@ impl RecvLoop<'_> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let owner = conn.refusal_owner(&pid, None);
-            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code).owned_by(owner);
+            let rule = v["rule"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
+            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code)
+                .owned_by(owner)
+                .by_rule(rule);
             conn.hold_refusal(name, held);
         }
         log.debug(&format!(

@@ -1312,6 +1312,9 @@ pub fn refused_json(
                 if let Some(claimed) = &h.claimed {
                     v["claimed"] = json!(claimed);
                 }
+                if let Some(rule) = &h.rule {
+                    v["rule"] = json!(rule);
+                }
                 v
             })
             .collect(),
@@ -1321,6 +1324,19 @@ pub fn refused_json(
 #[cfg(test)]
 mod refused_tests {
     use super::*;
+
+    #[test]
+    fn a_held_refusal_lists_the_rule_that_refused() {
+        let mut refused = crate::sim_rt::SimHashMap::default();
+        let held = crate::conn::HeldRefusal::on(None, None, "a never rule refuses this".into(), 3, Some(crate::refusal::Code::NotGranted))
+            .by_rule(Some("r-0123abcd".into()));
+        refused.insert("mac".to_string(), held);
+        let v = refused_json(&refused, &[]);
+        assert_eq!(v[0]["rule"], "r-0123abcd");
+        let plain = crate::conn::HeldRefusal::on(None, None, "device revoked".into(), 4, None);
+        refused.insert("mac".to_string(), plain);
+        assert!(refused_json(&refused, &[])[0].get("rule").is_none(), "no rule named, none listed");
+    }
 
     #[test]
     fn a_refused_peer_is_listed_with_its_reason_until_it_links_again() {
