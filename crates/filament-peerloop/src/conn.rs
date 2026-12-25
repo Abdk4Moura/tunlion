@@ -5094,13 +5094,22 @@ pub struct ProvenPeer {
 /// or its install. The one decision on a held refusal's currency: `status`
 /// lists only current ones and [`supersede_refusals`] drops the rest. A peer
 /// refused in an old build that upgraded and linked again is linked, not
-/// refused. Pure.
+/// refused.
+///
+/// A proven link answers only a refusal of the link itself (a version, a key
+/// exchange: no typed `code`). A refusal with a code is the peer's word on
+/// this device's access (revoked, frozen, removed), and a link that proves
+/// keys says nothing about that: the revoked device re-links, proven, and the
+/// peer cuts it again. Such a refusal goes only with a link under its own
+/// name, as it always has. Pure.
 pub fn refusal_is_current(name: &str, held: &HeldRefusal, linked: &[ProvenPeer]) -> bool {
+    let answered_by_proof = held.code.is_none();
     !linked.iter().any(|p| {
         p.name == name
-            || (held.key.is_some() && held.key == p.key)
-            || (held.install.is_some() && held.install == p.install)
-            || held.claimed.as_deref() == Some(p.name.as_str())
+            || (answered_by_proof
+                && ((held.key.is_some() && held.key == p.key)
+                    || (held.install.is_some() && held.install == p.install)
+                    || held.claimed.as_deref() == Some(p.name.as_str())))
     })
 }
 
@@ -5181,5 +5190,28 @@ mod refused_record_tests {
         assert_eq!(k.len(), 1, "another device's link supersedes nothing");
         supersede_refusals(&mut k, &[renamed]);
         assert!(k.is_empty());
+    }
+
+    /// Revoke gate C: a frozen device kept re-linking to its owner over the
+    /// LAN, each link proving both keys before the owner cut it, and each one
+    /// dropped the owner's "device revoked" refusal, so the device's forward
+    /// never learned it was revoked and kept running. A proven link is no
+    /// answer to the peer's word on this device's access.
+    #[test]
+    fn a_proven_link_does_not_answer_a_revocation() {
+        let mut m = SimHashMap::default();
+        let revoked = HeldRefusal {
+            key: Some("cd".repeat(32)),
+            ..HeldRefusal::on(None, Some("cli-r-0a0a0a0a-1"), "device revoked".into(), 9, Some(crate::refusal::Code::CertRevoked))
+        }
+        .owned_by(RefusalOwner::Claimed("alpha".into()));
+        record_refusal(&mut m, "lan-1 (unverified)".into(), revoked);
+        let relinked = ProvenPeer { name: "alpha".into(), key: Some("cd".repeat(32)), install: Some("0a0a0a0a".into()) };
+        supersede_refusals(&mut m, std::slice::from_ref(&relinked));
+        assert_eq!(m.len(), 1, "a proven re-link dropped the revocation");
+        // A link under the refusal's own name still clears it, as before.
+        let named = ProvenPeer { name: "lan-1 (unverified)".into(), key: None, install: None };
+        supersede_refusals(&mut m, &[named]);
+        assert!(m.is_empty());
     }
 }
