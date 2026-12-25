@@ -1,5 +1,5 @@
 // Small pieces the access pages share.
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Tag, Words, Mark, Icons } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Tag, Words, Mark, Icon, Icons } from "@tunlion";
 import { Access, RuleRow } from "model.slint";
 
 export component Hairline inherits Rectangle {
@@ -83,16 +83,22 @@ export component ChangeBox inherits Rectangle {
 }
 
 // One rule as a sentence: who in bold, the verb, the target in bold, a
-// never as its own tag; on the right its live counts. Pressing it shows
-// exactly who and what it matches. A queued rule and a rule with an end
-// carry their actions on the row.
+// never as its own tag; on the right its live counts. Pressing it opens
+// exactly who and what it matches now. A rule with an end carries Extend
+// and End now on its row; a queued rule carries Confirm. In a group's view
+// (`compact`) it is the sentence and counts only.
 export component RuleLine inherits Rectangle {
     in property <RuleRow> rule;
     in property <bool> open;
-    // In a group's view: the sentence and counts only.
     in property <bool> compact;
+    // The keyboard cursor is on this row (the list has focus).
+    in property <bool> focused;
     callback toggle();
-    min-height: 40px;
+    // A press on the row (not on a button): the list moves its cursor here.
+    callback pressed();
+    property <bool> notes: !compact && (rule.never || rule.until != "" || rule.queued || rule.except != "");
+    min-height: compact ? 36px : 40px;
+    background: focused ? Theme.soft : (ta.has-hover && !compact) ? Theme.soft.transparentize(40%) : transparent;
     accessible-role: list-item;
     accessible-label: rule.spoken;
     accessible-expandable: !compact;
@@ -100,12 +106,37 @@ export component RuleLine inherits Rectangle {
     accessible-action-default => {
         root.toggle();
     }
+    // The cursor: the one accent on the list, a bar at the row's edge.
+    if root.focused: Rectangle {
+        x: 0px;
+        width: 2px;
+        height: parent.height;
+        background: Theme.acc;
+    }
+    ta := TouchArea {
+        enabled: !root.compact;
+        mouse-cursor: root.compact ? default : pointer;
+        clicked => {
+            root.pressed();
+            root.toggle();
+        }
+    }
     VerticalLayout {
+        padding-left: root.compact ? 0px : Space.s8;
+        padding-right: root.compact ? 0px : Space.s8;
         padding-top: Space.s8;
         padding-bottom: Space.s8;
         spacing: Space.s4;
-        head := HorizontalLayout {
+        HorizontalLayout {
             spacing: Space.s4;
+            if !root.compact: VerticalLayout {
+                alignment: center;
+                Icon {
+                    commands: root.open ? Icons.chev-down : Icons.chev-right;
+                    size: 12px;
+                    tone: Theme.sub;
+                }
+            }
             Text {
                 text: root.rule.who;
                 font-weight: 600;
@@ -133,62 +164,81 @@ export component RuleLine inherits Rectangle {
                 vertical-alignment: center;
                 accessible-role: none;
             }
-            if root.rule.except != "": Text {
-                text: " " + root.rule.except;
-                color: Theme.sub;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            if root.rule.until != "": Text {
-                text: " " + root.rule.until;
-                color: Theme.acc;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            if root.rule.queued: VerticalLayout {
-                alignment: center;
-                padding-left: Space.s4;
-                Tag {
-                    text: "Queued · needs owner proof";
-                    tone: Theme.acc;
-                }
-            }
             Rectangle {
                 horizontal-stretch: 1;
+                min-width: Space.s16;
             }
             Text {
                 text: root.rule.reach;
                 font-family: Words.mono;
                 font-size: TypeSize.small;
-                color: Theme.sub;
+                color: root.rule.queued ? Theme.sub.transparentize(30%) : Theme.sub;
+                horizontal-alignment: right;
                 vertical-alignment: center;
                 accessible-role: none;
             }
-            if !root.compact && !root.rule.queued: Button {
-                kind: ButtonKind.quiet;
-                height: 20px;
-                text: root.open ? "Hide" : "Matches";
-                spoken: (root.open ? "Hide matches: " : "Show matches: ") + root.rule.spoken;
-                clicked => {
-                    root.toggle();
-                }
-            }
         }
-        if root.open && !root.compact: VerticalLayout {
-            spacing: Space.s2;
-            padding-left: Space.s12;
-            for l in root.rule.detail: Text {
-                text: l;
+        // What the sentence alone does not say: a cut, a never's weight, an
+        // end, a wait for owner proof. Each with its one action.
+        if root.notes: HorizontalLayout {
+            padding-left: 16px;
+            spacing: Space.s12;
+            height: 26px;
+            if root.rule.except != "": Text {
+                text: root.rule.except;
                 font-size: TypeSize.small;
-                color: Theme.sub;
-                wrap: word-wrap;
+                color: Theme.bad;
+                vertical-alignment: center;
                 accessible-role: AccessibleRole.text;
             }
-        }
-        if !root.compact && (root.rule.queued || root.rule.ends || root.open): HorizontalLayout {
-            spacing: Space.s8;
-            alignment: start;
+            if root.rule.never: Text {
+                text: "Wins over every grant, whenever it was made.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.rule.until != "": Text {
+                text: root.rule.until;
+                font-size: TypeSize.small;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.rule.ends: Button {
+                kind: ButtonKind.quiet;
+                height: 26px;
+                text: "Extend 1 hour";
+                spoken: "Extend by 1 hour: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.extend(root.rule.key);
+                }
+            }
+            if root.rule.ends: Button {
+                kind: ButtonKind.quiet;
+                height: 26px;
+                text: "End now";
+                spoken: "End now: " + root.rule.spoken;
+                enabled: !Access.busy;
+                clicked => {
+                    Access.end-now(root.rule.key);
+                }
+            }
+            if root.rule.queued: Text {
+                text: "Queued. Nothing changes until you confirm with " + Words.proof + ".";
+                font-size: TypeSize.small;
+                font-weight: 500;
+                color: Theme.acc;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
             if root.rule.queued: Button {
+                kind: ButtonKind.quiet;
+                height: 26px;
                 text: "Discard";
                 spoken: "Discard queued rule: " + root.rule.spoken;
                 enabled: !Access.busy;
@@ -200,47 +250,54 @@ export component RuleLine inherits Rectangle {
                 text: "Confirm with " + Words.proof;
                 kind: ButtonKind.primary;
                 icon: Icons.touch;
+                height: 26px;
                 spoken: "Confirm with " + Words.proof + ": " + root.rule.spoken;
                 enabled: !Access.busy;
                 clicked => {
                     Access.confirm(root.rule.key);
                 }
             }
-            if root.rule.ends: Button {
-                text: "Extend";
-                spoken: "Extend by 1 hour: " + root.rule.spoken;
-                enabled: !Access.busy;
-                clicked => {
-                    Access.extend(root.rule.key);
-                }
-            }
-            if root.rule.ends: Button {
-                text: "End now";
-                spoken: "End now: " + root.rule.spoken;
-                enabled: !Access.busy;
-                clicked => {
-                    Access.end-now(root.rule.key);
-                }
-            }
-            if root.open && !root.rule.queued: Button {
-                text: "Revoke";
-                kind: ButtonKind.quiet;
-                spoken: "Revoke: " + root.rule.spoken;
-                enabled: !Access.busy;
-                clicked => {
-                    Access.revoke(root.rule.key);
-                }
-            }
         }
-    }
-    ta := TouchArea {
-        // The head only: the buttons below take their own presses.
-        height: head.height + Space.s8;
-        y: 0px;
-        enabled: !root.compact;
-        mouse-cursor: root.compact ? default : pointer;
-        clicked => {
-            root.toggle();
+        // Open: exactly who and what, now, then the rule's own record.
+        if root.open && !root.compact: Rectangle {
+            border-radius: Radius.card;
+            background: Theme.bg;
+            border-width: 1px;
+            border-color: Theme.rule;
+            VerticalLayout {
+                padding: Space.s12;
+                spacing: Space.s4;
+                for l in root.rule.detail: Text {
+                    text: l;
+                    font-size: TypeSize.small;
+                    color: Theme.ink;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                HorizontalLayout {
+                    padding-top: Space.s4;
+                    spacing: Space.s12;
+                    Text {
+                        text: root.rule.queued ? "Not in force yet: it waits for owner proof." : "In force now. Every count above is live.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    if !root.rule.queued: Button {
+                        text: "Revoke";
+                        kind: ButtonKind.quiet;
+                        spoken: "Revoke: " + root.rule.spoken;
+                        enabled: !Access.busy;
+                        clicked => {
+                            Access.revoke(root.rule.key);
+                        }
+                    }
+                }
+            }
         }
     }
     Rectangle {

@@ -1,11 +1,31 @@
 // Rules: "Who can do what" (brief 7.1). Every rule is a sentence with its
 // live matches; a row opens to show exactly who and what it reaches.
-import { Theme, Space, TypeSize, Button, ButtonKind, Icons, SectionLabel } from "@tunlion";
+// Keyboard: Tab into the list, Up and Down (Home, End) move, Return or
+// Space opens and closes, Escape closes, N adds a rule.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icon, Icons, SectionLabel, Words } from "@tunlion";
 import { Access } from "model.slint";
 import { RuleLine, SaidLine, Hairline } from "parts.slint";
 import { Composer } from "composer.slint";
 
 export component RulesPage inherits VerticalLayout {
+    // The keyboard cursor, as a row index (-1: none yet).
+    property <int> cursor: -1;
+    property <int> n: Access.rules.length;
+    // A queued rule's Confirm is the page's one primary action.
+    property <bool> waiting: Access.live && n > 0 && Access.rules[n - 1].queued;
+    function move(to: int) {
+        if (root.n == 0) {
+            return;
+        }
+        root.cursor = Math.max(0, Math.min(root.n - 1, to));
+    }
+    function flip() {
+        if (root.cursor < 0 || root.cursor >= root.n) {
+            return;
+        }
+        let k = Access.rules[root.cursor].key;
+        Access.open-rule = Access.open-rule == k ? "" : k;
+    }
     spacing: Space.s4;
     HorizontalLayout {
         spacing: Space.s8;
@@ -26,7 +46,98 @@ export component RulesPage inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
-        if Access.live && !Access.composing: VerticalLayout {
+        if Access.live && !Access.composing && root.n > 0: VerticalLayout {
+            alignment: start;
+            Button {
+                text: "+ Add a rule";
+                kind: root.waiting ? ButtonKind.secondary : ButtonKind.primary;
+                clicked => {
+                    Access.compose(true);
+                }
+            }
+        }
+    }
+    SaidLine { }
+    // Not answered: say why, keep nothing that looks like a rule.
+    if !Access.live: Rectangle {
+        border-radius: Radius.card;
+        border-width: 1px;
+        border-color: Theme.rule;
+        background: Theme.surf;
+        accessible-role: AccessibleRole.groupbox;
+        accessible-label: "Rules not read";
+        HorizontalLayout {
+            padding: Space.s16;
+            spacing: Space.s12;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 2px;
+                Icon {
+                    commands: Icons.warn;
+                    tone: Theme.bad;
+                }
+            }
+            VerticalLayout {
+                spacing: Space.s4;
+                horizontal-stretch: 1;
+                Text {
+                    text: "The rules could not be read";
+                    font-weight: 600;
+                    color: Theme.ink;
+                    accessible-role: AccessibleRole.text;
+                }
+                Text {
+                    text: Access.missing != "" ? Access.missing : "tunlion did not answer. Nothing was changed.";
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                Text {
+                    text: "Access still follows the rules each device holds; only this view is missing.";
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+        }
+    }
+    if Access.composing: VerticalLayout {
+        padding-top: Space.s12;
+        Composer { }
+    }
+    // Empty: what a rule is, with three that read the way they work.
+    if Access.live && root.n == 0 && !Access.composing: VerticalLayout {
+        padding-top: Space.s24;
+        spacing: Space.s8;
+        Text {
+            text: "No rules yet";
+            font-size: TypeSize.heading;
+            font-weight: 600;
+            color: Theme.ink;
+            accessible-role: AccessibleRole.text;
+        }
+        Text {
+            text: "A rule is one sentence: who may do what, on which devices. Until there is one, each device allows only what it allows itself.";
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        VerticalLayout {
+            padding-top: Space.s4;
+            padding-bottom: Space.s8;
+            spacing: Space.s2;
+            for s in ["laptops may open a shell on servers", "@all may send files to pixel", "guests never open a shell on servers"]: Text {
+                text: s;
+                font-family: Words.mono;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        HorizontalLayout {
             alignment: start;
             Button {
                 text: "+ Add a rule";
@@ -37,47 +148,87 @@ export component RulesPage inherits VerticalLayout {
             }
         }
     }
-    SaidLine { }
-    if !Access.live: Text {
-        text: Access.missing;
-        color: Theme.sub;
-        wrap: word-wrap;
-        accessible-role: AccessibleRole.text;
+    if Access.live && root.n > 0: SectionLabel {
+        text: "Who can do what · " + root.n + (root.n == 1 ? " rule" : " rules");
+        spoken: "Who can do what, " + root.n + (root.n == 1 ? " rule" : " rules");
     }
-    if Access.composing: VerticalLayout {
-        padding-top: Space.s12;
-        Composer { }
-    }
-    if Access.live: SectionLabel {
-        text: "Who can do what · " + Access.rules.length + (Access.rules.length == 1 ? " rule" : " rules");
-        spoken: "Who can do what, " + Access.rules.length + " rules";
-    }
-    if Access.live: Hairline { }
-    VerticalLayout {
-        accessible-role: list;
+    if Access.live && root.n > 0: Hairline { }
+    rows := FocusScope {
+        accessible-role: AccessibleRole.list;
         accessible-label: "Who can do what";
-        for r in Access.rules: RuleLine {
-            rule: r;
-            open: Access.open-rule == r.key;
-            toggle => {
-                Access.open-rule = Access.open-rule == r.key ? "" : r.key;
+        focus-changed-event(why) => {
+            if (self.has-focus && root.cursor < 0) {
+                root.cursor = 0;
+            }
+        }
+        key-pressed(e) => {
+            if (e.modifiers.control || e.modifiers.meta || e.modifiers.alt) {
+                return reject;
+            }
+            if (e.text == Key.DownArrow) {
+                root.move(root.cursor + 1);
+                return accept;
+            }
+            if (e.text == Key.UpArrow) {
+                root.move(root.cursor - 1);
+                return accept;
+            }
+            if (e.text == Key.Home) {
+                root.move(0);
+                return accept;
+            }
+            if (e.text == Key.End) {
+                root.move(root.n - 1);
+                return accept;
+            }
+            if (e.text == "\n" || e.text == " ") {
+                root.flip();
+                return accept;
+            }
+            if (e.text == Key.Escape && Access.open-rule != "") {
+                Access.open-rule = "";
+                return accept;
+            }
+            if ((e.text == "n" || e.text == "N") && Access.live && !Access.composing) {
+                Access.compose(true);
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            for r[i] in Access.rules: RuleLine {
+                rule: r;
+                open: Access.open-rule == r.key;
+                focused: rows.has-focus && root.cursor == i;
+                pressed => {
+                    root.cursor = i;
+                    rows.focus();
+                }
+                toggle => {
+                    Access.open-rule = Access.open-rule == r.key ? "" : r.key;
+                }
             }
         }
     }
-    if Access.live && Access.rules.length == 0: Text {
-        text: "No rules yet. Devices reach only what each device allows itself.";
-        color: Theme.sub;
-        wrap: word-wrap;
-    }
-    if Access.live && !Access.composing: HorizontalLayout {
+    if Access.live && root.n > 0 && !Access.composing: HorizontalLayout {
         padding-top: Space.s8;
-        alignment: start;
+        spacing: Space.s12;
         Button {
             text: "+ Add a rule";
             kind: ButtonKind.quiet;
             clicked => {
                 Access.compose(true);
             }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: rows.has-focus ? "↑ ↓ move · Return opens · Esc closes · N adds a rule" : "";
+            font-size: TypeSize.label;
+            color: Theme.sub;
+            vertical-alignment: center;
+            accessible-role: none;
         }
     }
 }
