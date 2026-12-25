@@ -2276,7 +2276,8 @@ export component AppWindow inherits Window {
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                 }
-                                if Access.live: DeviceAccess { }
+                                // A person is in no group of yours: groups are for your mesh.
+                                if Access.live && !root.device.person: DeviceAccess { }
                                 // Locked down (#1089): one warning line, and
                                 // the way back in place (C4).
                                 if root.device-lock: HorizontalLayout {
