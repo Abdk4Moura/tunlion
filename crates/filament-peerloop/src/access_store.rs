@@ -1126,11 +1126,13 @@ fn convert_object(
         Object::Redeem { key_id, device, nonce, at, proof } => {
             let recorder = signer_pk.device_key()?;
             let msg = redeem_bytes(key_id, device, *nonce, *at);
+            // The key's record, signed alone or with the group it makes.
             let signed_by = store
-                .about(&Ref::AuthKey(*key_id))
-                .find_map(|(_, ak)| match &ak.object {
-                    Object::AuthKey { public, .. } | Object::OwnedKey { public, .. }
-                        if redeem_proof_holds(public, &msg, proof) =>
+                .items_of_kind(Kind::AuthKey)
+                .chain(store.items_of_kind(Kind::OwnedKey))
+                .find_map(|(_, ak)| match ak {
+                    Object::AuthKey { key_id: k, public, .. } | Object::OwnedKey { key_id: k, public, .. }
+                        if k == key_id && redeem_proof_holds(public, &msg, proof) =>
                     {
                         Some(hash_id(public))
                     }
@@ -2739,6 +2741,15 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 /// members of another group, and the owner's own keys, stay hidden.
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
+        // A key signed with the group it makes is shown as the key is.
+        Object::Batch { items } => items.iter().all(|i| key_record_visible(store, &i.object, peer)),
+        o => key_record_visible(store, o, peer),
+    }
+}
+
+/// [`object_visible_to_key_joined`] for one object, alone or a batch item.
+fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey) -> bool {
+    match o {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, groups, .. } => {
             redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
@@ -2756,8 +2767,8 @@ fn redeemed_by(store: &Store, key_id: &KeyId, peer: &DeviceKey) -> bool {
 /// The groups of the auth keys `peer` redeemed. Pure.
 fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<tunlion_objects::GroupId> {
     store
-        .of_kind(Kind::AuthKey)
-        .filter_map(|(_, s)| match &s.object {
+        .items_of_kind(Kind::AuthKey)
+        .filter_map(|(_, o)| match o {
             Object::AuthKey { key_id, groups, .. } if redeemed_by(store, key_id, peer) => Some(groups.clone()),
             _ => None,
         })
@@ -2997,6 +3008,14 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
         match &s.object {
             Object::Genesis { cred } | Object::CredAdd { cred } => creds.entry(&cred.key).or_default().push(*h),
             Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => records.entry(*key_id).or_default().push(*h),
+            // A key signed with the group it makes: the batch is its record.
+            Object::Batch { items } => {
+                for it in items {
+                    if let Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } = &it.object {
+                        records.entry(*key_id).or_default().push(*h);
+                    }
+                }
+            }
             _ => {}
         }
     }
