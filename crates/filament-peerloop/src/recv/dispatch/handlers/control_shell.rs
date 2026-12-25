@@ -515,7 +515,8 @@ impl RecvLoop<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code);
+            let owner = conn.refusal_owner(&pid, None);
+            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code).owned_by(owner);
             conn.hold_refusal(name, held);
         }
         log.debug(&format!(

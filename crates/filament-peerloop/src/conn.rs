@@ -2224,19 +2224,28 @@ impl Conn {
     /// Which device a refusal on `pid`'s link belongs to: THE decision, for
     /// every refusal held. A link that proved a key names it; else the store's
     /// pairing record the link was made for (`binding`, else the link's
-    /// expected secret) gives that record's key; else a fleet link's peer is
-    /// only the name it claims on this owner's fleet channel; else nothing.
+    /// expected secret, else the binding its direct attempt was made with)
+    /// gives that record's key; else a fleet link's peer (met on the fleet
+    /// channel or on the LAN with the fleet key) is only the name it claims
+    /// there; else nothing.
     /// A refusal decides nothing about access: it is the answer a verb shows.
     pub fn refusal_owner(&self, pid: &str, binding: Option<&(String, String)>) -> RefusalOwner {
         let link = self.links.get(pid);
         if link.and_then(crate::access_gate::peer_device_key).is_some() {
             return RefusalOwner::Proved;
         }
-        let binding = binding.cloned().or_else(|| link.and_then(|l| l.expected_secret.clone()));
-        let fleet = binding.as_ref().map_or_else(
-            || link.is_some_and(|l| crate::conn::direct::is_fleet_binding(&l.name)),
-            |(name, _)| crate::conn::direct::is_fleet_binding(name),
-        );
+        let binding = binding
+            .cloned()
+            .or_else(|| link.and_then(|l| l.expected_secret.clone()))
+            .or_else(|| self.direct_pending.get(pid).map(|p| p.secret.clone()));
+        // A LAN link made on the fleet key carries a binding with no device
+        // record (`LanBinding::device` is None): a fleet link like any other.
+        let lan_fleet = link.and_then(|l| l.lan_binding.as_ref()).is_some_and(|b| b.device.is_none());
+        let fleet = lan_fleet
+            || binding.as_ref().map_or_else(
+                || link.is_some_and(|l| crate::conn::direct::is_fleet_binding(&l.name)),
+                |(name, _)| crate::conn::direct::is_fleet_binding(name),
+            );
         if fleet {
             return self
                 .roster
