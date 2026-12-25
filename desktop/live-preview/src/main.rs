@@ -28,7 +28,7 @@ impl Platform for Headless {
 const W: f32 = 1040.0;
 const H: f32 = 900.0;
 const NOW: u64 = 1796394900;
-pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "composer-filter", "composer-clash", "composer-refused", "queued", "group", "group-default", "group-create", "device", "this"];
+pub const STATES: &[&str] = &["rules", "rule-open", "rules-empty", "rules-error", "rules-keys", "composer", "composer-pattern", "composer-filter", "composer-clash", "composer-refused", "queued", "group", "group-default", "group-create", "device", "device-leave", "this"];
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
@@ -212,8 +212,23 @@ fn state(name: &str, c: &Path) -> Vec<(&'static str, &'static str, J)> {
             device_view(&mut p, "build-1");
             let pv = ax::preview(&read(c, "preview-group-add.json")).unwrap();
             p.push(("Access", "change-at", json!("device")));
+            p.push(("Access", "change-group", json!("laptops")));
+            p.push(("Access", "change-add", json!(true)));
             p.push(("Access", "change-state", json!(2)));
             p.push(("Access", "change-effect", json!(ax::group_effect(&pv, "laptops", true, "build-1", &ax::groups_of(&groups, "build-1"), &rules, NOW))));
+        }
+        "device-leave" => {
+            p.push(("", "sel", json!("build-1")));
+            p.push(("", "device", dev("build-1", "build-1", "direct", "")));
+            p.push(("", "device-status", json!("online · direct (18 ms)")));
+            p.push(("", "device-sub", json!("Linux · your device")));
+            device_view(&mut p, "build-1");
+            let pv = ax::preview(&read(c, "preview-group-remove.json")).unwrap();
+            p.push(("Access", "change-at", json!("device")));
+            p.push(("Access", "change-group", json!("servers")));
+            p.push(("Access", "change-add", json!(false)));
+            p.push(("Access", "change-state", json!(2)));
+            p.push(("Access", "change-effect", json!(ax::group_effect(&pv, "servers", false, "build-1", &ax::groups_of(&groups, "build-1"), &rules, NOW))));
         }
         "this" => {
             p.push(("", "sel", json!("this")));

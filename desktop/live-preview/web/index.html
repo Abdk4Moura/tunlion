@@ -52,8 +52,8 @@ form.new input { flex:1; font:inherit; color:var(--ink); background:var(--surf);
 </header>
 <main id="main"></main>
 <script>
-const ORDER = ["rules","rule-open","rules-keys","rules-empty","rules-error","queued","refused","composer","composer-pattern","composer-filter","composer-clash","composer-refused","device","this","group","group-default","group-create"];
-const LABEL = {"rules":"Rules","rule-open":"Rules, a rule open","rules-keys":"Rules, keyboard on a never rule","rules-empty":"Rules, none yet","rules-error":"Rules, could not read","queued":"Rules, a change queued","refused":"Refused action","composer":"Composer","composer-pattern":"Composer, a pattern","composer-filter":"Composer, typing to filter","composer-clash":"Composer, kinds that do not fit","composer-refused":"Composer, Save refused","device":"Device view: groups and access","this":"This device","group":"Group view","group-default":"@default (read-only)","group-create":"Create a group"};
+const ORDER = ["rules","rule-open","rules-keys","rules-empty","rules-error","queued","refused","composer","composer-pattern","composer-filter","composer-clash","composer-refused","device","device-leave","this","group","group-default","group-create"];
+const LABEL = {"rules":"Rules","rule-open":"Rules, a rule open","rules-keys":"Rules, keyboard on a never rule","rules-empty":"Rules, none yet","rules-error":"Rules, could not read","queued":"Rules, a change queued","refused":"Refused action","composer":"Composer","composer-pattern":"Composer, a pattern","composer-filter":"Composer, typing to filter","composer-clash":"Composer, kinds that do not fit","composer-refused":"Composer, Save refused","device":"Device view: groups and access","device-leave":"Device view, leaving a group","this":"This device","group":"Group view","group-default":"@default (read-only)","group-create":"Create a group"};
 let st = null, comments = [], v = 0, pending = null;
 const $ = id => document.getElementById(id);
 const pref = (k, d) => { try { return localStorage.getItem(k) || d; } catch (e) { return d; } };
