@@ -1110,7 +1110,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     // `add "home box"` names the new device home-box-style, kind words untouched.
     match canonicalize_cmd(Cmd::Add {
         who: Some("Travel Laptop".into()), name: None, word: None, for_: Some(String::new()),
-        allow: vec![], expires: None, reuse: None, out: None, via: None, withdraw: None, nearby: false, expect_key: vec![],
+        allow: vec![], expires: None, reuse: None, out: None, via: None, withdraw: None, nearby: false, expect_key: vec![], groups: vec![],
     }).unwrap() {
         Cmd::Add { who, for_, .. } => {
             assert_eq!(who.as_deref(), Some("travel-laptop"));
@@ -5920,7 +5920,8 @@ fn each_job_has_exactly_one_verb() {
     for keep in ["setup", "add", "join", "pending", "remove", "devices"] {
         assert!(top.contains(&keep.to_string()), "{keep} stays");
     }
-    assert_eq!(names(cmd.find_subcommand("pending").unwrap()), ["clear", "confirm", "list"]);
+    // `clear` discards every queued change, `discard` one (by its name).
+    assert_eq!(names(cmd.find_subcommand("pending").unwrap()), ["clear", "confirm", "discard", "list"]);
     assert!(names(cmd.find_subcommand("devices").unwrap()).iter().filter(|n| n.contains("rename")).count() == 1);
     for argv in [
         vec!["tunlion", "owner", "add"],

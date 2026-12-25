@@ -32,6 +32,7 @@ mod auth_keys;
 mod access_target;
 mod owner_sign;
 mod grant_cmd;
+mod rules_cmd;
 mod freeze_cmd;
 mod own_device;
 mod history_cmd;

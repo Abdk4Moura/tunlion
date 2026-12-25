@@ -74,9 +74,7 @@ pub struct Device {
 /// needed cleaning is addressed by its cleaned form, so it fails safe (no
 /// such device) rather than reaching a look-alike. Pure.
 pub fn safe_text(raw: &str) -> String {
-    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
-    cleaned.trim().chars().take(64).collect()
+    tunlion_desktop_common::safe_text(raw)
 }
 
 /// The characters [`safe_text`] removes from `raw`, as code points
@@ -1076,17 +1074,8 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
 pub struct Fleet {
     pub here: bool,
     pub lines: Vec<(String, String, String)>,
-    /// The groups each device joined into, from the join keys it used
-    /// (`join-keys --json`: a key's groups and the devices that used it).
-    pub members: Vec<(String, Vec<String>)>,
 }
 
-impl Fleet {
-    /// The groups `device` is in, as the join keys it used say.
-    pub fn groups_of(&self, device: &str) -> Vec<String> {
-        self.members.iter().find(|(d, _)| d == device).map(|(_, g)| g.clone()).unwrap_or_default()
-    }
-}
 
 /// From `owner list --json`, `pending list --json` and `join-keys --json`.
 /// Groups are the join keys' groups (a key names the groups its devices
@@ -1147,7 +1136,6 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     ));
     let str_list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<String>>();
     let mut groups: Vec<String> = vec![];
-    let mut members: Vec<(String, Vec<String>)> = vec![];
     for k in ks {
         let kg = str_list(&k["groups"]);
         for g in &kg {
@@ -1155,22 +1143,11 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
                 groups.push(g.clone());
             }
         }
-        for d in str_list(&k["devices"]) {
-            let i = members.iter().position(|(n, _)| *n == d).unwrap_or_else(|| {
-                members.push((d.clone(), vec![]));
-                members.len() - 1
-            });
-            for g in &kg {
-                if !members[i].1.contains(g) {
-                    members[i].1.push(g.clone());
-                }
-            }
-        }
     }
     if !groups.is_empty() {
         lines.push(("Groups".into(), groups.len().to_string(), groups.join(", ")));
     }
-    Fleet { here: true, lines, members }
+    Fleet { here: true, lines }
 }
 
 /// One setting from `set --json`.
@@ -2193,9 +2170,6 @@ mod tests {
         ]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
         assert_eq!(f.lines[3], ("Groups".to_string(), "2".to_string(), "home, servers".to_string()));
-        assert_eq!(f.groups_of("nas"), ["home", "servers"]);
-        assert_eq!(f.groups_of("gpu"), ["servers"]);
-        assert!(f.groups_of("studio").is_empty(), "joined without a key: no group is claimed");
         let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});
         assert_eq!(fleet(Some(&elsewhere), None, None, "x"), Fleet::default(), "the owner key is on another device");
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});

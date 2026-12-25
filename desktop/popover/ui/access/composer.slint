@@ -1,0 +1,750 @@
+// The composer (brief 7.2): a rule written as a sentence, one word at a
+// time. Each word is a slot; its picker filters as you type, arrows move,
+// Return picks and opens the next blank. Under it, the effect from
+// `--preview --json` (who gains, who loses) before Save; Save asks for the
+// owner proof once.
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Words, Mark, Icon, Icons, Choice, TextField } from "@tunlion";
+import { Access } from "model.slint";
+
+// A letter, digit or pattern mark: typed on a slot, it opens the slot's
+// picker with that text as the filter.
+global Typed {
+    pure public function starts(t: string) -> bool {
+        return t.character-count == 1 && (t.to-lowercase() != t.to-uppercase() || t.is-float() || t == "*" || t == "@" || t == "-" || t == "_");
+    }
+}
+
+// One word of the sentence: its small label above, the word below. A
+// press, Return, Space or Down opens its picker; typing opens it filtered.
+component Slot inherits VerticalLayout {
+    in property <int> index;
+    in property <string> name;
+    in property <string> word;
+    // Not chosen yet: the word is a quiet blank ("who", "where").
+    in property <bool> blank;
+    in property <bool> warn;
+    // may / never: a press flips it; no list.
+    in property <bool> toggle;
+    callback typed(string);
+    callback flipped();
+    property <bool> open: Access.slot == index;
+    public function take-focus() {
+        fs.focus();
+    }
+    spacing: Space.s2;
+    alignment: start;
+    Text {
+        text: root.name;
+        font-size: TypeSize.label;
+        color: Theme.sub;
+        accessible-role: none;
+    }
+    box := Rectangle {
+        height: Control.height;
+        min-width: row.preferred-width;
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: fs.has-focus || root.open ? Theme.ink : root.warn ? Theme.bad : Theme.rule;
+        background: root.open ? Theme.soft : ta.has-hover ? Theme.soft : Theme.surf;
+        accessible-role: button;
+        accessible-label: root.name + ": " + (root.blank ? "not chosen" : root.word);
+        accessible-description: root.toggle ? "press to switch between may and never" : root.open ? "choices shown" : "press or type to choose";
+        accessible-action-default => {
+            root.activate();
+        }
+        row := HorizontalLayout {
+            padding-left: Space.s12;
+            padding-right: Space.s8;
+            spacing: Space.s4 + 2px;
+            Text {
+                text: root.word;
+                font-size: TypeSize.body;
+                font-weight: root.blank ? 400 : 600;
+                color: root.blank ? Theme.sub : root.toggle && root.word == "never" ? Theme.bad : Theme.ink;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if !root.toggle: VerticalLayout {
+                alignment: center;
+                Icon {
+                    commands: root.open ? Icons.chev-down : Icons.chev-right;
+                    size: 12px;
+                    tone: Theme.sub;
+                }
+            }
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                fs.focus();
+                root.activate();
+            }
+        }
+        fs := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if (e.text == " " || e.text == Key.Return || e.text == Key.DownArrow) {
+                    root.activate();
+                    return accept;
+                }
+                if (root.toggle && (e.text == "n" || e.text == "m")) {
+                    if ((e.text == "n") != (root.word == "never")) {
+                        root.flipped();
+                    }
+                    return accept;
+                }
+                if (!root.toggle && !e.modifiers.control && !e.modifiers.meta && Typed.starts(e.text)) {
+                    root.typed(e.text);
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+    function activate() {
+        if (root.toggle) {
+            root.flipped();
+        } else {
+            if (!root.open) {
+                Access.query = "";
+                Access.query-edited("");
+            }
+            Access.slot = root.open ? -1 : root.index;
+        }
+    }
+}
+
+// A joining word of the sentence ("on", "to"), on the words' baseline.
+component Joiner inherits VerticalLayout {
+    in property <string> text;
+    alignment: end;
+    Text {
+        height: Control.height;
+        text: root.text;
+        font-size: TypeSize.body;
+        color: Theme.sub;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A slot's choices: a filter field (for who and where), then the rows,
+// each with what it reaches now. Up and Down move, Return picks, Escape
+// closes; the field keeps the keyboard the whole time.
+component Picker inherits Rectangle {
+    in property <[Choice]> choices;
+    in property <[string]> notes;
+    in property <int> picked;
+    in property <string> spoken;
+    in property <bool> search;
+    in-out property <string> query;
+    callback chosen(int);
+    callback dismissed();
+    callback query-edited(string);
+    property <length> row-h: Control.item-height + 2px;
+    property <int> current: root.query != "" ? 0 : max(0, root.picked);
+    property <bool> any: root.choices.length > 0;
+    border-radius: Radius.card;
+    border-width: 1px;
+    border-color: Theme.rule;
+    background: Theme.surf;
+    accessible-role: none;
+    function step(d: int) {
+        root.current = max(0, min(root.choices.length - 1, root.current + d));
+        if (root.current * root.row-h + flick.content-y < 0) {
+            flick.content-y = -root.current * root.row-h;
+        } else if ((root.current + 1) * root.row-h + flick.content-y > flick.height) {
+            flick.content-y = flick.height - (root.current + 1) * root.row-h;
+        }
+    }
+    keys := FocusScope {
+        accessible-role: AccessibleRole.list;
+        accessible-label: root.spoken;
+        accessible-value: root.any ? root.choices[min(root.current, root.choices.length - 1)].label : "nothing matches";
+        capture-key-pressed(e) => {
+            if (e.text == Key.DownArrow) {
+                root.step(1);
+                return accept;
+            }
+            if (e.text == Key.UpArrow) {
+                root.step(-1);
+                return accept;
+            }
+            if (e.text == Key.Return) {
+                if (root.any && root.current < root.choices.length) {
+                    root.chosen(root.current);
+                }
+                return accept;
+            }
+            if (e.text == Key.Escape) {
+                root.dismissed();
+                return accept;
+            }
+            reject
+        }
+        key-pressed(e) => {
+            if (e.text == " " && root.any) {
+                root.chosen(root.current);
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Space.s4;
+            spacing: Space.s4;
+            Rectangle {
+                visible: root.search;
+                height: root.search ? Control.height : 0px;
+                border-radius: Radius.control;
+                border-width: 1px;
+                border-color: input.has-focus ? Theme.ink : Theme.rule;
+                background: Theme.surf;
+                accessible-role: text-input;
+                accessible-label: "Filter " + root.spoken;
+                accessible-value: root.query;
+                HorizontalLayout {
+                    padding-left: Space.s8;
+                    padding-right: Space.s8;
+                    spacing: Space.s8;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            commands: Icons.search;
+                            size: 12px;
+                            tone: Theme.sub;
+                        }
+                    }
+                    Rectangle {
+                        if root.query == "": Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "Type to filter, or a pattern like web-*";
+                            font-size: TypeSize.body;
+                            color: Theme.sub;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        input := TextInput {
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> root.query;
+                            single-line: true;
+                            font-size: TypeSize.body;
+                            color: Theme.ink;
+                            selection-background-color: Theme.soft;
+                            selection-foreground-color: Theme.ink;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                            edited => {
+                                root.current = 0;
+                                flick.content-y = 0;
+                                root.query-edited(self.text);
+                            }
+                        }
+                    }
+                }
+            }
+            flick := Flickable {
+                height: min(list.preferred-height, 8 * root.row-h);
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    for c[i] in root.choices: Rectangle {
+                        height: root.row-h;
+                        border-radius: Radius.small;
+                        background: i == root.current ? Theme.soft : cta.has-hover ? Theme.soft : transparent;
+                        accessible-role: list-item;
+                        accessible-label: c.label + (root.notes[i] != "" ? ", " + root.notes[i] : "");
+                        accessible-item-selected: i == root.current;
+                        accessible-action-default => {
+                            root.chosen(i);
+                        }
+                        HorizontalLayout {
+                            padding-left: Space.s8;
+                            padding-right: Space.s8;
+                            spacing: Space.s8;
+                            Rectangle {
+                                width: 6px;
+                                Rectangle {
+                                    y: parent.height / 2 - 3px;
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: Radius.badge;
+                                    background: i == root.picked ? Theme.acc : transparent;
+                                }
+                            }
+                            Text {
+                                text: c.label;
+                                font-size: TypeSize.body;
+                                font-weight: i == root.picked ? 600 : 400;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.notes[i];
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                        }
+                        cta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chosen(i);
+                            }
+                        }
+                    }
+                }
+            }
+            if !root.any: Text {
+                height: root.row-h;
+                text: "Nothing is called that. Add a * to make it a pattern.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: root.search ? "↑ ↓ to move · Return to pick · Esc to close" : "↑ ↓ to move · Return to pick";
+                font-size: TypeSize.label;
+                color: Theme.sub;
+                horizontal-alignment: right;
+                accessible-role: none;
+            }
+        }
+    }
+    init => {
+        if (root.search) {
+            input.focus();
+            input.set-selection-offsets(root.query.character-count, root.query.character-count);
+        } else {
+            keys.focus();
+        }
+    }
+}
+
+// Gains or loses: a dot in its tone, the side's name, its sentences.
+component Side inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> text;
+    in property <color> tone;
+    spacing: Space.s8;
+    VerticalLayout {
+        padding-top: 5px;
+        alignment: start;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: Radius.badge;
+            background: root.tone;
+        }
+    }
+    VerticalLayout {
+        spacing: Space.s2;
+        Text {
+            text: root.name;
+            font-size: TypeSize.small;
+            font-weight: 600;
+            color: Theme.sub;
+            accessible-role: none;
+        }
+        Text {
+            text: root.text;
+            font-size: TypeSize.body;
+            color: Theme.ink;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.name + ": " + root.text;
+        }
+    }
+}
+
+export component Composer inherits Rectangle {
+    // The slot after `s` in sentence order (who, verb, where); -1 when the
+    // sentence is whole: each pick opens the next word.
+    function next(s: int) -> int {
+        return s == 0 ? 2 : s == 2 ? 3 : -1;
+    }
+    function open-typed(s: int, t: string) {
+        Access.query = t;
+        Access.query-edited(t);
+        Access.slot = s;
+    }
+    function picked(s: int, i: int) {
+        Access.pick(s, i);
+        Access.query = "";
+        if (s == 0 && Access.patterning) {
+            Access.slot = -1;
+        } else {
+            Access.slot = root.next(s);
+        }
+        if (Access.slot == -1) {
+            if (s == 0) {
+                who.take-focus();
+            } else if (s == 2) {
+                verb.take-focus();
+            } else if (s == 3) {
+                on.take-focus();
+            } else if (s == 4) {
+                until.take-focus();
+            }
+        }
+    }
+    function closed(s: int) {
+        Access.slot = -1;
+        Access.query = "";
+        Access.query-edited("");
+        if (s == 0) {
+            who.take-focus();
+        } else if (s == 2) {
+            verb.take-focus();
+        } else if (s == 3) {
+            on.take-focus();
+        } else if (s == 4) {
+            until.take-focus();
+        }
+    }
+    border-radius: Radius.card;
+    border-width: 1px;
+    border-color: Theme.rule;
+    background: Theme.surf;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "New rule";
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (Access.slot != -1) {
+                    root.closed(Access.slot);
+                } else {
+                    Access.compose(false);
+                }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Space.s16;
+            spacing: Space.s12;
+            HorizontalLayout {
+                VerticalLayout {
+                    spacing: Space.s2;
+                    Text {
+                        text: "New rule";
+                        font-size: TypeSize.heading;
+                        font-weight: 650;
+                        color: Theme.ink;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    Text {
+                        text: "Pick words to build a sentence. Type on a word to find it.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                    }
+                }
+            }
+            // The sentence: its words flow left to right and wrap to a
+            // second line when the window is narrow.
+            flow := Rectangle {
+                property <length> gap: Space.s8;
+                property <length> lh: who.preferred-height;
+                height: until.y + self.lh;
+                who := Slot {
+                    x: 0px;
+                    y: 0px;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    index: 0;
+                    name: "Who";
+                    word: self.blank ? "who" : Access.who-word;
+                    blank: !Access.who-picked;
+                    typed(t) => {
+                        root.open-typed(0, t);
+                    }
+                }
+                rule := Slot {
+                    property <bool> wraps: who.x + who.width + flow.gap + self.preferred-width > flow.width;
+                    x: self.wraps ? 0px : who.x + who.width + flow.gap;
+                    y: self.wraps ? who.y + flow.lh + flow.gap : who.y;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    index: 1;
+                    name: "Rule";
+                    toggle: true;
+                    word: Access.never ? "never" : "may";
+                    flipped => {
+                        Access.pick(1, Access.never ? 0 : 1);
+                        Access.slot = -1;
+                    }
+                }
+                verb := Slot {
+                    property <bool> wraps: rule.x + rule.width + flow.gap + self.preferred-width > flow.width;
+                    x: self.wraps ? 0px : rule.x + rule.width + flow.gap;
+                    y: self.wraps ? rule.y + flow.lh + flow.gap : rule.y;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    index: 2;
+                    name: "What";
+                    word: Access.verb-word;
+                    typed(t) => {
+                        root.open-typed(2, t);
+                    }
+                }
+                // The joiner travels with the word after it.
+                joiner := Joiner {
+                    property <bool> wraps: verb.x + verb.width + flow.gap + self.preferred-width + flow.gap + on.preferred-width > flow.width;
+                    x: self.wraps ? 0px : verb.x + verb.width + flow.gap;
+                    y: self.wraps ? verb.y + flow.lh + flow.gap : verb.y;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    text: Access.prep;
+                }
+                on := Slot {
+                    x: joiner.x + joiner.width + flow.gap;
+                    y: joiner.y;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    index: 3;
+                    name: "Where";
+                    word: self.blank ? "where" : Access.on-word;
+                    blank: !Access.on-picked;
+                    warn: Access.pick-problem != "";
+                    typed(t) => {
+                        root.open-typed(3, t);
+                    }
+                }
+                until := Slot {
+                    property <bool> wraps: on.x + on.width + flow.gap + self.preferred-width > flow.width;
+                    visible: !Access.never;
+                    x: self.wraps ? 0px : on.x + on.width + flow.gap;
+                    y: Access.never ? on.y : self.wraps ? on.y + flow.lh + flow.gap : on.y;
+                    width: self.preferred-width;
+                    height: flow.lh;
+                    index: 4;
+                    name: "Until";
+                    word: Access.until-word;
+                    typed(t) => {
+                        root.open-typed(4, t);
+                    }
+                }
+            }
+            if Access.pick-problem != "": Text {
+                text: Access.pick-problem;
+                color: Theme.bad;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+                accessible-label: "Does not fit: " + Access.pick-problem;
+            }
+            if Access.slot == 0: Picker {
+                choices: Access.who-choices;
+                notes: Access.who-notes;
+                picked: Access.query == "" ? Access.who : -1;
+                spoken: "Who";
+                search: true;
+                query <=> Access.query;
+                query-edited(t) => {
+                    Access.query-edited(t);
+                }
+                chosen(i) => {
+                    root.picked(0, i);
+                }
+                dismissed => {
+                    root.closed(0);
+                }
+            }
+            if Access.slot == 2: Picker {
+                choices: Access.verb-choices;
+                picked: Access.verb;
+                spoken: "What";
+                chosen(i) => {
+                    root.picked(2, i);
+                }
+                dismissed => {
+                    root.closed(2);
+                }
+            }
+            if Access.slot == 3: Picker {
+                choices: Access.on-choices;
+                notes: Access.on-notes;
+                picked: Access.query == "" ? Access.on : -1;
+                spoken: "Where";
+                search: true;
+                query <=> Access.query;
+                query-edited(t) => {
+                    Access.query-edited(t);
+                }
+                chosen(i) => {
+                    root.picked(3, i);
+                }
+                dismissed => {
+                    root.closed(3);
+                }
+            }
+            if Access.slot == 4: Picker {
+                choices: Access.until-choices;
+                picked: Access.until;
+                spoken: "Until";
+                chosen(i) => {
+                    root.picked(4, i);
+                }
+                dismissed => {
+                    root.closed(4);
+                }
+            }
+            if Access.patterning && Access.slot == -1: VerticalLayout {
+                spacing: Space.s4;
+                TextField {
+                    text <=> Access.pattern;
+                    placeholder: "a pattern, like web-*";
+                    spoken: "Pattern: devices and groups whose names match";
+                    edited(t) => {
+                        Access.pattern-edited(t);
+                    }
+                }
+                if Access.matches != "": Text {
+                    text: Access.matches;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            // The effect before saving, in a quiet box: who gains, who
+            // loses, or why there is none yet.
+            Rectangle {
+                border-radius: Radius.card;
+                background: Theme.soft;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Effect before saving";
+                VerticalLayout {
+                    padding: Space.s12;
+                    spacing: Space.s8;
+                    Text {
+                        text: "EFFECT BEFORE SAVING";
+                        font-size: TypeSize.label;
+                        font-weight: 600;
+                        letter-spacing: 0.6px;
+                        color: Theme.sub;
+                        accessible-role: none;
+                    }
+                    if Access.effect-state == 0: Text {
+                        text: Access.pick-problem != "" ? "No effect: the rule can't be made as it stands." : "Choose who, what and where to see who gains or loses access.";
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if Access.effect-state == 1: HorizontalLayout {
+                        spacing: Space.s8;
+                        alignment: start;
+                        Mark {
+                            size: 14px;
+                            pulse: true;
+                        }
+                        Text {
+                            text: "Working out the effect…";
+                            color: Theme.sub;
+                            accessible-role: AccessibleRole.text;
+                        }
+                    }
+                    if Access.effect-state == 2 && Access.gains != "": Side {
+                        name: "Gains";
+                        tone: Theme.ok;
+                        text: Access.gains;
+                    }
+                    if Access.effect-state == 2 && Access.loses != "": Side {
+                        name: "Loses";
+                        tone: Theme.bad;
+                        text: Access.loses;
+                    }
+                    if Access.effect-state == 2 && Access.gains == "" && Access.loses == "": Text {
+                        text: Access.effect;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if Access.effect-state == 3: VerticalLayout {
+                        spacing: Space.s2;
+                        Text {
+                            text: "Refused";
+                            font-size: TypeSize.small;
+                            font-weight: 600;
+                            color: Theme.bad;
+                            accessible-role: none;
+                        }
+                        Text {
+                            text: Access.effect;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Refused: " + Access.effect;
+                        }
+                    }
+                }
+            }
+            if Access.refusal != "": Rectangle {
+                border-radius: Radius.card;
+                border-width: 1px;
+                border-color: Theme.bad;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Not saved";
+                VerticalLayout {
+                    padding: Space.s12;
+                    spacing: Space.s2;
+                    Text {
+                        text: "Not saved";
+                        font-size: TypeSize.small;
+                        font-weight: 600;
+                        color: Theme.bad;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: Access.refusal;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Not saved: " + Access.refusal;
+                    }
+                    Text {
+                        text: "Nothing changed.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Space.s8;
+                Text {
+                    text: "Saves as a signed mesh rule with " + Words.proof + ".";
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        Access.compose(false);
+                    }
+                }
+                Button {
+                    text: "Confirm with " + Words.proof;
+                    kind: ButtonKind.primary;
+                    icon: Icons.touch;
+                    enabled: Access.effect-state == 2 && Access.pick-problem == "" && !Access.busy;
+                    clicked => {
+                        Access.save();
+                    }
+                }
+            }
+        }
+    }
+    init => {
+        who.take-focus();
+    }
+}

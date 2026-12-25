@@ -123,6 +123,30 @@ pub(crate) struct BatchPlan {
     pub(crate) notes: Vec<Option<String>>,
     pub(crate) batch_object: Object,
     pub(crate) needs_review: bool,
+    /// The queued changes this plan leaves queued (confirming one of several).
+    pub(crate) rest: Vec<PendingEntry>,
+}
+
+/// A queued change's name: what `pending confirm <name>`, `pending discard
+/// <name>` and a queued row of `tunlion rules` call it. The hash of its kind
+/// and body, so it is the same on every listing until it is signed. Pure.
+pub(crate) fn pending_name(e: &PendingEntry) -> String {
+    filament_peerloop::access_contract::pending_name(&e.kind, &e.body_cbor_hex)
+}
+
+/// The one queued change `name` (or its first characters, at least 6)
+/// names. Pure.
+pub(crate) fn find_pending(entries: &[PendingEntry], name: &str) -> Result<usize> {
+    let want = name.trim().to_ascii_lowercase();
+    if want.len() < 6 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail_usage!("name a queued change by its name or its first 6 or more characters (`tunlion pending`)");
+    }
+    let hits: Vec<usize> = (0..entries.len()).filter(|i| pending_name(&entries[*i]).starts_with(&want)).collect();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => bail_usage!("no queued change named {want} (`tunlion pending` lists them)"),
+        _ => bail_usage!("{want} names {} queued changes: give more of the name", hits.len()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +318,7 @@ pub(crate) fn build_batch_plan(
         other => anyhow!(other),
     })?;
     let needs_review = batch::needs_review(&items, confirming_device);
-    Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
+    Ok(BatchPlan { items, queuers, notes, batch_object, needs_review, rest: Vec::new() })
 }
 
 /// One line for an object on a confirming screen, safe to print (see
@@ -329,7 +353,8 @@ fn enrol_prompt_title(dev: &[u8; 32], name: Option<&str>) -> String {
 fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
     match obj {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
-            crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
+            let names: Vec<String> = groups.iter().map(crate::access_target::group_label).collect();
+            crate::auth_keys::key_reason(&names, *uses, *expires, *ephemeral)
         }
         Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
         // An enrolment's prompt names the device in words, never key digits.
@@ -3551,7 +3576,16 @@ pub(crate) async fn pending_cmd(
             if json_output {
                 let names = pending_names(&raw_items);
                 let (now_s, tz) = (now_utc_secs(), crate::pending_view::local_tz());
-                let item_rows: Vec<Value> = items.iter().zip(&notes).map(|((it, name), note)| pending_item_json(it, name.as_deref(), note.as_deref(), &names, now_s, &tz)).collect();
+                let item_rows: Vec<Value> = items
+                    .iter()
+                    .zip(&notes)
+                    .zip(&entries)
+                    .map(|(((it, name), note), e)| {
+                        let mut row = pending_item_json(it, name.as_deref(), note.as_deref(), &names, now_s, &tz);
+                        row["name"] = json!(pending_name(e));
+                        row
+                    })
+                    .collect();
                 ui::json_out(&json!({
                     "ok": true,
                     "count": items.len(),
@@ -3573,13 +3607,21 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Confirm { auth, review } => {
+        PendingAction::Confirm { name, auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
                 bail_usage!("no pending changes to confirm");
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;
-            let plan = build_batch_plan(&entries, &self_dev)?;
+            let plan = match name {
+                None => build_batch_plan(&entries, &self_dev)?,
+                Some(n) => {
+                    let i = find_pending(&entries, &n)?;
+                    let mut rest = entries.clone();
+                    let one = rest.remove(i);
+                    BatchPlan { rest, ..build_batch_plan(std::slice::from_ref(&one), &self_dev)? }
+                }
+            };
             let verifier = verifier_from_args(&auth)?;
             let ps_opt = open_initialized_store(&config_dir, verifier.clone()).ok();
 
@@ -3641,6 +3683,19 @@ pub(crate) async fn pending_cmd(
                 ui::json_out(&json!({ "ok": true, "cleared": true }));
             } else {
                 ui::say("Pending changes cleared.");
+            }
+            Ok(())
+        }
+        PendingAction::Discard { name } => {
+            let mut entries = load_pending_entries(&config_dir)?;
+            let i = find_pending(&entries, &name)?;
+            let gone = entries.remove(i);
+            save_pending_entries(&config_dir, &entries)?;
+            let summary = decode_pending_entry(&gone).map(|it| describe_object(&it.object)).unwrap_or_default();
+            if json_output {
+                ui::json_out(&json!({ "ok": true, "discarded": pending_name(&gone), "summary": summary, "pending": entries.len() }));
+            } else {
+                ui::say(&format!("{} discarded: {summary}", ui::paint(ui::Tone::Ok, "ok")));
             }
             Ok(())
         }
@@ -3899,7 +3954,8 @@ mod tests {
     /// proof path raises the unnamed prompt.
     #[test]
     fn every_touch_id_prompt_names_the_action() {
-        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec!["ci".into()], uses: None, expires: 1_800_000_000, ephemeral: false };
+        crate::access_target::put_group_label(tunlion_objects::test_group("ci"), "ci");
+        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 1_800_000_000, ephemeral: false };
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None, name: None };
@@ -4058,7 +4114,7 @@ mod tests {
         ))
         .unwrap();
 
-        let tag_obj = Object::Tag { device: other_key, group: "servers".into() };
+        let tag_obj = Object::Tag { device: other_key, group: tunlion_objects::test_group("servers"), nonce: [0; 16] };
         let entry = build_pending_entry(&tag_obj, other_key, Some("remote".into())).unwrap();
         let plan = build_batch_plan(&[entry], &dev_key).unwrap();
         assert!(plan.needs_review, "item queued by another device needs review");
@@ -4130,7 +4186,7 @@ mod tests {
         let e = build_pending_entry(&cred_add, dev, None).unwrap_err();
         assert!(e.to_string().contains("never batched"), "{e}");
 
-        let tag = Object::Tag { device: dev, group: "ci".into() };
+        let tag = Object::Tag { device: dev, group: tunlion_objects::test_group("ci"), nonce: [0; 16] };
         let e1 = build_pending_entry(&tag, dev, Some("mac".into())).unwrap();
         let dup_err = build_batch_plan(&[e1.clone(), e1.clone()], &dev).unwrap_err();
         assert!(dup_err.to_string().contains("twice"), "{dup_err}");
@@ -4245,7 +4301,7 @@ mod tests {
         // the prompt. Unattended, only a passkey assertion or the phrase on
         // stdin can confirm.
         let (_kp, me) = gen_ed();
-        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: "g".into() } }];
+        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: tunlion_objects::test_group("g"), nonce: [0; 16] } }];
         assert!(pending_confirm_allows_rank1(&tag, true, false));
         assert!(!pending_confirm_allows_rank1(&tag, true, true));
         assert!(!pending_confirm_allows_rank1(&tag, false, false));

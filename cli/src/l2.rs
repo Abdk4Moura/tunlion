@@ -3167,7 +3167,7 @@ mod key_member_unreachable_tests {
     use serde_json::json;
 
     fn revoked() -> filament_peerloop::refusal::Refused {
-        filament_peerloop::refusal::Refused { reason: "device revoked".into(), code: None, as_name: None }
+        filament_peerloop::refusal::Refused { reason: "device revoked".into(), code: None, as_name: None, rule: None }
     }
 
     /// A removed device used to be told "check that `tunlion up` runs" for a

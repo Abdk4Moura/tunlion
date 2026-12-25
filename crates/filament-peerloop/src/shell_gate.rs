@@ -562,7 +562,7 @@ mod missing_grant_tests {
         ShellGate {
             cover: tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false },            device: Some("build-2".into()),
             device_pub: Some([1; 32]),
-            verdict: Verdict { allowed: false, reason, until: None, ended: None, ended_on: None },
+            verdict: Verdict { allowed: false, reason, until: None, ended: None, ended_on: None, rule: None },
             stale_cert,
         }
     }

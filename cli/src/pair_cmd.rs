@@ -112,6 +112,44 @@ pub(crate) static FOR_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// ceremony ends as an ordinary pairing and the command exits as queued.
 static ENROL_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The groups `add --for device --group` named: the joining device is put in
+/// them by the same signature as its enrolment.
+static ENROL_GROUPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set once, by `add`, before the ceremony starts.
+pub(crate) fn set_enrol_groups(groups: Vec<String>) {
+    let _ = ENROL_GROUPS.set(groups);
+}
+
+/// The records that put `device` in the groups `add --group` named: a
+/// `GroupMake` for each group named for the first time, then a `Tag` each.
+fn group_records(store: &tunlion_objects::Store, device: [u8; 32]) -> anyhow::Result<Vec<tunlion_objects::Object>> {
+    let names = ENROL_GROUPS.get().map(Vec::as_slice).unwrap_or(&[]);
+    let words = crate::access_target::Words::of(store);
+    let ids: Vec<tunlion_objects::GroupId> = names.iter().map(|g| words.group_or_new(g)).collect::<anyhow::Result<_>>()?;
+    let mut out = words.makes.take();
+    out.extend(ids.into_iter().map(|group| tunlion_objects::Object::Tag {
+        device,
+        group,
+        nonce: crate::access_target::new_nonce(),
+    }));
+    Ok(out)
+}
+
+/// The enrolment `enrol` with the records that put its device in its groups
+/// (`group_records`): the `Enrol` alone, or one batch of all of them, so one
+/// signature (one touch) makes the device a member and puts it in its
+/// groups, and no view ever holds it enrolled but in none of them. Pure.
+pub(crate) fn enrol_with_groups(enrol: tunlion_objects::Object, groups: Vec<tunlion_objects::Object>, me: [u8; 32]) -> tunlion_objects::Object {
+    use tunlion_objects::{BatchItem, Object};
+    if groups.is_empty() {
+        return enrol;
+    }
+    let mut items = vec![BatchItem { queued_by: me, object: enrol }];
+    items.extend(groups.into_iter().map(|object| BatchItem { queued_by: me, object }));
+    Object::Batch { items }
+}
+
 /// Set by `add --for KIND --via code --json`: a program shows the code (the
 /// desktop app's Make a code), so no terminal is needed, the code is one
 /// event line, and the result line names the outcome. That program holds
@@ -656,6 +694,14 @@ fn seal_mesh_enrol_grant(
         auth.owner_device = true;
     }
     let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    let enrol_obj = match sign {
+        true => {
+            let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
+            let me = crate::overlay::overlay_pubkey_bytes()?;
+            Some(enrol_with_groups(enrol, group_records(ps.store(), dpub)?, me))
+        }
+        false => None,
+    };
     filament_peerloop::pair_host::seal_enrol_grant(
         &mut ps,
         &filament_peerloop::pair_host::GrantInputs {
@@ -663,7 +709,7 @@ fn seal_mesh_enrol_grant(
             k,
             device: dpub,
             cert_ttl: enrol_ttl,
-            enrol: sign.then(|| crate::device_names::enrol_named(dpub, until, name.unwrap_or_default())),
+            enrol: enrol_obj,
             owner_name: &display_name(),
             own_cert: local_device_cert().filter(|c| !c.is_self_cert()),
             self_device: crate::overlay::overlay_pubkey_bytes().ok(),
@@ -2679,7 +2725,13 @@ async fn pair_with_purpose(
                             // admitted only until then, never for good.
                             let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
                             let object = crate::device_names::enrol_named(dpub, until, &who);
-                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
+                            let store = crate::owner_proof::open_initialized_store(
+                                &crate::settings::config_dir(),
+                                tunlion_owner_proof::OwnerVerifier::tunlion(),
+                            )?;
+                            let mut objects = vec![object];
+                            objects.extend(group_records(store.store(), dpub)?);
+                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(&objects, me)?;
                             sio.emit("signal", json!({ "to": from, "data": frame })).await.ok();
                             ui::say(&format!(
                                 "  {} {who} ({}) queued, not signed. {}",

@@ -65,6 +65,10 @@ pub enum Grantee {
     /// A mesh by id: our own (its owner-enrolled devices, like "Everyone" for
     /// the LAN rule) or a linked one.
     Mesh(Id),
+    /// `@default`: live members in no named group.
+    Default,
+    /// A name pattern over group and device names (`web-*`).
+    Pattern(String),
 }
 
 /// What a grant is on.
@@ -75,6 +79,10 @@ pub enum Target {
     Group(Id),
     Service(Id, Id),
     ServiceGroup(Id),
+    /// `@default`: live members in no named group.
+    Default,
+    /// A name pattern over group and device names (`web-*`).
+    Pattern(String),
 }
 
 /// The local accounts a shell grant covers (the owner's say on which account a
@@ -133,6 +141,8 @@ pub struct Allowance {
 pub enum Revoked {
     Grant(Grant),
     Allowance(Allowance),
+    /// A never (an [`Object::Never`]): revoked only with owner proof.
+    Never(Box<Object>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -154,7 +164,12 @@ pub enum Object {
     Freeze(Freeze),
     /// Names the freeze it undoes.
     Unfreeze { freeze: Freeze, signer: Signer },
-    Tag { device: Id, group: Id, signer: Signer },
+    /// `device` put in `group` by the record with this `nonce`
+    /// ([`crate::selector`] decides).
+    Tag { device: Id, group: Id, nonce: Id, signer: Signer },
+    /// Ends `device`'s membership of `group` that the tag with nonce `of`
+    /// gave, or (`None`) that its join key gave.
+    Untag { device: Id, group: Id, of: Option<Id>, signer: Signer },
     SvcTag { device: Id, service: Id, group: Id, signer: Signer },
     /// A link to another mesh, made with owner proof.
     Link { mesh: Id, until: Time, signer: Signer },
@@ -168,7 +183,8 @@ pub enum Object {
     Grant(Grant),
     /// Names the grant or the allowance it revokes.
     Revoke { of: Revoked, signer: Signer },
-    Never { device: Id, verb: Verb, signer: Signer },
+    /// `who` never `verb` `on`: wins over every grant.
+    Never { who: Grantee, verb: Verb, on: Target, signer: Signer },
     Exception(Allowance),
     AuthKey {
         key_id: Id,
@@ -210,6 +226,7 @@ impl Object {
             | Object::Remove { signer, .. }
             | Object::Unfreeze { signer, .. }
             | Object::Tag { signer, .. }
+            | Object::Untag { signer, .. }
             | Object::SvcTag { signer, .. }
             | Object::Link { signer, .. }
             | Object::Publish { signer, .. }
@@ -312,6 +329,13 @@ pub struct World {
     pub own_mesh: Id,
     /// Groups whose members are devices (a service group never matches a device).
     pub device_groups: BTreeSet<Id>,
+    /// The owner-given name of each device that has one: what a pattern
+    /// matches besides group names. Signed by the owner, never a device's own
+    /// claim.
+    pub names: BTreeMap<Id, String>,
+    /// Each group's settled name (one record nothing replaces): what a
+    /// pattern matches. A group whose name is in dispute has none here.
+    pub group_names: BTreeMap<Id, String>,
     /// Listening ports per device; a device not listed listens on nothing.
     pub listening: BTreeMap<Id, Ports>,
     /// Interface addresses per device, for "never routed to our own addresses".

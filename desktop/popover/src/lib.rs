@@ -655,6 +655,8 @@ pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 's
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
+        #[cfg(feature = "renders")]
+        worker_done();
     });
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
@@ -665,6 +667,24 @@ pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 's
         }
     });
     keep(t);
+}
+
+/// The integration tests' signal: each worker reports once its result is in
+/// the window's channel, so a test waits on that event (then advances Slint's
+/// mock clock to the window's poll timer) instead of sleeping in real time.
+#[cfg(feature = "renders")]
+static WORKER_SIGNAL: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "renders")]
+pub fn watch_workers(tx: std::sync::mpsc::Sender<()>) {
+    *WORKER_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+}
+
+#[cfg(feature = "renders")]
+fn worker_done() {
+    if let Some(tx) = WORKER_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        let _ = tx.send(());
+    }
 }
 
 /// What a worker's channel says: None while it works, then its result, or

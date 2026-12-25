@@ -145,6 +145,7 @@ pub(crate) fn refusal_from(
         reason: r["reason"].as_str()?.to_string(),
         code: r["code"].as_str().and_then(filament_peerloop::refusal::Code::from_wire),
         as_name: None,
+        rule: None,
     } })
 }
 

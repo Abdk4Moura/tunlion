@@ -11,7 +11,7 @@ import android.net.Uri
 class DemoCore : TunlionCore {
     private val devices = listOf(
         demo("laptop", true, "lan", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
-        demo("build-01", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
+        demo("build-1", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("nas", true, "relayed", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN,
             link = LinkState.Offline("3 days ago"), frozen = true),
@@ -98,11 +98,18 @@ class DemoCore : TunlionCore {
 
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = listOf(
         CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", keyOf("nas"), true),
-        CoreOwnerGrant("a2", "Let build-01 send files to nas, until Fri 15 Jan", keyOf("nas"), true))
+        CoreOwnerGrant("a2", "Let build-1 send files to nas, until Fri 15 Jan", keyOf("nas"), true))
     override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
         CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
             emptyList(), "Go on?", false))
     override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Ok(listOf("Demo: done."))
     override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = no()
+
+    private val access = DemoAccess()
+    override suspend fun accessRules(): String = access.rules()
+    override suspend fun accessGroups(): String = access.groups()
+    override suspend fun accessPreview(change: AccessChange): String = access.preview(change)
+    override suspend fun accessApply(change: AccessChange): String = access.apply(change)
+    override suspend fun accessLastRefusal(): String? = access.lastRefusal()
 }

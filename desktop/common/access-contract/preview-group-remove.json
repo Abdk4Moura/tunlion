@@ -1,0 +1,17 @@
+{
+ "ok": true,
+ "gains": [],
+ "loses": [
+  {
+   "device": "build-1",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "build-1",
+   "on": "dovm",
+   "verb": "shell"
+  }
+ ],
+ "sentence": "build-1 leaves servers"
+}

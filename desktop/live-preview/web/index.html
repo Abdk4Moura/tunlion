@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Access UI live</title>
+<style>
+:root { --bg:#f7f6f2; --surf:#fff; --ink:#1d1c1a; --sub:#5d5a53; --rule:#dedad0; --soft:#efede6; --acc:#d55c13; --bad:#af3b43; --ok:#137738; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#141412; --surf:#1d1c1a; --ink:#f2efe6; --sub:#a29e94; --rule:#33312d; --soft:#26251f; --acc:#e36927; --bad:#f58a8b; --ok:#73c385; } }
+:root[data-theme="dark"] { --bg:#141412; --surf:#1d1c1a; --ink:#f2efe6; --sub:#a29e94; --rule:#33312d; --soft:#26251f; --acc:#e36927; --bad:#f58a8b; --ok:#73c385; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+header { position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--rule); padding:10px 16px; display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; }
+h1 { font-size:15px; margin:0; font-weight:650; }
+label { color:var(--sub); }
+select, button { font:inherit; color:var(--ink); background:var(--surf); border:1px solid var(--rule); border-radius:6px; padding:3px 8px; }
+button { cursor:pointer; }
+button.primary { background:var(--ink); color:var(--bg); border-color:var(--ink); }
+.sub { color:var(--sub); }
+.timing { font-variant-numeric: tabular-nums; }
+main { padding:8px 16px 40px; }
+.state { border-bottom:1px solid var(--rule); padding:14px 0; }
+.state h2 { font-size:12px; text-transform:uppercase; letter-spacing:.4px; color:var(--sub); margin:0 0 8px; font-weight:600; }
+.pair { display:flex; gap:16px; align-items:flex-start; }
+.shot { position:relative; border:1px solid var(--rule); border-radius:8px; overflow:hidden; background:var(--surf); cursor:crosshair; }
+.shot.desktop { flex: 3 1 0; min-width:0; }
+.shot.android { flex: 1 1 0; min-width:0; max-width:340px; }
+.shot img { display:block; width:100%; height:auto; }
+.shot .none { padding:24px; color:var(--sub); cursor:default; }
+.pin { position:absolute; width:22px; height:22px; margin:-11px 0 0 -11px; border-radius:11px; background:var(--acc); color:#fff; font-weight:700; font-size:11px; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+.pin.done { background:var(--sub); }
+.err { color:var(--bad); white-space:pre-wrap; font:11px/1.4 ui-monospace, Menlo, monospace; max-height:160px; overflow:auto; margin:6px 0; }
+.comments { margin-top:8px; display:grid; gap:6px; }
+.c { border-left:3px solid var(--acc); padding:4px 8px; background:var(--surf); border-radius:0 6px 6px 0; }
+.c.resolved { border-color:var(--rule); opacity:.7; }
+.c .meta { color:var(--sub); font-size:11px; }
+.c .reply { margin-left:12px; border-left:2px solid var(--rule); padding-left:6px; margin-top:4px; }
+.c .acts button { font-size:11px; padding:1px 6px; margin-right:4px; }
+form.new { display:flex; gap:6px; margin-top:6px; }
+form.new input { flex:1; font:inherit; color:var(--ink); background:var(--surf); border:1px solid var(--ink); border-radius:6px; padding:4px 8px; }
+@media (max-width: 760px) { .pair { flex-direction:column; } .shot.android { max-width:none; width:100%; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Access UI live</h1>
+  <label>Desktop from <select id="srcDesktop"></select></label>
+  <label>Android from <select id="srcAndroid"></select></label>
+  <label>Theme <select id="theme"><option>light</option><option>dark</option></select></label>
+  <label><input type="checkbox" id="showResolved"> resolved</label>
+  <span id="timing" class="timing sub"></span>
+</header>
+<main id="main"></main>
+<script>
+const ORDER = ["rules","rule-open","rules-keys","rules-empty","rules-error","queued","refused","composer","composer-pattern","composer-filter","composer-clash","composer-refused","device","device-leave","this","group","group-default","group-create"];
+const LABEL = {"rules":"Rules","rule-open":"Rules, a rule open","rules-keys":"Rules, keyboard on a never rule","rules-empty":"Rules, none yet","rules-error":"Rules, could not read","queued":"Rules, a change queued","refused":"Refused action","composer":"Composer","composer-pattern":"Composer, a pattern","composer-filter":"Composer, typing to filter","composer-clash":"Composer, kinds that do not fit","composer-refused":"Composer, Save refused","device":"Device view: groups and access","device-leave":"Device view, leaving a group","this":"This device","group":"Group view","group-default":"@default (read-only)","group-create":"Create a group"};
+let st = null, comments = [], v = 0, pending = null;
+const $ = id => document.getElementById(id);
+const pref = (k, d) => { try { return localStorage.getItem(k) || d; } catch (e) { return d; } };
+const save = (k, x) => { try { localStorage.setItem(k, x); } catch (e) {} };
+$("theme").value = pref("theme", "light");
+$("showResolved").checked = pref("resolved", "") === "1";
+
+function sources(plat) {
+  return Object.keys(st.shots).filter(s => st.shots[s][plat]);
+}
+function newest(plat) {
+  let best = null, t = 0;
+  for (const k in st.renders) { const r = st.renders[k]; if (r.platform === plat && r.ok && r.t_done > t) { t = r.t_done; best = r.source; } }
+  return best;
+}
+function fill(sel, plat) {
+  const opts = ["newest"].concat(sources(plat));
+  const cur = pref("src-" + plat, "newest");
+  sel.innerHTML = opts.map(o => `<option ${o === cur ? "selected" : ""}>${o}</option>`).join("");
+}
+function src(plat) {
+  const s = $(plat === "desktop" ? "srcDesktop" : "srcAndroid").value;
+  return s === "newest" ? (newest(plat) || sources(plat)[0]) : s;
+}
+function esc(s) { return (s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c])); }
+
+function shot(plat, state) {
+  const s = src(plat), theme = $("theme").value;
+  const info = s && st.shots[s] && st.shots[s][plat];
+  const file = `${state}-${theme}.png`;
+  const has = info && info.files.includes(file);
+  const pins = comments.filter(c => c.state === state && c.platform === plat && ($("showResolved").checked || !c.resolved));
+  const r = st.renders[`${s}/${plat}`];
+  return `<div class="shot ${plat}" data-plat="${plat}" data-state="${state}" data-src="${s || ""}">` +
+    (has ? `<img alt="${esc(LABEL[state] || state)}, ${plat}, ${theme}" src="/shots/${s}/${plat}/${file}?v=${r ? r.v : 0}">` : `<div class="none">Not drawn on ${plat}${s ? "" : " yet"}.</div>`) +
+    pins.map(c => `<div class="pin ${c.resolved ? "done" : ""}" style="left:${c.x * 100}%;top:${c.y * 100}%">${c.n}</div>`).join("") + `</div>`;
+}
+
+function commentHtml(c) {
+  return `<div class="c ${c.resolved ? "resolved" : ""}" data-id="${c.id}"><div class="meta">${c.platform} #${c.n} · ${esc(c.time)} ${c.resolved ? "· resolved" : ""}</div>` +
+    `<div>${esc(c.text)}</div>` + c.replies.map(r => `<div class="reply"><span class="meta">${esc(r.by || "")}</span> ${esc(r.text)}</div>`).join("") +
+    `<div class="acts"><button data-act="reply">Reply</button><button data-act="resolve">${c.resolved ? "Reopen" : "Resolve"}</button><button data-act="delete">Delete</button></div></div>`;
+}
+
+function render() {
+  const all = new Set();
+  for (const s in st.shots) for (const p in st.shots[s]) for (const f of st.shots[s][p].files) all.add(f.replace(/-(light|dark)\.png$/, ""));
+  const states = ORDER.filter(s => all.has(s)).concat([...all].filter(s => !ORDER.includes(s)).sort());
+  let errs = "";
+  for (const p of ["desktop", "android"]) {
+    const s = src(p), info = s && st.shots[s] && st.shots[s][p];
+    if (info && info.status && info.status.ok === false) errs += `<div class="err">${p} (${s}) did not render; showing the last good pictures:\n${esc(info.status.error)}</div>`;
+  }
+  $("main").innerHTML = errs + states.map(state => {
+    const cs = comments.filter(c => c.state === state && ($("showResolved").checked || !c.resolved));
+    return `<section class="state"><h2>${esc(LABEL[state] || state)}</h2><div class="pair">${shot("desktop", state)}${shot("android", state)}</div>` +
+      (pending && pending.state === state ? `<form class="new"><input id="newText" placeholder="Comment on ${pending.plat} at this point" autofocus><button class="primary">Comment</button><button type="button" id="cancelNew">Cancel</button></form>` : "") +
+      `<div class="comments">${cs.map(commentHtml).join("")}</div></section>`;
+  }).join("");
+  if (pending) {
+    const f = document.querySelector("form.new");
+    f.onsubmit = async e => { e.preventDefault(); const text = $("newText").value.trim(); if (!text) return;
+      await fetch("/api/comments", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...pending, text})});
+      pending = null; await loadComments(); };
+    $("cancelNew").onclick = () => { pending = null; render(); };
+    $("newText").focus();
+  }
+  const t = st.timings.filter(x => x.ok).slice(-1)[0];
+  const seen = Object.values(st.renders).filter(r => r.edit_to_seen_ms).sort((a, b) => b.t_seen - a.t_seen)[0];
+  $("timing").textContent = (seen ? `last edit to visible: ${(seen.edit_to_seen_ms / 1000).toFixed(1)} s (${seen.platform}, ${seen.source}, render ${(seen.render_ms / 1000).toFixed(1)} s)` : t ? `last render ${(t.render_ms / 1000).toFixed(1)} s` : "") + (st.watcher !== "running" ? ` · watcher ${st.watcher}` : "");
+}
+
+document.addEventListener("click", async e => {
+  const sh = e.target.closest(".shot");
+  if (sh && e.target.tagName === "IMG") {
+    const r = e.target.getBoundingClientRect();
+    pending = {source: sh.dataset.src, platform: sh.dataset.plat, state: sh.dataset.state, theme: $("theme").value,
+      file: e.target.getAttribute("src").split("?")[0], x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height};
+    return render();
+  }
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  const id = b.closest(".c").dataset.id, c = comments.find(x => x.id === id);
+  if (b.dataset.act === "reply") { const t = prompt("Reply"); if (t) await fetch(`/api/comments/${id}/replies`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text: t, by: "owner"})}); }
+  if (b.dataset.act === "resolve") await fetch(`/api/comments/${id}`, {method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({resolved: !c.resolved})});
+  if (b.dataset.act === "delete" && confirm("Delete this comment?")) await fetch(`/api/comments/${id}`, {method: "DELETE"});
+  await loadComments();
+});
+for (const [id, key] of [["srcDesktop", "src-desktop"], ["srcAndroid", "src-android"], ["theme", "theme"]]) $(id).onchange = () => { save(key, $(id).value); render(); };
+$("showResolved").onchange = () => { save("resolved", $("showResolved").checked ? "1" : ""); render(); };
+
+async function loadComments() { comments = (await (await fetch("/api/comments")).json()).comments; render(); }
+async function loadState() {
+  st = await (await fetch("/api/state")).json(); v = st.v;
+  fill($("srcDesktop"), "desktop"); fill($("srcAndroid"), "android");
+  if (!pending) render();
+}
+async function loop() {
+  for (;;) {
+    try { const r = await (await fetch(`/api/wait?v=${v}`)).json(); if (r.v !== v) { await loadState(); await loadComments(); } }
+    catch (e) { await new Promise(r => setTimeout(r, 2000)); }
+  }
+}
+(async () => { await loadState(); await loadComments(); setInterval(loadComments, 15000); loop(); })();
+</script>
+</body>
+</html>

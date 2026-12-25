@@ -89,6 +89,15 @@
     "darwin.installer_mb": ".dmg 20.62 -> 20.64: +0.02 measured (20.62 -> 20.64)",
     "windows.installer_mb": "-setup.exe 16.89 -> 16.91: +0.02 measured (16.88 -> 16.90, +17,772 bytes)"
   },
+  "_raised_2026_12_25_access_ui": {
+    "_how": "Raised 2026-12-25 for the access UI (Rules, Groups, the composer, a device's groups; feat/access-ui), same ruling: trim first, then the old budget plus the measured growth. Baseline: desktop-weight run 51754102947 on fresh-mesh 51d150e5b (the branch base); measured: run 51769896342 on feat/access-ui 5c6e2ea9b. The bundled CLI is identical in both runs (25.65 macOS, 41.78 Windows, 32.72 Linux), as are tunlion-desktop and the tray; only tunlion-popover grew: Linux 16.61 -> 16.82, Windows 11.82 -> 12.05, macOS 10.93 -> 11.07 MB. Trimmed first: the shared Button, Toggle and TextField set opacity on their root, which makes Slint inline the whole component at every use (i-slint-compiler passes/inlining.rs, component_requires_inlining); dimming a child instead shares one copy. The Linux release popover built on build-1 measured 19,003,520 bytes stripped before that trim and 17,703,200 after (base 17,490,176), with 28 headless renders pixel-identical before and after. What remains is the access pages in use (their generated Slint code and the CLI wiring). No dependency was added; desktop/live-preview (the Slint interpreter) is its own workspace and is not linked.",
+    "linux.installed_mb": "58.3 -> 58.5: +0.2 measured (58.3 -> 58.5)",
+    "linux.installer_mb": ".deb 26.57 -> 26.73 and .rpm 26.58 -> 26.74: +0.16 measured each (26.52 -> 26.68)",
+    "windows.installed_mb": "59.6 -> 59.8: +0.2 measured (59.5 -> 59.7)",
+    "windows.installer_mb": "-setup.exe 16.91 -> 17.01: +0.10 measured (16.86 -> 16.96)",
+    "darwin.installed_mb": "42.6 -> 42.7: +0.1 measured (42.7 -> 42.8). The base itself measured over budget (42.7 > 42.6, .dmg 20.68 > 20.64; the CLI is 25.65 against 25.45 at the eca7cfd5e raise): that is fresh-mesh growth, not raised here",
+    "darwin.installer_mb": ".dmg 20.64 -> 20.77: +0.13 measured (20.68 -> 20.81)"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -97,10 +106,10 @@
       "open_window": 200.5
     },
     "open_popover_private_mb": 16,
-    "installed_mb": 58.3,
+    "installed_mb": 58.5,
     "installer_mb": {
-      ".deb": 26.57,
-      ".rpm": 26.58,
+      ".deb": 26.73,
+      ".rpm": 26.74,
       ".AppImage": 100
     }
   },
@@ -111,9 +120,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 59.6,
+    "installed_mb": 59.8,
     "installer_mb": {
-      "-setup.exe": 16.91
+      "-setup.exe": 17.01
     }
   },
   "darwin": {
@@ -123,9 +132,9 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.6,
+    "installed_mb": 42.7,
     "installer_mb": {
-      ".dmg": 20.64
+      ".dmg": 20.77
     }
   }
 }
