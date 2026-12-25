@@ -16,6 +16,17 @@ use crate::{PublicKey, Refusal};
 pub type DeviceKey = [u8; 32];
 pub type Hash = [u8; 32];
 pub type KeyId = [u8; 8];
+/// A group's id: chosen at random by the record that makes the group, and
+/// what every membership and rule names. The name is a label on it.
+pub type GroupId = [u8; 16];
+
+/// What an [`Object::Untag`] ends: one `Tag` (by its nonce), or the
+/// membership the device's join key gives it in that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ends {
+    Tag([u8; 16]),
+    Key,
+}
 pub type Time = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,7 +137,7 @@ pub enum GrantVerb {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Grantee {
     Device(DeviceKey),
-    Group(String),
+    Group(GroupId),
     /// Everyone (`@all`, `*`): every live member of the mesh (devices
     /// enrolled with owner proof and devices joined with a join key).
     All,
@@ -145,9 +156,9 @@ pub enum Grantee {
 pub enum Target {
     Device(DeviceKey),
     All,
-    Group(String),
+    Group(GroupId),
     Service(DeviceKey, String),
-    ServiceGroup(String),
+    ServiceGroup(GroupId),
     /// `@default`, as [`Grantee::Default`].
     Default,
     /// A name pattern, as [`Grantee::Pattern`].
@@ -269,14 +280,21 @@ pub enum Object {
     Freeze { device: DeviceKey },
     /// Names the freeze it undoes by hash.
     Unfreeze { freeze: Hash },
-    /// Puts `device` in `group` as of `at`. Per (device, group) the newest
-    /// `at` of a held `Tag` or `Untag` decides (an `Untag` wins a tie).
-    Tag { device: DeviceKey, group: String, at: Time },
-    /// Takes `device` out of `group` as of `at` (see [`Object::Tag`]). A move
-    /// between groups is one `Batch` of an `Untag` and a `Tag`, so no device
-    /// is ever seen in both or neither.
-    Untag { device: DeviceKey, group: String, at: Time },
-    SvcTag { device: DeviceKey, service: String, group: String },
+    /// Makes the group `group` (a random id) and names it.
+    GroupMake { group: GroupId, name: String },
+    /// Renames `group`. `prev` names every record it replaces (sorted, never
+    /// empty): the current name is the one record nothing replaces, and two
+    /// such records are a dispute a later rename settles. No clock decides.
+    GroupRename { group: GroupId, prev: Vec<Hash>, name: String },
+    /// Puts `device` in `group`; `nonce` makes each such record its own, so
+    /// an [`Object::Untag`] ends exactly it. A device is in a group while a
+    /// `Tag` of it there stands (or its join key put it there) that no
+    /// `Untag` ends: a set, no clock. A move between groups is one `Batch` of
+    /// an `Untag` and a `Tag`, so no view holds it in both or neither.
+    Tag { device: DeviceKey, group: GroupId, nonce: [u8; 16] },
+    /// Ends `device`'s membership of `group` that `of` names.
+    Untag { device: DeviceKey, group: GroupId, of: Ends },
+    SvcTag { device: DeviceKey, service: String, group: GroupId },
     /// A link to another mesh, by its owner fingerprint.
     Link { mesh: Hash, petname: String, until: Option<Time> },
     /// An introduction, device layer: the signer paired `subject`.
@@ -297,7 +315,7 @@ pub enum Object {
         /// The Ed25519 public key derived from the key's secret ([`crate::authkey_seed`]).
         public: [u8; 32],
         /// Sorted, no duplicates.
-        groups: Vec<String>,
+        groups: Vec<GroupId>,
         /// `None` is reusable.
         uses: Option<u64>,
         expires: Time,
@@ -367,6 +385,8 @@ kinds! {
     Remove "remove" Owner,
     Freeze "freeze" Owner,
     Unfreeze "unfreeze" Owner,
+    GroupMake "groupmake" Owner,
+    GroupRename "grouprename" Owner,
     Tag "tag" Owner,
     Untag "untag" Owner,
     SvcTag "svctag" Owner,
@@ -416,6 +436,8 @@ impl Object {
             Object::Remove { .. } => Kind::Remove,
             Object::Freeze { .. } => Kind::Freeze,
             Object::Unfreeze { .. } => Kind::Unfreeze,
+            Object::GroupMake { .. } => Kind::GroupMake,
+            Object::GroupRename { .. } => Kind::GroupRename,
             Object::Tag { .. } => Kind::Tag,
             Object::Untag { .. } => Kind::Untag,
             Object::SvcTag { .. } => Kind::SvcTag,
@@ -453,11 +475,23 @@ impl Object {
             Object::Rename { device, name, at } => m.put("device", bytes(device)).put("name", text(name)).put("at", uint(*at)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
-            Object::Tag { device, group, at } | Object::Untag { device, group, at } => {
-                m.put("device", bytes(device)).put("group", text(group)).put("at", uint(*at))
+            Object::GroupMake { group, name } => m.put("group", bytes(group)).put("name", text(name)),
+            Object::GroupRename { group, prev, name } => m
+                .put("group", bytes(group))
+                .put("prev", Value::Array(prev.iter().map(|h| bytes(h)).collect()))
+                .put("name", text(name)),
+            Object::Tag { device, group, nonce } => {
+                m.put("device", bytes(device)).put("group", bytes(group)).put("nonce", bytes(nonce))
             }
+            Object::Untag { device, group, of } => m.put("device", bytes(device)).put("group", bytes(group)).put(
+                "of",
+                match of {
+                    Ends::Tag(n) => Value::Array(vec![text("tag"), bytes(n)]),
+                    Ends::Key => Value::Array(vec![text("key")]),
+                },
+            ),
             Object::SvcTag { device, service, group } => {
-                m.put("device", bytes(device)).put("service", text(service)).put("group", text(group))
+                m.put("device", bytes(device)).put("service", text(service)).put("group", bytes(group))
             }
             Object::Link { mesh, petname, until } => {
                 m.put("mesh", bytes(mesh)).put("petname", text(petname)).opt("until", until.map(uint))
@@ -480,7 +514,7 @@ impl Object {
             Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
-                .put("groups", Value::Array(groups.iter().map(|g| text(g)).collect()))
+                .put("groups", Value::Array(groups.iter().map(|g| bytes(g)).collect()))
                 .opt("uses", uses.map(uint))
                 .put("expires", uint(*expires))
                 .put("ephemeral", Value::Bool(*ephemeral)),
@@ -567,20 +601,33 @@ impl Object {
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
             Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
             Kind::Unfreeze => Object::Unfreeze { freeze: arr(f.req("freeze")?)? },
+            Kind::GroupMake => Object::GroupMake { group: arr(f.req("group")?)?, name: get_text(f.req("name")?)? },
+            Kind::GroupRename => Object::GroupRename {
+                group: arr(f.req("group")?)?,
+                prev: hashes(f.req("prev")?)?,
+                name: get_text(f.req("name")?)?,
+            },
             Kind::Tag => Object::Tag {
                 device: arr(f.req("device")?)?,
-                group: get_text(f.req("group")?)?,
-                at: get_uint(f.req("at")?)?,
+                group: arr(f.req("group")?)?,
+                nonce: arr(f.req("nonce")?)?,
             },
             Kind::Untag => Object::Untag {
                 device: arr(f.req("device")?)?,
-                group: get_text(f.req("group")?)?,
-                at: get_uint(f.req("at")?)?,
+                group: arr(f.req("group")?)?,
+                of: match f.req("of")? {
+                    Value::Array(xs) => match xs.as_slice() {
+                        [Value::Text(t), n] if t == "tag" => Ends::Tag(arr(n)?),
+                        [Value::Text(t)] if t == "key" => Ends::Key,
+                        _ => return Err(Refusal::Malformed),
+                    },
+                    _ => return Err(Refusal::Malformed),
+                },
             },
             Kind::SvcTag => Object::SvcTag {
                 device: arr(f.req("device")?)?,
                 service: get_text(f.req("service")?)?,
-                group: get_text(f.req("group")?)?,
+                group: arr(f.req("group")?)?,
             },
             Kind::Link => Object::Link {
                 mesh: arr(f.req("mesh")?)?,
@@ -724,7 +771,7 @@ fn terms_value(g: &Grant) -> Value {
 fn grantee_value(g: &Grantee) -> Value {
     Value::Array(match g {
         Grantee::Device(d) => vec![text("device"), bytes(d)],
-        Grantee::Group(n) => vec![text("group"), text(n)],
+        Grantee::Group(n) => vec![text("group"), bytes(n)],
         Grantee::All => vec![text("all")],
         Grantee::Mesh(fp) => vec![text("mesh"), bytes(fp)],
         Grantee::Default => vec![text("default")],
@@ -736,9 +783,9 @@ fn target_value(t: &Target) -> Value {
     Value::Array(match t {
         Target::Device(d) => vec![text("device"), bytes(d)],
         Target::All => vec![text("all")],
-        Target::Group(n) => vec![text("group"), text(n)],
+        Target::Group(n) => vec![text("group"), bytes(n)],
         Target::Service(d, s) => vec![text("service"), bytes(d), text(s)],
-        Target::ServiceGroup(n) => vec![text("svcgroup"), text(n)],
+        Target::ServiceGroup(n) => vec![text("svcgroup"), bytes(n)],
         Target::Default => vec![text("default")],
         Target::Pattern(p) => vec![text("pattern"), text(p)],
     })
@@ -900,9 +947,22 @@ fn keep_list(v: &Value) -> Result<Vec<PublicKey>, Refusal> {
 }
 
 /// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
-fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
+/// Hashes: sorted, distinct, never empty.
+fn hashes(v: &Value) -> Result<Vec<Hash>, Refusal> {
     let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
-    let gs = xs.iter().map(get_text).collect::<Result<Vec<_>, _>>()?;
+    let hs = xs.iter().map(arr).collect::<Result<Vec<Hash>, _>>()?;
+    if hs.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    if hs.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(hs)
+}
+
+fn groups(v: &Value) -> Result<Vec<GroupId>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    let gs = xs.iter().map(arr).collect::<Result<Vec<GroupId>, _>>()?;
     let enc: Vec<Vec<u8>> = xs.iter().map(crate::cbor::encode).collect();
     if enc.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Refusal::NonCanonical);
@@ -924,7 +984,7 @@ fn grantee_of(v: &Value) -> Result<Grantee, Refusal> {
         [Value::Text(t)] if t == "default" => Grantee::Default,
         [Value::Text(t), x] if t == "device" => Grantee::Device(arr(x)?),
         [Value::Text(t), x] if t == "mesh" => Grantee::Mesh(arr(x)?),
-        [Value::Text(t), Value::Text(n)] if t == "group" => Grantee::Group(n.clone()),
+        [Value::Text(t), x] if t == "group" => Grantee::Group(arr(x)?),
         [Value::Text(t), Value::Text(p)] if t == "pattern" && pattern_ok(p) => Grantee::Pattern(p.clone()),
         _ => return Err(Refusal::Malformed),
     })
@@ -936,8 +996,8 @@ fn target_of(v: &Value) -> Result<Target, Refusal> {
         [Value::Text(t)] if t == "all" => Target::All,
         [Value::Text(t)] if t == "default" => Target::Default,
         [Value::Text(t), x] if t == "device" => Target::Device(arr(x)?),
-        [Value::Text(t), Value::Text(n)] if t == "group" => Target::Group(n.clone()),
-        [Value::Text(t), Value::Text(n)] if t == "svcgroup" => Target::ServiceGroup(n.clone()),
+        [Value::Text(t), x] if t == "group" => Target::Group(arr(x)?),
+        [Value::Text(t), x] if t == "svcgroup" => Target::ServiceGroup(arr(x)?),
         [Value::Text(t), x, Value::Text(s)] if t == "service" => Target::Service(arr(x)?, s.clone()),
         [Value::Text(t), Value::Text(p)] if t == "pattern" && pattern_ok(p) => Target::Pattern(p.clone()),
         _ => return Err(Refusal::Malformed),
@@ -1030,7 +1090,7 @@ mod tests {
     fn rules_store_selectors_as_structure() {
         let whos = [
             Grantee::Device([3; 32]),
-            Grantee::Group("servers".into()),
+            Grantee::Group([7; 16]),
             Grantee::All,
             Grantee::Default,
             Grantee::Pattern("web-*".into()),
@@ -1038,7 +1098,7 @@ mod tests {
         ];
         let ons = [
             Target::Device([5; 32]),
-            Target::Group("servers".into()),
+            Target::Group([7; 16]),
             Target::All,
             Target::Default,
             Target::Pattern("*-db".into()),
@@ -1069,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_never_on_a_service_and_a_bad_pattern_are_malformed() {
-        let n = Object::Never { who: Grantee::All, verb: Verb::Shell, on: Target::ServiceGroup("media".into()) };
+        let n = Object::Never { who: Grantee::All, verb: Verb::Shell, on: Target::ServiceGroup([8; 16]) };
         assert_eq!(Object::from_body(Kind::Never, &n.body()), Err(Refusal::Malformed));
         for bad in ["", "web", "web-*/x", "a b*", &"x*".repeat(40)] {
             let n = Object::Never { who: Grantee::Pattern(bad.into()), verb: Verb::Shell, on: Target::All };
@@ -1078,15 +1138,24 @@ mod tests {
     }
 
     #[test]
-    fn tags_and_untags_carry_their_time() {
+    fn group_records_name_what_they_change_not_when() {
         for o in [
-            Object::Tag { device: [1; 32], group: "servers".into(), at: 7 },
-            Object::Untag { device: [1; 32], group: "servers".into(), at: 8 },
+            Object::GroupMake { group: [7; 16], name: "servers".into() },
+            Object::GroupRename { group: [7; 16], prev: vec![[1; 32], [2; 32]], name: "hosts".into() },
+            Object::Tag { device: [1; 32], group: [7; 16], nonce: [3; 16] },
+            Object::Untag { device: [1; 32], group: [7; 16], of: Ends::Tag([3; 16]) },
+            Object::Untag { device: [1; 32], group: [7; 16], of: Ends::Key },
         ] {
             assert_eq!(Object::from_body(o.kind(), &o.body()), Ok(o.clone()));
         }
-        assert_eq!(Kind::parse("untag"), Some(Kind::Untag));
-        assert_eq!(Kind::Untag.signed_by(), SignedBy::Owner);
+        for k in ["groupmake", "grouprename", "untag"] {
+            assert_eq!(Kind::parse(k).map(Kind::signed_by), Some(SignedBy::Owner), "{k}");
+        }
+        // A rename names what it replaces: never nothing, never out of order.
+        let empty = Object::GroupRename { group: [7; 16], prev: vec![], name: "x".into() };
+        assert_eq!(Object::from_body(Kind::GroupRename, &empty.body()), Err(Refusal::Malformed));
+        let unsorted = Object::GroupRename { group: [7; 16], prev: vec![[2; 32], [1; 32]], name: "x".into() };
+        assert_eq!(Object::from_body(Kind::GroupRename, &unsorted.body()), Err(Refusal::NonCanonical));
     }
 
 

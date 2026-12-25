@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tunlion_access::{Ask, Engine, Selector, Service, Verb as AccessVerb};
-use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Object, PublicKey, Signed, Store, Target, Verb};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, GroupId, Hash, Object, PublicKey, Signed, Store, Target, Verb};
 
 use crate::access_store::{
     bridge_with, convert_grantee, convert_target, convert_verb, device_id, grant_rows, parse_device_id, LocalState,
@@ -75,7 +75,7 @@ pub fn on_matches(engine: &Engine, store: &Store, on: &Target) -> BTreeSet<Devic
 }
 
 /// The services in a group of services, as (device, service).
-pub fn service_group_members(store: &Store, group: &str) -> BTreeSet<(DeviceKey, String)> {
+pub fn service_group_members(store: &Store, group: &GroupId) -> BTreeSet<(DeviceKey, String)> {
     let mut out = BTreeSet::new();
     for (_, s) in store.iter() {
         let items: Vec<&Object> = match &s.object {
@@ -217,7 +217,9 @@ pub fn rule_rows(store: &Store, me: Option<&DeviceKey>, local: &LocalState, cloc
 /// A group, its kind and its members now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupRow {
-    pub name: String,
+    pub id: GroupId,
+    /// What it is called now (or the names in dispute).
+    pub label: Option<crate::access_store::GroupLabel>,
     /// `devices` or `services`.
     pub kind: &'static str,
     /// Devices, for a group of devices.
@@ -238,33 +240,30 @@ pub fn group_rows(
         return (Vec::new(), BTreeSet::new(), BTreeSet::new());
     };
     let engine = b.engine(now);
-    let mut rows: Vec<GroupRow> = engine
-        .membership()
-        .group_names()
+    let labels = crate::access_store::group_labels(store, |pk| {
+        engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
+    });
+    let label = |g: &GroupId| labels.get(g).map(|(l, _)| l.clone());
+    let (_, service_ids) = group_kinds(store);
+    let mut ids: BTreeSet<GroupId> =
+        engine.membership().group_names().iter().filter_map(|g| crate::access_store::parse_group_id(g)).collect();
+    ids.extend(labels.keys().copied());
+    let mut rows: Vec<GroupRow> = ids
         .into_iter()
+        .filter(|g| !service_ids.contains(g))
         .map(|g| GroupRow {
-            members: keys(&engine.members(Selector::Group(&g))),
-            name: g,
+            members: keys(&engine.members(Selector::Group(&crate::access_store::group_id(&g)))),
+            id: g,
+            label: label(&g),
             kind: "devices",
             services: BTreeSet::new(),
         })
         .collect();
-    let mut svc_groups = BTreeSet::new();
-    for (_, s) in store.iter() {
-        let items: Vec<&Object> = match &s.object {
-            Object::Batch { items } => items.iter().map(|i| &i.object).collect(),
-            o => vec![o],
-        };
-        for o in items {
-            if let Object::SvcTag { group, .. } = o {
-                svc_groups.insert(group.clone());
-            }
-        }
-    }
-    for g in svc_groups {
+    for g in service_ids {
         rows.push(GroupRow {
             services: service_group_members(store, &g),
-            name: g,
+            id: g,
+            label: label(&g),
             kind: "services",
             members: BTreeSet::new(),
         });
@@ -405,10 +404,16 @@ pub fn refusing_rules(
         .collect()
 }
 
-/// Every group name the store's records mention, with its kind: `devices`
-/// for a `Tag`, `Untag` or a join key's group, `services` for an `SvcTag`.
-/// A name used both ways is in both sets.
-pub fn group_kinds(store: &Store) -> (BTreeSet<String>, BTreeSet<String>) {
+/// The name of the held never the engine's never `n` is (a batch item by its
+/// item name), for a refusal that links to its rule.
+pub fn name_of_never(store: &Store, n: &tunlion_access::Object) -> Option<Hash> {
+    held_nevers(store).into_iter().find(|(_, o, pk)| engine_never(o, pk).as_ref() == Some(n)).map(|(h, ..)| h)
+}
+
+/// Every group the store's records mention, by kind: `devices` for a
+/// `Tag`, an `Untag` or a join key's group, `services` for an
+/// `SvcTag`. A group used both ways is in both sets.
+pub fn group_kinds(store: &Store) -> (BTreeSet<GroupId>, BTreeSet<GroupId>) {
     let (mut devices, mut services) = (BTreeSet::new(), BTreeSet::new());
     for (_, s) in store.iter() {
         let items: Vec<&Object> = match &s.object {
@@ -418,11 +423,11 @@ pub fn group_kinds(store: &Store) -> (BTreeSet<String>, BTreeSet<String>) {
         for o in items {
             match o {
                 Object::Tag { group, .. } | Object::Untag { group, .. } => {
-                    devices.insert(group.clone());
+                    devices.insert(*group);
                 }
-                Object::AuthKey { groups, .. } => devices.extend(groups.iter().cloned()),
+                Object::AuthKey { groups, .. } => devices.extend(groups.iter().copied()),
                 Object::SvcTag { group, .. } => {
-                    services.insert(group.clone());
+                    services.insert(*group);
                 }
                 _ => {}
             }
@@ -432,9 +437,47 @@ pub fn group_kinds(store: &Store) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 
 /// The groups of every live member now, by device.
-pub fn device_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> BTreeMap<DeviceKey, BTreeSet<String>> {
+pub fn device_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> BTreeMap<DeviceKey, BTreeSet<GroupId>> {
     let Some((b, now)) = bridge_with(store, me, local, clock_now, &[]) else { return BTreeMap::new() };
     let engine = b.engine(now);
     let m = engine.membership();
-    m.live().iter().filter_map(|d| parse_device_id(d).map(|k| (k, m.groups_of(d)))).collect()
+    m.live()
+        .iter()
+        .filter_map(|d| {
+            let groups = m.groups_of(d).iter().filter_map(|g| crate::access_store::parse_group_id(g)).collect();
+            parse_device_id(d).map(|k| (k, groups))
+        })
+        .collect()
+}
+
+/// Why `device` is in `group` now: the nonces of the tags that put it there,
+/// and whether its join key did. What removing it must end.
+pub fn because(
+    store: &Store,
+    me: Option<&DeviceKey>,
+    local: &LocalState,
+    clock_now: u64,
+    device: &DeviceKey,
+    group: &GroupId,
+) -> (Vec<[u8; 16]>, bool) {
+    let Some((b, now)) = bridge_with(store, me, local, clock_now, &[]) else { return (Vec::new(), false) };
+    let engine = b.engine(now);
+    let why = engine.membership().because(&device_id(device), &crate::access_store::group_id(group));
+    let tags = why.tags.iter().filter_map(|n| hex::decode(n).ok()?.try_into().ok()).collect();
+    (tags, why.key)
+}
+
+/// Each group's label and the naming records nothing replaces (what a rename
+/// names as `prev`), as the live credentials here count them.
+pub fn group_book(
+    store: &Store,
+    me: Option<&DeviceKey>,
+    local: &LocalState,
+    clock_now: u64,
+) -> BTreeMap<GroupId, (crate::access_store::GroupLabel, Vec<Hash>)> {
+    let Some((b, now)) = bridge_with(store, me, local, clock_now, &[]) else { return BTreeMap::new() };
+    let engine = b.engine(now);
+    crate::access_store::group_labels(store, |pk| {
+        engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
+    })
 }

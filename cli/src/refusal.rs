@@ -179,6 +179,7 @@ pub(crate) fn from_client(said: tunlion_client::PeerRefusal) -> filament_peerloo
         reason: said.reason,
         code: said.code.as_deref().and_then(Code::from_wire),
         as_name: said.as_name,
+        rule: None,
     }
 }
 

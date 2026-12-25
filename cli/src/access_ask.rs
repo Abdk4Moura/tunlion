@@ -85,7 +85,11 @@ pub(crate) fn is_askable(refused: &filament_peerloop::refusal::Refused) -> bool 
     refused.code.is_some_and(filament_peerloop::refusal::askable)
 }
 
-fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code: Option<Code>, as_name: Option<String>) -> anyhow::Error {
+fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code: Option<Code>, as_name: Option<String>, rule: Option<String>) -> anyhow::Error {
+    // An access refusal names the rule that refused it, or none (`error.rule`).
+    if matches!(code, Some(Code::NotGranted | Code::Revoked | Code::OwnerShell)) {
+        crate::exit_codes::note_refusal_rule(rule);
+    }
     let request = filament_peerloop::refusal::request_from_reason(reason);
     let reason = filament_peerloop::refusal::strip_request_suffix(reason).to_string();
     let text = crate::refusal::explain(verb, &peer, &reason, code, as_name.as_deref());
@@ -113,13 +117,13 @@ pub(crate) fn refused_from_frame(verb: &str, peer: &crate::device_names::DeviceA
         }
         _ => reason,
     };
-    build(verb, peer, &reason, code, as_name)
+    build(verb, peer, &reason, code, as_name, v["rule"].as_str().map(str::to_string))
 }
 
 /// The error for a refusal the peer sent as a typed [`Refused`] (a warm PTY, a
 /// close frame): its code and name are the frame's.
 pub(crate) fn refused_from(verb: &str, peer: &crate::device_names::DeviceAddr, refused: &filament_peerloop::refusal::Refused) -> anyhow::Error {
-    build(verb, peer, &refused.reason, refused.code, refused.as_name.clone())
+    build(verb, peer, &refused.reason, refused.code, refused.as_name.clone(), refused.rule.clone())
 }
 
 /// What the refused command was, to print the command that asks.

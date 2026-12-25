@@ -380,18 +380,30 @@ def pattern_matches(pattern, name):
 def sel_truth(e, sel):
     """Ground truth for a selector, from the raw records and the rules as
     stated, not the engine's membership: the live members (by the engine's
-    member_until, which selectors do not decide), and for each, its groups by
-    replaying its records oldest first (an untag after a tag at the same time)."""
+    member_until, which selectors do not decide); a device's groups are its
+    tags no untag names plus its key's groups no key untag names; a group's
+    name is the record no rename replaces (by walking every rename)."""
     live = {d for d in OWN if e.member_until(d) > e.now}
+    counts = lambda o: e.cred_ok(o[-1])
 
     def groups(d):
-        recs = sorted((o[3], o[0] == "untag", o[0], o[2]) for o in e.objs
-                      if o[0] in ("tag", "untag") and o[1] == d and e.cred_ok(o[-1]) and GROUP_KIND.get(o[2]) == "devices")
+        gs = set()
+        for o in e.objs:
+            if o[0] == "tag" and o[1] == d and counts(o) and GROUP_KIND.get(o[2]) == "devices":
+                if not any(u[0] == "untag" and u[1:4] == o[1:4] and counts(u) for u in e.objs):
+                    gs.add(o[2])
         kj = e.key_join(d)
-        gs = set(kj[1]) if kj else set()
-        for _, _, kind, g in recs:
-            (gs.add if kind == "tag" else gs.discard)(g)
+        for g in (kj[1] if kj else ()):
+            if not any(u[0] == "untag" and u[1:4] == (d, g, None) and counts(u) for u in e.objs):
+                gs.add(g)
         return gs
+
+    def name(g):
+        recs = [o for o in e.objs if o[0] in ("gmake", "grename") and o[1] == g and counts(o)]
+        if not recs:
+            return g
+        alive = [o for o in recs if not any(r[0] == "grename" and o in r[2] for r in recs)]
+        return alive[0][-2] if len(alive) == 1 else None
     if sel[0] == "dev":
         return {sel[1]}
     if sel[0] == "all":
@@ -402,7 +414,7 @@ def sel_truth(e, sel):
         return {d for d in live if not groups(d)}
     if sel[0] == "pattern":
         return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))
-                or any(pattern_matches(sel[1], g) for g in groups(d))}
+                or any(pattern_matches(sel[1], name(g) or "") for g in groups(d))}
     return e.members(sel)
 
 
@@ -417,8 +429,10 @@ def in_prefix(addr, prefix):
 #                                              keep: the keys c added that keep counting
 #   ("mesh", until, s)   ("enrol", dev, until, s)   ("remove", dev, s)
 #   ("freeze", dev, s)   ("unfreeze", freeze_obj, s)
-#   ("tag", dev, group, at, s)   ("untag", dev, group, at, s)   per (dev, group) the
-#                                              newest at decides, an untag wins a tie
+#   ("tag", dev, group, nonce, s)   ("untag", dev, group, nonce, s)   an untag ends the
+#                                              tag with that nonce (None: the key's membership)
+#   ("gmake", group, name, s)   ("grename", group, prev, name, s)   prev: the naming
+#                                              records it replaces (a tuple of them)
 #   ("svctag", dev, svc, group, s)
 #   ("link", "L", until, s)  ("lmember", dev, "L")  ("lenrol", dev, "L")
 #   ("pair", T, S, until, introduced_by, T)    device layer
@@ -998,30 +1012,47 @@ class Engine:
 
     def membership(self):
         """(the live members, each live member's groups), from the group
-        records that count: per (device, group) the newest record decides and
-        an untag wins a tie; a key's group counts unless the newest record for
-        it is an untag. Computed once per engine."""
+        records that count, as a set with no clock: a device is in a group
+        while a tag of it there stands that no untag names (by its nonce), or
+        while its join key put it there and no untag of the key's membership
+        ends it. Computed once per engine."""
         if self._membership is None:
             live = {d for d in OWN if self.member_until(d) > self.now}
-            newest = {}
-            for o in self.of("tag") + self.of("untag"):
-                if not self.cred_ok(o[-1]) or GROUP_KIND.get(o[2]) != "devices":
-                    continue
-                k, v = (o[1], o[2]), (o[3], o[0] == "tag")
-                cur = newest.get(k)
-                if cur is None or v[0] > cur[0] or (v[0] == cur[0] and not v[1] and MUTANT != "tag-wins-tie"):
-                    newest[k] = v
+            ok = lambda o: self.cred_ok(o[-1]) and GROUP_KIND.get(o[2]) == "devices"
+            untags = {(o[1], o[2], o[3]) for o in self.of("untag") if ok(o)}
             groups = {}
-            for (d, g), (_, member) in newest.items():
-                if member and (d in live or MUTANT == "group-not-live"):
-                    groups.setdefault(d, set()).add(g)
+            for o in self.of("tag"):
+                if not ok(o):
+                    continue
+                ended = (o[1], o[2], o[3]) in untags or (MUTANT == "untag-ends-all" and any(
+                    u[:2] == (o[1], o[2]) for u in untags))
+                if not ended and (o[1] in live or MUTANT == "group-not-live"):
+                    groups.setdefault(o[1], set()).add(o[2])
             for d in live:
                 kj = self.key_join(d)
                 for g in (kj[1] if kj else ()):
-                    if newest.get((d, g), (0, True))[1]:
+                    if (d, g, None) not in untags:
                         groups.setdefault(d, set()).add(g)
             self._membership = (live, groups)
         return self._membership
+
+    def group_name(self, g):
+        """A group's name: the one naming record (a make or a rename) that no
+        counting rename replaces. A group with no naming record is named by
+        its id (the cast's groups); two such records are a dispute, and the
+        name is None until a rename replacing both settles it. No clock."""
+        recs = [o for o in self.of("gmake") + self.of("grename") if o[1] == g and self.cred_ok(o[-1])]
+        if not recs:
+            return g
+        replaced = {p for o in recs if o[0] == "grename" for p in o[2]}
+        heads = [o for o in recs if o not in replaced]
+        if MUTANT == "rename-by-arrival":
+            return recs[-1][-2]
+        if len(heads) == 1:
+            return heads[0][-2]
+        if MUTANT == "fork-picks-one" and heads:
+            return max(h[-2] for h in heads)
+        return None
 
     def groups(self, d):
         return set(self.membership()[1].get(d, ()))
@@ -1033,6 +1064,10 @@ class Engine:
         if k == "dev":
             return {sel[1]}
         if k == "group":
+            if MUTANT == "rules-by-name":
+                # the mutant: a rule's group read by name when it is used
+                ids = [g for g in GROUP_KIND if self.group_name(g) == sel[1]]
+                return {d for d in groups if any(g in groups[d] for g in ids)}
             return {d for d in groups if sel[1] in groups[d]}
         if k == "all":
             return set(live)
@@ -1044,7 +1079,7 @@ class Engine:
             if MUTANT == "pattern-frozen":
                 return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))}
             return {d for d in live if pattern_matches(sel[1], NAMES.get(d, ""))
-                    or any(pattern_matches(sel[1], g) for g in groups.get(d, ()))}
+                    or any(pattern_matches(sel[1], self.group_name(g) or "") for g in groups.get(d, ()))}
         if sel == ("mesh", "M"):
             return {d for d in OWN if self.everyone(d)}
         if sel == ("mesh", "L"):
@@ -1441,8 +1476,8 @@ def genesis(variant="passkeys"):
     objs += [("cred_add", "okphone", 1, "phrase"), ("mesh", FOREVER, "phrase")]
     g = "phrase"
     objs += [("enrol", d, FOREVER, g) for d in ("mac", "pop", "dvps", "phone")]
-    objs += [("tag", "mac", "laptops", 0, g), ("tag", "pop", "servers", 0, g),
-             ("tag", "dvps", "servers", 0, g), ("svctag", "pop", "jellyfin", "media", g),
+    objs += [("tag", "mac", "laptops", "n0", g), ("tag", "pop", "servers", "n0", g),
+             ("tag", "dvps", "servers", "n0", g), ("svctag", "pop", "jellyfin", "media", g),
              ("publish", "pop", "jellyfin", "pop"), ("publish", "pop", "ssh", "pop"),
              ("lmember", "bob", "L"),
              ("grant", ("all",), "files", ("all",), FOREVER, g)]
@@ -1556,12 +1591,17 @@ def random_action(rng, objs, now, thief, variant):
     if r < 0.76:
         d, g, c = rng.choice(OWN), rng.choice(("laptops", "servers", "ci")), rng.choice(creds)
         kr = random.Random(f"tag:{len(objs)}:{now}")
-        if kr.random() < 0.3:
-            # a move: out of one group and into another, in one batch
-            old = kr.choice([x for x in ("laptops", "servers", "ci") if x != g])
-            items = (("untag", d, old, now, "-"), ("tag", d, g, now, "-"))
+        nonce = f"n{len(objs)}"
+        held = [o for o in objs if o[0] == "tag" and o[1] == d] or [None]
+        old = kr.choice(held)
+        if old is not None and kr.random() < 0.3:
+            # a move: out of a group it was tagged into and into another, in one batch
+            items = (("untag", d, old[2], old[3], "-"), ("tag", d, g, nonce, "-"))
             return ("obj", ("batch", items, H(items), c))
-        return ("obj", (kr.choice(("tag", "tag", "untag")), d, g, now, c))
+        if kr.random() < 0.3:
+            # an untag of a tag it holds, or of its key's membership
+            return ("obj", ("untag", d, old[2], old[3], c) if old else ("untag", d, g, None, c))
+        return ("obj", ("tag", d, g, nonce, c))
     if r < 0.79:
         d = rng.choice(("pop", "dvps", "mac"))
         return ("obj", ("publish", d, rng.choice(list(SERVICES[d])), rng.choice((d, d, rng.choice(OWN)))))
@@ -2752,13 +2792,16 @@ def make_rule(kind, who, verb, on, until, signer, mutant=None):
 def selector_states():
     """Every small mesh: the four owner devices of the genesis (mac in
     laptops, pop and dvps in servers), x1 enrolled or not, the runner ci1
-    key-joined into ci or not, and every set of up to three group records
-    (tag or untag) of pop and x1 into servers or ci at time 1 or 2."""
+    key-joined into ci or not, and every set of up to three group records:
+    tags of pop and x1 into servers or ci (two of each, by nonce), untags of
+    the first of each, an untag of ci1's key membership and of pop's genesis
+    tag."""
     base, local = genesis()
     for d in local:
         local[d]["last_heard"] = 5
-    recs = [(k, d, g, at, "phrase") for k in ("tag", "untag") for d in ("pop", "x1")
-            for g in ("servers", "ci") for at in (1, 2)]
+    recs = [("tag", d, g, n, "phrase") for d in ("pop", "x1") for g in ("servers", "ci") for n in ("n1", "n2")]
+    recs += [("untag", d, g, "n1", "phrase") for d in ("pop", "x1") for g in ("servers", "ci")]
+    recs += [("untag", "ci1", "ci", None, "phrase"), ("untag", "pop", "servers", "n0", "phrase")]
     for x1 in (False, True):
         for ci in (False, True):
             extra = [("enrol", "x1", FOREVER, "phrase")] if x1 else []
@@ -2805,7 +2848,14 @@ def selector_check(mutant=None, collect=None):
       STRUCTURE rules are stored as selectors, never as a device list, so a
                 rule made earlier covers a device that joins its group later
       TYPED     a rule that mixes a group of services into devices is refused
-                when made"""
+                when made
+      RENAME    a group is its id: a rename changes no rule's reach, and a
+                pattern follows the name as it is now
+      FORK      two renames replacing the same record leave the name in
+                dispute until a rename replacing both settles it; no clock or
+                arrival order decides
+      SET       membership is a set: an untag ends only the tag it names, so
+                a concurrent tag stays, in any arrival order"""
     global MUTANT
     n = 0
     grant = make_rule("grant", ("all",), "shell", ("all",), FOREVER, "phrase", mutant)
@@ -2849,10 +2899,13 @@ def selector_check(mutant=None, collect=None):
         for d in ("pop", "x1"):
             if d not in e.members(("group", "servers")) or d in e.members(("group", "ci")):
                 continue
-            items = (("untag", d, "servers", 3, "-"), ("tag", d, "ci", 3, "-"))
+            # the move ends every tag that holds it in servers
+            held = [o for o in e.objs if o[0] == "tag" and o[1:3] == (d, "servers")
+                    and not any(u[0] == "untag" and u[1:4] == o[1:4] for u in e.objs)]
+            items = tuple(("untag", d, "servers", o[3], "-") for o in held) + (("tag", d, "ci", "mv", "-"),)
             arrival = [("batch", items, H(items), "phrase")]
             if mutant == "move-two-objects":
-                arrival = [("untag", d, "servers", 3, "phrase"), ("tag", d, "ci", 3, "phrase")]
+                arrival = [it[:-1] + ("phrase",) for it in items]
             for k in range(len(arrival) + 1):
                 v = Engine(objs + arrival[:k], local, 5)
                 inside = (d in v.members(("group", "servers")), d in v.members(("group", "ci")))
@@ -2863,13 +2916,52 @@ def selector_check(mutant=None, collect=None):
                 return n, "HELD violated: a change not held moved a device"
         # PATTERN, STRUCTURE: a group made later is covered by a pattern that
         # matches its name, and by a rule made before it
-        later = objs + [("tag", "phone", "ci", 4, "phrase")]
+        later = objs + [("tag", "phone", "ci", "late", "phrase")]
         rule = make_rule("grant", ("group", "ci"), "folders", ("dev", "mac"), FOREVER, "phrase", mutant)
         v = Engine(objs + [rule] + later[len(objs):], local, 5)
         if "phone" not in v.members(("pattern", "c*")):
             return n, "PATTERN violated: a pattern misses a device whose group was made after it"
         if not v.decide("mac", "phone", "folders")[0] and not v.never("mac", "phone", "folders"):
             return n, "STRUCTURE violated: a rule made before phone joined ci does not cover it"
+    # RENAME: a group is its id; renaming it changes no rule's reach, and a
+    # pattern follows the name as it is now
+    objs, local = next(selector_states())
+    rules = [grant, never, make_rule("grant", ("group", "laptops"), "files", ("group", "servers"), FOREVER, "phrase", mutant)]
+    make = ("gmake", "servers", "servers", "phrase")
+    before = Engine(objs + rules + [make], local, 5)
+    ren = ("grename", "servers", (make,), "web", "phrase")
+    after = Engine(objs + rules + [make, ren], local, 5)
+    for t in sorted(before.members(("all",))):
+        for s_ in sorted(before.members(("all",))):
+            for verb in ("shell", "files"):
+                if t != s_ and before.decide(t, s_, verb) != after.decide(t, s_, verb):
+                    return n, f"RENAME violated: renaming servers changed whether {s_} may {verb} on {t}"
+    if after.members(("pattern", "web")) != before.members(("group", "servers")) or after.members(("pattern", "serv*")):
+        return n, "RENAME violated: a pattern does not follow the group's name as it is now"
+    # FORK: two renames replacing the same record leave the name unsettled
+    # (no pattern matches it) until a rename replacing both settles it; no
+    # clock or arrival order picks one
+    a = ("grename", "servers", (make,), "alpha", "phrase")
+    b = ("grename", "servers", (make,), "beta", "phrase")
+    for order in ([make, a, b], [make, b, a]):
+        v = Engine(objs + order, local, 5)
+        if v.group_name("servers") is not None:
+            return n, f"FORK violated: a disputed name reads as {v.group_name('servers')!r}"
+        if v.members(("pattern", "alpha")) or v.members(("pattern", "beta")):
+            return n, "FORK violated: a pattern matched a group whose name is in dispute"
+    settle = ("grename", "servers", tuple(sorted((a, b))), "gamma", "phrase")
+    v = Engine(objs + [make, b, settle, a], local, 5)
+    if v.group_name("servers") != "gamma":
+        return n, f"FORK violated: a rename replacing both did not settle it ({v.group_name('servers')!r})"
+    # SET: an untag ends only the tag it names: a concurrent tag of the same
+    # device stays, whatever order they arrive in
+    t1, t2 = ("tag", "phone", "ci", "a", "phrase"), ("tag", "phone", "ci", "b", "phrase")
+    u1 = ("untag", "phone", "ci", "a", "phrase")
+    for order in ([t1, u1, t2], [t2, u1, t1], [u1, t2, t1]):
+        if "phone" not in Engine(objs + order, local, 5).members(("group", "ci")):
+            return n, "SET violated: an untag ended a tag it does not name"
+    if "phone" in Engine(objs + [t1, u1], local, 5).members(("group", "ci")):
+        return n, "SET violated: an untag did not end the tag it names"
     # REVOKE: a never is revoked by owner proof only; once revoked it cuts nothing
     objs, local = next(selector_states())
     base = objs + [grant, never]
@@ -2886,7 +2978,6 @@ def selector_check(mutant=None, collect=None):
 
 
 SELECTOR_MUTANTS = [
-    ("tag-wins-tie", "a tag and an untag at the same time leave the device in"),
     ("group-not-live", "a device whose membership ended stays in its groups"),
     ("default-stored", "@default read from whether a device was ever tagged"),
     ("pattern-frozen", "a pattern matches device names only, missing later groups"),
@@ -2895,6 +2986,10 @@ SELECTOR_MUTANTS = [
     ("mixed-kinds-accepted", "a rule mixing a group of services into devices is accepted"),
     ("rules-beat-never", "a grant wins over a never"),
     ("never-unrevocable", "owner proof cannot revoke a never"),
+    ("rules-by-name", "a rule reads its group by name, so a rename changes what it reaches"),
+    ("fork-picks-one", "a disputed name is settled by picking one of the names"),
+    ("rename-by-arrival", "the rename that arrived last names the group"),
+    ("untag-ends-all", "an untag ends every tag of that device and group"),
 ]
 
 
@@ -4646,7 +4741,7 @@ def item_names_check(mutant=None):
     objs = objs + [("cred_add", "okmac", 1, "phrase")]     # the Mac also holds a rank-1 owner-device key
     shell = ("grant", ("device", "mac"), "files", ("device", "dvps"), FOREVER)
     frz = ("freeze", "phone")
-    batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", 0, "pop")), None, "pk2")
+    batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", "n9", "pop")), None, "pk2")
     batch_pk2 = batch_pk2[:2] + (H(batch_pk2[1]),) + batch_pk2[3:]
     batch_r1 = ("batch", (frz + ("mac",),), None, "okmac")
     batch_r1 = batch_r1[:2] + (H(batch_r1[1]),) + batch_r1[3:]
@@ -5883,7 +5978,7 @@ def main(argv):
         for m, what in OWNEDKEY_MUTANTS:
             ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
         for m, what in SELECTOR_MUTANTS:
-            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED", what,
+            ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET", what,
                          with_mutant(m, lambda: selector_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1

@@ -400,6 +400,7 @@ impl AuthKeySummary {
 
 fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
+    let group_names = crate::access_store::group_display_names(store, engine);
     for (_, s) in store.of_kind(Kind::AuthKey) {
         let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
             continue;
@@ -423,7 +424,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
         out.push(AuthKeySummary {
             key_id: kid,
             public: *public,
-            groups: groups.clone(),
+            groups: groups.iter().map(|g| crate::access_store::group_display(&group_names, g)).collect(),
             uses: *uses,
             used: admitted.len(),
             devices,
@@ -688,13 +689,14 @@ pub fn owned_enrol_line(device: &DeviceKey) -> String {
 
 /// What a redemption of `device` made it, now: a group member (its groups), or
 /// one of the owner's devices (no groups, `true`), or nothing.
-fn admitted_by_key(e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<String>, bool)> {
+fn admitted_by_key(store: &Store, e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<String>, bool)> {
+    let names = crate::access_store::group_display_names(store, e);
     if e.owned_name(device).is_some() && e.owner_enrolled_until(device) > now as i64 {
         return Some((BTreeSet::new(), true));
     }
     e.key_until(device)
         .filter(|until| *until > now as i64 && e.device_ok(device))
-        .map(|_| (e.groups(device), false))
+        .map(|_| (e.groups(device).iter().map(|g| crate::access_store::group_display_hex(&names, g)).collect(), false))
 }
 
 fn key_refusal(
@@ -860,7 +862,7 @@ impl AdmitterState {
         // Admitted only if the engine now says so (the record is the one
         // whose public key verified the proof, and the use count holds).
         let joined = with_engine(ps.store(), Some(self_key), ps.local_state(), now, |e, now| {
-            admitted_by_key(e, &device_id(&ch.device), now)
+            admitted_by_key(ps.store(), e, &device_id(&ch.device), now)
         });
         let Some((groups, owned)) = joined else {
             return make_deny_msg("this key was used up");
@@ -968,7 +970,7 @@ pub fn apply_redeem_ack(
     let _ = mem.insert_many(&refs, &verifier);
     let _ = mem.insert_many(&refs, &verifier);
     let joined = with_engine(&mem, Some(self_key), &LocalState::default(), now, |e, now| {
-        admitted_by_key(e, &device_id(self_key), now).map(|(g, _)| g)
+        admitted_by_key(&mem, e, &device_id(self_key), now).map(|(g, _)| g)
     });
     let Some(groups) = joined else {
         bail!("the admitting device did not establish a membership for this device");
@@ -1299,7 +1301,7 @@ pub struct KeyMember {
     pub device: DeviceKey,
     /// The auth key (16 hex) whose redemption admitted it.
     pub key_id: String,
-    /// The groups the key named: the only groups it is in (design section 9).
+    /// Its groups now, by name (its key's groups as the group records leave them).
     pub groups: Vec<String>,
     /// When its membership ends (engine time; i64::MAX-like for no end).
     pub until: i64,
@@ -1315,7 +1317,8 @@ fn key_member_in(e: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) ->
     }
     let until = e.key_until(&did).filter(|until| *until > now as i64)?;
     // Its groups now: its key's, as the group records leave them.
-    let groups = e.groups(&did);
+    let names = crate::access_store::group_display_names(store, e);
+    let groups: BTreeSet<String> = e.groups(&did).iter().map(|g| crate::access_store::group_display_hex(&names, g)).collect();
     let (key_id, ephemeral) = store.of_kind(Kind::AuthKey).find_map(|(_, s)| match &s.object {
         Object::AuthKey { key_id, ephemeral, .. } => e
             .key_admitted(&key_id_str(key_id))
@@ -1511,6 +1514,10 @@ mod tests {
             for m in members {
                 base.push(sign_phrase(&phrase, Object::Enrol { device: *m, until: None, name: None }));
             }
+            // The groups the keys name, made with their names.
+            for g in ["ci", "build"] {
+                base.push(sign_phrase(&phrase, Object::GroupMake { group: tunlion_objects::test_group(g), name: g.into() }));
+            }
             Mesh { phrase, root, base }
         }
 
@@ -1534,7 +1541,7 @@ mod tests {
                 Object::AuthKey {
                     key_id: tok.key_id,
                     public: tok.public_key().unwrap(),
-                    groups: vec![group.into()],
+                    groups: vec![tunlion_objects::test_group(group)],
                     uses,
                     expires,
                     ephemeral,
@@ -1744,7 +1751,7 @@ mod tests {
             let me = device_id(&j1);
             assert!(!e.owner_enrolled(&me), "key-joined is not owner-enrolled");
             assert!(!e.everyone(&me), "key-joined is not owner-enrolled");
-            assert_eq!(e.groups(&me).into_iter().collect::<Vec<_>>(), vec!["ci".to_string()]);
+            assert_eq!(e.groups(&me).into_iter().collect::<Vec<_>>(), vec![crate::access_store::group_id(&tunlion_objects::test_group("ci"))]);
         });
         assert!(is_self_ephemeral_key_joined(j1s.store(), &j1, j1s.local_state(), 1001));
         assert!(!is_self_ephemeral_key_joined(ps.store(), &adm, ps.local_state(), 1001));
@@ -1955,7 +1962,7 @@ mod tests {
             Object::AuthKey {
                 key_id: tok.key_id,
                 public: tok.public_key().unwrap(),
-                groups: vec!["ci".into()],
+                groups: vec![tunlion_objects::test_group("ci")],
                 uses: None,
                 expires: 20_000,
                 ephemeral: false,
@@ -2394,7 +2401,7 @@ mod tests {
             Object::Grant(tunlion_objects::Grant { accounts: None,
                 from: tunlion_objects::Grantee::Device(o),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
-                target: tunlion_objects::Target::Group("ci".into()),
+                target: tunlion_objects::Target::Group(tunlion_objects::test_group("ci")),
                 until: None,
                 intro: None,
             }),
@@ -2574,7 +2581,7 @@ mod tests {
             Object::AuthKey {
                 key_id: foreign.key_id,
                 public: foreign.public_key().unwrap(),
-                groups: vec!["ci".into()],
+                groups: vec![tunlion_objects::test_group("ci")],
                 uses: None,
                 expires: 20_000,
                 ephemeral: false,

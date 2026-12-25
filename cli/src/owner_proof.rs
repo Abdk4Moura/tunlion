@@ -359,7 +359,8 @@ fn enrol_prompt_title(dev: &[u8; 32], name: Option<&str>) -> String {
 fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
     match obj {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
-            crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
+            let names: Vec<String> = groups.iter().map(crate::access_target::group_label).collect();
+            crate::auth_keys::key_reason(&names, *uses, *expires, *ephemeral)
         }
         Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
         // An enrolment's prompt names the device in words, never key digits.
@@ -3959,7 +3960,8 @@ mod tests {
     /// proof path raises the unnamed prompt.
     #[test]
     fn every_touch_id_prompt_names_the_action() {
-        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec!["ci".into()], uses: None, expires: 1_800_000_000, ephemeral: false };
+        crate::access_target::put_group_label(tunlion_objects::test_group("ci"), "ci");
+        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 1_800_000_000, ephemeral: false };
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None, name: None };
@@ -4118,7 +4120,7 @@ mod tests {
         ))
         .unwrap();
 
-        let tag_obj = Object::Tag { device: other_key, group: "servers".into(), at: 0 };
+        let tag_obj = Object::Tag { device: other_key, group: tunlion_objects::test_group("servers"), nonce: [0; 16] };
         let entry = build_pending_entry(&tag_obj, other_key, Some("remote".into())).unwrap();
         let plan = build_batch_plan(&[entry], &dev_key).unwrap();
         assert!(plan.needs_review, "item queued by another device needs review");
@@ -4190,7 +4192,7 @@ mod tests {
         let e = build_pending_entry(&cred_add, dev, None).unwrap_err();
         assert!(e.to_string().contains("never batched"), "{e}");
 
-        let tag = Object::Tag { device: dev, group: "ci".into(), at: 0 };
+        let tag = Object::Tag { device: dev, group: tunlion_objects::test_group("ci"), nonce: [0; 16] };
         let e1 = build_pending_entry(&tag, dev, Some("mac".into())).unwrap();
         let dup_err = build_batch_plan(&[e1.clone(), e1.clone()], &dev).unwrap_err();
         assert!(dup_err.to_string().contains("twice"), "{dup_err}");
@@ -4305,7 +4307,7 @@ mod tests {
         // the prompt. Unattended, only a passkey assertion or the phrase on
         // stdin can confirm.
         let (_kp, me) = gen_ed();
-        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: "g".into(), at: 0 } }];
+        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: tunlion_objects::test_group("g"), nonce: [0; 16] } }];
         assert!(pending_confirm_allows_rank1(&tag, true, false));
         assert!(!pending_confirm_allows_rank1(&tag, true, true));
         assert!(!pending_confirm_allows_rank1(&tag, false, false));

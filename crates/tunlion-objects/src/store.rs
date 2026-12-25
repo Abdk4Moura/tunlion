@@ -268,6 +268,8 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::Unfreeze { freeze: h } | Object::Revoke { grant: h } | Object::Answer { request: h, .. } => {
             vec![Ref::Object(*h)]
         }
+        Object::GroupRename { prev, .. } => prev.iter().map(|h| Ref::Object(*h)).collect(),
+        Object::GroupMake { .. } => vec![],
         Object::Pair { .. } | Object::Publish { .. } | Object::History { .. } | Object::OwnerAsk { .. } => {
             me().into_iter().collect()
         }

@@ -1263,6 +1263,7 @@ pub(crate) async fn async_main() -> Result<()> {
             withdraw,
             nearby,
             expect_key,
+            groups,
         } => {
             // The inverse of minting lives on the verb that mints: `add` hands
             // out an invitation, `add --withdraw` takes it back.
@@ -1351,6 +1352,18 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 (None, f) => f,
             };
+            // Groups at join: only a device of yours is enrolled, so only it
+            // joins groups with its enrolment.
+            if !groups.is_empty() {
+                if matches!(for_.as_deref(), None | Some("person") | Some("runner") | Some("")) {
+                    return Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::Usage,
+                        "--group puts one of your devices in groups as it joins: give it with --for device and the group's name",
+                    ));
+                }
+                let groups = groups.iter().map(|g| crate::access_target::group_name(g)).collect::<Result<Vec<_>>>()?;
+                crate::pair_cmd::set_enrol_groups(groups);
+            }
             // A bare `add` offers an ordinary pair, which confers no lasting
             // access: there is no invitation to reuse. Refuse rather than
             // ignore the flag, because a silently single-use artifact is the

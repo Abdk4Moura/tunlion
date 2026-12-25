@@ -194,7 +194,9 @@ def make(kind, body, sk, pub):
 # array of at most 256), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
-OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "tag", "untag", "svctag", "link",
+# Group ids (random in the product; fixed here).
+LAPTOPS, SERVERS, CI, RUNNERS, MEDIA, GUESTS = (bytes([i] * 16) for i in (0x11, 0x22, 0x33, 0x44, 0x55, 0x66))
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "groupmake", "grouprename", "tag", "untag", "svctag", "link",
          "never", "exception", "authkey", "ownedkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
@@ -217,9 +219,14 @@ SCHEMA = {
     "unfreeze": [("freeze", "hash", 1)],
     # a group membership as of `at`; per (device, group) the newest of a tag
     # and an untag decides
-    "tag": [("device", "dev", 1), ("group", "text", 1), ("at", "uint", 1)],
-    "untag": [("device", "dev", 1), ("group", "text", 1), ("at", "uint", 1)],
-    "svctag": [("device", "dev", 1), ("service", "text", 1), ("group", "text", 1)],
+    # a group is its random 16-byte id; its name a label a rename changes by
+    # naming every record it replaces (no clock decides)
+    "groupmake": [("group", "gid", 1), ("name", "text", 1)],
+    "grouprename": [("group", "gid", 1), ("prev", "hashes", 1), ("name", "text", 1)],
+    # a membership: a tag (its own nonce) stands until an untag names it
+    "tag": [("device", "dev", 1), ("group", "gid", 1), ("nonce", "gid", 1)],
+    "untag": [("device", "dev", 1), ("group", "gid", 1), ("of", "ends", 1)],
+    "svctag": [("device", "dev", 1), ("service", "text", 1), ("group", "gid", 1)],
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
     "publish": [("service", "text", 1), ("port", "port", 1)],
@@ -313,8 +320,17 @@ def check_type(v, ty):
         # primary-device key, held in that device's secure hardware); the
         # phrase never does
         ok = v["kind"] == "passkey" or ("held_on" in v) == (v["kind"] == "device")
+    elif ty == "gid":
+        ok = is_bytes(v, 16)
+    elif ty == "ends":
+        ok = isinstance(v, list) and (v == ["key"] or len(v) == 2 and v[0] == "tag" and is_bytes(v[1], 16))
+    elif ty == "hashes":
+        if not isinstance(v, list) or not v or not all(is_bytes(h, 32) for h in v):
+            raise Refused("malformed")
+        if v != sorted(set(v)):
+            raise Refused("noncanonical")
     elif ty == "groups":
-        if not isinstance(v, list) or not all(isinstance(g, str) for g in v):
+        if not isinstance(v, list) or not all(is_bytes(g, 16) for g in v):
             raise Refused("malformed")
         if [enc(g) for g in v] != sorted({enc(g) for g in v}):
             raise Refused("noncanonical")
@@ -327,14 +343,14 @@ def check_type(v, ty):
             check_type(k, "pk")
     elif ty == "grantee":
         ok = isinstance(v, list) and (v in (["all"], ["default"]) or len(v) == 2 and (
-            v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and isinstance(v[1], str)
+            v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and is_bytes(v[1], 16)
             or v[0] == "pattern" and pattern_ok(v[1])))
     elif ty in ("target", "devtarget"):
         ok = isinstance(v, list) and (
             v in (["all"], ["default"]) or len(v) == 2 and (v[0] == "device" and is_bytes(v[1], 32)
-                                                            or v[0] == "group" and isinstance(v[1], str)
+                                                            or v[0] == "group" and is_bytes(v[1], 16)
                                                             or v[0] == "pattern" and pattern_ok(v[1]))
-            or ty == "target" and (len(v) == 2 and v[0] == "svcgroup" and isinstance(v[1], str)
+            or ty == "target" and (len(v) == 2 and v[0] == "svcgroup" and is_bytes(v[1], 16)
                                    or len(v) == 3 and v[0] == "service" and is_bytes(v[1], 32) and isinstance(v[2], str)))
     elif ty == "gverb":
         if isinstance(v, list) and len(v) == 1 and v[0] in VERBS + ("connect",):
@@ -515,9 +531,12 @@ def samples():
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))
     fz = add("freeze", "freeze", {"device": MAC_PUB}, P)
     add("unfreeze", "unfreeze", {"freeze": fz}, (PK1, PK1_PUB))
-    add("tag", "tag", {"device": POP_PUB, "group": "servers", "at": NOW}, P)
-    add("untag", "untag", {"device": POP_PUB, "group": "servers", "at": NOW + 60}, P)
-    add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
+    gm = add("groupmake", "groupmake", {"group": SERVERS, "name": "servers"}, P)
+    add("grouprename", "grouprename", {"group": SERVERS, "prev": [gm], "name": "hosts"}, P)
+    add("tag", "tag", {"device": POP_PUB, "group": SERVERS, "nonce": bytes([5] * 16)}, P)
+    add("untag", "untag", {"device": POP_PUB, "group": SERVERS, "of": ["tag", bytes([5] * 16)]}, P)
+    add("untag-key", "untag", {"device": CI1_PUB, "group": CI, "of": ["key"]}, P)
+    add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": MEDIA}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
     pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DVPS_PUB},
         (POP, POP_PUB))
@@ -526,22 +545,22 @@ def samples():
                                       "until": NOW + DAY, "intro": pr}, (POP, POP_PUB))
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
-    add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],
+    add("grant-exit-v6", "grant", {"from": ["group", LAPTOPS], "verb": ["route", bytes(16), 0],
                                    "target": ["device", DVPS_PUB], "until": NOW + DAY}, P)
-    add("grant-shell-group", "grant", {"from": ["group", "laptops"], "verb": ["shell"],
-                                       "target": ["group", "servers"]}, P)
+    add("grant-shell-group", "grant", {"from": ["group", LAPTOPS], "verb": ["shell"],
+                                       "target": ["group", SERVERS]}, P)
     add("grant-mesh-service", "grant", {"from": ["mesh", owner_fp(ed(BOB_OWNER_PUB))], "verb": ["connect"],
                                         "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 7 * DAY}, P)
-    add("grant-all-svcgroup", "grant", {"from": ["all"], "verb": ["files"], "target": ["svcgroup", "media"]}, P)
+    add("grant-all-svcgroup", "grant", {"from": ["all"], "verb": ["files"], "target": ["svcgroup", MEDIA]}, P)
     add("grant-folders-all", "grant", {"from": ["all"], "verb": ["folders"], "target": ["all"]}, P)
     add("revoke", "revoke", {"grant": g}, (POP, POP_PUB))
     add("never", "never", {"who": ["all"], "verb": "shell", "on": ["device", POP_PUB]}, P)
     add("never-selectors", "never", {"who": ["pattern", "web-*"], "verb": "files", "on": ["default"]}, P)
-    add("never-group", "never", {"who": ["group", "guests"], "verb": "shell", "on": ["group", "servers"]}, P)
+    add("never-group", "never", {"who": ["group", GUESTS], "verb": "shell", "on": ["group", SERVERS]}, P)
     add("grant-pattern-default", "grant", {"from": ["pattern", "web-*"], "verb": ["files"], "target": ["default"]}, P)
     add("exception", "exception", {"device": POP_PUB, "subject": MAC_PUB, "verb": "shell", "until": NOW + 3600}, P)
     add("exception-standing", "exception", {"device": MAC_PUB, "subject": POP_PUB, "verb": "shell"}, (PK1, PK1_PUB))
-    add("authkey", "authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["ci", "runners"], "uses": 1,
+    add("authkey", "authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": sorted([CI, RUNNERS]), "uses": 1,
                                "expires": NOW + 30 * DAY, "ephemeral": True}, P)
     proof = AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))
     add("redeem", "redeem", {"key_id": KEY_ID, "device": CI1_PUB, "nonce": 77, "at": NOW, "proof": proof},
@@ -550,13 +569,13 @@ def samples():
     add("keyrevoke", "keyrevoke", {"key_id": KEY_ID, "at": NOW + DAY}, P)
     add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DVPS, DVPS_PUB))
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
-                                     ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
+                                     ["grant", POP_PUB, {"from": ["group", LAPTOPS], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
     # A second batch by the same signer. It carries the first batch's grant
     # again (the same signed value, so the same name), and a grant and a
     # freeze for a device nothing else uses, which its revoke and unfreeze
     # name by item name. No other vector's outcome changes.
-    bgrant = {"from": ["group", "laptops"], "verb": ["files"], "target": ["device", POP_PUB]}
+    bgrant = {"from": ["group", LAPTOPS], "verb": ["files"], "target": ["device", POP_PUB]}
     sgrant = {"from": ["device", SPARE_PUB], "verb": ["files"], "target": ["device", POP_PUB]}
     sfreeze = {"device": SPARE_PUB}
     add("batch-names-items", "batch", {"items": [
@@ -609,14 +628,16 @@ def refusals():
     bad("version-2", make_v("freeze", {"device": X1_PUB}, P, 2), "version")
     bad("unknown-field", make("freeze", {"device": X1_PUB, "why": "lost"}, *P), "malformed")
     bad("unknown-kind", make("rotate", {"device": X1_PUB}, *P), "malformed")
-    bad("never-on-service", make("never", {"who": ["all"], "verb": "shell", "on": ["svcgroup", "media"]}, *P),
+    bad("never-on-service", make("never", {"who": ["all"], "verb": "shell", "on": ["svcgroup", MEDIA]}, *P),
         "malformed")
     bad("pattern-without-star", make("grant", {"from": ["pattern", "web"], "verb": ["files"], "target": ["all"]}, *P),
         "malformed")
-    bad("tag-without-time", make("tag", {"device": POP_PUB, "group": "servers"}, *P), "malformed")
+    bad("tag-without-nonce", make("tag", {"device": POP_PUB, "group": SERVERS}, *P), "malformed")
+    bad("group-by-name", make("tag", {"device": POP_PUB, "group": "servers", "nonce": bytes(16)}, *P), "malformed")
+    bad("rename-of-nothing", make("grouprename", {"group": SERVERS, "prev": [], "name": "x"}, *P), "malformed")
     bad("route-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes([10, 0, 0, 1]), 8],
                                           "target": ["all"]}, *P), "malformed")
-    bad("groups-unsorted", make("authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["runners", "ci"],
+    bad("groups-unsorted", make("authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": sorted([CI, RUNNERS], reverse=True),
                                             "expires": NOW, "ephemeral": False}, *P), "noncanonical")
     forged = bytearray(good)
     forged[-1] ^= 1

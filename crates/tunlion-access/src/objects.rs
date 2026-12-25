@@ -164,10 +164,12 @@ pub enum Object {
     Freeze(Freeze),
     /// Names the freeze it undoes.
     Unfreeze { freeze: Freeze, signer: Signer },
-    /// `device` put in `group` as of `at` ([`crate::selector`] decides).
-    Tag { device: Id, group: Id, at: Time, signer: Signer },
-    /// `device` taken out of `group` as of `at`.
-    Untag { device: Id, group: Id, at: Time, signer: Signer },
+    /// `device` put in `group` by the record with this `nonce`
+    /// ([`crate::selector`] decides).
+    Tag { device: Id, group: Id, nonce: Id, signer: Signer },
+    /// Ends `device`'s membership of `group` that the tag with nonce `of`
+    /// gave, or (`None`) that its join key gave.
+    Untag { device: Id, group: Id, of: Option<Id>, signer: Signer },
     SvcTag { device: Id, service: Id, group: Id, signer: Signer },
     /// A link to another mesh, made with owner proof.
     Link { mesh: Id, until: Time, signer: Signer },
@@ -331,6 +333,9 @@ pub struct World {
     /// matches besides group names. Signed by the owner, never a device's own
     /// claim.
     pub names: BTreeMap<Id, String>,
+    /// Each group's settled name (one record nothing replaces): what a
+    /// pattern matches. A group whose name is in dispute has none here.
+    pub group_names: BTreeMap<Id, String>,
     /// Listening ports per device; a device not listed listens on nothing.
     pub listening: BTreeMap<Id, Ports>,
     /// Interface addresses per device, for "never routed to our own addresses".

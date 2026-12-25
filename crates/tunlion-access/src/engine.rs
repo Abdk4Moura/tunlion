@@ -11,7 +11,7 @@ use std::net::IpAddr;
 
 use crate::net::{special_prefixes, Prefix};
 use crate::objects::*;
-use crate::selector::{Facts, GroupRecord, Membership, Selector};
+use crate::selector::{Facts, Membership, Selector, TagRecord, UntagRecord};
 
 /// Why a decision came out the way it did. The names are the model's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1012,18 +1012,22 @@ impl<'a> Engine<'a> {
     /// own mesh's owner-enrolled devices and the linked meshes' members.
     fn membership_facts(&self) -> Facts {
         let mut seen: BTreeSet<Id> = self.owned_key_admits().keys().cloned().collect();
-        let mut records = Vec::new();
+        let (mut tags, mut untags) = (Vec::new(), Vec::new());
         let mut linked: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
         for o in &self.objs {
             match o {
                 Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
                     seen.insert(device.clone());
                 }
-                Object::Tag { device, group, at, signer } | Object::Untag { device, group, at, signer } => {
+                Object::Tag { device, group, nonce, signer } => {
                     seen.insert(device.clone());
                     if self.cred_ok(signer) && self.world.device_groups.contains(group) {
-                        let member = matches!(o, Object::Tag { .. });
-                        records.push(GroupRecord { device: device.clone(), group: group.clone(), at: *at, member });
+                        tags.push(TagRecord { device: device.clone(), group: group.clone(), nonce: nonce.clone() });
+                    }
+                }
+                Object::Untag { device, group, of, signer } => {
+                    if self.cred_ok(signer) {
+                        untags.push(UntagRecord { device: device.clone(), group: group.clone(), of: of.clone() });
                     }
                 }
                 Object::LinkMember { device, mesh } => {
@@ -1036,10 +1040,12 @@ impl<'a> Engine<'a> {
         let key_groups = live.iter().filter_map(|d| self.key_join(d).map(|(_, g)| (d.clone(), g))).collect();
         let owner_enrolled = seen.iter().filter(|d| self.owner_enrolled(d)).cloned().collect();
         Facts {
-            records,
+            tags,
+            untags,
             key_groups,
             live,
             names: self.world.names.clone(),
+            group_names: self.world.group_names.clone(),
             own_mesh: self.world.own_mesh.clone(),
             owner_enrolled,
             linked,

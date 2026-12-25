@@ -63,6 +63,8 @@ fn world() -> World {
         device_groups: s(&["laptops", "servers", "ci"]),
         // NAMES: the cast's owner-given names are their own.
         names: ["mac", "pop", "dvps", "phone", "x1", "ci1"].iter().map(|d| (d.to_string(), d.to_string())).collect(),
+        // The cast's groups have no naming record: the model names them by id.
+        group_names: ["laptops", "servers", "ci"].iter().map(|g| (g.to_string(), g.to_string())).collect(),
         listening: [("pop", ports(&[8096, 22, 9000])), ("dvps", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
             .map(|(d, p)| (d.to_string(), p))
@@ -232,8 +234,8 @@ fn object(v: &Value) -> Option<Object> {
             let f = a[1].as_array().unwrap();
             Object::Unfreeze { freeze: Freeze { device: st(&f[1]), signer: signer(&f[2]) }, signer: signer(last) }
         }
-        "tag" => Object::Tag { device: st(&a[1]), group: st(&a[2]), at: time(&a[3]), signer: signer(last) },
-        "untag" => Object::Untag { device: st(&a[1]), group: st(&a[2]), at: time(&a[3]), signer: signer(last) },
+        "tag" => Object::Tag { device: st(&a[1]), group: st(&a[2]), nonce: st(&a[3]), signer: signer(last) },
+        "untag" => Object::Untag { device: st(&a[1]), group: st(&a[2]), of: a[3].as_str().map(str::to_string), signer: signer(last) },
         "svctag" => Object::SvcTag { device: st(&a[1]), service: st(&a[2]), group: st(&a[3]), signer: signer(last) },
         "link" => Object::Link { mesh: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "lmember" => Object::LinkMember { device: st(&a[1]), mesh: st(&a[2]) },
@@ -360,7 +362,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 757, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 724, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 13, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");

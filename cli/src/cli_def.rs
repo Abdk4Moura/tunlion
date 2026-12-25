@@ -481,6 +481,10 @@ pub(crate) enum Cmd {
         /// run `add --for device` and `join` again after confirming.
         #[arg(long = "expect-key", value_name = "HEX")]
         expect_key: Vec<String>,
+        /// With `--for device`: the groups it joins (repeatable), signed with
+        /// its enrolment. Without it the device is in no group (@default).
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
         /// Withdraw an outstanding invitation so it can never be claimed
         /// again, here or by the running receiver: the name it was made for,
         /// or its id from `tunlion devices --json`. At a terminal with no name,
@@ -953,8 +957,8 @@ pub(crate) enum Cmd {
         /// The group
         #[arg(value_name = "GROUP")]
         group: String,
-        /// add or remove
-        #[arg(value_name = "ACTION", value_parser = ["add", "remove"])]
+        /// add, remove, or rename (one new name)
+        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename"])]
         action: String,
         /// The devices
         #[arg(value_name = "DEVICE", required = true, num_args = 1..)]

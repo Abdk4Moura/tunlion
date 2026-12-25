@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::objects::{Grantee, Id, Target, Time};
+use crate::objects::{Grantee, Id, Target};
 
 /// A selector, borrowed from a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,27 +61,37 @@ impl Target {
     }
 }
 
-/// One group record that counts (signed by a live credential, naming a group
-/// of devices): `device` put in (`member`) or taken out of `group` as of `at`.
+/// A `Tag` that counts (signed by a live credential, naming a group of
+/// devices): `device` in `group` by the record with `nonce`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupRecord {
+pub struct TagRecord {
     pub device: Id,
     pub group: Id,
-    pub at: Time,
-    pub member: bool,
+    pub nonce: Id,
+}
+
+/// An `Untag` that counts: it ends the membership of `device` in `group`
+/// that the tag with nonce `of` gave, or (`None`) that its join key gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntagRecord {
+    pub device: Id,
+    pub group: Id,
+    pub of: Option<Id>,
 }
 
 /// What membership is worked out from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
-    /// The group records that count.
-    pub records: Vec<GroupRecord>,
+    pub tags: Vec<TagRecord>,
+    pub untags: Vec<UntagRecord>,
     /// The groups each live key-joined device was admitted into by its key.
     pub key_groups: BTreeMap<Id, BTreeSet<Id>>,
     /// The live members of the mesh (owner-enrolled or key-joined).
     pub live: BTreeSet<Id>,
     /// The owner-given name of each device that has one.
     pub names: BTreeMap<Id, String>,
+    /// Each group's settled name.
+    pub group_names: BTreeMap<Id, String>,
     /// Our own mesh's id, and its owner-enrolled live devices.
     pub own_mesh: Id,
     pub owner_enrolled: BTreeSet<Id>,
@@ -89,32 +99,36 @@ pub struct Facts {
     pub linked: BTreeMap<Id, BTreeSet<Id>>,
 }
 
+/// Why a device is in a group: the tags that put it there (by nonce) and
+/// whether its join key did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Because {
+    pub tags: BTreeSet<Id>,
+    pub key: bool,
+}
+
 /// The groups of every device, from the records, and the facts they rest on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Membership {
+    because: BTreeMap<(Id, Id), Because>,
     groups: BTreeMap<Id, BTreeSet<Id>>,
     facts: Facts,
 }
 
 impl Membership {
-    /// Each device's groups. Per (device, group) the newest record decides,
-    /// and a removal wins a tie; a key's group counts unless the newest record
-    /// for it is a removal. A move between groups is one batch (a removal and
-    /// an addition, counted whole or not at all), so no view holds a device
-    /// in both or in neither. Only live members are in a group.
+    /// Each device's groups, a set with no clock: a device is in a group
+    /// while a tag of it there stands that no untag names, or while its join
+    /// key put it there and no untag of that ends it. A move between groups is
+    /// one batch (an untag and a tag, counted whole or not at all), so no view
+    /// holds a device in both or in neither. Only live members are in a group.
     pub fn new(facts: Facts) -> Membership {
-        let mut newest: BTreeMap<(&Id, &Id), (Time, bool)> = BTreeMap::new();
-        for r in &facts.records {
-            let e = newest.entry((&r.device, &r.group)).or_insert((r.at, r.member));
-            // A later record replaces; at the same time a removal wins.
-            if r.at > e.0 || (r.at == e.0 && !r.member) {
-                *e = (r.at, r.member);
-            }
-        }
-        let mut groups: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-        for ((d, g), (_, member)) in &newest {
-            if *member && facts.live.contains(*d) {
-                groups.entry((*d).clone()).or_default().insert((*g).clone());
+        let ended = |d: &Id, g: &Id, of: Option<&Id>| {
+            facts.untags.iter().any(|u| u.device == *d && u.group == *g && u.of.as_ref() == of)
+        };
+        let mut because: BTreeMap<(Id, Id), Because> = BTreeMap::new();
+        for t in &facts.tags {
+            if facts.live.contains(&t.device) && !ended(&t.device, &t.group, Some(&t.nonce)) {
+                because.entry((t.device.clone(), t.group.clone())).or_default().tags.insert(t.nonce.clone());
             }
         }
         for (d, gs) in &facts.key_groups {
@@ -122,12 +136,16 @@ impl Membership {
                 continue;
             }
             for g in gs {
-                if newest.get(&(d, g)).is_none_or(|(_, member)| *member) {
-                    groups.entry(d.clone()).or_default().insert(g.clone());
+                if !ended(d, g, None) {
+                    because.entry((d.clone(), g.clone())).or_default().key = true;
                 }
             }
         }
-        Membership { groups, facts }
+        let mut groups: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        for (d, g) in because.keys() {
+            groups.entry(d.clone()).or_default().insert(g.clone());
+        }
+        Membership { because, groups, facts }
     }
 
     /// The groups `d` is in now.
@@ -135,11 +153,18 @@ impl Membership {
         self.groups.get(d).cloned().unwrap_or_default()
     }
 
-    /// Every named group of devices that has a member or a record now.
+    /// Why `d` is in `g` now (empty: it is not): what removing it must end.
+    pub fn because(&self, d: &str, g: &str) -> Because {
+        self.because.get(&(d.to_string(), g.to_string())).cloned().unwrap_or_default()
+    }
+
+    /// Every group of devices a record names.
     pub fn group_names(&self) -> BTreeSet<Id> {
         let mut out: BTreeSet<Id> = self.groups.values().flatten().cloned().collect();
-        out.extend(self.facts.records.iter().map(|r| r.group.clone()));
+        out.extend(self.facts.tags.iter().map(|r| r.group.clone()));
+        out.extend(self.facts.untags.iter().map(|r| r.group.clone()));
         out.extend(self.facts.key_groups.values().flatten().cloned());
+        out.extend(self.facts.group_names.keys().cloned());
         out
     }
 
@@ -148,10 +173,14 @@ impl Membership {
         &self.facts.live
     }
 
-    /// THE membership function: the devices `sel` selects now.
+    /// THE membership function: the devices `sel` selects now. A group is
+    /// named by its id, so a rename changes no rule's reach; a pattern
+    /// matches device names and the settled names of groups as they are now.
     pub fn members(&self, sel: Selector<'_>) -> BTreeSet<Id> {
         let live = &self.facts.live;
         let named = |d: &Id| self.groups.get(d).is_some_and(|g| !g.is_empty());
+        let group_matches =
+            |p: &str, g: &Id| self.facts.group_names.get(g).is_some_and(|n| pattern_matches(p, n));
         match sel {
             Selector::Device(d) => [d.to_string()].into(),
             Selector::Group(g) => live.iter().filter(|d| self.groups.get(*d).is_some_and(|s| s.contains(g))).cloned().collect(),
@@ -161,7 +190,7 @@ impl Membership {
                 .iter()
                 .filter(|d| {
                     self.facts.names.get(*d).is_some_and(|n| pattern_matches(p, n))
-                        || self.groups.get(*d).is_some_and(|gs| gs.iter().any(|g| pattern_matches(p, g)))
+                        || self.groups.get(*d).is_some_and(|gs| gs.iter().any(|g| group_matches(p, g)))
                 })
                 .cloned()
                 .collect(),
@@ -201,15 +230,21 @@ pub fn pattern_matches(pattern: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn rec(d: &str, g: &str, at: Time, member: bool) -> GroupRecord {
-        GroupRecord { device: d.into(), group: g.into(), at, member }
+    fn tag(d: &str, g: &str, n: &str) -> TagRecord {
+        TagRecord { device: d.into(), group: g.into(), nonce: n.into() }
     }
 
-    fn facts(records: Vec<GroupRecord>) -> Facts {
+    fn untag(d: &str, g: &str, of: Option<&str>) -> UntagRecord {
+        UntagRecord { device: d.into(), group: g.into(), of: of.map(str::to_string) }
+    }
+
+    fn facts(tags: Vec<TagRecord>, untags: Vec<UntagRecord>) -> Facts {
         Facts {
-            records,
+            tags,
+            untags,
             live: ["a", "b", "c", "web-1"].iter().map(|s| s.to_string()).collect(),
             names: [("web-1", "web-1"), ("a", "alpha")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            group_names: [("g-web", "web-cache"), ("g-ci", "web-ci"), ("s", "servers")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ..Facts::default()
         }
     }
@@ -232,16 +267,22 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_record_decides_and_a_removal_wins_a_tie() {
-        let m = Membership::new(facts(vec![rec("a", "s", 1, true), rec("a", "s", 2, false), rec("b", "s", 3, true), rec("b", "s", 3, false)]));
+    fn an_untag_ends_only_the_tag_it_names() {
+        // A tag and an untag of it: out. A second tag the untag does not
+        // name (a concurrent add): still in. No clock is read.
+        let m = Membership::new(facts(vec![tag("a", "s", "n1")], vec![untag("a", "s", Some("n1"))]));
         assert!(m.members(Selector::Group("s")).is_empty());
-        let m = Membership::new(facts(vec![rec("a", "s", 2, true), rec("a", "s", 1, false)]));
+        let m = Membership::new(facts(vec![tag("a", "s", "n1"), tag("a", "s", "n2")], vec![untag("a", "s", Some("n1"))]));
+        assert_eq!(m.members(Selector::Group("s")), ["a".to_string()].into());
+        assert_eq!(m.because("a", "s").tags, ["n2".to_string()].into());
+        // An untag naming another device's tag ends nothing.
+        let m = Membership::new(facts(vec![tag("a", "s", "n1")], vec![untag("b", "s", Some("n1"))]));
         assert_eq!(m.members(Selector::Group("s")), ["a".to_string()].into());
     }
 
     #[test]
     fn default_and_all_partition_the_live_members() {
-        let m = Membership::new(facts(vec![rec("a", "s", 1, true), rec("zz", "s", 1, true)]));
+        let m = Membership::new(facts(vec![tag("a", "s", "1"), tag("zz", "s", "2")], vec![]));
         assert_eq!(m.members(Selector::Group("s")), ["a".to_string()].into(), "only live members are in a group");
         let d = m.members(Selector::Default);
         assert!(!d.contains("a"));
@@ -252,17 +293,18 @@ mod tests {
 
     #[test]
     fn a_pattern_matches_group_names_and_device_names() {
-        let mut f = facts(vec![rec("b", "web-cache", 1, true)]);
-        f.key_groups.insert("c".into(), ["web-ci".to_string()].into());
+        let mut f = facts(vec![tag("b", "g-web", "1")], vec![]);
+        f.key_groups.insert("c".into(), ["g-ci".to_string()].into());
         let m = Membership::new(f);
         let got = m.members(Selector::Pattern("web-*"));
         assert_eq!(got, ["b", "c", "web-1"].iter().map(|s| s.to_string()).collect());
         assert_eq!(m.members(Selector::Pattern("alp*")), ["a".to_string()].into(), "by owner-given name");
+        assert_eq!(m.members(Selector::Group("g-web")), ["b".to_string()].into(), "a group by its id");
     }
 
     #[test]
-    fn a_removal_takes_a_device_out_of_its_keys_group() {
-        let mut f = facts(vec![rec("c", "ci", 5, false)]);
+    fn an_untag_of_the_key_takes_a_device_out_of_its_keys_group() {
+        let mut f = facts(vec![], vec![untag("c", "ci", None)]);
         f.key_groups.insert("c".into(), ["ci".to_string()].into());
         assert!(Membership::new(f).members(Selector::Group("ci")).is_empty());
     }

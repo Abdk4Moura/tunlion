@@ -79,7 +79,7 @@ use filament_peerloop::owner_words::grant_verb_name as grant_verb_word;
 fn grantee_text(g: &Grantee) -> String {
     match g {
         Grantee::Device(d) => label(d),
-        Grantee::Group(n) => format!("group {n}"),
+        Grantee::Group(n) => format!("group {}", crate::access_target::group_label(n)),
         Grantee::All => "everyone".into(),
         Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
         Grantee::Default => "@default".into(),
@@ -91,9 +91,9 @@ fn target_text(t: &Target) -> String {
     match t {
         Target::Device(d) => label(d),
         Target::All => "all devices".into(),
-        Target::Group(n) => format!("group {n}"),
+        Target::Group(n) => format!("group {}", crate::access_target::group_label(n)),
         Target::Service(d, s) => format!("{}/{s}", label(d)),
-        Target::ServiceGroup(n) => format!("services in {n}"),
+        Target::ServiceGroup(n) => format!("services in {}", crate::access_target::group_label(n)),
         Target::Default => "@default".into(),
         Target::Pattern(p) => p.clone(),
     }
@@ -144,7 +144,7 @@ pub(crate) fn owner_shell_warning(
     let named = |d: &DeviceKey, none: &str| crate::access_target::petname_of(d).unwrap_or_else(|| none.to_string());
     let who = match &g.from {
         Grantee::Device(d) => named(d, "that device"),
-        Grantee::Group(n) => format!("every device in group {n}"),
+        Grantee::Group(n) => format!("every device in group {}", crate::access_target::group_label(n)),
         Grantee::All => "every device".into(),
         Grantee::Mesh(_) => "every device in that mesh".into(),
         Grantee::Default => "every device in no group".into(),
@@ -159,7 +159,7 @@ pub(crate) fn owner_shell_warning(
         }
         Target::Device(t) => (named(t, "that primary device"), "its user"),
         Target::All => ("primary devices".to_string(), "their users"),
-        Target::Group(n) => (format!("primary devices in group {n}"), "their users"),
+        Target::Group(n) => (format!("primary devices in group {}", crate::access_target::group_label(n)), "their users"),
         Target::Default => ("primary devices in no group".to_string(), "their users"),
         Target::Pattern(p) => (format!("primary devices matching {p}"), "their users"),
         _ => return None,
@@ -234,7 +234,7 @@ pub(crate) fn rule_words(
 /// Is `w` a device or a group this store knows (so not a shell's file name)?
 pub(crate) fn known_word(store: &tunlion_objects::Store, w: &str) -> bool {
     let words = crate::access_target::Words::of(store);
-    words.device_groups.contains(w) || words.service_groups.contains(w) || resolve_device(w, store).is_ok()
+    words.device_groups.contains_key(w) || words.service_groups.contains_key(w) || resolve_device(w, store).is_ok()
 }
 
 /// `tunlion grant <who> <verb> [--on <what>] [--until <when>] [--preview]`.
@@ -256,11 +256,13 @@ pub(crate) async fn grant_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let (from, verb) = rule_words(from, verb, more, on.as_deref(), crate::access_target::file_here, |w| known_word(ps.store(), w))?;
     let verb = parse_grant_verb(&verb)?;
     let until = grant_until(until.as_deref(), now)?;
     let (accounts_spec, on_target) = split_on(on.as_deref());
-    let from_g = parse_grantee(&from, ps.store())?;
+    let words = crate::access_target::Words::of(ps.store());
+    let from_g = crate::access_target::parse_who(&from, ps.store(), &words)?;
     let accounts = match accounts_spec {
         None => None,
         Some(spec) => {
@@ -282,7 +284,7 @@ pub(crate) async fn grant_cmd(
     let mut grant = filament_peerloop::owner_plan::grant_object(
         from_g,
         verb,
-        parse_target(on_target, me, ps.store())?,
+        crate::access_target::parse_on(on_target, me, ps.store(), &words)?,
         until,
         None,
         accounts,
@@ -293,8 +295,11 @@ pub(crate) async fn grant_cmd(
     if let Some(why) = crate::access_target::kind_refusal(&grant.verb, &grant.target) {
         bail_usage!("{why}");
     }
+    // A group this rule names for the first time is made with it.
+    let mut objects = words.makes.take();
+    objects.push(Object::Grant(grant.clone()));
     if preview {
-        return crate::rules_cmd::print_preview(&ps, &me, &[Object::Grant(grant.clone())], &crate::rules_cmd::grant_sentence(&grant), json_out);
+        return crate::rules_cmd::print_preview(&ps, &me, &objects, &crate::rules_cmd::grant_sentence(&grant), json_out);
     }
     let device_layer = is_device_layer(&grant.target, &me);
     let queued_enrols = queued_enrolments(&config_dir)?;
@@ -302,7 +307,7 @@ pub(crate) async fn grant_cmd(
     let text = grant_text(&grant);
     let warning = owner_shell_warning(&grant, &me, |t| covers_owner_device(&ps, &me, t));
     let object = Object::Grant(grant.clone());
-    if device_layer {
+    if device_layer && objects.len() == 1 {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
         report_signed("grant", &text, signed.hash(), "this device", json_out)?;
         say_warning(warning, json_out);
@@ -310,7 +315,7 @@ pub(crate) async fn grant_cmd(
     }
     if let Some(signed) = through_the_ceremony(
         &mut ps,
-        vec![object],
+        objects,
         me,
         &auth,
         json_out,
@@ -495,6 +500,7 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let rows: Vec<GrantRow> = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     if json_out {
         ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me)).collect::<Vec<_>>() }));
@@ -540,6 +546,7 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     let row = match find_grant(&rows, &grant) {
         Ok(r) => r.clone(),
@@ -625,16 +632,19 @@ pub(crate) async fn never_cmd(
     let (who, verb) = rule_words(who, verb, more, on.as_deref(), crate::access_target::file_here, |w| known_word(ps.store(), w))?;
     let v = parse_use_verb(&verb)?;
     let name = verb_name(v);
+    crate::access_target::set_group_labels(ps.store());
     let words = crate::access_target::Words::of(ps.store());
     let who = crate::access_target::parse_who(&who, ps.store(), &words)?;
     let on = crate::access_target::parse_on(on.as_deref(), me, ps.store(), &words)?;
+    let mut objects = words.makes.take();
     if matches!(on, Target::Service(..) | Target::ServiceGroup(_)) {
         bail_usage!("a never is on devices (a device, a group, @all, @default or a pattern), not on a service");
     }
     let object = Object::Never { who: who.clone(), verb: v, on: on.clone() };
     let text = crate::rules_cmd::rule_sentence(crate::rules_cmd::Kind::Never, &who, name, &on);
+    objects.push(object);
     if preview {
-        return crate::rules_cmd::print_preview(&ps, &me, std::slice::from_ref(&object), &text, json_out);
+        return crate::rules_cmd::print_preview(&ps, &me, &objects, &text, json_out);
     }
     if on == Target::Device(me) && who == Grantee::All {
         ps.update_local_settings(|ls| {
@@ -660,11 +670,11 @@ pub(crate) async fn never_cmd(
                 return Err(err(ExitKind::Denied, never_off_elsewhere(&label(dev), dev, name)));
             }
         }
-        bail_usage!("--off switches this device's own never (`tunlion never @all {name} --off` here); a signed never ends with `tunlion revoke <name>` (names in `tunlion rules`)");
+        bail_usage!("--off switches this device's own never (`tunlion never @all {name} --off` here); a signed never ends when you revoke it by the name `tunlion rules` shows");
     }
     if let Some(signed) = through_the_ceremony(
         &mut ps,
-        vec![object],
+        objects,
         me,
         &auth,
         json_out,
@@ -868,10 +878,12 @@ mod tests {
         };
         let root = tunlion_objects::owner_fingerprint(&ppk);
         let tok = AuthKeyToken::generate(&root).unwrap();
+        ps.insert_signed(&by_phrase(Object::GroupMake { group: tunlion_objects::test_group("ci"), name: "ci".into() })).unwrap();
+        crate::access_target::set_group_labels(ps.store());
         ps.insert_signed(&by_phrase(Object::AuthKey {
             key_id: tok.key_id,
             public: tok.public_key().unwrap(),
-            groups: vec!["ci".into()],
+            groups: vec![tunlion_objects::test_group("ci")],
             uses: None,
             expires: now + 86_400,
             ephemeral: true,
@@ -940,7 +952,7 @@ mod tests {
         assert!(shell_on(&ps, &runner2), "and on every runner of that key, as the hint says");
         assert!(!shell_on(&ps, &member), "and on no device outside the group");
         // The words, after the engine has had its say.
-        assert_eq!(target, Target::Group("ci".into()));
+        assert_eq!(target, Target::Group(tunlion_objects::test_group("ci")));
         // The enrol a refusal prints for a device outside the mesh. Named:
         // the command parses and resolves as typed, with no prompt. Unnamed
         // (this test's store has no record for it): words that point at the
@@ -971,6 +983,7 @@ mod tests {
     #[test]
     fn a_shell_grant_on_an_owner_device_warns_once() {
         let _cfg = crate::tests::scratch_config_dir("a_shell_grant_on_an_owner_device_warns_o");
+        crate::access_target::put_group_label(tunlion_objects::test_group("ci"), "ci");
         let me = [1; 32];
         let other = [2; 32];
         let g = |from, verb, target| Grant { accounts: None, intro: None, from, verb, target, until: None };
@@ -980,7 +993,7 @@ mod tests {
             Some(format!("that device may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
         );
         assert_eq!(
-            owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            owner_shell_warning(&g(Grantee::Group(tunlion_objects::test_group("ci")), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
             Some(format!("every device in group ci may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
         );
         assert_eq!(
@@ -998,7 +1011,7 @@ mod tests {
             Some("that device may open a shell on primary devices as their users.")
         );
         assert_eq!(
-            owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group("ci".into())), &me, |_| true).as_deref(),
+            owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group(tunlion_objects::test_group("ci"))), &me, |_| true).as_deref(),
             Some("that device may open a shell on primary devices in group ci as their users.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| false), None);

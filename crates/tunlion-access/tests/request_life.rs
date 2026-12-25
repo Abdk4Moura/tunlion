@@ -350,6 +350,7 @@ fn the_target_its_owner_and_the_asker_sign_answers() {
         own_mesh: "mesh".into(),
         device_groups: BTreeSet::new(),
         names: Default::default(),
+        group_names: Default::default(),
         listening: BTreeMap::new(),
         interfaces: BTreeMap::new(),
         overlays: Vec::new(),

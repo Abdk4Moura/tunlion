@@ -90,6 +90,8 @@ pub fn until_words(until: Option<u64>, now: u64, tz: &FixedOffset) -> String {
 pub struct Names {
     names: BTreeMap<DeviceKey, String>,
     shared: BTreeSet<String>,
+    /// Each group's name (by its id), where known.
+    groups: BTreeMap<tunlion_objects::GroupId, String>,
 }
 
 impl Names {
@@ -98,7 +100,7 @@ impl Names {
         let names: BTreeMap<DeviceKey, String> = pairs.into_iter().collect();
         let mut seen = BTreeSet::new();
         let shared = names.values().filter(|n| !seen.insert((*n).clone())).cloned().collect();
-        Names { names, shared }
+        Names { names, shared, groups: BTreeMap::new() }
     }
 
     /// Names for the devices in `objects`, looked up with `name_of`. A name
@@ -123,7 +125,18 @@ impl Names {
                 shared.insert(n.clone());
             }
         }
-        Names { names, shared }
+        Names { names, shared, groups: BTreeMap::new() }
+    }
+
+    /// The same names, with each group's name (by its id). Pure.
+    pub fn with_groups(mut self, groups: BTreeMap<tunlion_objects::GroupId, String>) -> Names {
+        self.groups = groups;
+        self
+    }
+
+    /// A group by its name here, else its short id. Pure.
+    pub fn group(&self, g: &tunlion_objects::GroupId) -> String {
+        crate::access_store::group_display(&self.groups, g)
     }
 
     /// `pixel`, `pixel (key 81eb 37bf)` when another device here shares the
@@ -221,7 +234,7 @@ pub fn capability_summary(caps: &[String]) -> String {
 pub fn grantee_words(g: &Grantee, names: &Names) -> String {
     match g {
         Grantee::Device(dk) => names.device(dk),
-        Grantee::Group(n) => format!("devices in group {n}"),
+        Grantee::Group(n) => format!("devices in group {}", names.group(n)),
         Grantee::All => "every member of your mesh".to_string(),
         Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
         Grantee::Default => "devices in no group".to_string(),
@@ -234,9 +247,9 @@ pub fn target_words(t: &Target, names: &Names) -> String {
     match t {
         Target::Device(dk) => names.device(dk),
         Target::All => "all your devices".to_string(),
-        Target::Group(n) => format!("devices in group {n}"),
+        Target::Group(n) => format!("devices in group {}", names.group(n)),
         Target::Service(dk, s) => format!("{s} on {}", names.device(dk)),
-        Target::ServiceGroup(n) => format!("services in group {n}"),
+        Target::ServiceGroup(n) => format!("services in group {}", names.group(n)),
         Target::Default => "your devices in no group".to_string(),
         Target::Pattern(p) => format!("devices and groups named {p}"),
     }
@@ -267,9 +280,11 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         Object::Enrol { device, until: u, .. } => format!("Make {} one of your devices, {}", d(device), until(*u)),
         Object::Remove { device } => format!("Remove {} from your mesh for good", d(device)),
         Object::Freeze { device } => format!("Freeze {}: its sessions close everywhere", d(device)),
-        Object::Tag { device, group, .. } => format!("Put {} in group {group}", d(device)),
-        Object::Untag { device, group, .. } => format!("Take {} out of group {group}", d(device)),
-        Object::SvcTag { device, service, group } => format!("Put {service} on {} in group {group}", d(device)),
+        Object::Tag { device, group, .. } => format!("Put {} in group {}", d(device), names.group(group)),
+        Object::Untag { device, group, .. } => format!("Take {} out of group {}", d(device), names.group(group)),
+        Object::GroupMake { name, .. } => format!("Make the group {name}"),
+        Object::GroupRename { group, name, .. } => format!("Rename group {} to {name}", names.group(group)),
+        Object::SvcTag { device, service, group } => format!("Put {service} on {} in group {}", d(device), names.group(group)),
         Object::Never { who, verb, on } => {
             format!("Never let {} {} {}", grantee(who), verb_words(verb), target(on))
         }
@@ -287,7 +302,11 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         Object::Link { petname, until: u, .. } => format!("Link the mesh {petname}, {}", until(*u)),
         Object::Mesh { until: u, .. } => format!("Set up your mesh, {}", until(*u)),
         Object::AuthKey { groups, expires, .. } => {
-            format!("Make a join key for groups {}, {}", groups.join(", "), until(Some(*expires)))
+            format!(
+                "Make a join key for groups {}, {}",
+                groups.iter().map(|g| names.group(g)).collect::<Vec<_>>().join(", "),
+                until(Some(*expires))
+            )
         }
         Object::OwnedKey { name, expires, .. } => {
             format!("Make a join key for your own device {name}, {}", until(Some(*expires)))
@@ -325,7 +344,7 @@ pub fn describe_object_raw(obj: &Object) -> String {
     let fmt_grantee = |g: &Grantee| -> String {
         match g {
             Grantee::Device(d) => short_dev(d),
-            Grantee::Group(name) => format!("group:{name}"),
+            Grantee::Group(g) => format!("group:{}", crate::access_store::group_id(g)),
             Grantee::All => "everyone".to_string(),
             Grantee::Mesh(m) => format!("mesh:{}", short_hash(m)),
             Grantee::Default => "@default".to_string(),
@@ -336,9 +355,9 @@ pub fn describe_object_raw(obj: &Object) -> String {
         match t {
             Target::Device(d) => short_dev(d),
             Target::All => "all-devices".to_string(),
-            Target::Group(name) => format!("group:{name}"),
+            Target::Group(g) => format!("group:{}", crate::access_store::group_id(g)),
             Target::Service(d, svc) => format!("{}/{svc}", short_dev(d)),
-            Target::ServiceGroup(name) => format!("svcgroup:{name}"),
+            Target::ServiceGroup(g) => format!("svcgroup:{}", crate::access_store::group_id(g)),
             Target::Default => "@default".to_string(),
             Target::Pattern(p) => p.clone(),
         }
@@ -381,10 +400,14 @@ pub fn describe_object_raw(obj: &Object) -> String {
         Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
         Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
-        Object::Tag { device, group, .. } => format!("tag {} in {group}", short_dev(device)),
-        Object::Untag { device, group, .. } => format!("untag {} from {group}", short_dev(device)),
+        Object::Tag { device, group, .. } => format!("tag {} in group {}", short_dev(device), crate::access_store::group_id(group)),
+        Object::Untag { device, group, .. } => {
+            format!("untag {} from group {}", short_dev(device), crate::access_store::group_id(group))
+        }
+        Object::GroupMake { group, name } => format!("make group {} named {name}", crate::access_store::group_id(group)),
+        Object::GroupRename { group, name, .. } => format!("rename group {} to {name}", crate::access_store::group_id(group)),
         Object::SvcTag { device, service, group } => {
-            format!("tag service {}/{service} in {group}", short_dev(device))
+            format!("tag service {}/{service} in group {}", short_dev(device), crate::access_store::group_id(group))
         }
         Object::Link { mesh, petname, until } => {
             format!("link mesh {petname} ({}, {})", short_hash(mesh), fmt_until(*until))
@@ -424,7 +447,7 @@ pub fn describe_object_raw(obj: &Object) -> String {
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
             "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
             hex::encode(key_id),
-            groups.join(","),
+            groups.iter().map(crate::access_store::group_id).collect::<Vec<_>>().join(","),
             uses
         ),
         Object::OwnedKey { key_id, name, expires, .. } => format!(

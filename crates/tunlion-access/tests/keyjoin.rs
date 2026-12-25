@@ -50,6 +50,7 @@ fn world() -> World {
         own_mesh: "M".into(),
         device_groups: ["laptops", "servers", "ci"].iter().map(|s| s.to_string()).collect(),
         names: Default::default(),
+        group_names: Default::default(),
         listening: [("pop".to_string(), Ports::Only([8096, 22, 9000].into_iter().collect::<BTreeSet<u16>>()))]
             .into_iter()
             .collect(),

@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use filament_peerloop::access_store::{device_id, parse_device_id};
-use tunlion_objects::{DeviceKey, Grantee, Object, Store, Target};
+use std::collections::BTreeMap;
+
+use filament_peerloop::access_store::GroupLabel;
+use tunlion_objects::{DeviceKey, Grantee, GroupId, Object, Store, Target};
 
 use crate::bail_usage;
 
@@ -209,19 +212,142 @@ pub(crate) fn prompt_name(s: &str) -> String {
     out
 }
 
-/// What a rule's selector words are read against: the groups the store's
-/// records name, by kind, and whether a word is a file in this directory.
+/// What a rule's selector words are read against: each group's name (every
+/// disputed name too) to its ids, by kind; whether a word is a file in this
+/// directory; and the groups a command makes as it names them (`makes`, to
+/// sign with it).
 pub(crate) struct Words {
-    pub(crate) device_groups: BTreeSet<String>,
-    pub(crate) service_groups: BTreeSet<String>,
+    pub(crate) device_groups: BTreeMap<String, Vec<GroupId>>,
+    pub(crate) service_groups: BTreeMap<String, Vec<GroupId>>,
     pub(crate) is_file: fn(&str) -> bool,
+    pub(crate) makes: std::cell::RefCell<Vec<Object>>,
 }
 
 impl Words {
     pub(crate) fn of(store: &Store) -> Words {
-        let (device_groups, service_groups) = filament_peerloop::rules_view::group_kinds(store);
-        Words { device_groups, service_groups, is_file: file_here }
+        let (_, svc_ids) = filament_peerloop::rules_view::group_kinds(store);
+        let book = filament_peerloop::rules_view::group_book(
+            store,
+            None,
+            &filament_peerloop::access_store::LocalState::default(),
+            filament_peerloop::access_store::now_utc_secs(),
+        );
+        let (mut device_groups, mut service_groups): (BTreeMap<String, Vec<GroupId>>, BTreeMap<String, Vec<GroupId>>) =
+            Default::default();
+        for (g, (label, _)) in &book {
+            let names = match label {
+                GroupLabel::Named(n) => vec![n.clone()],
+                GroupLabel::Disputed(ns) => ns.clone(),
+            };
+            let map = if svc_ids.contains(g) { &mut service_groups } else { &mut device_groups };
+            for n in names {
+                map.entry(n).or_default().push(*g);
+            }
+        }
+        Words { device_groups, service_groups, is_file: file_here, makes: Default::default() }
     }
+
+    /// The group of devices named `name`, if one is; two of that name are
+    /// refused (a rename, or its id, tells them apart).
+    fn group(&self, name: &str) -> Result<Option<GroupId>> {
+        one_group(&self.device_groups, name)
+    }
+
+    fn service_group(&self, name: &str) -> Result<Option<GroupId>> {
+        one_group(&self.service_groups, name)
+    }
+
+    /// `group:<name>`: the group of that name, or a new group made by this
+    /// command (a `GroupMake` it signs with it); `group:<32 hex>` names a
+    /// group by its id.
+    pub(crate) fn group_or_new(&self, word: &str) -> Result<GroupId> {
+        if let Some(id) = filament_peerloop::access_store::parse_group_id(word) {
+            return Ok(id);
+        }
+        let name = group_name(word)?;
+        if let Some(g) = self.group(&name)? {
+            return Ok(g);
+        }
+        if self.service_group(&name)?.is_some() {
+            bail_usage!("{name} is a group of services; a rule about devices names a group of devices");
+        }
+        let mut makes = self.makes.borrow_mut();
+        if let Some(Object::GroupMake { group, .. }) =
+            makes.iter().find(|o| matches!(o, Object::GroupMake { name: n, .. } if *n == name))
+        {
+            return Ok(*group);
+        }
+        let group = new_group_id();
+        makes.push(Object::GroupMake { group, name });
+        Ok(group)
+    }
+}
+
+fn one_group(map: &BTreeMap<String, Vec<GroupId>>, name: &str) -> Result<Option<GroupId>> {
+    match map.get(name).map(Vec::as_slice) {
+        None | Some([]) => Ok(None),
+        Some([one]) => Ok(Some(*one)),
+        Some(many) => bail_usage!(
+            "{} groups are named {}: rename one (`tunlion groups` shows them with their ids), or name one as group:<id>",
+            many.len(),
+            shown(name)
+        ),
+    }
+}
+
+/// A new group's id: random, so no two makers pick the same one.
+pub(crate) fn new_group_id() -> GroupId {
+    let mut id = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).expect("system random");
+    id
+}
+
+/// A fresh nonce for a `Tag`: what its `Untag` names.
+pub(crate) fn new_nonce() -> [u8; 16] {
+    new_group_id()
+}
+
+thread_local! {
+    /// Each group's name for what this command prints, set once the store is
+    /// open ([`set_group_labels`]).
+    static LABELS: std::cell::RefCell<BTreeMap<GroupId, String>> = Default::default();
+}
+
+/// Read each group's name from `store` for what this command prints.
+pub(crate) fn set_group_labels(store: &Store) {
+    let book = filament_peerloop::rules_view::group_book(
+        store,
+        None,
+        &filament_peerloop::access_store::LocalState::default(),
+        filament_peerloop::access_store::now_utc_secs(),
+    );
+    let names = book
+        .into_iter()
+        .map(|(g, (l, _))| {
+            (g, match l {
+                GroupLabel::Named(n) => n,
+                GroupLabel::Disputed(ns) => ns.join(" / "),
+            })
+        })
+        .collect();
+    LABELS.with(|l| *l.borrow_mut() = names);
+}
+
+/// Name a group for what this command prints (tests: a group made outside a
+/// store).
+#[cfg(test)]
+pub(crate) fn put_group_label(g: GroupId, name: &str) {
+    LABELS.with(|l| l.borrow_mut().insert(g, name.to_string()));
+}
+
+/// A group as this command prints it: its name, else its short id.
+pub(crate) fn group_label(g: &GroupId) -> String {
+    LABELS.with(|l| filament_peerloop::access_store::group_display(&l.borrow(), g))
+}
+
+/// Every group name this command knows, by id.
+pub(crate) fn group_labels() -> BTreeMap<GroupId, String> {
+    LABELS.with(|l| l.borrow().clone())
 }
 
 /// Is `w` the name of a file or directory in the current directory (what an
@@ -250,7 +376,7 @@ pub(crate) fn star_refusal(words: &[String], is_file: impl Fn(&str) -> bool, kno
 pub(crate) fn group_name(g: &str) -> Result<String> {
     let g = g.trim();
     if g.starts_with('@') {
-        bail_usage!("'{}': names starting with @ are the sets tunlion computes (@all, @default); a group's name never starts with @", shown(g));
+        bail_usage!("'{}': names starting with @ are the computed sets (@all, @default); a group's name never starts with @", shown(g));
     }
     if g.is_empty() || g.len() > 64 || g.chars().any(|c| c.is_whitespace() || matches!(c, '*' | ':' | '/')) {
         bail_usage!("invalid group name '{}': up to 64 characters, no spaces, no * : or /", shown(g));
@@ -273,7 +399,7 @@ fn common(t: &str) -> Result<Option<Common>> {
         return Ok(Some(Common::Default));
     }
     if t.starts_with('@') {
-        bail_usage!("'{}' is not a set tunlion computes: write @all (or '*') or @default", shown(t));
+        bail_usage!("'{}' is not one of the computed sets: write @all (or '*') or @default", shown(t));
     }
     if t.contains('*') {
         if !tunlion_objects::pattern_ok(t) {
@@ -289,22 +415,22 @@ fn common(t: &str) -> Result<Option<Common>> {
 /// which.
 enum Bare {
     Device(DeviceKey),
-    Group(String),
-    Services(String),
+    Group(GroupId),
+    Services(GroupId),
 }
 
 fn bare(t: &str, store: &Store, words: &Words) -> Result<Bare> {
-    let dgroup = words.device_groups.contains(t);
-    let sgroup = words.service_groups.contains(t) && !dgroup;
+    let dgroup = words.group(t)?;
+    let sgroup = if dgroup.is_none() { words.service_group(t)? } else { None };
     match resolve_device(t, store) {
-        Ok(_) if dgroup || sgroup => bail_usage!(
+        Ok(_) if dgroup.is_some() || sgroup.is_some() => bail_usage!(
             "'{}' is both a device and a group: write group:{} for the group, or the device's key",
             shown(t),
             shown(t)
         ),
         Ok(d) => Ok(Bare::Device(d)),
-        Err(_) if dgroup => Ok(Bare::Group(t.to_string())),
-        Err(_) if sgroup => Ok(Bare::Services(t.to_string())),
+        Err(_) if dgroup.is_some() => Ok(Bare::Group(dgroup.unwrap_or_default())),
+        Err(_) if sgroup.is_some() => Ok(Bare::Services(sgroup.unwrap_or_default())),
         Err(e) => {
             if let Some(why) = star_refusal(&[t.to_string()], words.is_file, |_| false) {
                 bail_usage!("{why}");
@@ -333,11 +459,7 @@ pub(crate) fn parse_who(input: &str, store: &Store, words: &Words) -> Result<Gra
         None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
-        let g = group_name(g)?;
-        if words.service_groups.contains(&g) && !words.device_groups.contains(&g) {
-            bail_usage!("{g} is a group of services; who a rule is about is always devices");
-        }
-        return Ok(Grantee::Group(g));
+        return Ok(Grantee::Group(words.group_or_new(g)?));
     }
     if let Some(m) = t.strip_prefix("mesh:") {
         return Ok(Grantee::Mesh(crate::owner_proof::decode_hex_32(m, "mesh id")?));
@@ -345,7 +467,7 @@ pub(crate) fn parse_who(input: &str, store: &Store, words: &Words) -> Result<Gra
     match bare(t, store, words)? {
         Bare::Device(d) => Ok(Grantee::Device(d)),
         Bare::Group(g) => Ok(Grantee::Group(g)),
-        Bare::Services(g) => bail_usage!("{g} is a group of services; who a rule is about is always devices"),
+        Bare::Services(_) => bail_usage!("{} is a group of services; who a rule is about is always devices", shown(t)),
     }
 }
 
@@ -361,10 +483,14 @@ pub(crate) fn parse_on(input: Option<&str>, self_dev: DeviceKey, store: &Store, 
         None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
-        return Ok(Target::Group(group_name(g)?));
+        return Ok(Target::Group(words.group_or_new(g)?));
     }
     if let Some(g) = t.strip_prefix("svcgroup:") {
-        return Ok(Target::ServiceGroup(group_name(g)?));
+        let name = group_name(g)?;
+        return match words.service_group(&name)? {
+            Some(id) => Ok(Target::ServiceGroup(id)),
+            None => bail_usage!("no group of services named {} here", shown(&name)),
+        };
     }
     if let Some((dev, svc)) = t.split_once('/') {
         if svc.is_empty() || svc.contains('/') {
@@ -390,7 +516,7 @@ pub(crate) fn kind_refusal(verb: &tunlion_objects::GrantVerb, on: &Target) -> Op
         (GrantVerb::Connect, _) => Some(
             "connect is to a service: --on <device>/<service>, a device, or a group of services (svcgroup:<name>)".into(),
         ),
-        (_, Target::ServiceGroup(g)) => Some(format!("{g} is a group of services: only connect is granted on it")),
+        (_, Target::ServiceGroup(g)) => Some(format!("{} is a group of services: only connect is granted on it", group_label(g))),
         (GrantVerb::Use(_), Target::Service(..)) => Some("a service takes connect, not files, folders or shell".into()),
         _ => None,
     }
@@ -542,7 +668,7 @@ mod tests {
         assert!(is_device_layer(&Target::Service(me, "jellyfin".into()), &me));
         assert!(!is_device_layer(&Target::Device(other), &me));
         assert!(!is_device_layer(&Target::All, &me));
-        assert!(!is_device_layer(&Target::Group("servers".into()), &me));
-        assert!(!is_device_layer(&Target::ServiceGroup("media".into()), &me));
+        assert!(!is_device_layer(&Target::Group(tunlion_objects::test_group("servers")), &me));
+        assert!(!is_device_layer(&Target::ServiceGroup(tunlion_objects::test_group("media")), &me));
     }
 }

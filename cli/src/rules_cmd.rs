@@ -30,7 +30,7 @@ pub(crate) enum Kind {
 pub(crate) fn who_words(g: &Grantee) -> String {
     match g {
         Grantee::Device(d) => label(d),
-        Grantee::Group(n) => n.clone(),
+        Grantee::Group(n) => crate::access_target::group_label(n),
         Grantee::All => "everyone".into(),
         Grantee::Default => "@default".into(),
         Grantee::Pattern(p) => p.clone(),
@@ -41,12 +41,12 @@ pub(crate) fn who_words(g: &Grantee) -> String {
 pub(crate) fn on_words(t: &Target) -> String {
     match t {
         Target::Device(d) => label(d),
-        Target::Group(n) => n.clone(),
+        Target::Group(n) => crate::access_target::group_label(n),
         Target::All => "every device".into(),
         Target::Default => "@default".into(),
         Target::Pattern(p) => p.clone(),
         Target::Service(d, s) => format!("{s} on {}", label(d)),
-        Target::ServiceGroup(n) => format!("services in {n}"),
+        Target::ServiceGroup(n) => format!("services in {}", crate::access_target::group_label(n)),
     }
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn grant_sentence(g: &Grant) -> String {
 pub(crate) fn who_json(g: &Grantee) -> Value {
     match g {
         Grantee::Device(d) => json!({"type": "device", "name": label(d), "key": filament_peerloop::access_store::device_id(d)}),
-        Grantee::Group(n) => json!({"type": "group", "name": n}),
+        Grantee::Group(n) => group_json(n),
         Grantee::All => json!({"type": "all"}),
         Grantee::Default => json!({"type": "default"}),
         Grantee::Pattern(p) => json!({"type": "pattern", "name": p}),
@@ -86,13 +86,20 @@ pub(crate) fn on_json(t: &Target) -> Value {
     use filament_peerloop::access_store::device_id;
     match t {
         Target::Device(d) => json!({"type": "device", "name": label(d), "key": device_id(d)}),
-        Target::Group(n) => json!({"type": "group", "name": n}),
+        Target::Group(n) => group_json(n),
         Target::All => json!({"type": "all"}),
         Target::Default => json!({"type": "default"}),
         Target::Pattern(p) => json!({"type": "pattern", "name": p}),
         Target::Service(d, s) => json!({"type": "service", "name": label(d), "key": device_id(d), "service": s}),
-        Target::ServiceGroup(n) => json!({"type": "service_group", "name": n}),
+        Target::ServiceGroup(n) => {
+            json!({"type": "service_group", "name": crate::access_target::group_label(n), "id": filament_peerloop::access_store::group_id(n)})
+        }
     }
+}
+
+/// A group selector: its id, and its name now (the names in dispute joined).
+fn group_json(g: &tunlion_objects::GroupId) -> Value {
+    json!({"type": "group", "name": crate::access_target::group_label(g), "id": filament_peerloop::access_store::group_id(g)})
 }
 
 /// Device names, sorted.
@@ -251,6 +258,7 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     let queued = queued_rows(&ps, &me)?;
     if json_out {
@@ -284,18 +292,19 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
             q["sentence"].as_str().unwrap_or_default()
         ));
     }
-    ui::say("  To end one:  tunlion revoke <name from the first column>");
+    ui::say("  To end one, revoke it by the name in the first column.");
     Ok(())
 }
 
-/// The names of the rules that name group `g`: by its name, or by a pattern
-/// its name matches.
-fn rules_naming(rows: &[RuleRow], g: &str) -> Vec<String> {
+/// The names of the rules that name group `g`: by its id, or by a pattern
+/// its settled name (`name`) matches.
+fn rules_naming(rows: &[RuleRow], g: &tunlion_objects::GroupId, name: Option<&str>) -> Vec<String> {
+    let by_pattern = |p: &str| name.is_some_and(|n| tunlion_access::selector::pattern_matches(p, n));
     let names_it = |who: Option<&Grantee>, on: Option<&Target>| {
         matches!(who, Some(Grantee::Group(n)) if n == g)
             || matches!(on, Some(Target::Group(n) | Target::ServiceGroup(n)) if n == g)
-            || matches!(who, Some(Grantee::Pattern(p)) if tunlion_access::selector::pattern_matches(p, g))
-            || matches!(on, Some(Target::Pattern(p)) if tunlion_access::selector::pattern_matches(p, g))
+            || matches!(who, Some(Grantee::Pattern(p)) if by_pattern(p))
+            || matches!(on, Some(Target::Pattern(p)) if by_pattern(p))
     };
     rows.iter()
         .filter(|r| r.state != "revoked" && (names_it(Some(&r.who), None) || names_it(None, Some(&r.on))))
@@ -309,6 +318,7 @@ pub(crate) fn groups_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let now = now_utc_secs();
     let (groups, default, all) = rules_view::group_rows(ps.store(), Some(&me), ps.local_state(), now);
     let rules = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
@@ -321,10 +331,27 @@ pub(crate) fn groups_cmd(json_out: bool) -> Result<()> {
             names(&g.members)
         }
     };
+    use filament_peerloop::access_store::GroupLabel;
+    let settled = |g: &rules_view::GroupRow| match &g.label {
+        Some(GroupLabel::Named(n)) => Some(n.clone()),
+        _ => None,
+    };
     if json_out {
         let mut out: Vec<Value> = groups
             .iter()
-            .map(|g| json!({"name": g.name, "kind": g.kind, "members": member_names(g), "rules": rules_naming(&rules, &g.name)}))
+            .map(|g| {
+                let mut v = json!({
+                    "id": filament_peerloop::access_store::group_id(&g.id),
+                    "name": settled(g),
+                    "kind": g.kind,
+                    "members": member_names(g),
+                    "rules": rules_naming(&rules, &g.id, settled(g).as_deref()),
+                });
+                if let Some(GroupLabel::Disputed(ns)) = &g.label {
+                    v["names"] = json!(ns);
+                }
+                v
+            })
             .collect();
         out.push(json!({"name": "@default", "kind": "devices", "computed": true, "members": names(&default)}));
         out.push(json!({"name": "@all", "kind": "devices", "computed": true, "members": names(&all)}));
@@ -333,21 +360,27 @@ pub(crate) fn groups_cmd(json_out: bool) -> Result<()> {
     }
     for g in &groups {
         let kind = if g.kind == "services" { " (services)" } else { "" };
-        let n = rules_naming(&rules, &g.name).len();
+        let n = rules_naming(&rules, &g.id, settled(g).as_deref()).len();
         let rules_line = match n {
             0 => String::new(),
             1 => "; 1 rule names it".into(),
             n => format!("; {n} rules name it"),
         };
-        ui::say(&format!("{}{kind}: {}{rules_line}", shown(&g.name), list_or_none(&member_names(g))));
+        let name = match &g.label {
+            Some(GroupLabel::Named(n)) => shown(n),
+            Some(GroupLabel::Disputed(ns)) => format!("{} (name in dispute: rename it to settle)", shown(&ns.join(" / "))),
+            None => crate::access_target::group_label(&g.id),
+        };
+        ui::say(&format!("{name}{kind}: {}{rules_line}", list_or_none(&member_names(g))));
     }
     ui::say(&format!("@default (devices in no group): {}", list_or_none(&names(&default))));
     ui::say(&format!("@all (every member): {}", list_or_none(&names(&all))));
     Ok(())
 }
 
-/// `tunlion group <g> add|remove <device>... [--preview]`: one owner-proof
-/// change for all the devices named.
+/// `tunlion group <g> add|remove <device>... [--preview]` and `tunlion group
+/// <g> rename <new>`: one owner-proof change. A group is made by its first
+/// member; it is named by its id, so a rename changes no rule.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn group_cmd(
     group: String,
@@ -358,59 +391,20 @@ pub(crate) async fn group_cmd(
     json_out: bool,
     yes: bool,
 ) -> Result<()> {
-    let group = crate::access_target::group_name(&group)?;
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
     let words = crate::access_target::Words::of(ps.store());
-    if words.service_groups.contains(&group) && !words.device_groups.contains(&group) {
-        bail_usage!("{group} is a group of services; a device is put in a group of devices");
-    }
-    if let Some(why) = crate::access_target::star_refusal(&devices, words.is_file, |w| crate::grant_cmd::known_word(ps.store(), w)) {
-        bail_usage!("{why}");
-    }
     let now = now_utc_secs();
-    let current = rules_view::device_groups(ps.store(), Some(&me), ps.local_state(), now);
-    let add = action == "add";
-    let mut keys: Vec<DeviceKey> = Vec::new();
-    for d in &devices {
-        let k = crate::access_target::resolve_device(d, ps.store())?;
-        let inside = current.get(&k).is_some_and(|g| g.contains(&group));
-        if add && inside {
-            bail_usage!("{} is already in {group}", label(&k));
-        }
-        if !add && !inside {
-            bail_usage!("{} is not in {group}", label(&k));
-        }
-        if !keys.contains(&k) {
-            keys.push(k);
-        }
-    }
-    let objects: Vec<Object> = keys
-        .iter()
-        .map(|d| {
-            if add {
-                Object::Tag { device: *d, group: group.clone(), at: now }
-            } else {
-                Object::Untag { device: *d, group: group.clone(), at: now }
-            }
-        })
-        .collect();
-    let who: Vec<String> = keys.iter().map(label).collect();
-    let sentence = shown(&format!(
-        "{} {} {group}",
-        who.join(", "),
-        match (add, keys.len()) {
-            (true, 1) => "joins",
-            (true, _) => "join",
-            (false, 1) => "leaves",
-            (false, _) => "leave",
-        }
-    ));
+    let (objects, sentence) = match action.as_str() {
+        "rename" => rename_plan(&ps, &me, &words, &group, &devices, now)?,
+        _ => member_plan(&ps, &me, &words, &group, action == "add", &devices, now)?,
+    };
     if preview {
         return print_preview(&ps, &me, &objects, &sentence, json_out);
     }
-    let action_word = if add { "group add" } else { "group remove" };
+    let action_word = format!("group {action}");
     if let Some(signed) = crate::grant_cmd::through_the_ceremony(
         &mut ps,
         objects,
@@ -418,7 +412,7 @@ pub(crate) async fn group_cmd(
         &auth,
         json_out,
         yes,
-        action_word,
+        &action_word,
         &sentence,
         vec![format!("{sentence}?"), "  A group change is a mesh change, so it needs owner proof.".into()],
         "  Sign it now?",
@@ -432,6 +426,111 @@ pub(crate) async fn group_cmd(
         }
     }
     Ok(())
+}
+
+/// The records that put `devices` in `group` (a `Tag` each, and the group's
+/// `GroupMake` when this makes it) or take them out (an `Untag` of each tag
+/// that holds it there, and of its join key's membership), with the sentence.
+fn member_plan(
+    ps: &PersistentAccessStore,
+    me: &DeviceKey,
+    words: &crate::access_target::Words,
+    group: &str,
+    add: bool,
+    devices: &[String],
+    now: u64,
+) -> Result<(Vec<Object>, String)> {
+    if let Some(why) = crate::access_target::star_refusal(devices, words.is_file, |w| crate::grant_cmd::known_word(ps.store(), w)) {
+        bail_usage!("{why}");
+    }
+    let gid = if add {
+        words.group_or_new(group)?
+    } else {
+        match filament_peerloop::access_store::parse_group_id(group) {
+            Some(id) => id,
+            None => match words.device_groups.get(&crate::access_target::group_name(group)?).map(Vec::as_slice) {
+                Some([one]) => *one,
+                Some([_, _, ..]) => {
+                    bail_usage!("two or more groups are named {}: name one as group:<id> (`tunlion groups`)", shown(group))
+                }
+                _ => bail_usage!("no group named {} here (`tunlion groups` lists them)", shown(group)),
+            },
+        }
+    };
+    let gname = match words.makes.borrow().first() {
+        Some(Object::GroupMake { name, .. }) => name.clone(),
+        _ => crate::access_target::group_label(&gid),
+    };
+    let current = rules_view::device_groups(ps.store(), Some(me), ps.local_state(), now);
+    let mut objects = words.makes.take();
+    let mut keys: Vec<DeviceKey> = Vec::new();
+    for d in devices {
+        let k = crate::access_target::resolve_device(d, ps.store())?;
+        if keys.contains(&k) {
+            continue;
+        }
+        let inside = current.get(&k).is_some_and(|g| g.contains(&gid));
+        if add {
+            if inside {
+                bail_usage!("{} is already in {}", label(&k), shown(&gname));
+            }
+            objects.push(Object::Tag { device: k, group: gid, nonce: crate::access_target::new_nonce() });
+        } else {
+            if !inside {
+                bail_usage!("{} is not in {}", label(&k), shown(&gname));
+            }
+            let (tags, key) = rules_view::because(ps.store(), Some(me), ps.local_state(), now, &k, &gid);
+            for n in tags {
+                objects.push(Object::Untag { device: k, group: gid, of: tunlion_objects::Ends::Tag(n) });
+            }
+            if key {
+                objects.push(Object::Untag { device: k, group: gid, of: tunlion_objects::Ends::Key });
+            }
+        }
+        keys.push(k);
+    }
+    let who: Vec<String> = keys.iter().map(label).collect();
+    let verb = match (add, keys.len()) {
+        (true, 1) => "joins",
+        (true, _) => "join",
+        (false, 1) => "leaves",
+        (false, _) => "leave",
+    };
+    Ok((objects, shown(&format!("{} {verb} {gname}", who.join(", ")))))
+}
+
+/// The rename of `group` to the one new name in `args`: one `GroupRename`
+/// replacing every record that names it now (so it also settles a
+/// dispute), with the sentence.
+fn rename_plan(
+    ps: &PersistentAccessStore,
+    me: &DeviceKey,
+    words: &crate::access_target::Words,
+    group: &str,
+    args: &[String],
+    now: u64,
+) -> Result<(Vec<Object>, String)> {
+    let [new] = args else { bail_usage!("rename takes one new name after the word rename") };
+    let new = crate::access_target::group_name(new)?;
+    let gid = match filament_peerloop::access_store::parse_group_id(group) {
+        Some(id) => id,
+        None => match words.device_groups.get(group).or_else(|| words.service_groups.get(group)).map(Vec::as_slice) {
+            Some([one]) => *one,
+            Some([_, _, ..]) => bail_usage!("two or more groups are named {}: name one as group:<id> (`tunlion groups`)", shown(group)),
+            _ => bail_usage!("no group named {} here (`tunlion groups` lists them)", shown(group)),
+        },
+    };
+    if words.device_groups.get(&new).or_else(|| words.service_groups.get(&new)).is_some_and(|ids| ids.iter().any(|g| *g != gid)) {
+        bail_usage!("another group is already named {}: pick a name no group has", shown(&new));
+    }
+    let book = rules_view::group_book(ps.store(), Some(me), ps.local_state(), now);
+    let Some((_, heads)) = book.get(&gid) else {
+        bail_usage!("{} has no name record to rename yet: a group is named when its first device is added to it", shown(group));
+    };
+    let mut prev = heads.clone();
+    prev.sort();
+    let old = crate::access_target::group_label(&gid);
+    Ok((vec![Object::GroupRename { group: gid, prev, name: new.clone() }], shown(&format!("{old} is renamed {new}"))))
 }
 
 /// The held never `name` (its name, or at least its first 6 characters)
@@ -512,10 +611,23 @@ mod tests {
             dev.insert(*n, k);
         }
         for (d, g) in [("mac", "laptops"), ("pixel", "laptops"), ("dovm", "servers"), ("build-1", "servers"), ("guest-ipad", "guests")] {
-            ps.insert_signed(&sign(Object::Tag { device: dev[d], group: g.into(), at: 1 })).unwrap();
+            ps.insert_signed(&sign(Object::Tag { device: dev[d], group: gid(g), nonce: nonce(d, g) })).unwrap();
+        }
+        for g in ["laptops", "servers", "guests"] {
+            ps.insert_signed(&sign(Object::GroupMake { group: gid(g), name: g.into() })).unwrap();
         }
         ps.record_heard(NOW).unwrap();
+        crate::access_target::set_group_labels(ps.store());
         Mesh { ps, sign, dev, dir }
+    }
+
+    fn gid(name: &str) -> tunlion_objects::GroupId {
+        tunlion_objects::test_group(name)
+    }
+
+    /// The nonce of the tag that put device `d` in group `g` in [`mesh`].
+    fn nonce(d: &str, g: &str) -> [u8; 16] {
+        tunlion_objects::test_group(&format!("{d}/{g}"))
     }
 
     impl Mesh {
@@ -544,9 +656,9 @@ mod tests {
     fn the_example_rules_do_what_their_sentences_say() {
         let _cfg = crate::tests::scratch_config_dir("rules-examples");
         let mut m = mesh("examples");
-        let all = m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group("servers".into()), until: None, intro: None, accounts: None }));
-        let never = m.add(Object::Never { who: Grantee::Group("guests".into()), verb: Verb::Shell, on: Target::Group("servers".into()) });
-        let files = m.add(Object::Grant(Grant { from: Grantee::Group("laptops".into()), verb: GrantVerb::Use(Verb::Files), target: Target::Default, until: None, intro: None, accounts: None }));
+        let all = m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group(tunlion_objects::test_group("servers")), until: None, intro: None, accounts: None }));
+        let never = m.add(Object::Never { who: Grantee::Group(tunlion_objects::test_group("guests")), verb: Verb::Shell, on: Target::Group(tunlion_objects::test_group("servers")) });
+        let files = m.add(Object::Grant(Grant { from: Grantee::Group(tunlion_objects::test_group("laptops")), verb: GrantVerb::Use(Verb::Files), target: Target::Default, until: None, intro: None, accounts: None }));
         // everyone may open a shell on servers, except guests (never)
         assert!(m.may("pop-os", AVerb::Shell, "dovm") && m.may("mac", AVerb::Shell, "build-1"));
         assert!(!m.may("guest-ipad", AVerb::Shell, "dovm"), "the never wins over the grant");
@@ -570,7 +682,7 @@ mod tests {
             assert!(v.get(k).is_some(), "{k} missing from {v}");
         }
         assert_eq!(v["who"], json!({"type": "all"}));
-        assert_eq!(v["on"], json!({"type": "group", "name": "servers"}));
+        assert_eq!(v["on"], json!({"type": "group", "name": "servers", "id": filament_peerloop::access_store::group_id(&gid("servers"))}));
         assert_eq!(v["state"], "counts");
         assert_eq!(v["overridden_by"], json!([hash_id(&never)]));
     }
@@ -584,7 +696,8 @@ mod tests {
         m.add(Object::Grant(Grant { from: Grantee::Pattern("web-*".into()), verb: GrantVerb::Use(Verb::Files), target: Target::Default, until: None, intro: None, accounts: None }));
         assert!(m.may("web-1", AVerb::Files, "pop-os"), "by device name");
         assert!(!m.may("mac", AVerb::Files, "pop-os"));
-        m.add(Object::Tag { device: m.dev["mac"], group: "web-admins".into(), at: 5 });
+        m.add(Object::GroupMake { group: gid("wa"), name: "web-admins".into() });
+        m.add(Object::Tag { device: m.dev["mac"], group: gid("wa"), nonce: nonce("mac", "wa") });
         assert!(m.may("mac", AVerb::Files, "pop-os"), "a group made later whose name matches");
     }
 
@@ -594,8 +707,8 @@ mod tests {
     fn a_group_change_moves_access_and_previews_it() {
         let _cfg = crate::tests::scratch_config_dir("rules-move");
         let mut m = mesh("move");
-        m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group("servers".into()), until: None, intro: None, accounts: None }));
-        let out = Object::Untag { device: m.dev["build-1"], group: "servers".into(), at: 9 };
+        m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group(tunlion_objects::test_group("servers")), until: None, intro: None, accounts: None }));
+        let out = Object::Untag { device: m.dev["build-1"], group: gid("servers"), of: tunlion_objects::Ends::Tag(nonce("build-1", "servers")) };
         let (gains, loses) = rules_view::preview(m.ps.store(), None, m.ps.local_state(), NOW, std::slice::from_ref(&out)).unwrap();
         assert!(gains.is_empty());
         assert!(loses.iter().any(|c| c.on == m.dev["build-1"] && c.device == m.dev["mac"] && c.verb == "shell"), "{loses:?}");
@@ -604,15 +717,143 @@ mod tests {
         m.add(out);
         assert!(!m.may("mac", AVerb::Shell, "build-1"), "out of servers, out of the rule");
         let (groups, default, all) = rules_view::group_rows(m.ps.store(), None, m.ps.local_state(), NOW);
-        assert_eq!(groups.iter().find(|g| g.name == "servers").unwrap().members, m.set(&["dovm"]));
+        assert_eq!(groups.iter().find(|g| g.id == gid("servers")).unwrap().members, m.set(&["dovm"]));
         assert!(default.contains(&m.dev["build-1"]), "in no group now: in @default");
         assert_eq!(all.len(), 8);
         // A grant's preview names who gains, and changes nothing.
-        let g = Object::Grant(Grant { from: Grantee::Group("laptops".into()), verb: GrantVerb::Use(Verb::Folders), target: Target::Device(m.dev["dovm"]), until: None, intro: None, accounts: None });
+        let g = Object::Grant(Grant { from: Grantee::Group(tunlion_objects::test_group("laptops")), verb: GrantVerb::Use(Verb::Folders), target: Target::Device(m.dev["dovm"]), until: None, intro: None, accounts: None });
         let (gains, loses) = rules_view::preview(m.ps.store(), None, m.ps.local_state(), NOW, &[g]).unwrap();
         assert_eq!(gains.iter().map(|c| c.device).collect::<BTreeSet<_>>(), m.set(&["mac", "pixel"]));
         assert!(loses.is_empty());
         assert!(!m.may("mac", AVerb::Folders, "dovm"), "a preview signs nothing");
+    }
+
+    /// `add --for device --group`: one signature enrols the device and puts
+    /// it in its groups; with no group it is the Enrol alone (in @default).
+    #[test]
+    fn a_device_added_with_groups_is_in_them_from_its_enrolment() {
+        let _cfg = crate::tests::scratch_config_dir("rules-join-groups");
+        let mut m = mesh("join");
+        let nas = key(40);
+        let enrol = Object::Enrol { device: nas, until: None, name: Some("nas".into()) };
+        let alone = crate::pair_cmd::enrol_with_groups(enrol.clone(), vec![], m.dev["mac"]);
+        assert_eq!(alone, enrol, "no group: the Enrol alone");
+        let records = vec![
+            Object::GroupMake { group: gid("home"), name: "home".into() },
+            Object::Tag { device: nas, group: gid("home"), nonce: nonce("nas", "home") },
+            Object::Tag { device: nas, group: gid("servers"), nonce: nonce("nas", "servers") },
+        ];
+        let both = crate::pair_cmd::enrol_with_groups(enrol, records, m.dev["mac"]);
+        assert!(matches!(&both, Object::Batch { items } if items.len() == 4), "{both:?}");
+        m.add(both);
+        let groups = rules_view::device_groups(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert_eq!(groups[&nas], [gid("home"), gid("servers")].into());
+        let (_, default, _) = rules_view::group_rows(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert!(!default.contains(&nas));
+    }
+
+    /// One queued change is named by its kind and body, the same in every
+    /// listing, and found by its name or its first characters.
+    #[test]
+    fn one_queued_change_is_named_and_found() {
+        use crate::owner_proof::{build_pending_entry, find_pending, pending_name};
+        let me = key(1);
+        let a = build_pending_entry(&Object::Tag { device: key(2), group: gid("servers"), nonce: [5; 16] }, me, None).unwrap();
+        let b = build_pending_entry(&Object::Untag { device: key(2), group: gid("servers"), of: tunlion_objects::Ends::Tag([5; 16]) }, me, None).unwrap();
+        assert_ne!(pending_name(&a), pending_name(&b));
+        assert_eq!(pending_name(&a), pending_name(&a.clone()));
+        let entries = vec![a.clone(), b.clone()];
+        assert_eq!(find_pending(&entries, &pending_name(&b)).unwrap(), 1);
+        assert_eq!(find_pending(&entries, &pending_name(&a)[..8]).unwrap(), 0);
+        assert!(find_pending(&entries, "abc").is_err(), "too short");
+        assert!(find_pending(&entries, "ffffffffff").is_err(), "no such change");
+    }
+
+    /// A refusal by a never names that never end to end: the target's
+    /// verdict, the frame it sends, the initiator's error, and the JSON
+    /// envelope's `error.rule`. A refusal for want of a grant names none.
+    #[test]
+    fn a_refusal_names_the_never_that_refused_it() {
+        let _cfg = crate::tests::scratch_config_dir("rules-refusal");
+        let mut m = mesh("refusal");
+        m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group(tunlion_objects::test_group("servers")), until: None, intro: None, accounts: None }));
+        let never = m.add(Object::Never { who: Grantee::Group(tunlion_objects::test_group("guests")), verb: Verb::Shell, on: Target::Group(tunlion_objects::test_group("servers")) });
+        let ask = Ask::Use(AVerb::Shell);
+        let v = filament_peerloop::access_gate::decide_in(m.ps.store(), m.ps.local_state(), &m.dev["dovm"], &m.dev["guest-ipad"], &ask, NOW);
+        assert!(!v.allowed);
+        assert_eq!(v.rule, Some(never), "the verdict names the never");
+        let frame = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", None).close_frame(3);
+        assert_eq!(frame["rule"], json!(hash_id(&never)));
+        let refused = filament_peerloop::refusal::Refused::from_close(&frame).unwrap();
+        assert_eq!(refused.rule.as_deref(), Some(hash_id(&never).as_str()));
+        let e = crate::access_ask::refused_from("shell", &crate::device_names::DeviceAddr::new("dovm"), &refused);
+        let env = crate::exit_codes::json_error(crate::exit_codes::ExitKind::Denied, &e.to_string(), None);
+        assert_eq!(env["error"]["rule"], json!(hash_id(&never)), "{env}");
+        // No grant, no never: the verdict names no rule.
+        let v = filament_peerloop::access_gate::decide_in(m.ps.store(), m.ps.local_state(), &m.dev["mac"], &m.dev["pop-os"], &ask, NOW);
+        assert!(!v.allowed);
+        assert_eq!(v.rule, None);
+    }
+
+    /// A rename keeps every rule's meaning: rules name the group by its id.
+    /// A pattern follows the name as it is now. Two renames of the same name
+    /// leave it in dispute, and a rename of both settles it; no clock decides.
+    #[test]
+    fn a_rename_keeps_every_rule_and_a_dispute_waits_for_a_rename() {
+        use filament_peerloop::access_store::GroupLabel;
+        let _cfg = crate::tests::scratch_config_dir("rules-rename");
+        let mut m = mesh("rename");
+        m.add(Object::Grant(Grant { from: Grantee::Group(gid("laptops")), verb: GrantVerb::Use(Verb::Folders), target: Target::Group(gid("servers")), until: None, intro: None, accounts: None }));
+        m.add(Object::Grant(Grant { from: Grantee::Pattern("serv*".into()), verb: GrantVerb::Use(Verb::Files), target: Target::Device(m.dev["mac"]), until: None, intro: None, accounts: None }));
+        assert!(m.may("mac", AVerb::Folders, "dovm") && m.may("dovm", AVerb::Files, "mac"));
+        let words = crate::access_target::Words::of(m.ps.store());
+        let (objs, sentence) = rename_plan(&m.ps, &m.dev["mac"], &words, "servers", &["hosts".into()], NOW).unwrap();
+        assert_eq!(sentence, "servers is renamed hosts");
+        for o in objs {
+            m.add(o);
+        }
+        assert!(m.may("mac", AVerb::Folders, "dovm"), "the rule naming the group still reaches it");
+        assert!(!m.may("dovm", AVerb::Files, "mac"), "the pattern follows the name now");
+        let book = rules_view::group_book(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert_eq!(book[&gid("servers")].0, GroupLabel::Named("hosts".into()));
+        // Two renames of the same record: a dispute, whatever order they arrived in.
+        let prev = book[&gid("servers")].1.clone();
+        m.add(Object::GroupRename { group: gid("servers"), prev: prev.clone(), name: "beta".into() });
+        m.add(Object::GroupRename { group: gid("servers"), prev, name: "alpha".into() });
+        let book = rules_view::group_book(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert_eq!(book[&gid("servers")].0, GroupLabel::Disputed(vec!["alpha".into(), "beta".into()]));
+        assert!(m.may("mac", AVerb::Folders, "dovm"), "a dispute changes no rule");
+        crate::access_target::set_group_labels(m.ps.store());
+        let words = crate::access_target::Words::of(m.ps.store());
+        let (objs, _) = rename_plan(&m.ps, &m.dev["mac"], &words, "alpha", &["hosts".into()], NOW).unwrap();
+        assert!(matches!(&objs[..], [Object::GroupRename { prev, .. }] if prev.len() == 2), "it replaces both");
+        for o in objs {
+            m.add(o);
+        }
+        let book = rules_view::group_book(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert_eq!(book[&gid("servers")].0, GroupLabel::Named("hosts".into()), "settled");
+        // A name another group has is refused.
+        let words = crate::access_target::Words::of(m.ps.store());
+        assert!(rename_plan(&m.ps, &m.dev["mac"], &words, "hosts", &["laptops".into()], NOW).is_err());
+    }
+
+    /// Removing a device ends exactly the tags that hold it there; a tag
+    /// added at the same time by another device stays (no clock decides).
+    #[test]
+    fn a_removal_ends_the_tags_it_names_and_no_other() {
+        let _cfg = crate::tests::scratch_config_dir("rules-untag");
+        let m = mesh("untag");
+        let words = crate::access_target::Words::of(m.ps.store());
+        let (objs, sentence) = member_plan(&m.ps, &m.dev["mac"], &words, "servers", false, &[device_id(&m.dev["dovm"])], NOW).unwrap();
+        assert!(sentence.ends_with("leaves servers"), "{sentence}");
+        assert_eq!(objs, vec![Object::Untag { device: m.dev["dovm"], group: gid("servers"), of: tunlion_objects::Ends::Tag(nonce("dovm", "servers")) }]);
+        let mut m = m;
+        m.add(Object::Tag { device: m.dev["dovm"], group: gid("servers"), nonce: [9; 16] });
+        for o in objs {
+            m.add(o);
+        }
+        let groups = rules_view::device_groups(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert!(groups[&m.dev["dovm"]].contains(&gid("servers")), "the concurrent tag stands");
     }
 
     /// A never on selectors is ended by an owner-proof revoke, never by a
@@ -621,8 +862,8 @@ mod tests {
     fn a_never_ends_with_an_owner_revoke_only() {
         let _cfg = crate::tests::scratch_config_dir("rules-revoke");
         let mut m = mesh("revoke");
-        m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group("servers".into()), until: None, intro: None, accounts: None }));
-        let never = m.add(Object::Never { who: Grantee::Group("guests".into()), verb: Verb::Shell, on: Target::Group("servers".into()) });
+        m.add(Object::Grant(Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Shell), target: Target::Group(tunlion_objects::test_group("servers")), until: None, intro: None, accounts: None }));
+        let never = m.add(Object::Never { who: Grantee::Group(tunlion_objects::test_group("guests")), verb: Verb::Shell, on: Target::Group(tunlion_objects::test_group("servers")) });
         assert!(!m.may("guest-ipad", AVerb::Shell, "dovm"));
         m.add(Object::Revoke { grant: never });
         assert!(m.may("guest-ipad", AVerb::Shell, "dovm"), "revoked with owner proof");
@@ -664,7 +905,8 @@ mod tests {
         use crate::access_target::{kind_refusal, parse_on, parse_who, Words};
         let _cfg = crate::tests::scratch_config_dir("rules-selectors");
         let mut m = mesh("selectors");
-        m.add(Object::SvcTag { device: m.dev["dovm"], service: "jellyfin".into(), group: "media".into() });
+        m.add(Object::GroupMake { group: gid("media"), name: "media".into() });
+        m.add(Object::SvcTag { device: m.dev["dovm"], service: "jellyfin".into(), group: gid("media") });
         let words = Words { is_file: |_| false, ..Words::of(m.ps.store()) };
         let st = m.ps.store();
         let me = m.dev["mac"];
@@ -673,23 +915,27 @@ mod tests {
             ("*", Grantee::All),
             ("@default", Grantee::Default),
             ("web-*", Grantee::Pattern("web-*".into())),
-            ("servers", Grantee::Group("servers".into())),
-            ("group:new", Grantee::Group("new".into())),
+            ("servers", Grantee::Group(tunlion_objects::test_group("servers"))),
+            ("group:servers", Grantee::Group(gid("servers"))),
         ] {
             assert_eq!(parse_who(w, st, &words).unwrap(), want, "{w}");
         }
-        for (w, want) in [("@all", Target::All), ("@default", Target::Default), ("*-db", Target::Pattern("*-db".into())), ("media", Target::ServiceGroup("media".into()))] {
+        for (w, want) in [("@all", Target::All), ("@default", Target::Default), ("*-db", Target::Pattern("*-db".into())), ("media", Target::ServiceGroup(tunlion_objects::test_group("media")))] {
             assert_eq!(parse_on(Some(w), me, st, &words).unwrap(), want, "{w}");
         }
+        // A group named for the first time is made by the command that names it.
+        let Grantee::Group(new) = parse_who("group:new", st, &words).unwrap() else { panic!("a group") };
+        assert!(matches!(words.makes.borrow().as_slice(), [Object::GroupMake { group, name }] if *group == new && name == "new"));
+        assert_eq!(parse_who("group:new", st, &words).unwrap(), Grantee::Group(new), "made once per command");
         assert!(parse_who("media", st, &words).unwrap_err().to_string().contains("group of services"));
         assert!(parse_who("@everyone", st, &words).is_err());
         assert!(parse_who("web*/x", st, &words).is_err());
         let e = parse_who("nosuch", st, &words).unwrap_err().to_string();
         assert!(e.contains("no device or group 'nosuch'") && e.contains("group:nosuch"), "{e}");
         assert!(crate::access_target::group_name("@mine").is_err());
-        assert!(kind_refusal(&GrantVerb::Use(Verb::Shell), &Target::ServiceGroup("media".into())).is_some());
-        assert!(kind_refusal(&GrantVerb::Connect, &Target::Group("servers".into())).is_some());
-        assert!(kind_refusal(&GrantVerb::Connect, &Target::ServiceGroup("media".into())).is_none());
+        assert!(kind_refusal(&GrantVerb::Use(Verb::Shell), &Target::ServiceGroup(tunlion_objects::test_group("media"))).is_some());
+        assert!(kind_refusal(&GrantVerb::Connect, &Target::Group(tunlion_objects::test_group("servers"))).is_some());
+        assert!(kind_refusal(&GrantVerb::Connect, &Target::ServiceGroup(tunlion_objects::test_group("media"))).is_none());
         let _ = device_id(&me);
     }
 }
