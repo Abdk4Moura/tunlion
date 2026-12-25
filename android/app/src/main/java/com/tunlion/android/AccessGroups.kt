@@ -40,7 +40,8 @@ import kotlinx.coroutines.launch
 
 /** The Groups screen: each named group, @default and @all; members, rules naming it, Add and Remove. */
 @Composable
-internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> Long = { System.currentTimeMillis() / 1000 },
+    onDevice: ((String) -> Unit)? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
     var picked by rememberSaveable { mutableStateOf(start) }
@@ -62,7 +63,7 @@ internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> L
                     data.groups.forEach { g -> AccessChip(g.name, selected = g.name == name) { picked = g.name } }
                     AccessChip("+ Create a group") { creating = true }
                 }
-                data.groups.firstOrNull { it.name == name }?.let { g -> GroupView(g, data, now(), onAdd = { adding = true },
+                data.groups.firstOrNull { it.name == name }?.let { g -> GroupView(g, data, now(), onDevice, onAdd = { adding = true },
                     onRemove = { dev -> change = AccessChange.GroupRemove(g.name, dev) }) }
             }
         }
@@ -79,7 +80,7 @@ internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> L
 }
 
 @Composable
-private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onAdd: () -> Unit, onRemove: (String) -> Unit) {
+private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onDevice: ((String) -> Unit)?, onAdd: () -> Unit, onRemove: (String) -> Unit) {
     val tl = LocalTl.current
     Column(Modifier.fillMaxWidth().testTag("group:${g.name}"), verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
@@ -96,7 +97,8 @@ private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onAdd: () -> 
             g.members.forEachIndexed { i, m ->
                 if (i > 0) Hairline()
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = Sp.s16), verticalAlignment = Alignment.CenterVertically) {
-                    Text(m, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f))
+                    val open = onDevice?.let { f -> Modifier.clickable(onClickLabel = "Open $m") { f(m) } } ?: Modifier
+                    Text(m, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f).then(open).padding(vertical = 12.dp))
                     if (!g.computed) QuietLink("Remove") { onRemove(m) }
                 }
             }

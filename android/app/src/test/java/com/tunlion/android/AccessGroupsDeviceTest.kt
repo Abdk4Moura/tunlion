@@ -68,4 +68,11 @@ class AccessGroupsDeviceTest {
         compose.onNodeWithText("servers").performClick(); settle()
         compose.onNodeWithText("read-only").assertDoesNotExist()
     }
+
+    @Test fun aMemberOpensItsDevice() {
+        var opened: String? = null
+        show { GroupsScreen(Core(), "servers", onDevice = { opened = it }) }
+        compose.onNodeWithText("dovm").performClick(); settle()
+        assertEquals("dovm", opened)
+    }
 }
