@@ -144,8 +144,16 @@ pub fn devices_in(o: &Object) -> Vec<DeviceKey> {
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
-        | Object::SvcTag { device, .. }
-        | Object::Never { device, .. } => out.push(*device),
+        | Object::Untag { device, .. }
+        | Object::SvcTag { device, .. } => out.push(*device),
+        Object::Never { who, on, .. } => {
+            if let Grantee::Device(d) = who {
+                out.push(*d);
+            }
+            if let Target::Device(d) = on {
+                out.push(*d);
+            }
+        }
         Object::Exception { device, subject, .. } => {
             out.push(*device);
             out.push(*subject);
@@ -216,6 +224,8 @@ pub fn grantee_words(g: &Grantee, names: &Names) -> String {
         Grantee::Group(n) => format!("devices in group {n}"),
         Grantee::All => "every member of your mesh".to_string(),
         Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
+        Grantee::Default => "devices in no group".to_string(),
+        Grantee::Pattern(p) => format!("devices and groups named {p}"),
     }
 }
 
@@ -227,6 +237,8 @@ pub fn target_words(t: &Target, names: &Names) -> String {
         Target::Group(n) => format!("devices in group {n}"),
         Target::Service(dk, s) => format!("{s} on {}", names.device(dk)),
         Target::ServiceGroup(n) => format!("services in group {n}"),
+        Target::Default => "your devices in no group".to_string(),
+        Target::Pattern(p) => format!("devices and groups named {p}"),
     }
 }
 
@@ -255,10 +267,11 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         Object::Enrol { device, until: u, .. } => format!("Make {} one of your devices, {}", d(device), until(*u)),
         Object::Remove { device } => format!("Remove {} from your mesh for good", d(device)),
         Object::Freeze { device } => format!("Freeze {}: its sessions close everywhere", d(device)),
-        Object::Tag { device, group } => format!("Put {} in group {group}", d(device)),
+        Object::Tag { device, group, .. } => format!("Put {} in group {group}", d(device)),
+        Object::Untag { device, group, .. } => format!("Take {} out of group {group}", d(device)),
         Object::SvcTag { device, service, group } => format!("Put {service} on {} in group {group}", d(device)),
-        Object::Never { device, verb } => {
-            format!("Never let anyone {} {}", verb_words(verb), d(device))
+        Object::Never { who, verb, on } => {
+            format!("Never let {} {} {}", grantee(who), verb_words(verb), target(on))
         }
         Object::Exception { device, subject, verb, until: u } => {
             format!("Let {} {} {}, {}", d(subject), verb_words(verb), d(device), until(*u))
@@ -315,6 +328,8 @@ pub fn describe_object_raw(obj: &Object) -> String {
             Grantee::Group(name) => format!("group:{name}"),
             Grantee::All => "everyone".to_string(),
             Grantee::Mesh(m) => format!("mesh:{}", short_hash(m)),
+            Grantee::Default => "@default".to_string(),
+            Grantee::Pattern(p) => p.clone(),
         }
     };
     let fmt_target = |t: &Target| -> String {
@@ -324,6 +339,8 @@ pub fn describe_object_raw(obj: &Object) -> String {
             Target::Group(name) => format!("group:{name}"),
             Target::Service(d, svc) => format!("{}/{svc}", short_dev(d)),
             Target::ServiceGroup(name) => format!("svcgroup:{name}"),
+            Target::Default => "@default".to_string(),
+            Target::Pattern(p) => p.clone(),
         }
     };
     let fmt_verb = |v: &GrantVerb| -> String {
@@ -364,7 +381,8 @@ pub fn describe_object_raw(obj: &Object) -> String {
         Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
         Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
-        Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
+        Object::Tag { device, group, .. } => format!("tag {} in {group}", short_dev(device)),
+        Object::Untag { device, group, .. } => format!("untag {} from {group}", short_dev(device)),
         Object::SvcTag { device, service, group } => {
             format!("tag service {}/{service} in {group}", short_dev(device))
         }
@@ -381,13 +399,18 @@ pub fn describe_object_raw(obj: &Object) -> String {
         // A revoke names a grant or an allowance by hash; the object alone
         // does not say which.
         Object::Revoke { grant } => format!("revoke grant or allowance {}", short_hash(grant)),
-        Object::Never { device, verb } => {
+        Object::Never { who, verb, on } => {
             let v = match verb {
                 Verb::Files => "files",
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!("never {v} on {}", device_id(device))
+            let on = match on {
+                // The full key: the person confirming compares it.
+                Target::Device(d) => device_id(d),
+                t => fmt_target(t),
+            };
+            format!("never {} {v} on {on}", fmt_grantee(who))
         }
         Object::Exception { device, subject, verb, until } => {
             let v = match verb {

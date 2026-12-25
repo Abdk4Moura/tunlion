@@ -1524,7 +1524,7 @@ pub mod serving {
         #[tokio::test]
         async fn the_never_switch_ends_a_running_sync() {
             let (result, landed, controls) = sync_after(None, |mesh, _, _| {
-                mesh.owner(tunlion_objects::Object::Never { device: ME, verb: tunlion_objects::Verb::Files });
+                mesh.owner(tunlion_objects::Object::Never { who: tunlion_objects::Grantee::All, verb: tunlion_objects::Verb::Files, on: tunlion_objects::Target::Device(ME) });
             })
             .await;
             assert_ended(result, landed, controls);

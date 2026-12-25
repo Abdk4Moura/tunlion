@@ -20,6 +20,7 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         device_groups: Default::default(),
+        names: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],

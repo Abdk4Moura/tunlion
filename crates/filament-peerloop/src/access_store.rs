@@ -599,23 +599,104 @@ fn world_after(
             .collect(),
         departure_window: crate::test_hooks::ephemeral_unheard_secs().min(i64::MAX as u64) as i64,
         device_groups,
+        names: BTreeMap::new(),
         listening: BTreeMap::new(),
         interfaces: BTreeMap::new(),
         overlays: Vec::new(),
         window: DEFAULT_FAIL_CLOSED_WINDOW,
     };
-    if !mesh_windows.is_empty() {
-        let probe = Engine::new(objects, local, &world, now.min(i64::MAX as u64) as i64);
-        if let Some(w) = mesh_windows
-            .into_iter()
-            .filter(|(signer, _)| probe.cred_ok(signer))
-            .map(|(_, w)| w.min(i64::MAX as u64) as i64)
-            .min()
-        {
-            world.window = w;
+    // A probe without names or the mesh's window: neither decides which
+    // credentials count, which is all it is asked.
+    let probe = Engine::new(objects, local, &world, now.min(i64::MAX as u64) as i64);
+    let window = mesh_windows
+        .into_iter()
+        .filter(|(signer, _)| probe.cred_ok(signer))
+        .map(|(_, w)| w.min(i64::MAX as u64) as i64)
+        .min();
+    let names = signed_names(store, &probe);
+    if let Some(w) = window {
+        world.window = w;
+    }
+    world.names = names;
+    world
+}
+
+/// The bridge of `store`, at the effective time, with `extra` added as if a
+/// live owner credential had signed them: what a preview of owner-proof
+/// changes decides from, before anything is signed. `None` when no owner
+/// credential counts here (nothing could sign them). The objects are
+/// converted exactly as held ones are.
+pub fn bridge_with(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+    extra: &[Object],
+) -> Option<(BridgeOutput, u64)> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let mut b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    if extra.is_empty() {
+        return Some((b, now));
+    }
+    let creds = credential_keys(store);
+    let signer = {
+        let e = b.engine(now);
+        creds.iter().find(|pk| e.cred_ok(&AccessSigner::Credential(cred_id(pk))))?.clone()
+    };
+    let accepted = BTreeSet::new();
+    let mut windows = Vec::new();
+    for o in extra {
+        let converted =
+            convert_object(store, o, &signer, &creds, &mut b.world.device_groups, &mut windows, &accepted, None)?;
+        b.objects.push(converted);
+    }
+    Some((b, now))
+}
+
+/// The owner-given name of each device, from the `Enrol`s and `Rename`s a live
+/// credential signed (at the top level or in a batch) and the names owned keys
+/// gave: what a name pattern in a rule matches. The rule of
+/// [`owner_given_names`], over signers that count in `engine`.
+fn signed_names(store: &Store, engine: &Engine) -> BTreeMap<String, String> {
+    let counts = |pk: &PublicKey| engine.cred_ok(&AccessSigner::Credential(cred_id(pk)));
+    let mut enrols = Vec::new();
+    let mut renames = Vec::new();
+    let mut devices = BTreeSet::new();
+    for (h, s) in store.iter() {
+        if !counts(&s.signer) {
+            continue;
+        }
+        let items: Vec<&Object> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| &i.object).collect(),
+            o => vec![o],
+        };
+        for o in items {
+            match o {
+                Object::Enrol { device, name, .. } => {
+                    devices.insert(*device);
+                    if let Some(n) = name {
+                        enrols.push((*h, *device, n.clone()));
+                    }
+                }
+                Object::Rename { device, name, at } => {
+                    devices.insert(*device);
+                    renames.push((*h, *device, name.clone(), *at));
+                }
+                _ => {}
+            }
         }
     }
-    world
+    let enrolled: Vec<DeviceKey> = devices.into_iter().collect();
+    let mut names = given_names(&enrolled, enrols, renames);
+    let owned: Vec<(DeviceKey, String, u64)> = store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, at, .. } => engine.owned_name(&device_id(device)).map(|n| (*device, n.clone(), *at)),
+            _ => None,
+        })
+        .collect();
+    owned_key_names(&mut names, owned, &BTreeSet::new());
+    names.into_iter().map(|(k, v)| (device_id(&k), v)).collect()
 }
 
 fn signer_for(pk: &PublicKey, kind: Kind, creds: &BTreeSet<PublicKey>) -> Option<AccessSigner> {
@@ -636,7 +717,7 @@ fn to_time(t: Option<Time>) -> i64 {
     t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(FOREVER)
 }
 
-fn convert_verb(v: Verb) -> AccessVerb {
+pub fn convert_verb(v: Verb) -> AccessVerb {
     match v {
         Verb::Files => AccessVerb::Files,
         Verb::Folders => AccessVerb::Folders,
@@ -648,12 +729,14 @@ fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
     AccessPrefix::new(p.addr(), p.len())
 }
 
-fn convert_grantee(g: &Grantee) -> AccessGrantee {
+pub fn convert_grantee(g: &Grantee) -> AccessGrantee {
     match g {
         Grantee::Device(dk) => AccessGrantee::Device(device_id(dk)),
         Grantee::Group(name) => AccessGrantee::Group(name.clone()),
         Grantee::All => AccessGrantee::All,
         Grantee::Mesh(h) => AccessGrantee::Mesh(hash_id(h)),
+        Grantee::Default => AccessGrantee::Default,
+        Grantee::Pattern(p) => AccessGrantee::Pattern(p.clone()),
     }
 }
 
@@ -664,13 +747,15 @@ fn convert_accounts(a: &tunlion_objects::Accounts) -> tunlion_access::Accounts {
     }
 }
 
-fn convert_target(t: &Target) -> AccessTarget {
+pub fn convert_target(t: &Target) -> AccessTarget {
     match t {
         Target::Device(dk) => AccessTarget::Device(device_id(dk)),
         Target::All => AccessTarget::All,
         Target::Group(name) => AccessTarget::Group(name.clone()),
         Target::Service(dk, svc) => AccessTarget::Service(device_id(dk), svc.clone()),
         Target::ServiceGroup(name) => AccessTarget::ServiceGroup(name.clone()),
+        Target::Default => AccessTarget::Default,
+        Target::Pattern(p) => AccessTarget::Pattern(p.clone()),
     }
 }
 
@@ -760,6 +845,15 @@ fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Op
     }
 }
 
+/// The never a revoke names: a held never, or a never item of a held batch
+/// (by its item name), as signed by its signer.
+fn resolve_never(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessObject> {
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Never { who, verb, on } = object else { return None };
+    let signer = signer_for(signer_pk, Kind::Never, creds)?;
+    Some(AccessObject::Never { who: convert_grantee(who), verb: convert_verb(*verb), on: convert_target(on), signer })
+}
+
 /// A redeem's proof under one auth key's public key: an Ed25519 check,
 /// made once per process for the same bytes. The answer is a fact about
 /// immutable inputs (the key, the signed message, the proof), and every
@@ -837,13 +931,13 @@ fn convert_object(
             freeze: resolve_freeze(store, freeze, creds)?,
             signer,
         }),
-        Object::Tag { device, group } => {
+        Object::Tag { device, group, at } => {
             device_groups.insert(group.clone());
-            Some(AccessObject::Tag {
-                device: device_id(device),
-                group: group.clone(),
-                signer,
-            })
+            Some(AccessObject::Tag { device: device_id(device), group: group.clone(), at: to_time(Some(*at)), signer })
+        }
+        Object::Untag { device, group, at } => {
+            device_groups.insert(group.clone());
+            Some(AccessObject::Untag { device: device_id(device), group: group.clone(), at: to_time(Some(*at)), signer })
         }
         Object::SvcTag { device, service, group } => Some(AccessObject::SvcTag {
             device: device_id(device),
@@ -874,13 +968,17 @@ fn convert_object(
         Object::Revoke { grant } => Some(AccessObject::Revoke {
             of: match resolve_grant(store, grant, creds) {
                 Some(g) => Revoked::Grant(g),
-                None => Revoked::Allowance(resolve_allowance(store, grant, creds)?),
+                None => match resolve_allowance(store, grant, creds) {
+                    Some(a) => Revoked::Allowance(a),
+                    None => Revoked::Never(Box::new(resolve_never(store, grant, creds)?)),
+                },
             },
             signer,
         }),
-        Object::Never { device, verb } => Some(AccessObject::Never {
-            device: device_id(device),
+        Object::Never { who, verb, on } => Some(AccessObject::Never {
+            who: convert_grantee(who),
             verb: convert_verb(*verb),
+            on: convert_target(on),
             signer,
         }),
         Object::Exception { device, subject, verb, until } => {
@@ -1075,7 +1173,7 @@ fn mesh_members_with_self(
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let member = |d: &DeviceKey| {
         let id = device_id(d);
-        engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_join(&id).is_some() && engine.in_mesh(&id)))
+        engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_until(&id).is_some() && engine.in_mesh(&id)))
     };
     if !member(me) {
         return (false, BTreeSet::new());
@@ -2071,6 +2169,8 @@ fn grantee_id(g: &Grantee) -> String {
         Grantee::Group(name) => format!("group:{name}"),
         Grantee::All => "all".into(),
         Grantee::Mesh(h) => format!("mesh:{}", hash_id(h)),
+        Grantee::Default => "@default".into(),
+        Grantee::Pattern(p) => format!("pattern:{p}"),
     }
 }
 
@@ -2081,6 +2181,8 @@ fn target_id(t: &Target) -> String {
         Target::Group(name) => format!("group:{name}"),
         Target::Service(d, service) => format!("service:{}:{service}", device_id(d)),
         Target::ServiceGroup(name) => format!("services:{name}"),
+        Target::Default => "@default".into(),
+        Target::Pattern(p) => format!("pattern:{p}"),
     }
 }
 
@@ -2613,7 +2715,7 @@ fn scope_by_engine(engine: &Engine, peer: &DeviceKey) -> GossipPeerScope {
     let pid = device_id(peer);
     if engine.owner_enrolled(&pid) {
         GossipPeerScope::OwnerEnrolled
-    } else if engine.key_join(&pid).is_some() && engine.in_mesh(&pid) {
+    } else if engine.key_until(&pid).is_some() && engine.in_mesh(&pid) {
         GossipPeerScope::KeyJoined(*peer)
     } else {
         GossipPeerScope::Outsider(*peer)
@@ -6492,7 +6594,7 @@ mod tests {
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into(), at: 0 }, 0x01)).unwrap();
             let shell = Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
@@ -6504,7 +6606,7 @@ mod tests {
             ps.insert_signed(&granted).unwrap();
             ps.insert_signed(&by_passkey(Object::Revoke { grant: granted.hash() }, 0x01)).unwrap();
             ps.insert_signed(&by_passkey(Object::Grant(Grant { verb: GrantVerb::Use(Verb::Files), ..shell }), 0x01)).unwrap();
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into() }, 0x05)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into(), at: 0 }, 0x05)).unwrap();
         }
         let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
 
@@ -6786,8 +6888,8 @@ mod tests {
         .unwrap();
         assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is a primary device");
         assert_eq!(shell(&ps), (true, Reason::Grant), "a primary device takes a shell grant like any device");
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into() })).unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into() })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into(), at: 0 })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into(), at: 0 })).unwrap();
         let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
         let engine = Engine::new(&b.objects, &b.local, &b.world, 2500);
         assert!(engine.target_has_owner_device(&tunlion_access::Target::All));
@@ -7065,10 +7167,10 @@ mod tests {
             .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None, name: None }))
             .unwrap();
         pstore
-            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: mac_dev, group: "laptops".into() }))
+            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: mac_dev, group: "laptops".into(), at: 0 }))
             .unwrap();
         pstore
-            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: srv_dev, group: "servers".into() }))
+            .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: srv_dev, group: "servers".into(), at: 0 }))
             .unwrap();
 
         let shell_grant = sign_phrase(
@@ -7184,7 +7286,7 @@ mod tests {
 
         // Never blocks shell, then an allowance overrides it until its end.
         pstore
-            .insert_signed(&sign_phrase(&phrase, Object::Never { device: srv_dev, verb: Verb::Shell }))
+            .insert_signed(&sign_phrase(&phrase, Object::Never { who: tunlion_objects::Grantee::All, verb: Verb::Shell, on: tunlion_objects::Target::Device(srv_dev) }))
             .unwrap();
         let b2 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
         let eng2 = Engine::new(&b2.objects, &b2.local, &b2.world, 2500);
@@ -8861,7 +8963,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: a_dev, group: "servers".into() }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: a_dev, group: "servers".into(), at: 0 }))
             .unwrap();
         ps.insert_signed(&sign_ed(&a_kp, Object::Pair { subject: outsider_dev, until: Some(9000), introduced_by: None }))
             .unwrap();
@@ -8961,7 +9063,7 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "ci".into() } },
+                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "ci".into(), at: 0 } },
                     BatchItem { queued_by: a_dev, object: Object::Revoke { grant: missing_grant } },
                 ],
             },
@@ -8991,7 +9093,7 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "late-ci".into() } },
+                    BatchItem { queued_by: a_dev, object: Object::Tag { device: a_dev, group: "late-ci".into(), at: 0 } },
                     BatchItem { queued_by: a_dev, object: Object::Revoke { grant: grant_hash } },
                 ],
             },
@@ -9756,7 +9858,7 @@ mod tests {
             &phrase,
             Object::Batch {
                 items: vec![
-                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: "laptops".into() } },
+                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: "laptops".into(), at: 0 } },
                     BatchItem { queued_by: srv, object: Object::Grant(shell.clone()) },
                 ],
             },
@@ -9777,7 +9879,7 @@ mod tests {
             Object::Batch {
                 items: vec![
                     BatchItem { queued_by: phone, object: Object::Freeze { device: mac } },
-                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: "x".into() } },
+                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: "x".into(), at: 0 } },
                 ],
             },
         );

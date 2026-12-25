@@ -719,7 +719,7 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
                 subtitle: String::new(),
             })
         }
-        Object::Never { device, verb } => Some(OwnerPrompt {
+        Object::Never { who: Grantee::All, verb, on: Target::Device(device) } => Some(OwnerPrompt {
             title: format!(
                 "Never let anyone use {} on {}",
                 match verb {
@@ -1643,7 +1643,7 @@ mod tests {
         assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
         assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Never let anyone use a shell on"));
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
-        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { device, .. } if *device == laptop)));
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { on: Target::Device(device), .. } if *device == laptop)));
 
         // revoke: a grant the owner signed, named by the start of its name.
         let sk = phrase.signing_key();

@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 47);
+    assert_eq!(objs.len(), 51);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -133,7 +133,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
         sign_as(Object::Enrol { device: dvps, until: None, name: None }, 1),
-        sign_as(Object::Tag { device: dvps, group: "laptops".into() }, 1),
+        sign_as(Object::Tag { device: dvps, group: "laptops".into(), at: 0 }, 1),
         sign_as(
             Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
             11,
@@ -462,6 +462,8 @@ fn parse_grantee(v: &Json) -> Grantee {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
+        "default" => Grantee::Default,
+        "pattern" => Grantee::Pattern(a[1].as_str().unwrap().to_string()),
         "mesh" => {
             let name = a[1].as_str().unwrap();
             match OWN_MESH.with(|m| m.get()) {
@@ -484,6 +486,8 @@ fn parse_target(v: &Json) -> Target {
             a[2].as_str().unwrap().to_string(),
         ),
         "svcgroup" => Target::ServiceGroup(a[1].as_str().unwrap().to_string()),
+        "default" => Target::Default,
+        "pattern" => Target::Pattern(a[1].as_str().unwrap().to_string()),
         other => panic!("unexpected target {other}"),
     }
 }
@@ -558,10 +562,12 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             Object::CredRm { key: target_pk, keep }
         }
         "mesh" => Object::Mesh { window: 24, until: Some(a[1].as_u64().unwrap()) },
+        // The model's NAMES: each of the cast is named by the owner as itself
+        // (what a name pattern matches besides group names).
         "enrol" => Object::Enrol {
             device: model_device_key(a[1].as_str().unwrap()),
             until: Some(a[2].as_u64().unwrap()),
-            name: None,
+            name: Some(a[1].as_str().unwrap().to_string()),
         },
         "remove" => Object::Remove { device: model_device_key(a[1].as_str().unwrap()) },
         "freeze" => Object::Freeze { device: model_device_key(a[1].as_str().unwrap()) },
@@ -572,6 +578,12 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
         "tag" => Object::Tag {
             device: model_device_key(a[1].as_str().unwrap()),
             group: a[2].as_str().unwrap().to_string(),
+            at: a[3].as_u64().unwrap(),
+        },
+        "untag" => Object::Untag {
+            device: model_device_key(a[1].as_str().unwrap()),
+            group: a[2].as_str().unwrap().to_string(),
+            at: a[3].as_u64().unwrap(),
         },
         "svctag" => Object::SvcTag {
             device: model_device_key(a[1].as_str().unwrap()),
@@ -610,8 +622,9 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             Object::Revoke { grant: inner.hash() }
         }
         "never" => Object::Never {
-            device: model_device_key(a[1].as_str().unwrap()),
+            who: parse_grantee(&a[1]),
             verb: parse_obj_verb(a[2].as_str().unwrap()),
+            on: parse_target(&a[3]),
         },
         "exception" => Object::Exception {
             device: model_device_key(a[1].as_str().unwrap()),
@@ -868,11 +881,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 582, "expected all 582 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 43, "expected 43 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 757, "expected all 757 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 38, "expected 38 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 39, "expected 39 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 154, "expected 154 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

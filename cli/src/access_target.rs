@@ -26,8 +26,8 @@ pub(crate) fn store_devices(store: &Store) -> BTreeSet<DeviceKey> {
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
+        | Object::Untag { device, .. }
         | Object::SvcTag { device, .. }
-        | Object::Never { device, .. }
         | Object::Redeem { device, .. }
         | Object::Left { device, .. } => {
             out.insert(*device);
@@ -209,28 +209,156 @@ pub(crate) fn prompt_name(s: &str) -> String {
     out
 }
 
-/// Who a grant is from: `everyone` (or `all`), `group:<name>`, `mesh:<hex>`,
-/// or a device.
-pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
+/// What a rule's selector words are read against: the groups the store's
+/// records name, by kind, and whether a word is a file in this directory.
+pub(crate) struct Words {
+    pub(crate) device_groups: BTreeSet<String>,
+    pub(crate) service_groups: BTreeSet<String>,
+    pub(crate) is_file: fn(&str) -> bool,
+}
+
+impl Words {
+    pub(crate) fn of(store: &Store) -> Words {
+        let (device_groups, service_groups) = filament_peerloop::rules_view::group_kinds(store);
+        Words { device_groups, service_groups, is_file: file_here }
+    }
+}
+
+/// Is `w` the name of a file or directory in the current directory (what an
+/// unquoted `*` expands to)?
+pub(crate) fn file_here(w: &str) -> bool {
+    !w.is_empty() && !w.contains('/') && std::path::Path::new(w).symlink_metadata().is_ok()
+}
+
+/// The refusal for words a shell made of an unquoted `*`: every word is a
+/// file here and none names a device or a group. `None` when they are not
+/// that. Pure but for `is_file` and `known`.
+pub(crate) fn star_refusal(words: &[String], is_file: impl Fn(&str) -> bool, known: impl Fn(&str) -> bool) -> Option<String> {
+    if words.is_empty() || !words.iter().all(|w| is_file(w) && !known(w)) {
+        return None;
+    }
+    let shown: Vec<String> = words.iter().take(3).map(|w| shown(w)).collect();
+    let more = if words.len() > 3 { ", ..." } else { "" };
+    Some(format!(
+        "your shell turned an unquoted * into the file names here ({}{more}): write '*' in quotes, or @all",
+        shown.join(", ")
+    ))
+}
+
+/// Is `g` a name a group may have: 1 to 64 characters, no space, and none of
+/// `@` first (tunlion's computed sets), `*` (patterns), `:` or `/`.
+pub(crate) fn group_name(g: &str) -> Result<String> {
+    let g = g.trim();
+    if g.starts_with('@') {
+        bail_usage!("'{}': names starting with @ are the sets tunlion computes (@all, @default); a group's name never starts with @", shown(g));
+    }
+    if g.is_empty() || g.len() > 64 || g.chars().any(|c| c.is_whitespace() || matches!(c, '*' | ':' | '/')) {
+        bail_usage!("invalid group name '{}': up to 64 characters, no spaces, no * : or /", shown(g));
+    }
+    Ok(g.to_string())
+}
+
+/// A word naming a computed set or a pattern, read the same on both sides.
+enum Common {
+    All,
+    Default,
+    Pattern(String),
+}
+
+fn common(t: &str) -> Result<Option<Common>> {
+    if t == "*" || t == "@all" || t.eq_ignore_ascii_case("everyone") || t.eq_ignore_ascii_case("all") {
+        return Ok(Some(Common::All));
+    }
+    if t == "@default" {
+        return Ok(Some(Common::Default));
+    }
+    if t.starts_with('@') {
+        bail_usage!("'{}' is not a set tunlion computes: write @all (or '*') or @default", shown(t));
+    }
+    if t.contains('*') {
+        if !tunlion_objects::pattern_ok(t) {
+            bail_usage!("'{}' is not a pattern: letters, digits, - _ . and * (any run of characters), at most 64", shown(t));
+        }
+        return Ok(Some(Common::Pattern(t.to_string())));
+    }
+    Ok(None)
+}
+
+/// A bare name: a device, a group of devices or a group of services, or
+/// none. A name that is a device and a group is refused: `group:<name>` says
+/// which.
+enum Bare {
+    Device(DeviceKey),
+    Group(String),
+    Services(String),
+}
+
+fn bare(t: &str, store: &Store, words: &Words) -> Result<Bare> {
+    let dgroup = words.device_groups.contains(t);
+    let sgroup = words.service_groups.contains(t) && !dgroup;
+    match resolve_device(t, store) {
+        Ok(_) if dgroup || sgroup => bail_usage!(
+            "'{}' is both a device and a group: write group:{} for the group, or the device's key",
+            shown(t),
+            shown(t)
+        ),
+        Ok(d) => Ok(Bare::Device(d)),
+        Err(_) if dgroup => Ok(Bare::Group(t.to_string())),
+        Err(_) if sgroup => Ok(Bare::Services(t.to_string())),
+        Err(e) => {
+            if let Some(why) = star_refusal(&[t.to_string()], words.is_file, |_| false) {
+                bail_usage!("{why}");
+            }
+            if e.to_string().starts_with("no device") {
+                bail_usage!(
+                    "no device or group '{}' here: use a name you gave a device, a group's name (group:{} for a group with no members yet), @all or @default",
+                    shown(t),
+                    shown(t)
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Who a rule is about: a device, a group (`group:<name>` for one with no
+/// members yet), `@all` or `*` (`everyone` too), `@default`, a pattern, or
+/// `mesh:<hex>`. A group of services is refused: who is always devices.
+pub(crate) fn parse_who(input: &str, store: &Store, words: &Words) -> Result<Grantee> {
     let t = input.trim();
-    if t.eq_ignore_ascii_case("everyone") || t.eq_ignore_ascii_case("all") {
-        return Ok(Grantee::All);
+    match common(t)? {
+        Some(Common::All) => return Ok(Grantee::All),
+        Some(Common::Default) => return Ok(Grantee::Default),
+        Some(Common::Pattern(p)) => return Ok(Grantee::Pattern(p)),
+        None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
-        return Ok(Grantee::Group(group_name(g)?));
+        let g = group_name(g)?;
+        if words.service_groups.contains(&g) && !words.device_groups.contains(&g) {
+            bail_usage!("{g} is a group of services; who a rule is about is always devices");
+        }
+        return Ok(Grantee::Group(g));
     }
     if let Some(m) = t.strip_prefix("mesh:") {
         return Ok(Grantee::Mesh(crate::owner_proof::decode_hex_32(m, "mesh id")?));
     }
-    Ok(Grantee::Device(resolve_device(t, store)?))
+    match bare(t, store, words)? {
+        Bare::Device(d) => Ok(Grantee::Device(d)),
+        Bare::Group(g) => Ok(Grantee::Group(g)),
+        Bare::Services(g) => bail_usage!("{g} is a group of services; who a rule is about is always devices"),
+    }
 }
 
-/// What a grant is on: `all`, `group:<name>`, `svcgroup:<name>`,
-/// `<device>/<service>`, or a device. `None` is this device.
-pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Store) -> Result<Target> {
+/// What a rule is on: a device, `<device>/<service>`, a group, a group of
+/// services (`svcgroup:<name>`, or its bare name), `@all` or `*`,
+/// `@default`, or a pattern. `None` is this device.
+pub(crate) fn parse_on(input: Option<&str>, self_dev: DeviceKey, store: &Store, words: &Words) -> Result<Target> {
     let Some(t) = input.map(str::trim) else { return Ok(Target::Device(self_dev)) };
-    if t.eq_ignore_ascii_case("all") {
-        return Ok(Target::All);
+    match common(t)? {
+        Some(Common::All) => return Ok(Target::All),
+        Some(Common::Default) => return Ok(Target::Default),
+        Some(Common::Pattern(p)) => return Ok(Target::Pattern(p)),
+        None => {}
     }
     if let Some(g) = t.strip_prefix("group:") {
         return Ok(Target::Group(group_name(g)?));
@@ -244,15 +372,38 @@ pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Sto
         }
         return Ok(Target::Service(resolve_device(dev, store)?, svc.to_string()));
     }
-    Ok(Target::Device(resolve_device(t, store)?))
+    Ok(match bare(t, store, words)? {
+        Bare::Device(d) => Target::Device(d),
+        Bare::Group(g) => Target::Group(g),
+        Bare::Services(g) => Target::ServiceGroup(g),
+    })
 }
 
-fn group_name(g: &str) -> Result<String> {
-    let g = g.trim();
-    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) {
-        bail_usage!("invalid group name '{g}'");
+/// A rule's kinds must agree (typed groups): a service or a group of
+/// services takes only `connect`, and connect is only to services (one
+/// device's, a group of them, or a device's published ones). `None` when they
+/// agree, else the sentence. Pure.
+pub(crate) fn kind_refusal(verb: &tunlion_objects::GrantVerb, on: &Target) -> Option<String> {
+    use tunlion_objects::GrantVerb;
+    match (verb, on) {
+        (GrantVerb::Connect, Target::Service(..) | Target::ServiceGroup(_) | Target::Device(_)) => None,
+        (GrantVerb::Connect, _) => Some(
+            "connect is to a service: --on <device>/<service>, a device, or a group of services (svcgroup:<name>)".into(),
+        ),
+        (_, Target::ServiceGroup(g)) => Some(format!("{g} is a group of services: only connect is granted on it")),
+        (GrantVerb::Use(_), Target::Service(..)) => Some("a service takes connect, not files, folders or shell".into()),
+        _ => None,
     }
-    Ok(g.to_string())
+}
+
+/// Who a grant is from, as [`parse_who`] reads it.
+pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
+    parse_who(input, store, &Words::of(store))
+}
+
+/// What a grant is on, as [`parse_on`] reads it. `None` is this device.
+pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Store) -> Result<Target> {
+    parse_on(input, self_dev, store, &Words::of(store))
 }
 
 /// Whether a grant on `target` is this device's own to sign (device layer):

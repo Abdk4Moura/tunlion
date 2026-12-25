@@ -82,6 +82,8 @@ fn grantee_text(g: &Grantee) -> String {
         Grantee::Group(n) => format!("group {n}"),
         Grantee::All => "everyone".into(),
         Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
+        Grantee::Default => "@default".into(),
+        Grantee::Pattern(p) => p.clone(),
     }
 }
 
@@ -92,6 +94,8 @@ fn target_text(t: &Target) -> String {
         Target::Group(n) => format!("group {n}"),
         Target::Service(d, s) => format!("{}/{s}", label(d)),
         Target::ServiceGroup(n) => format!("services in {n}"),
+        Target::Default => "@default".into(),
+        Target::Pattern(p) => p.clone(),
     }
 }
 
@@ -143,6 +147,8 @@ pub(crate) fn owner_shell_warning(
         Grantee::Group(n) => format!("every device in group {n}"),
         Grantee::All => "every device".into(),
         Grantee::Mesh(_) => "every device in that mesh".into(),
+        Grantee::Default => "every device in no group".into(),
+        Grantee::Pattern(p) => format!("every device matching {p}"),
     };
     let (on, account) = match &g.target {
         // On this device, who may, then the owner's words on what a shell
@@ -154,6 +160,8 @@ pub(crate) fn owner_shell_warning(
         Target::Device(t) => (named(t, "that primary device"), "its user"),
         Target::All => ("primary devices".to_string(), "their users"),
         Target::Group(n) => (format!("primary devices in group {n}"), "their users"),
+        Target::Default => ("primary devices in no group".to_string(), "their users"),
+        Target::Pattern(p) => (format!("primary devices matching {p}"), "their users"),
         _ => return None,
     };
     // "may" carries the conditionality: another rule (a freeze, a never switch,
@@ -173,10 +181,8 @@ fn owner_enrolled_here(ps: &PersistentAccessStore, me: &DeviceKey, d: &DeviceKey
 /// Whether the grant target covers an owner device, as the engine sees it now.
 fn covers_owner_device(ps: &PersistentAccessStore, me: &DeviceKey, target: &Target) -> bool {
     let target = match target {
-        Target::Device(d) => tunlion_access::Target::Device(device_id(d)),
-        Target::All => tunlion_access::Target::All,
-        Target::Group(g) => tunlion_access::Target::Group(g.clone()),
-        _ => return false,
+        Target::Service(..) | Target::ServiceGroup(_) => return false,
+        t => filament_peerloop::access_store::convert_target(t),
     };
     let now = now_utc_secs();
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
@@ -194,12 +200,52 @@ fn self_dev() -> Result<DeviceKey> {
     crate::overlay::overlay_pubkey_bytes()
 }
 
-/// `tunlion grant <from> <verb> [--on <target>] [--until <when>]`.
+/// The words a rule command was given, before anything reads them as a
+/// selector: `who verb` plus any `more` a shell made of an unquoted `*`
+/// (on either side). Returns (who, verb), or the refusal that says to quote
+/// it. Pure but for `is_file` and `known`.
+pub(crate) fn rule_words(
+    who: String,
+    verb: String,
+    more: Vec<String>,
+    on: Option<&str>,
+    is_file: impl Fn(&str) -> bool,
+    known: impl Fn(&str) -> bool,
+) -> Result<(String, String)> {
+    if more.is_empty() {
+        return Ok((who, verb));
+    }
+    // `--on *`: the first file went to --on, the rest arrived after the verb.
+    if let Some(o) = on {
+        let side: Vec<String> = std::iter::once(o.to_string()).chain(more.iter().cloned()).collect();
+        if let Some(why) = crate::access_target::star_refusal(&side, &is_file, &known) {
+            bail_usage!("{why}");
+        }
+    }
+    let mut words = vec![who, verb];
+    words.extend(more);
+    let verb = words.pop().unwrap_or_default();
+    if let Some(why) = crate::access_target::star_refusal(&words, &is_file, &known) {
+        bail_usage!("{why}");
+    }
+    bail_usage!("a rule takes one <who> and one <verb>; got {} words before {verb}: quote a pattern such as 'web-*'", words.len())
+}
+
+/// Is `w` a device or a group this store knows (so not a shell's file name)?
+pub(crate) fn known_word(store: &tunlion_objects::Store, w: &str) -> bool {
+    let words = crate::access_target::Words::of(store);
+    words.device_groups.contains(w) || words.service_groups.contains(w) || resolve_device(w, store).is_ok()
+}
+
+/// `tunlion grant <who> <verb> [--on <what>] [--until <when>] [--preview]`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn grant_cmd(
     from: String,
     verb: String,
+    more: Vec<String>,
     on: Option<String>,
     until: Option<String>,
+    preview: bool,
     auth: OwnerAuthArgs,
     json_out: bool,
     yes: bool,
@@ -207,11 +253,12 @@ pub(crate) async fn grant_cmd(
     // What can be checked without any state is checked first: a bad verb or
     // end is a usage error (exit 2) on any device.
     let now = now_utc_secs();
-    let verb = parse_grant_verb(&verb)?;
-    let until = grant_until(until.as_deref(), now)?;
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let (from, verb) = rule_words(from, verb, more, on.as_deref(), crate::access_target::file_here, |w| known_word(ps.store(), w))?;
+    let verb = parse_grant_verb(&verb)?;
+    let until = grant_until(until.as_deref(), now)?;
     let (accounts_spec, on_target) = split_on(on.as_deref());
     let from_g = parse_grantee(&from, ps.store())?;
     let accounts = match accounts_spec {
@@ -243,6 +290,12 @@ pub(crate) async fn grant_cmd(
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");
     }
+    if let Some(why) = crate::access_target::kind_refusal(&grant.verb, &grant.target) {
+        bail_usage!("{why}");
+    }
+    if preview {
+        return crate::rules_cmd::print_preview(&ps, &me, &[Object::Grant(grant.clone())], &crate::rules_cmd::grant_sentence(&grant), json_out);
+    }
     let device_layer = is_device_layer(&grant.target, &me);
     let queued_enrols = queued_enrolments(&config_dir)?;
     attach_intro(&mut grant, ps.store(), ps.local_state(), me, device_layer, &queued_enrols, now)?;
@@ -257,7 +310,7 @@ pub(crate) async fn grant_cmd(
     }
     if let Some(signed) = through_the_ceremony(
         &mut ps,
-        object,
+        vec![object],
         me,
         &auth,
         json_out,
@@ -350,9 +403,9 @@ pub(crate) fn attach_intro(
 /// consent (the screen's question), then the ceremony signs, queues or prints
 /// the challenge. `Ok(None)`: the challenge was printed and nothing signed.
 #[allow(clippy::too_many_arguments)]
-async fn through_the_ceremony(
+pub(crate) async fn through_the_ceremony(
     ps: &mut filament_peerloop::access_store::PersistentAccessStore,
-    object: Object,
+    objects: Vec<Object>,
     me: DeviceKey,
     auth: &OwnerAuthArgs,
     json_out: bool,
@@ -365,7 +418,7 @@ async fn through_the_ceremony(
     use crate::owner_ceremony::{Ceremony, Entry, Outcome, Screen};
     let c = Ceremony::begin(json_out, yes, auth)?;
     c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: true })?;
-    match c.finish(ps, std::slice::from_ref(&object), me, auth, json_out, true).await? {
+    match c.finish(ps, &objects, me, auth, json_out, true).await? {
         Outcome::Challenged => Ok(None),
         Outcome::Queued { added, count, review } => {
             report_queued(action, text, added, count, review, json_out)?;
@@ -488,7 +541,33 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
-    let row = find_grant(&rows, &grant)?.clone();
+    let row = match find_grant(&rows, &grant) {
+        Ok(r) => r.clone(),
+        // Not a grant: a never, which only owner proof ends.
+        Err(e) => match crate::rules_cmd::find_never(&ps, &me, &grant)? {
+            Some((name, text)) => {
+                let object = Object::Revoke { grant: name };
+                if let Some(signed) = through_the_ceremony(
+                    &mut ps,
+                    vec![object],
+                    me,
+                    &auth,
+                    json_out,
+                    yes,
+                    "revoke",
+                    &text,
+                    vec![format!("Revoke: {text}?")],
+                    "  Sign the revoke with owner proof?",
+                )
+                .await?
+                {
+                    report_signed("revoke", &text, signed.hash(), "owner proof", json_out)?;
+                }
+                return Ok(());
+            }
+            None => return Err(e),
+        },
+    };
     if let Some(msg) = revoke_refusal(&row) {
         return Err(err(ExitKind::Denied, msg));
     }
@@ -500,7 +579,7 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
     }
     if let Some(signed) = through_the_ceremony(
         &mut ps,
-        object,
+        vec![object],
         me,
         &auth,
         json_out,
@@ -525,12 +604,17 @@ fn verb_name(v: Verb) -> &'static str {
     }
 }
 
-/// `tunlion never <device> <verb> [--off]`: on this device, its own switch;
-/// on another, a remote never (owner proof, on only).
+/// `tunlion never <who> <verb> [--on <what>] [--off] [--preview]`. `never
+/// @all <verb>` on this device is its own local switch (`--off` turns it
+/// off); every other never is signed with owner proof and ended by `revoke`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn never_cmd(
-    device: String,
+    who: String,
     verb: String,
+    more: Vec<String>,
+    on: Option<String>,
     off: bool,
+    preview: bool,
     auth: OwnerAuthArgs,
     json_out: bool,
     yes: bool,
@@ -538,10 +622,21 @@ pub(crate) async fn never_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let dev = resolve_device(&device, ps.store())?;
+    let (who, verb) = rule_words(who, verb, more, on.as_deref(), crate::access_target::file_here, |w| known_word(ps.store(), w))?;
     let v = parse_use_verb(&verb)?;
     let name = verb_name(v);
-    if dev == me {
+    let words = crate::access_target::Words::of(ps.store());
+    let who = crate::access_target::parse_who(&who, ps.store(), &words)?;
+    let on = crate::access_target::parse_on(on.as_deref(), me, ps.store(), &words)?;
+    if matches!(on, Target::Service(..) | Target::ServiceGroup(_)) {
+        bail_usage!("a never is on devices (a device, a group, @all, @default or a pattern), not on a service");
+    }
+    let object = Object::Never { who: who.clone(), verb: v, on: on.clone() };
+    let text = crate::rules_cmd::rule_sentence(crate::rules_cmd::Kind::Never, &who, name, &on);
+    if preview {
+        return crate::rules_cmd::print_preview(&ps, &me, std::slice::from_ref(&object), &text, json_out);
+    }
+    if on == Target::Device(me) && who == Grantee::All {
         ps.update_local_settings(|ls| {
             if off {
                 ls.never.remove(name);
@@ -560,23 +655,23 @@ pub(crate) async fn never_cmd(
         return Ok(());
     }
     if off {
-        return Err(err(
-            ExitKind::Denied,
-            never_off_elsewhere(&label(&dev), &dev, name),
-        ));
+        if let Target::Device(dev) = &on {
+            if *dev != me && who == Grantee::All {
+                return Err(err(ExitKind::Denied, never_off_elsewhere(&label(dev), dev, name)));
+            }
+        }
+        bail_usage!("--off switches this device's own never (`tunlion never @all {name} --off` here); a signed never ends with `tunlion revoke <name>` (names in `tunlion rules`)");
     }
-    let object = Object::Never { device: dev, verb: v };
-    let text = format!("never {name} on {} ({})", label(&dev), device_id(&dev));
     if let Some(signed) = through_the_ceremony(
         &mut ps,
-        object,
+        vec![object],
         me,
         &auth,
         json_out,
         yes,
         "never",
         &text,
-        vec![format!("Switch {text} on?"), "  It wins over every rule. Only that device can switch it off again.".into()],
+        vec![format!("Sign: {text}?"), "  A never wins over every grant. It ends only with `tunlion revoke`, with owner proof.".into()],
         "  Sign it with owner proof?",
     )
     .await?

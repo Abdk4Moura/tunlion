@@ -410,7 +410,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
         let admitted = engine.key_admitted(&kid).unwrap_or_default();
         let mut devices: Vec<String> = admitted
             .iter()
-            .filter(|(d, _)| engine.key_join(d).is_some_and(|(until, _)| until > now as i64) && engine.device_ok(d))
+            .filter(|(d, _)| engine.key_until(d).is_some_and(|until| until > now as i64) && engine.device_ok(d))
             .map(|(d, _)| d.clone())
             .collect();
         devices.sort();
@@ -692,9 +692,9 @@ fn admitted_by_key(e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<S
     if e.owned_name(device).is_some() && e.owner_enrolled_until(device) > now as i64 {
         return Some((BTreeSet::new(), true));
     }
-    e.key_join(device)
-        .filter(|(until, _)| *until > now as i64 && e.device_ok(device))
-        .map(|(_, g)| (g, false))
+    e.key_until(device)
+        .filter(|until| *until > now as i64 && e.device_ok(device))
+        .map(|_| (e.groups(device), false))
 }
 
 fn key_refusal(
@@ -1120,7 +1120,7 @@ fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now:
     if engine.owner_enrolled(&did) || !engine.device_ok(&did) {
         return false;
     }
-    if !engine.key_join(&did).is_some_and(|(until, _)| until > now as i64) {
+    if !engine.key_until(&did).is_some_and(|until| until > now as i64) {
         return false;
     }
     store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
@@ -1313,7 +1313,9 @@ fn key_member_in(e: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) ->
     if e.owner_enrolled(&did) || !e.device_ok(&did) {
         return None;
     }
-    let (until, groups) = e.key_join(&did).filter(|(until, _)| *until > now as i64)?;
+    let until = e.key_until(&did).filter(|until| *until > now as i64)?;
+    // Its groups now: its key's, as the group records leave them.
+    let groups = e.groups(&did);
     let (key_id, ephemeral) = store.of_kind(Kind::AuthKey).find_map(|(_, s)| match &s.object {
         Object::AuthKey { key_id, ephemeral, .. } => e
             .key_admitted(&key_id_str(key_id))
@@ -1406,7 +1408,7 @@ pub fn lapsed_key_joined_devices(
             if !redeemed.contains(dk) || e.owner_enrolled(&did) || !e.device_ok(&did) {
                 continue;
             }
-            if e.key_join(&did).is_some_and(|(until, _)| until > now as i64) {
+            if e.key_until(&did).is_some_and(|until| until > now as i64) {
                 continue;
             }
             let surplus = store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
@@ -2059,7 +2061,7 @@ mod tests {
         };
         let member = |ps: &PersistentAccessStore, now: u64| {
             with_engine(ps.store(), Some(&adm), ps.local_state(), now, |e, _| {
-                e.key_join(&device_id(&j)).is_some_and(|(until, _)| until > now as i64)
+                e.key_until(&device_id(&j)).is_some_and(|until| until > now as i64)
             })
         };
         let after_window = 1200 + crate::test_hooks::ephemeral_unheard_secs();

@@ -2364,7 +2364,7 @@ mod tests {
         let (mesh, host) = store_host(me, &[them]);
         let access = crate::access_store::SharedAccessStore::new();
         assert!(request_admission(&host, &access, &them, Some(Verb::Folders)).is_ok(), "both fine");
-        mesh.owner(Object::Never { device: me, verb: ObjVerb::Folders });
+        mesh.owner(Object::Never { who: tunlion_objects::Grantee::All, verb: ObjVerb::Folders, on: tunlion_objects::Target::Device(me) });
         assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "never folders");
         mesh.owner(Object::Freeze { device: them });
         assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "frozen");
@@ -2384,7 +2384,7 @@ mod tests {
         }
         // The never switch for shell on this device wins over a shell agreement,
         // and only over shell.
-        mesh.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        mesh.owner(Object::Never { who: tunlion_objects::Grantee::All, verb: ObjVerb::Shell, on: tunlion_objects::Target::Device(me) });
         assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), Some(Reason::Never));
         assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Folders)), None);
         assert_eq!(agreement_veto(&host, &access, &them, None), None);

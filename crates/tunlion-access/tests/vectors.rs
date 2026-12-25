@@ -61,6 +61,8 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         device_groups: s(&["laptops", "servers", "ci"]),
+        // NAMES: the cast's owner-given names are their own.
+        names: ["mac", "pop", "dvps", "phone", "x1", "ci1"].iter().map(|d| (d.to_string(), d.to_string())).collect(),
         listening: [("pop", ports(&[8096, 22, 9000])), ("dvps", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
             .map(|(d, p)| (d.to_string(), p))
@@ -119,6 +121,8 @@ fn grantee(v: &Value) -> Grantee {
         "group" => Grantee::Group(st(&a[1])),
         "all" => Grantee::All,
         "mesh" => Grantee::Mesh(st(&a[1])),
+        "default" => Grantee::Default,
+        "pattern" => Grantee::Pattern(st(&a[1])),
         k => panic!("from {k}"),
     }
 }
@@ -131,6 +135,8 @@ fn target(v: &Value) -> Target {
         "group" => Target::Group(st(&a[1])),
         "svc" => Target::Service(st(&a[1]), st(&a[2])),
         "svcgroup" => Target::ServiceGroup(st(&a[1])),
+        "default" => Target::Default,
+        "pattern" => Target::Pattern(st(&a[1])),
         k => panic!("target {k}"),
     }
 }
@@ -226,7 +232,8 @@ fn object(v: &Value) -> Option<Object> {
             let f = a[1].as_array().unwrap();
             Object::Unfreeze { freeze: Freeze { device: st(&f[1]), signer: signer(&f[2]) }, signer: signer(last) }
         }
-        "tag" => Object::Tag { device: st(&a[1]), group: st(&a[2]), signer: signer(last) },
+        "tag" => Object::Tag { device: st(&a[1]), group: st(&a[2]), at: time(&a[3]), signer: signer(last) },
+        "untag" => Object::Untag { device: st(&a[1]), group: st(&a[2]), at: time(&a[3]), signer: signer(last) },
         "svctag" => Object::SvcTag { device: st(&a[1]), service: st(&a[2]), group: st(&a[3]), signer: signer(last) },
         "link" => Object::Link { mesh: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "lmember" => Object::LinkMember { device: st(&a[1]), mesh: st(&a[2]) },
@@ -242,11 +249,12 @@ fn object(v: &Value) -> Option<Object> {
             let named = a[1].as_array().unwrap();
             let of = match named[0].as_str().unwrap() {
                 "exception" => Revoked::Allowance(allowance(named)),
+                "never" => Revoked::Never(Box::new(object(&a[1])?)),
                 _ => Revoked::Grant(grant(named)),
             };
             Object::Revoke { of, signer: signer(last) }
         }
-        "never" => Object::Never { device: st(&a[1]), verb: verb(a[2].as_str().unwrap()), signer: signer(last) },
+        "never" => Object::Never { who: grantee(&a[1]), verb: verb(a[2].as_str().unwrap()), on: target(&a[3]), signer: signer(last) },
         "exception" => Object::Exception(allowance(a)),
         "authkey" => Object::AuthKey {
             key_id: st(&a[1]),
@@ -352,7 +360,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 582, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 757, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 13, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");
@@ -360,6 +368,24 @@ fn every_decision_row_matches_the_model() {
 }
 
 const MODEL_FOREVER: Time = 1_000_000;
+
+/// Every selector row: the engine's one membership function selects exactly
+/// the model's devices (section 4 of the groups-and-rules brief).
+#[test]
+fn every_selector_row_matches_the_model() {
+    let v = vectors();
+    let rows = v["selectors"].as_array().expect("a selectors section");
+    assert!(rows.len() > 100, "{} selector rows", rows.len());
+    let w = world();
+    let none = BTreeMap::new();
+    for r in rows {
+        let objs: Vec<Object> = r["objects"].as_array().unwrap().iter().filter_map(object).collect();
+        let e = Engine::new(&objs, &none, &w, time(&r["now"]));
+        let sel = grantee(&r["selector"]);
+        let want: BTreeSet<String> = r["members"].as_array().unwrap().iter().map(st).collect();
+        assert_eq!(*e.members(sel.selector()), want, "{}", r["selector"]);
+    }
+}
 
 #[test]
 fn every_route_prefix_row_matches_the_model() {

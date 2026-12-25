@@ -198,6 +198,7 @@ impl View {
             world: World {
                 own_mesh: String::new(),
                 device_groups: Default::default(),
+                names: Default::default(),
                 listening: Default::default(),
                 interfaces: Default::default(),
                 overlays: st.own.overlays.clone(),

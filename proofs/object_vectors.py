@@ -194,7 +194,7 @@ def make(kind, body, sk, pub):
 # array of at most 256), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
-OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "tag", "untag", "svctag", "link",
          "never", "exception", "authkey", "ownedkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
@@ -215,7 +215,10 @@ SCHEMA = {
     "remove": [("device", "dev", 1)],
     "freeze": [("device", "dev", 1)],
     "unfreeze": [("freeze", "hash", 1)],
-    "tag": [("device", "dev", 1), ("group", "text", 1)],
+    # a group membership as of `at`; per (device, group) the newest of a tag
+    # and an untag decides
+    "tag": [("device", "dev", 1), ("group", "text", 1), ("at", "uint", 1)],
+    "untag": [("device", "dev", 1), ("group", "text", 1), ("at", "uint", 1)],
     "svctag": [("device", "dev", 1), ("service", "text", 1), ("group", "text", 1)],
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
@@ -223,7 +226,8 @@ SCHEMA = {
     # a grant made under a pair names it; a request's proposal never does
     "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
-    "never": [("device", "dev", 1), ("verb", "verb", 1)],
+    # selectors on both sides, stored as structure; never on a service
+    "never": [("who", "grantee", 1), ("verb", "verb", 1), ("on", "devtarget", 1)],
     "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 0)],
     "authkey": [("key_id", "keyid", 1), ("public", "dev", 1), ("groups", "groups", 1), ("uses", "uint", 0),
                 ("expires", "uint", 1), ("ephemeral", "bool", 1)],
@@ -244,6 +248,12 @@ SCHEMA = {
     "owner_ask": [("at", "uint", 1), ("nonce", "nonce16", 1), ("object", "askobj", 0),
                   ("lockdown_off", "lockoff", 0)],
 }
+
+
+def pattern_ok(p):
+    """1 to 64 of letters, digits, '-', '_', '.', '*', with at least one '*'."""
+    return isinstance(p, str) and 0 < len(p) <= 64 and "*" in p and all(
+        c.isascii() and (c.isalnum() or c in "-_.*") for c in p)
 
 
 def check_fields(m, fields):
@@ -316,13 +326,16 @@ def check_type(v, ty):
         for k in v:
             check_type(k, "pk")
     elif ty == "grantee":
-        ok = isinstance(v, list) and (v[:1] == ["all"] and len(v) == 1 or len(v) == 2 and (
-            v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and isinstance(v[1], str)))
-    elif ty == "target":
+        ok = isinstance(v, list) and (v in (["all"], ["default"]) or len(v) == 2 and (
+            v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and isinstance(v[1], str)
+            or v[0] == "pattern" and pattern_ok(v[1])))
+    elif ty in ("target", "devtarget"):
         ok = isinstance(v, list) and (
-            v == ["all"] or len(v) == 2 and (v[0] == "device" and is_bytes(v[1], 32)
-                                             or v[0] in ("group", "svcgroup") and isinstance(v[1], str))
-            or len(v) == 3 and v[0] == "service" and is_bytes(v[1], 32) and isinstance(v[2], str))
+            v in (["all"], ["default"]) or len(v) == 2 and (v[0] == "device" and is_bytes(v[1], 32)
+                                                            or v[0] == "group" and isinstance(v[1], str)
+                                                            or v[0] == "pattern" and pattern_ok(v[1]))
+            or ty == "target" and (len(v) == 2 and v[0] == "svcgroup" and isinstance(v[1], str)
+                                   or len(v) == 3 and v[0] == "service" and is_bytes(v[1], 32) and isinstance(v[2], str)))
     elif ty == "gverb":
         if isinstance(v, list) and len(v) == 1 and v[0] in VERBS + ("connect",):
             return
@@ -502,7 +515,8 @@ def samples():
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))
     fz = add("freeze", "freeze", {"device": MAC_PUB}, P)
     add("unfreeze", "unfreeze", {"freeze": fz}, (PK1, PK1_PUB))
-    add("tag", "tag", {"device": POP_PUB, "group": "servers"}, P)
+    add("tag", "tag", {"device": POP_PUB, "group": "servers", "at": NOW}, P)
+    add("untag", "untag", {"device": POP_PUB, "group": "servers", "at": NOW + 60}, P)
     add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
     pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DVPS_PUB},
@@ -521,7 +535,10 @@ def samples():
     add("grant-all-svcgroup", "grant", {"from": ["all"], "verb": ["files"], "target": ["svcgroup", "media"]}, P)
     add("grant-folders-all", "grant", {"from": ["all"], "verb": ["folders"], "target": ["all"]}, P)
     add("revoke", "revoke", {"grant": g}, (POP, POP_PUB))
-    add("never", "never", {"device": POP_PUB, "verb": "shell"}, P)
+    add("never", "never", {"who": ["all"], "verb": "shell", "on": ["device", POP_PUB]}, P)
+    add("never-selectors", "never", {"who": ["pattern", "web-*"], "verb": "files", "on": ["default"]}, P)
+    add("never-group", "never", {"who": ["group", "guests"], "verb": "shell", "on": ["group", "servers"]}, P)
+    add("grant-pattern-default", "grant", {"from": ["pattern", "web-*"], "verb": ["files"], "target": ["default"]}, P)
     add("exception", "exception", {"device": POP_PUB, "subject": MAC_PUB, "verb": "shell", "until": NOW + 3600}, P)
     add("exception-standing", "exception", {"device": MAC_PUB, "subject": POP_PUB, "verb": "shell"}, (PK1, PK1_PUB))
     add("authkey", "authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["ci", "runners"], "uses": 1,
@@ -592,6 +609,11 @@ def refusals():
     bad("version-2", make_v("freeze", {"device": X1_PUB}, P, 2), "version")
     bad("unknown-field", make("freeze", {"device": X1_PUB, "why": "lost"}, *P), "malformed")
     bad("unknown-kind", make("rotate", {"device": X1_PUB}, *P), "malformed")
+    bad("never-on-service", make("never", {"who": ["all"], "verb": "shell", "on": ["svcgroup", "media"]}, *P),
+        "malformed")
+    bad("pattern-without-star", make("grant", {"from": ["pattern", "web"], "verb": ["files"], "target": ["all"]}, *P),
+        "malformed")
+    bad("tag-without-time", make("tag", {"device": POP_PUB, "group": "servers"}, *P), "malformed")
     bad("route-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes([10, 0, 0, 1]), 8],
                                           "target": ["all"]}, *P), "malformed")
     bad("groups-unsorted", make("authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["runners", "ci"],

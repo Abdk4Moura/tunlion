@@ -49,6 +49,7 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         device_groups: ["laptops", "servers", "ci"].iter().map(|s| s.to_string()).collect(),
+        names: Default::default(),
         listening: [("pop".to_string(), Ports::Only([8096, 22, 9000].into_iter().collect::<BTreeSet<u16>>()))]
             .into_iter()
             .collect(),
@@ -120,7 +121,7 @@ fn every_redemption_subset_admits_only_proved_recorded_timely_uses() {
                 .filter(|r| r.3 && r.2 < 10 && (r.4 == "pop" || r.4 == "dvps") && !(freeze_pop && r.4 == "pop"))
                 .collect();
             for d in ["ci1", "x1"] {
-                let admitted = e.key_join(d).is_some();
+                let admitted = e.key_until(d).is_some();
                 let mine: Vec<i64> = good.iter().filter(|r| r.0 == d).map(|r| r.2).collect();
                 if admitted {
                     admitted_somewhere += 1;
@@ -193,7 +194,7 @@ fn a_key_joined_device_is_in_its_groups_and_the_default_files_grant() {
     assert_eq!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)), (true, Reason::Grant));
     // An explicit never switch and a revoked default grant still refuse it.
     let mut never = objs.clone();
-    never.push(Object::Never { device: "pop".into(), verb: Verb::Files, signer: cred("phrase") });
+    never.push(Object::Never { who: Grantee::All, verb: Verb::Files, on: Target::Device("pop".into()), signer: cred("phrase") });
     assert_eq!(
         Engine::new(&never, &local, &w, 5).decide("pop", "ci1", &Ask::Use(Verb::Files)),
         (false, Reason::Never),
@@ -232,7 +233,7 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
         // The evidence lives in the world (what THIS device heard), not in the
         // peer's own Local: a departure is judged against our own hearing.
         let w = World { seen: [("x1".to_string(), at)].into_iter().collect(), ..w.clone() };
-        Engine::new(&o, &base, &w, 8).key_join("x1").map(|(until, _)| until)
+        Engine::new(&o, &base, &w, 8).key_until("x1")
     };
 
     // Heard at 7, after the departure at 5: the membership continues (its
@@ -260,7 +261,7 @@ fn a_redemption_held_later_never_displaces_an_admitted_device() {
     o.push(redeem("k1", &("x1", 2, 3, true, "pop")));
     let admitted = |w: &World| {
         let e = Engine::new(&o, &local, w, 6);
-        ["ci1", "x1"].into_iter().filter(|d| e.key_join(d).is_some()).collect::<Vec<_>>()
+        ["ci1", "x1"].into_iter().filter(|d| e.key_until(d).is_some()).collect::<Vec<_>>()
     };
     let sight = |pairs: &[(&str, i64)]| World {
         first_sight: pairs.iter().map(|(d, t)| (("k1".to_string(), d.to_string()), *t)).collect(),
@@ -382,12 +383,12 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     let snapshot = |objs: &[Object], w: &World| {
         let e = Engine::new(objs, &local, w, now);
         let decisions: Vec<_> = asks.iter().map(|(t, s, a)| e.decide(t, s, a)).collect();
-        (e.member_until("ci1"), e.key_join("ci1"), decisions)
+        (e.member_until("ci1"), e.key_until("ci1"), e.groups("ci1"), decisions)
     };
     for w in &views {
         let want = snapshot(&base, w);
         assert!(want.0 > now, "ci1 is a member in every view without the records");
-        assert!(want.2[0].0, "the owner's group grant opens a shell on ci1");
+        assert!(want.3[0].0, "the owner's group grant opens a shell on ci1");
         for mask in 1u32..(1 << lefts.len()) {
             let mut o = base.clone();
             o.extend(lefts.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.clone()));

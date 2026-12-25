@@ -30,6 +30,9 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Keys
             | Cmd::Grant { .. }
             | Cmd::Grants
+            | Cmd::Rules
+            | Cmd::Groups
+            | Cmd::Group { .. }
             | Cmd::Revoke { .. }
             | Cmd::Never { .. }
             | Cmd::Freeze { .. }

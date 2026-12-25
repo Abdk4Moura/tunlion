@@ -349,6 +349,7 @@ fn the_target_its_owner_and_the_asker_sign_answers() {
     let world = World {
         own_mesh: "mesh".into(),
         device_groups: BTreeSet::new(),
+        names: Default::default(),
         listening: BTreeMap::new(),
         interfaces: BTreeMap::new(),
         overlays: Vec::new(),

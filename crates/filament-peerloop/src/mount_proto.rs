@@ -4392,7 +4392,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_never_switch_ends_a_live_mount() {
         let (served, closed) = mount_then(None, |mesh, _, _| {
-            mesh.owner(tunlion_objects::Object::Never { device: ME, verb: tunlion_objects::Verb::Folders });
+            mesh.owner(tunlion_objects::Object::Never { who: tunlion_objects::Grantee::All, verb: tunlion_objects::Verb::Folders, on: tunlion_objects::Target::Device(ME) });
         })
         .await;
         assert!(served, "the grant held when the mount opened");

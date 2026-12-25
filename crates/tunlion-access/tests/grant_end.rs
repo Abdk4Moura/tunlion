@@ -36,6 +36,7 @@ fn a_grant_is_dead_at_its_end_second() {
     let world = World {
         own_mesh: "M".into(),
         device_groups: Default::default(),
+        names: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),
         overlays: Vec::new(),
@@ -78,6 +79,7 @@ fn a_loopback_forward_whose_shell_grant_ended_is_refused_as_that_end() {
     let world = World {
         own_mesh: "M".into(),
         device_groups: Default::default(),
+        names: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),
         overlays: Vec::new(),

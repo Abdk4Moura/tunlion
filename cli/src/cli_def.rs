@@ -48,10 +48,13 @@ COMMANDS
     devices                list your known devices
     owner                  list or manage owner keys (`owner add`, `owner list`)
     pending                review and confirm queued owner changes
-    grant <from> <verb>    allow it on this device (--on elsewhere, with owner proof)
+    grant <who> <verb>     allow it on this device (--on elsewhere, with owner proof)
     grants                 list grants by the name revoke takes
-    revoke <grant>         end a grant
-    never <device> <verb>  a switch that wins over every grant
+    revoke <grant>         end a grant or a never
+    never <who> <verb>     a rule that wins over every grant (--on <what>)
+    rules                  every grant and never, with who they reach now
+    group <g> add <device> put devices in a group (remove takes them out)
+    groups                 every group, its members and the rules that name it
     freeze <device>        a lost device: its sessions close everywhere (owner proof)
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
@@ -111,7 +114,7 @@ EXIT CODES
        `tunlion down` stops it)
   16   up: a daemon is already running for this config directory; nothing
        was started (`tunlion status`, `tunlion down --yes`, `tunlion logs -f`)
-  17   grant, revoke, never, freeze, unfreeze, remove: queued for owner
+  17   grant, revoke, never, group, freeze, unfreeze, remove: queued for owner
        proof, not signed; a person confirms with `tunlion pending confirm`
   130  interrupted (SIGINT); 143 terminated (SIGTERM)
   exec passes the remote command's own exit status through; 127 when the
@@ -899,32 +902,72 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Allow: from <who> may <verb> on <target> until <when>. On this device
+    /// Allow: <who> may <verb> on <what> until <when>. On this device
     /// (the default target) this device signs it; anywhere else it needs
     /// owner proof, and a run without a person at the prompt queues it for
     /// `tunlion pending confirm`.
     ///
+    /// Who and what are a device, a group, @all (or '*', quoted), @default
+    /// (devices in no group) or a pattern such as 'web-*' (groups and
+    /// devices whose name matches, now and later).
+    ///
     ///   tunlion grant laptop shell                    on this device
-    ///   tunlion grant group:laptops shell --on group:servers
+    ///   tunlion grant laptops shell --on servers
+    ///   tunlion grant '*' shell --on servers --preview
     ///   tunlion grant phone route:192.168.1.0/24 --on studio
     ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
     Grant {
-        /// Who: a device, group:<name>, everyone, or mesh:<id>
-        #[arg(value_name = "FROM")]
+        /// Who: a device, a group (group:<name> for one with no members
+        /// yet), @all or '*', @default, a pattern, or mesh:<id>
+        #[arg(value_name = "WHO")]
         from: String,
         /// files, folders, shell, connect, or route:<cidr>
         #[arg(value_name = "VERB")]
         verb: String,
-        /// On what: a device, <device>/<service>, group:<name>,
-        /// svcgroup:<name> or all (default: this device)
-        #[arg(long, value_name = "TARGET")]
+        /// Words a shell made of an unquoted '*' (refused with what to type)
+        #[arg(hide = true, value_name = "MORE")]
+        more: Vec<String>,
+        /// On what: a device, <device>/<service>, a group, svcgroup:<name>,
+        /// @all, @default or a pattern (default: this device)
+        #[arg(long, value_name = "WHAT")]
         on: Option<String>,
         /// When it ends: never (default), a duration (7d, 2h) or a date (UTC)
         #[arg(long, value_name = "WHEN")]
         until: Option<String>,
+        /// Show who gains what, and sign nothing
+        #[arg(long)]
+        preview: bool,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
+    /// Every grant and never, with the devices each reaches now, the nevers
+    /// that cut a grant, and its state.
+    Rules,
+    /// Put devices in a group, or take them out (owner proof). A group is
+    /// made by its first member.
+    ///
+    ///   tunlion group servers add dovm build-1
+    ///   tunlion group servers remove build-1
+    ///   tunlion group laptops add mac --preview
+    Group {
+        /// The group
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// add or remove
+        #[arg(value_name = "ACTION", value_parser = ["add", "remove"])]
+        action: String,
+        /// The devices
+        #[arg(value_name = "DEVICE", required = true, num_args = 1..)]
+        devices: Vec<String>,
+        /// Show who gains and loses what, and sign nothing
+        #[arg(long)]
+        preview: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Every group with its kind, its members and the rules that name it,
+    /// and the computed @default and @all.
+    Groups,
     /// List the grants that count now (all with -v), by the name the revoke
     /// command takes.
     Grants,
@@ -938,17 +981,32 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Switch a device's never on for a verb: it wins over every rule. On
-    /// this device it is a local switch (`--off` turns it off); on another it
-    /// needs owner proof and can only be switched on.
+    /// A never: <who> never <verb> on <what>. It wins over every grant.
+    /// `never @all <verb>` on this device (no --on) is this device's own
+    /// switch (`--off` turns it off); any other never needs owner proof and
+    /// is ended with `tunlion revoke <name>` (names in `tunlion rules`).
+    ///
+    ///   tunlion never guests shell --on servers
+    ///   tunlion never @all shell                   this device's own switch
     Never {
-        /// The device (this one, or another of yours)
-        device: String,
+        /// Who: a device, a group, @all or '*', @default or a pattern
+        #[arg(value_name = "WHO")]
+        who: String,
         /// files, folders or shell
         verb: String,
+        /// Words a shell made of an unquoted '*' (refused with what to type)
+        #[arg(hide = true, value_name = "MORE")]
+        more: Vec<String>,
+        /// On what: a device, a group, @all, @default or a pattern
+        /// (default: this device)
+        #[arg(long, value_name = "WHAT")]
+        on: Option<String>,
         /// Switch this device's own never off
         #[arg(long)]
         off: bool,
+        /// Show who loses what, and sign nothing
+        #[arg(long)]
+        preview: bool,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
@@ -1449,8 +1507,12 @@ pub(crate) enum OwnerAction {
 pub(crate) enum PendingAction {
     /// List queued owner changes and whether remote review is default.
     List,
-    /// Review and confirm queued changes together as one signed batch.
+    /// Review and confirm queued changes together as one signed batch, or
+    /// only the one named (its name in `tunlion pending` or `tunlion rules`).
     Confirm {
+        /// One queued change, by its name or its first characters
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
         /// Inspect every item individually before confirming.
@@ -1459,6 +1521,11 @@ pub(crate) enum PendingAction {
     },
     /// Discard all queued pending changes.
     Clear,
+    /// Discard one queued change, by its name or its first characters.
+    Discard {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[cfg(test)]
