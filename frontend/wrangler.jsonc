@@ -1,6 +1,10 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "tunlion",
+  // The Cloudflare Worker bound to tunlion.autumated.com. Do not rename it
+  // without moving the domain to the new Worker first: wrangler deploys to
+  // the Worker named here, and any other name creates a stray Worker while
+  // the site stays as it was (guarded by test/wrangler-name.test.mjs).
+  "name": "filament",
   "compatibility_date": "2026-05-23",
   "observability": { "enabled": true },
   "assets": {
