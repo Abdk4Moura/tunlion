@@ -809,6 +809,12 @@ mod tests {
         let words = crate::access_target::Words::of(m.ps.store());
         let (objs, sentence) = rename_plan(&m.ps, &m.dev["mac"], &words, "servers", &["hosts".into()], NOW).unwrap();
         assert_eq!(sentence, "servers is renamed hosts");
+        // Its preview: the pattern no longer reaches dovm and build-1; no rule
+        // naming the group changes.
+        let (gains, loses) = rules_view::preview(m.ps.store(), None, m.ps.local_state(), NOW, &objs).unwrap();
+        assert!(gains.is_empty(), "{gains:?}");
+        assert!(loses.iter().all(|c| c.verb == "files" && c.on == m.dev["mac"]), "{loses:?}");
+        assert_eq!(loses.iter().map(|c| c.device).collect::<BTreeSet<_>>(), m.set(&["dovm", "build-1"]));
         for o in objs {
             m.add(o);
         }

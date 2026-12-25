@@ -748,9 +748,18 @@ pub fn bridge_with(
     let accepted = BTreeSet::new();
     let mut windows = Vec::new();
     for o in extra {
-        let converted =
-            convert_object(store, o, &signer, &creds, &mut b.world.device_groups, &mut windows, &accepted, None)?;
-        b.objects.push(converted);
+        match o {
+            // A name as it will be: a rename replaces every record that names
+            // the group now, so it is the group's one name.
+            Object::GroupMake { group, name } | Object::GroupRename { group, name, .. } => {
+                b.world.group_names.insert(group_id(group), name.clone());
+            }
+            _ => {
+                let converted =
+                    convert_object(store, o, &signer, &creds, &mut b.world.device_groups, &mut windows, &accepted, None)?;
+                b.objects.push(converted);
+            }
+        }
     }
     Some((b, now))
 }

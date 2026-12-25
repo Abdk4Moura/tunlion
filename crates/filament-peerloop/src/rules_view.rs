@@ -339,6 +339,17 @@ pub fn preview(
                 }
                 asks.insert((None, verb_name(*verb).into()));
             }
+            // A name changes only what patterns reach, which may be anyone.
+            Object::GroupMake { .. } | Object::GroupRename { .. } => {
+                for x in &everyone {
+                    for y in &everyone {
+                        pairs.insert((*x, *y));
+                    }
+                }
+                for v in [Verb::Files, Verb::Folders, Verb::Shell] {
+                    asks.insert((None, verb_name(v).into()));
+                }
+            }
             Object::Tag { device, .. } | Object::Untag { device, .. } => {
                 for x in &everyone {
                     pairs.insert((*device, *x));
