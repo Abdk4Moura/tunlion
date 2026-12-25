@@ -13155,7 +13155,7 @@ async fn a_declined_rebuild_ends_the_stuck_ladder() {
 /// the peer claims there; else nothing.
 #[tokio::test]
 async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed() {
-    let host = TestHost { devices: vec![("laptop".into(), "pair-secret".into())], ..Default::default() };
+    let host = TestHost { devices: vec![("laptop".into(), "pair-secret".into())], fleet_rv: true, ..Default::default() };
     let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
     let pair = ("laptop".to_string(), "pair-secret".to_string());
     assert_eq!(conn.refusal_owner("sid-p", Some(&pair)), crate::conn::RefusalOwner::Dialed(key_of("laptop")));
@@ -13163,9 +13163,16 @@ async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed
     assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown, "no presence: nothing claimed");
     conn.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c", "uid": "cli-r-0c0c0c0c-1" }));
     assert_eq!(conn.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Claimed("dev-c".into()));
-    // A secret that is no record's names nobody.
+    // A secret that is no record's names nobody, unless the peer is known on
+    // the fleet channel, where it is a claim like any fleet-shaped link's.
     let stray = ("x".to_string(), "no-such-secret".to_string());
     assert_eq!(conn.refusal_owner("sid-s", Some(&stray)), crate::conn::RefusalOwner::Unknown);
+    conn.roster.insert("sid-s".into(), json!({ "id": "sid-s", "name": "alpha" }));
+    assert_eq!(conn.refusal_owner("sid-s", None), crate::conn::RefusalOwner::Claimed("alpha".into()));
+    // A device in no fleet holds no claims.
+    let (mut lone, _far2, _rx2) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    lone.roster.insert("sid-f".into(), json!({ "id": "sid-f", "name": "dev-c" }));
+    assert_eq!(lone.refusal_owner("sid-f", Some(&fleet)), crate::conn::RefusalOwner::Unknown);
 
     let why = "the other device runs version 1 of the link key exchange, this one runs 2; update both devices";
     let dialed = crate::conn::HeldRefusal::on(None, None, why.into(), 5, None).owned_by(crate::conn::RefusalOwner::Dialed(key_of("laptop")));

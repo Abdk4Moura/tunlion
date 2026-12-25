@@ -2225,9 +2225,9 @@ impl Conn {
     /// every refusal held. A link that proved a key names it; else the store's
     /// pairing record the link was made for (`binding`, else the link's
     /// expected secret, else the binding its direct attempt was made with)
-    /// gives that record's key; else a fleet link's peer (met on the fleet
-    /// channel or on the LAN with the fleet key) is only the name it claims
-    /// there; else nothing.
+    /// gives that record's key; else, on a device in a fleet, the link is
+    /// fleet-shaped and its peer is only the name it claims there; else
+    /// nothing.
     /// A refusal decides nothing about access: it is the answer a verb shows.
     pub fn refusal_owner(&self, pid: &str, binding: Option<&(String, String)>) -> RefusalOwner {
         let link = self.links.get(pid);
@@ -2237,35 +2237,28 @@ impl Conn {
         let binding = binding
             .cloned()
             .or_else(|| link.and_then(|l| l.expected_secret.clone()))
+            .or_else(|| link.and_then(|l| l.lan_binding.as_ref()).and_then(|b| b.device.clone()))
             .or_else(|| self.direct_pending.get(pid).map(|p| p.secret.clone()));
-        // A LAN link made on the fleet key carries a binding with no device
-        // record (`LanBinding::device` is None): a fleet link like any other.
-        let lan_fleet = link.and_then(|l| l.lan_binding.as_ref()).is_some_and(|b| b.device.is_none());
-        let fleet = lan_fleet
-            || binding.as_ref().map_or_else(
-                || link.is_some_and(|l| crate::conn::direct::is_fleet_binding(&l.name)),
-                |(name, _)| crate::conn::direct::is_fleet_binding(name),
-            );
-        if fleet {
-            return self
-                .roster
-                .get(pid)
-                .and_then(|v| v["name"].as_str())
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(|n| RefusalOwner::Claimed(n.to_string()))
-                .unwrap_or(RefusalOwner::Unknown);
+        let dialed = binding
+            .as_ref()
+            .and_then(|(_, secret)| self.host.pairings().into_iter().find(|p| &p.secret == secret));
+        if let Some(p) = dialed {
+            return RefusalOwner::Dialed(p.key());
         }
-        match binding {
-            Some((_, secret)) => self
-                .host
-                .pairings()
-                .into_iter()
-                .find(|p| p.secret == secret)
-                .map(|p| RefusalOwner::Dialed(p.key()))
-                .unwrap_or(RefusalOwner::Unknown),
-            None => RefusalOwner::Unknown,
+        // No pairing's secret binds the link: on a device in a fleet it is a
+        // fleet-shaped link (`recv::fleet::link_is_shaped`), met on the fleet
+        // channel or on the LAN with the fleet key, and its peer is only the
+        // name it is known by there.
+        if !self.store_fleet_rv_present() {
+            return RefusalOwner::Unknown;
         }
+        self.roster
+            .get(pid)
+            .and_then(|v| v["name"].as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| RefusalOwner::Claimed(n.to_string()))
+            .unwrap_or(RefusalOwner::Unknown)
     }
 
     /// Why `pid`'s link was refused, while the link is held: its key exchange's
