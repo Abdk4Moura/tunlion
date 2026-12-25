@@ -5962,3 +5962,86 @@ fn the_cli_reads_one_link_per_key_never_per_name() {
     assert_eq!(crate::device_view::presence(v, None), None, "a device with no key cannot be matched, so it is unknown, not offline");
     assert_eq!(crate::device_view::presence(None, Some(key(1))), None, "no daemon answer is unknown");
 }
+
+/// The verb a device is handed to gets its KEY NAME (name resolution turns
+/// `guestbox` into the key name that addresses it). `ssh`, `shell`, `exec`
+/// and `mount` read the device's invitation ceiling before opening anything
+/// (#206, #219); the read found the record by its label, so for the key name
+/// it found nothing and the check silently never ran.
+#[test]
+fn the_ceiling_check_finds_the_record_for_the_key_name_a_verb_is_handed() {
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    let _cfg = scratch_config_dir("ceiling-by-key-name");
+    let dir = crate::settings::config_dir();
+    let key = [0x61; 32];
+    let records = json!([{
+        LABEL_FIELD: "guestbox", "deviceKey": hex::encode(key), "secret": "d".repeat(64),
+        "principalKind": "delegated", "principalCeiling": ["transfer"],
+    }]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+    let handed = match crate::device_names::canonicalize_cmd_with(Cmd::Ssh { peer: "guestbox".into(), args: Vec::new() }, None).unwrap() {
+        Cmd::Ssh { peer, .. } => peer,
+        _ => unreachable!("ssh stays ssh"),
+    };
+    let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+    assert_eq!(handed, key_name, "the verb is handed the key name");
+    assert_eq!(
+        crate::identity_state::principal_ceiling_for(&handed),
+        Some(vec!["transfer".to_string()]),
+        "the ceiling of the device the verb was handed"
+    );
+}
+
+/// `add --name <name>` warns when the name is already a device's, with when
+/// that device was last seen. The name is resolved to the device's key; the
+/// last-seen read then looked the record up by label, so a device asked by
+/// its key name (or by a name that is not its record's label) was "never"
+/// seen.
+#[test]
+fn last_seen_is_read_for_a_device_asked_by_its_key_name() {
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    let _cfg = scratch_config_dir("last-seen-by-key-name");
+    let dir = crate::settings::config_dir();
+    let key = [0x62; 32];
+    let records = json!([{ LABEL_FIELD: "build-host", "deviceKey": hex::encode(key), "secret": "e".repeat(64), "lastSeen": 1_234_567u64 }]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+    let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let known = crate::device_names::known_devices();
+    assert_eq!(crate::device_names::key_named(&known, &Default::default(), &key_name), Some(key), "the name resolves to the device");
+    let last_seen = crate::device_view::devices_info(&key_name).map(|(t, _, _)| t);
+    assert_eq!(last_seen, Some(1_234_567), "the record of the device the name resolved to");
+}
+
+/// Two records can go by one label (a reset device and its replacement). Each
+/// `devices` row is about its own record, so its last contact and overlay
+/// address are that record's, not those of the first record with the label.
+#[test]
+fn each_devices_row_reads_its_own_record_when_two_share_a_label() {
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    let _cfg = scratch_config_dir("rows-share-a-label");
+    let dir = crate::settings::config_dir();
+    let now = crate::identity::now_secs();
+    let cert = |k: [u8; 32]| json!({
+        "devicePub": hex::encode(k), "userPub": hex::encode([0x11u8; 32]),
+        "issued": now - 1000, "expires": now + 86_400, "sig": hex::encode([0u8; 64]),
+    });
+    let (old, new) = ([0x63; 32], [0x64; 32]);
+    let records = json!([
+        { LABEL_FIELD: "box", "deviceKey": hex::encode(old), "secret": "f".repeat(64), "deviceCert": cert(old),
+          "lastSeen": now - 7200, "overlayV6": "fd00::63" },
+        { LABEL_FIELD: "box", "deviceKey": hex::encode(new), "secret": "a".repeat(64), "deviceCert": cert(new),
+          "lastSeen": now - 5, "overlayV6": "fd00::64" },
+    ]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+    let entries = crate::device_view::device_entries(None);
+    let seen: Vec<Option<String>> = entries.iter().filter(|e| e.name == "box").map(|e| e.last_seen.clone()).collect();
+    assert_eq!(seen, vec![Some("2h ago".to_string()), Some("just now".to_string())], "each row's own last contact");
+    let rows = crate::dispatch::devices_json_rows_from(None);
+    let facts: Vec<(Value, Value)> =
+        rows.iter().filter(|r| r["name"] == json!("box")).map(|r| (r["lastSeen"].clone(), r["address"].clone())).collect();
+    assert_eq!(
+        facts,
+        vec![(json!(now - 7200), json!("fd00::63")), (json!(now - 5), json!("fd00::64"))],
+        "each JSON row's own last contact and address"
+    );
+}
