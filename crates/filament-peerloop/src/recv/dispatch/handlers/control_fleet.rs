@@ -485,7 +485,7 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
-                        let (fresh, retired) = match admitted {
+                        let (fresh, superseded) = match admitted {
                             Ok(admitted) => admitted,
                             // The link is another device than this hello's:
                             // nothing is admitted or recorded.
@@ -506,7 +506,7 @@ impl RecvLoop<'_> {
                                 return;
                             }
                         };
-                        for old in retired {
+                        for old in &superseded.moved {
                             forget_dropped_fleet_link(
                                 &old,
                                 fleet_pending,
@@ -519,9 +519,11 @@ impl RecvLoop<'_> {
                             );
                             #[cfg(feature = "mesh")]
                             if let Some(m) = l3.as_ref() {
-                                m.end_link_pump(&old).await;
+                                m.end_link_pump(old).await;
                             }
-                            sync_tasks.cancel_sync_for_pid(&old, log.as_ref()).await;
+                        }
+                        for old in &superseded.retired {
+                            sync_tasks.cancel_sync_for_pid(old, log.as_ref()).await;
                         }
                         // Two siblings that dialed each other over local
                         // discovery hold two links: keep the one the lower

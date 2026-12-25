@@ -454,14 +454,15 @@ impl RecvLoop<'_> {
                             l.identity_proven_fps = fps;
                         }
                         let ridden = crate::recv::dispatch::ridden_links(l2_muxes).await;
-                        for old in crate::recv::dispatch::retire_superseded_daemon_links(
+                        let superseded = crate::recv::dispatch::retire_superseded_daemon_links(
                             &mut *conn,
                             &pid,
                             &cert.device_pub,
                             &ridden,
-                        ) {
+                        );
+                        for old in &superseded.moved {
                             forget_dropped_fleet_link(
-                                &old,
+                                old,
                                 fleet_pending,
                                 fleet_verified,
                                 fleet_standing,
@@ -472,9 +473,11 @@ impl RecvLoop<'_> {
                             );
                             #[cfg(feature = "mesh")]
                             if let Some(m) = l3.as_ref() {
-                                m.end_link_pump(&old).await;
+                                m.end_link_pump(old).await;
                             }
-                            sync_tasks.cancel_sync_for_pid(&old, log.as_ref()).await;
+                        }
+                        for old in &superseded.retired {
+                            sync_tasks.cancel_sync_for_pid(old, log.as_ref()).await;
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {

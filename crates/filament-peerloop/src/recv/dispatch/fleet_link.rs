@@ -237,18 +237,29 @@ pub fn link_epoch(conn: &Conn, pid: &str) -> Option<fleet_bind::Epoch> {
     })
 }
 
+/// What a proof superseded.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Superseded {
+    /// Every earlier daemon link this proof superseded: from the proof on,
+    /// everything but the sessions already riding it belongs to the
+    /// replacement. The receive loop ends its L3 pump and forgets its fleet
+    /// state now; the overlay route and every new placement already pass it
+    /// by (`Conn::superseded`).
+    pub moved: Vec<String>,
+    /// The ones no session rode, retired now ([`retire_quiet_superseded`]).
+    pub retired: Vec<String>,
+}
+
 /// Record every earlier daemon link a proof of `device_pub` on `proven`
 /// supersedes, and retire the ones no session rides now
-/// ([`retire_quiet_superseded`]). Returns the retired sids so the receive
-/// loop can drop their L3 pump and per-link state with them. `ridden`: the
-/// links an L2 stream (exec, shell, forward, mount) rides now
-/// ([`ridden_links`]).
+/// ([`retire_quiet_superseded`]). `ridden`: the links an L2 stream (exec,
+/// shell, forward, mount) rides now ([`ridden_links`]).
 pub fn retire_superseded_daemon_links(
     conn: &mut Conn,
     proven: &str,
     device_pub: &[u8; 32],
     ridden: &HashSet<String>,
-) -> Vec<String> {
+) -> Superseded {
     let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
         .links
         .iter()
@@ -261,10 +272,16 @@ pub fn retire_superseded_daemon_links(
             )
         })
         .collect();
-    for old in crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub) {
-        conn.resil.superseded.insert(old, proven.to_string());
+    let moved = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub);
+    for old in &moved {
+        conn.resil.superseded.insert(old.clone(), proven.to_string());
     }
-    retire_quiet_superseded(conn, ridden)
+    if !moved.is_empty() {
+        // The route and placements are derived again without them.
+        conn.bump_link_epoch();
+    }
+    let retired = retire_quiet_superseded(conn, ridden);
+    Superseded { moved, retired }
 }
 
 /// Retire each superseded daemon link that no session rides: make before
@@ -284,6 +301,7 @@ pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec
     for (old, by) in entries {
         if !conn.links.contains_key(&old) || !conn.links.contains_key(&by) {
             conn.resil.superseded.remove(&old);
+            conn.bump_link_epoch();
             continue;
         }
         if ridden.contains(&old) || crate::l2::warm_send::has_live_session(&old) {
@@ -326,7 +344,7 @@ pub fn admit_verified_fleet_hello(
     owner_pub: [u8; 32],
     device_pub: [u8; 32],
     cert_expires: u64,
-) -> Result<(bool, Vec<String>), &'static str> {
+) -> Result<(bool, Superseded), &'static str> {
     // Which device this link is: the one decision, before anything records it.
     if let Some(why) = crate::identity::binds_another_device(conn, pid, &device_pub) {
         return Err(why);
@@ -339,8 +357,8 @@ pub fn admit_verified_fleet_hello(
         l.verified_name = verified_name;
         l.admit_fleet(owner_pub, device_pub, cert_expires);
     }
-    let retired = retire_superseded_daemon_links(conn, pid, &device_pub, ridden);
-    Ok((fresh, retired))
+    let superseded = retire_superseded_daemon_links(conn, pid, &device_pub, ridden);
+    Ok((fresh, superseded))
 }
 
 /// Forget the loop's fleet state for a link this end is dropping as a

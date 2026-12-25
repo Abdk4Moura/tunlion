@@ -3745,7 +3745,7 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
     conn.links.insert(pid.into(), new);
     let mut standing = Standing::default();
     let mut verified = std::collections::HashSet::new();
-    let (_, retired) = admit_verified_fleet_hello(
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(
         &mut conn, &Default::default(),
         &mut standing,
         &mut verified,
@@ -13420,7 +13420,7 @@ async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
     conn.links.insert(pid.into(), link(pid, None));
     let (tx, _answers) = tokio::sync::mpsc::unbounded_channel();
     let session = crate::l2::warm_send::register(old_pid, &["t1".to_string()], tx);
-    let (_, retired) = admit_verified_fleet_hello(&mut conn, &none, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &none, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
         .expect("the replacement is admitted");
     assert!(retired.is_empty(), "a link a session rides was retired at the proof: {retired:?}");
     assert!(conn.links.contains_key(old_pid), "the session's link was cut by the replacement's proof");
@@ -13436,7 +13436,7 @@ async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
     conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
     conn.links.insert(pid.into(), link(pid, None));
     let exec: std::collections::HashSet<String> = [old_pid.to_string()].into_iter().collect();
-    let (_, retired) = admit_verified_fleet_hello(&mut conn, &exec, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
+    let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &exec, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
         .expect("the replacement is admitted");
     assert!(retired.is_empty() && conn.links.contains_key(old_pid), "a link a stream rides was retired at the proof");
     // The replacement leaves first: the earlier link is the device's link again.
@@ -13458,4 +13458,49 @@ fn a_superseded_link_ends_only_where_its_sessions_are_read() {
     let end = body.find("\n}\n").expect("its body");
     assert!(body[..end].contains("DropReason::ReplacementProven"), "the retirement moved out of retire_quiet_superseded");
     assert!(body[..end].contains("ridden.contains(") && body[..end].contains("has_live_session("), "the session check left the decision");
+}
+
+/// A superseded daemon link kept for the session riding it keeps ONLY that
+/// session. The overlay route belongs to the replacement from the proof on:
+/// a peer whose daemon restarted (SIGKILL) while an exec rode its earlier
+/// link otherwise kept routing to the dead link, the older of two links to
+/// the device, and ping by name failed after the restart
+/// (overlay-chaos-gates chaos-ping-by-name).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn the_overlay_route_moves_to_the_replacement_at_proof_while_a_session_rides_the_old_link() {
+    use crate::recv::dispatch::retire_superseded_daemon_links;
+    use crate::recv::l3_route::{plan, RouteState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str, age_s: u64| {
+        let mut l = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l.announced_device_pub = Some(key);
+        l.established_at = Some(Instant::now() - Duration::from_secs(age_s));
+        l
+    };
+    conn.links.insert("old-1".into(), link("old-1", 60));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let mut bound: std::collections::HashMap<String, [u8; 32]> = [("old-1".to_string(), key)].into_iter().collect();
+    let mut st = RouteState::default();
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_eq!(st.routed(&key), Some("old-1"), "premise: the route rides the earlier link");
+
+    // The replacement proves the device while an exec rides the earlier link.
+    conn.links.insert("new-1".into(), link("new-1", 1));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    bound.insert("new-1".to_string(), key);
+    let ridden: std::collections::HashSet<String> = ["old-1".to_string()].into_iter().collect();
+    assert!(retire_superseded_daemon_links(&mut conn, "new-1", &key, &ridden).retired.is_empty(), "premise: the session's link is kept");
+    assert!(conn.links.contains_key("old-1"), "premise: the session's link is kept");
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_eq!(st.routed(&key), Some("new-1"), "the overlay route stayed on the superseded link the session keeps");
 }

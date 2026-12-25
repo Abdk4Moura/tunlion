@@ -2045,9 +2045,13 @@ fn with_link_observations<R>(
     // `Link::authenticated_device_name`); the link itself stays untrusted and
     // carries no capability. One observation per link, so the name and its pid
     // can never be paired from different iterations.
+    // A superseded daemon link keeps only the sessions already riding it:
+    // no route and no new placement is made on it
+    // (`recv::dispatch::retire_superseded_daemon_links`).
     let observed: Vec<(&str, &Link, Option<String>)> = conn
         .links
         .iter()
+        .filter(|(pid, _)| !conn.resil.superseded.contains_key(pid.as_str()))
         .map(|(pid, l)| {
             (
                 pid.as_str(),
