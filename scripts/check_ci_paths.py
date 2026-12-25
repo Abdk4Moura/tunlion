@@ -25,6 +25,12 @@ Policy:
       every required job except "not a draft" skips on drafts at job level,
       and only "not a draft" fails on drafts. A same-named guard run can
       start after the real ready run and shadow its result.
+  (f) No registry publish job (npm/cargo publish and the like) starts on a
+      push of a tag that cli-release.yml builds a release for. The npm
+      package downloads that release's binaries, which exist only once
+      cli-release has finished, so an npm publish job runs only on a
+      workflow_run of cli-release with conclusion success (or a manual
+      dispatch); see publish-registries.yml.
 """
 from __future__ import annotations
 
@@ -167,6 +173,74 @@ def _dispatch_only(job: dict) -> bool:
     )
 
 
+# A step that publishes to a package registry. A release-asset consumer among
+# them (npm: postinstall downloads the GitHub release) must wait for the release.
+REGISTRY_PUBLISH = re.compile(r"\b(?:npm|pnpm|yarn)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\bgem\s+push\b")
+ASSET_CONSUMER_PUBLISH = re.compile(r"\b(?:npm|pnpm|yarn)\s+publish\b")
+RELEASE_WORKFLOW = "cli-release.yml"
+
+
+def _publishes(job: dict, pattern: re.Pattern = REGISTRY_PUBLISH) -> bool:
+    return any(pattern.search(str(st.get("run", ""))) for st in job.get("steps") or [] if isinstance(st, dict))
+
+
+def _starts_on_tag(on, tag: str) -> bool:
+    """Would pushing `tag` start a workflow with this `on`?"""
+    if isinstance(on, str):
+        on = {on: None}
+    elif isinstance(on, list):
+        on = {e: None for e in on}
+    if not isinstance(on, dict) or "push" not in on:
+        return False
+    cfg = on["push"] or {}
+    if "tags" in cfg:
+        return any(_match(p, tag) for p in cfg["tags"] or [])
+    if "tags-ignore" in cfg:
+        return not any(_match(p, tag) for p in cfg["tags-ignore"] or [])
+    # A branch filter alone never matches a tag push; no filter matches every tag.
+    return not ("branches" in cfg or "branches-ignore" in cfg)
+
+
+def _release_tags(workflows: dict[str, dict]) -> list[str]:
+    """A sample tag for each tag pattern cli-release.yml builds a release for."""
+    on = _on(workflows.get(RELEASE_WORKFLOW) or {}) or {}
+    push = on.get("push") if isinstance(on, dict) else None
+    pats = (push or {}).get("tags") or [] if isinstance(push, dict) else []
+    return [p.replace("**", "*").replace("*", "0.0.0") for p in pats]
+
+
+def check_release_order(workflows: dict[str, dict]) -> list[str]:
+    """(f) Registry publishes never race the release they depend on."""
+    errors: list[str] = []
+    tags = _release_tags(workflows)
+    if not tags:
+        errors.append(f"{RELEASE_WORKFLOW} has no push tag trigger to order registry publishes after")
+    for fname, doc in sorted(workflows.items()):
+        if fname == RELEASE_WORKFLOW:
+            continue
+        on = _on(doc) or {}
+        for jid, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict) or not _publishes(job):
+                continue
+            for tag in tags:
+                if _starts_on_tag(on, tag):
+                    errors.append(
+                        f"{fname}:{jid}: publishes to a registry and starts on the release tag push ({tag}), "
+                        f"in parallel with {RELEASE_WORKFLOW}; trigger it on workflow_run of cli-release instead"
+                    )
+            if not _publishes(job, ASSET_CONSUMER_PUBLISH):
+                continue
+            run = on.get("workflow_run") if isinstance(on, dict) else None
+            chained = isinstance(run, dict) and "cli-release" in (run.get("workflows") or [])
+            cond = str(job.get("if", ""))
+            if not chained or "workflow_run.conclusion == 'success'" not in cond:
+                errors.append(
+                    f"{fname}:{jid}: npm publish must run only after a successful cli-release "
+                    "(workflow_run on cli-release, job `if` on workflow_run.conclusion == 'success')"
+                )
+    return errors
+
+
 def _name_re(name: str) -> re.Pattern:
     parts = re.split(r"\$\{\{[^}]*\}\}", name)
     return re.compile(".+?".join(re.escape(p) for p in parts) + r"\Z")
@@ -260,6 +334,7 @@ def check(workflows: dict[str, dict]) -> list[str]:
     for crate in pake_module_crates():
         if pw is not None and not triggers(_on(pw), "pull_request", [f"{crate}/src/lib.rs"]):
             errors.append(f"pake-wasm.yml does not run for {crate}/, a crate the browser PAKE module compiles")
+    errors += check_release_order(workflows)
     return errors
 
 
@@ -393,6 +468,36 @@ def self_test() -> int:
     grp = str(broken["gates-core.yml"]["concurrency"]["group"])
     expect("pull_request.draft" in grp and grp.count("pull_request.draft") == 1,
            "the gates-core group separates only on draft, so ready runs dedupe against each other")
+
+    # (f) Release order: npm must not publish on the tag push that starts
+    # cli-release, only after cli-release succeeded for it.
+    broken = copy.deepcopy(real)
+    _on(broken["publish-registries.yml"])["push"]["tags"].insert(0, "cli-v*")
+    expect(any("publish-registries.yml:npm" in e and "release tag push" in e for e in check(broken)),
+           "an npm publish job that starts on the cli-v* tag push is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["publish-registries.yml"])["push"] = None
+    expect(any("publish-registries.yml" in e and "release tag push" in e for e in check(broken)),
+           "a bare push trigger (every tag) on a publish workflow is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["publish-registries.yml"]).pop("workflow_run", None)
+    expect(any("publish-registries.yml:npm" in e and "successful cli-release" in e for e in check(broken)),
+           "an npm publish job not chained on cli-release is reported")
+    broken = copy.deepcopy(real)
+    broken["publish-registries.yml"]["jobs"]["npm"]["if"] = "${{ github.event_name == 'workflow_run' }}"
+    expect(any("publish-registries.yml:npm" in e and "successful cli-release" in e for e in check(broken)),
+           "an npm publish job that runs after a failed cli-release is reported")
+    broken = copy.deepcopy(real)
+    broken["pkg-publish.yml"]["jobs"]["extra"] = {"steps": [{"run": "cargo publish"}]}
+    expect(not any("pkg-publish.yml:extra" in e and "release tag push" in e for e in check(broken)),
+           "a publish job chained on workflow_run (no tag push) is allowed")
+    broken = copy.deepcopy(real)
+    _on(broken["pkg-publish.yml"])["push"] = {"branches": ["main"]}
+    broken["pkg-publish.yml"]["jobs"]["extra"] = {"steps": [{"run": "cargo publish"}]}
+    expect(not any("pkg-publish.yml:extra" in e and "release tag push" in e for e in check(broken)),
+           "a branch-only push trigger never starts on a tag push")
+    expect(_starts_on_tag({"push": {"tags": ["filament-cap-v*"]}}, "cli-v0.0.0") is False,
+           "a library tag pattern does not match a cli tag")
 
     for f in fails:
         print(f"FAIL: {f}")
