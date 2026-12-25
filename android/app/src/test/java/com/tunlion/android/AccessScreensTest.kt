@@ -89,12 +89,11 @@ class AccessScreensTest {
         }
         compose.onNodeWithText(AccessWords.CONFIRM).assertIsNotEnabled()
         compose.onNodeWithContentDescription("Choose Who", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNodeWithText("Who").performClick(); settle()
-        compose.onNodeWithText("@all (everyone)").performClick(); settle()
-        compose.onNodeWithText("What").performClick(); settle()
+        compose.onNodeWithContentDescription("Who: not chosen").performClick(); settle()
+        // Each pick opens the next blank: who, then what, then where.
+        compose.onNodeWithText("@all").performClick(); settle()
         compose.onNodeWithText("open a shell").performClick(); settle()
-        compose.onNodeWithText("On").performClick(); settle()
-        compose.onNodeWithText("servers (group)").performClick(); settle()
+        compose.onNodeWithText("servers").performClick(); settle()
         compose.onNodeWithText("Working out the effect…").assertExists()
         compose.onNodeWithText(AccessWords.CONFIRM).assertIsNotEnabled()
         assertTrue("nothing is made before the preview", core.applied.isEmpty())
