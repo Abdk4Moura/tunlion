@@ -145,7 +145,7 @@ pub(crate) fn refusal_from(
         reason: r["reason"].as_str()?.to_string(),
         code: r["code"].as_str().and_then(filament_peerloop::refusal::Code::from_wire),
         as_name: None,
-        rule: None,
+        rule: r["rule"].as_str().map(str::to_string),
     } })
 }
 
@@ -498,6 +498,23 @@ mod tests {
         );
         assert_eq!(refused_links(Some(&json!({ "ok": true, "links": [] }))), Some(vec![]));
         assert_eq!(refused_links(None), None, "no daemon answered: unknown, not none");
+    }
+
+    /// A held refusal that named the rule that refused (a never rule, on the
+    /// link-revoked frame) keeps it: `exec` and the apps link the refusal to
+    /// its rule, and a refusal read back from the daemon used to drop it.
+    #[test]
+    fn a_held_refusal_keeps_the_rule_that_refused() {
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "mac", "reason": "a never rule refuses this", "at": 7, "code": "not-granted",
+              "key": "cd".repeat(32), "by": "proved", "rule": "r-0123abcd" },
+            { "name": "dovm", "reason": "device revoked", "at": 8, "code": "cert-revoked", "key": "ef".repeat(32), "by": "proved" },
+        ] });
+        let addr = crate::device_names::DeviceAddr::new;
+        let held = refusal_from(Some(&warm), &addr("mac"), Some(&[0xcd; 32])).expect("mac's refusal");
+        assert_eq!(held.refused.rule.as_deref(), Some("r-0123abcd"));
+        let other = refusal_from(Some(&warm), &addr("dovm"), Some(&[0xef; 32])).expect("dovm's refusal");
+        assert_eq!(other.refused.rule, None, "no rule named, none invented");
     }
 
     /// A refusal held as CLAIMED (a peer on the owner's fleet channel that

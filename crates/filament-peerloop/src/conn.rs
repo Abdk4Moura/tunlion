@@ -5079,6 +5079,10 @@ pub struct HeldRefusal {
     /// nothing better says who it is ([`RefusalOwner::Claimed`]): a claim,
     /// never an identity.
     pub claimed: Option<String>,
+    /// The rule that refused, when the peer's refusal named one (a never
+    /// rule's id, from the link-revoked frame): what the apps link the
+    /// refusal to.
+    pub rule: Option<String>,
 }
 
 /// Which device a refusal belongs to, as [`Conn::refusal_owner`] decides it.
@@ -5123,7 +5127,14 @@ impl HeldRefusal {
             install: link.and_then(|l| l.uid.as_deref()).or(uid).and_then(install_of_uid).map(str::to_string),
             dialed: false,
             claimed: None,
+            rule: None,
         }
+    }
+
+    /// This refusal, naming the rule that refused (`rule`, from the frame).
+    pub fn by_rule(mut self, rule: Option<String>) -> Self {
+        self.rule = rule;
+        self
     }
 }
 
