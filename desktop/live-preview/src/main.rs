@@ -273,7 +273,10 @@ fn main() {
     let mut compiler = slint_interpreter::Compiler::default();
     compiler.set_library_paths(std::collections::HashMap::from([("tunlion".to_string(), repo.join("desktop/ui-slint/index.slint"))]));
     let result = spin_on::spin_on(compiler.build_from_path(repo.join("desktop/popover/ui/app.slint")));
-    let diags: Vec<String> = result.diagnostics().map(|d| d.to_string()).collect();
+    // Errors first: they are why nothing rendered; warnings after.
+    let mut diags: Vec<(bool, String)> = result.diagnostics().map(|d| (d.level() != slint_interpreter::DiagnosticLevel::Error, d.to_string())).collect();
+    diags.sort_by_key(|d| d.0);
+    let diags: Vec<String> = diags.into_iter().map(|d| if d.0 { d.1 } else { format!("error: {}", d.1) }).collect();
     let compiled_ms = t0.elapsed().as_millis();
     let Some(def) = result.component("AppWindow") else {
         std::fs::write(out.join("diagnostics.txt"), diags.join("\n")).unwrap();
