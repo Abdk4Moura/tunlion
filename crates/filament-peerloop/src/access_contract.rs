@@ -221,6 +221,49 @@ pub fn rule_json(r: &RuleRow, signed_by: &str, l: &Labels) -> Value {
     })
 }
 
+/// An allowance as `rules --json` lists it, next to the never it opens.
+pub fn allowance_json(a: &rules_view::AllowanceRow, signed_by: &str, l: &Labels) -> Value {
+    json!({
+        "name": hash_id(&a.name),
+        "device": (l.device)(&a.device),
+        "device_key": device_id(&a.device),
+        "subject": (l.device)(&a.subject),
+        "subject_key": device_id(&a.subject),
+        "verb": verb_word(a.verb),
+        "until": a.until,
+        "signed_by": signed_by,
+    })
+}
+
+/// `rules --json` with each never's live allowances beside it (`allowances`:
+/// the ones that open a subject and a device it covers, for its verb) and
+/// every live allowance at the top level. `rows` are the rule rows already
+/// written; `nevers` their [`RuleRow`]s in the same order.
+pub fn with_allowances(
+    rows: &mut [Value],
+    rules: &[RuleRow],
+    allowances: &[rules_view::AllowanceRow],
+    signed_by: &dyn Fn(&tunlion_objects::PublicKey) -> String,
+    l: &Labels,
+) -> Vec<Value> {
+    for (v, r) in rows.iter_mut().zip(rules) {
+        if r.kind != RuleKind::Never {
+            continue;
+        }
+        let open: Vec<Value> = allowances
+            .iter()
+            .filter(|a| {
+                verb_word(a.verb) == r.verb
+                    && r.on_matches.contains(&a.device)
+                    && (r.who == Grantee::All || r.who_matches.contains(&a.subject))
+            })
+            .map(|a| allowance_json(a, &signed_by(&a.signer), l))
+            .collect();
+        v["allowances"] = json!(open);
+    }
+    allowances.iter().map(|a| allowance_json(a, &signed_by(&a.signer), l)).collect()
+}
+
 /// The names of the rules that name group `g`: by its id, or by a pattern
 /// its settled name matches.
 pub fn rules_naming(rows: &[RuleRow], g: &GroupId, name: Option<&str>) -> Vec<String> {

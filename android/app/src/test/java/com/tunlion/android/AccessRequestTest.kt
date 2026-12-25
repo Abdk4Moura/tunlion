@@ -55,9 +55,10 @@ class AccessRequestTest {
     }
 
     @Test fun anEndOrANewEndNamesTheRule() {
-        same("""{"op":"revoke","rule":"abc"}""", req(AccessChange.Revoke("abc")))
+        same("""{"op":"revoke","name":"abc"}""", req(AccessChange.Revoke("abc")))
         val e = req(AccessChange.Extend("abc", 1796410800L))
         assertEquals("extend", e.getString("op"))
+        assertEquals("abc", e.getString("name"))
         assertEquals(1796410800L, e.getLong("until"))
     }
 

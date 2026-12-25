@@ -191,11 +191,13 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
     let now = now_utc_secs();
     let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
     let queued = queued_rows(&ps, &me)?;
+    let allowances = rules_view::live_allowances(ps.store(), Some(&me), ps.local_state(), now);
     if json_out {
         let mut all: Vec<Value> = rows.iter().map(|r| rule_json(&ps, r)).collect();
+        let top = filament_peerloop::access_contract::with_allowances(&mut all, &rows, &allowances, &|pk| signed_by(&ps, pk), &labels());
         all.extend(queued);
         // The CLI's clock beside the rows, as the core gives it: clients word ends against it.
-        ui::json_out(&json!({ "ok": true, "now": now, "rules": all }));
+        ui::json_out(&json!({ "ok": true, "now": now, "rules": all, "allowances": top }));
         return Ok(());
     }
     if rows.is_empty() && queued.is_empty() {
@@ -210,6 +212,21 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
             r.state,
             rule_sentence(row_kind(r), &r.who, &r.verb, &r.on)
         ));
+        if r.kind == RuleKind::Never {
+            for a in allowances.iter().filter(|a| {
+                filament_peerloop::owner_words::grant_verb_name(&tunlion_objects::GrantVerb::Use(a.verb)) == r.verb
+                    && r.on_matches.contains(&a.device)
+                    && (r.who == Grantee::All || r.who_matches.contains(&a.subject))
+            }) {
+                let until = a.until.map(|u| format!(", ending {}", crate::ask_window::end_text(u))).unwrap_or_default();
+                ui::say(&format!(
+                    "              allowed anyway for {} on {}{until} ({})",
+                    label(&a.subject),
+                    label(&a.device),
+                    &hash_id(&a.name)[..12]
+                ));
+            }
+        }
         if !r.overridden_by.is_empty() {
             let cut: Vec<String> = r.overridden_by.iter().map(|h| hash_id(h)[..12].to_string()).collect();
             ui::say(&format!("              except where a never cuts it: {}", cut.join(", ")));
@@ -424,6 +441,31 @@ pub(crate) fn find_never(ps: &PersistentAccessStore, me: &DeviceKey, name: &str)
         )),
         [one] => Ok(Some((one.name, rule_sentence(Kind::Never, &one.who, &one.verb, &one.on)))),
         many => bail_usage!("{want} names {} rules: give more of the name", many.len()),
+    }
+}
+
+/// The live allowance `name` (or at least its first 6 characters) names,
+/// with its sentence, for `revoke` ("End now"). `None` when none has that
+/// name.
+pub(crate) fn find_allowance(ps: &PersistentAccessStore, me: &DeviceKey, name: &str) -> Result<Option<(Hash, String)>> {
+    let want = name.trim().to_ascii_lowercase();
+    if want.len() < 6 {
+        return Ok(None);
+    }
+    let rows = rules_view::live_allowances(ps.store(), Some(me), ps.local_state(), now_utc_secs());
+    let hits: Vec<&rules_view::AllowanceRow> = rows.iter().filter(|a| hash_id(&a.name).starts_with(&want)).collect();
+    match hits.as_slice() {
+        [] => Ok(None),
+        [a] => Ok(Some((
+            a.name,
+            shown(&format!(
+                "{} allowed anyway to {} {}",
+                label(&a.subject),
+                filament_peerloop::owner_words::verb_words(&a.verb),
+                label(&a.device)
+            )),
+        ))),
+        many => bail_usage!("{want} names {} allowances: give more of the name", many.len()),
     }
 }
 

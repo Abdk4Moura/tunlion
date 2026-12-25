@@ -75,6 +75,8 @@ class AccessCoreTest {
         assertEquals(listOf(me.name), groups().first { it.name == "@all" }.members)
         assertTrue(groups().first { it.name == "@default" }.computed)
         assertTrue("a new mesh has no rules", rules().isEmpty())
+        val now = runBlocking { AccessJson.now(access.rules()) }
+        assertTrue("the core gives its clock: $now", now != null && kotlin.math.abs(now - System.currentTimeMillis() / 1000) < 60)
     }
 
     @Test fun aGroupAndATimedGrantArePreviewedMadeExtendedAndEnded() {
@@ -103,7 +105,7 @@ class AccessCoreTest {
         val extended = rules().single { it.counts }
         assertEquals(now + 7200, extended.until)
 
-        assertEquals("Revoke: testers may send files to every device", preview(AccessChange.Revoke(extended.name)).sentence)
+        assertEquals("End: testers may send files to every device", preview(AccessChange.Revoke(extended.name)).sentence)
         assertEquals(AccessOutcome.Done, apply(AccessChange.Revoke(extended.name)))
         assertTrue("ended", rules().none { it.counts })
 

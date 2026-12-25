@@ -241,8 +241,9 @@ object AccessRequest {
                 o.put("op", if (change.kind == "never") "never" else "grant").put("who", sel(change.who)).put("verb", change.verb).put("on", sel(change.on))
                 if (change.kind != "never") o.put("until", change.until ?: JSONObject.NULL)
             }
-            is AccessChange.Revoke -> o.put("op", "revoke").put("rule", change.rule)
-            is AccessChange.Extend -> o.put("op", "extend").put("rule", change.rule).put("until", change.until)
+            // A grant, a never or an allowance, by the name the rules answer gives it.
+            is AccessChange.Revoke -> o.put("op", "revoke").put("name", change.rule)
+            is AccessChange.Extend -> o.put("op", "extend").put("name", change.rule).put("until", change.until)
             is AccessChange.GroupAdd -> o.put("op", "group_add")
                 .put("group", groupId(change.group)?.let { JSONObject().put("id", it) } ?: JSONObject().put("name", change.group))
                 .put("devices", JSONArray().put(key(change.device)))

@@ -933,7 +933,7 @@ fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
     }
 }
 
-fn convert_allowance(
+pub fn convert_allowance(
     device: &DeviceKey,
     subject: &DeviceKey,
     verb: Verb,

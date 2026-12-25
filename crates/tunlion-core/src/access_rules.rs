@@ -71,10 +71,10 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
     let now = now_utc_secs();
     let names = namer(dir, &ps, &me, now);
     let l = Labels { device: &names, groups: group_names(&ps, &me, now) };
-    let mut out: Vec<Value> = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now)
-        .iter()
-        .map(|r| contract::rule_json(r, &signed_by(&names, &ps, &r.signer), &l))
-        .collect();
+    let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
+    let mut out: Vec<Value> = rows.iter().map(|r| contract::rule_json(r, &signed_by(&names, &ps, &r.signer), &l)).collect();
+    let allowances = rules_view::live_allowances(ps.store(), Some(&me), ps.local_state(), now);
+    let top = contract::with_allowances(&mut out, &rows, &allowances, &|pk| signed_by(&names, &ps, pk), &l);
     for (name, object, queued_by) in pending(dir)? {
         let (kind, who, verb, on, until) = match &object {
             Object::Grant(g) => (rules_view::RuleKind::Grant, g.from.clone(), filament_peerloop::owner_words::grant_verb_name(&g.verb), g.target.clone(), g.until),
@@ -106,7 +106,7 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
         }));
     }
     // The core's clock: what a client words every end and time left against.
-    Ok(json!({ "ok": true, "now": now, "rules": out }).to_string())
+    Ok(json!({ "ok": true, "now": now, "rules": out, "allowances": top }).to_string())
 }
 
 /// `groups --json`.
@@ -134,8 +134,8 @@ fn random16() -> [u8; 16] {
 /// `{"op":"never","who":..,"verb":..,"on":..}`,
 /// `{"op":"group_add"|"group_remove","group":{"id":<32 hex>}|{"name":<new>},"devices":[<64 hex>..]}`,
 /// `{"op":"group_rename","group":{"id":<32 hex>},"name":<new>}`,
-/// `{"op":"revoke","rule":<64 hex>}` (a grant or a never, by its name),
-/// `{"op":"extend","rule":<64 hex>,"until":<unix>}` (a grant again with a
+/// `{"op":"revoke","name":<name or 6+ hex>}` (a grant, a never or an allowance),
+/// `{"op":"extend","name":<64 hex>,"until":<unix>}` (a grant again with a
 /// new end, and the old one revoked, in one signature).
 fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &Value) -> Result<(Vec<Object>, String, String), CoreError> {
     let names = namer(dir, ps, me, now);
@@ -211,32 +211,47 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
             }
             contract::plan_rename(ps.store(), Some(me), ps.local_state(), now, g, new, &l).map_err(usage)?
         }
-        "revoke" | "extend" => {
-            let want = req["rule"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+        "revoke" => {
+            // A grant, a never or an allowance, by the name `rules` shows (or
+            // its first 6 or more characters): "End now".
+            let want = req["name"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if want.len() < 6 {
+                return Err(usage("name the rule by its name or its first 6 or more characters"));
+            }
+            let mut hits: Vec<(tunlion_objects::Hash, String)> = rules_view::rule_rows(ps.store(), Some(me), ps.local_state(), now)
+                .iter()
+                .filter(|r| r.state != "revoked" && hash_id(&r.name).starts_with(&want))
+                .map(|r| (r.name, contract::rule_sentence(r.kind, &r.who, &r.verb, &r.on, &l)))
+                .collect();
+            hits.extend(rules_view::live_allowances(ps.store(), Some(me), ps.local_state(), now).iter().filter(|a| hash_id(&a.name).starts_with(&want)).map(|a| {
+                (a.name, format!("{} allowed anyway to {} {}", names(&a.subject), filament_peerloop::owner_words::verb_words(&a.verb), names(&a.device)))
+            }));
+            match hits.as_slice() {
+                [(h, s)] => (vec![Object::Revoke { grant: *h }], format!("End: {s}")),
+                [] => return Err(usage(format!("no rule named {want} counts here"))),
+                _ => return Err(usage(format!("{want} names several rules: give more of the name"))),
+            }
+        }
+        "extend" => {
+            // A grant with an end, by its full name: the same grant again
+            // with the new end and the old one revoked, in one signature.
+            let want = req["name"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
             let rows = rules_view::rule_rows(ps.store(), Some(me), ps.local_state(), now);
             let row = rows
                 .iter()
-                .find(|r| hash_id(&r.name) == want)
+                .find(|r| hash_id(&r.name) == want && r.state != "revoked")
                 .ok_or_else(|| usage("name the rule by its full name, as the rules list gives it"))?;
-            if row.state == "revoked" {
-                return Err(CoreError::Refused(format!("that rule ({}) is already revoked; nothing was signed", &want[..12])));
+            let until = req["until"].as_u64().ok_or_else(|| usage("a new end is a time (Unix seconds)"))?;
+            if until <= now {
+                return Err(usage("that end has already passed"));
             }
+            let old = filament_peerloop::access_store::grant_rows(ps.store(), Some(me), ps.local_state(), now)
+                .into_iter()
+                .find(|g| g.name == row.name)
+                .ok_or_else(|| usage("a never has no end to move: revoke it"))?;
             let s = contract::rule_sentence(row.kind, &row.who, &row.verb, &row.on, &l);
-            if op == "revoke" {
-                (vec![Object::Revoke { grant: row.name }], format!("Revoke: {s}"))
-            } else {
-                let until = req["until"].as_u64().ok_or_else(|| usage("a new end is a time (Unix seconds)"))?;
-                if until <= now {
-                    return Err(usage("that end has already passed"));
-                }
-                let old = filament_peerloop::access_store::grant_rows(ps.store(), Some(me), ps.local_state(), now)
-                    .into_iter()
-                    .find(|g| g.name == row.name)
-                    .ok_or_else(|| usage("a never has no end to move: revoke it"))?;
-                let new = tunlion_objects::Grant { until: Some(until), ..old.grant };
-                // One signature: the grant with its new end, and the old one revoked.
-                (vec![Object::Grant(new), Object::Revoke { grant: row.name }], format!("Extend: {s}"))
-            }
+            let new = tunlion_objects::Grant { until: Some(until), ..old.grant };
+            (vec![Object::Grant(new), Object::Revoke { grant: row.name }], format!("Extend: {s}"))
         }
         other => return Err(usage(format!("unknown change {other:?}"))),
     };
@@ -446,6 +461,54 @@ mod tests {
         assert!(matches!(preview(d, r#"{"op":"grant","who":{"type":"group","name":"servers"}}"#), Err(CoreError::Usage(_))));
     }
 
+    /// An allowance ("allow it anyway") is listed next to the never it opens,
+    /// opens exactly its subject, verb and device, and ends with End now.
+    #[test]
+    fn an_allowance_is_listed_beside_its_never_and_ends_on_revoke() {
+        let (dir, me, chip, phrase, dovm, pop) = phone();
+        let d = dir.path();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mut ps = PersistentAccessStore::open(d).unwrap();
+        for o in [
+            Object::Grant(filament_peerloop::owner_plan::grant_object(Grantee::All, tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell), Target::All, None, None, None)),
+            Object::Never { who: Grantee::All, verb: tunlion_objects::Verb::Shell, on: Target::All },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        drop(ps);
+        let shell = |t: &DeviceKey, s: &DeviceKey| {
+            let ps = PersistentAccessStore::open(d).unwrap();
+            filament_peerloop::access_store::decide(ps.store(), t, ps.local_state(), s, &tunlion_access::Ask::Use(tunlion_access::Verb::Shell), now_utc_secs()).0
+        };
+        assert!(!shell(&dovm, &pop), "the never wins");
+        // The chip key (rank 2) allows pop a shell on dovm anyway.
+        let allow = Object::Exception { device: dovm, subject: pop, verb: tunlion_objects::Verb::Shell, until: None };
+        let prompt = OwnerPrompt { title: "allow".into(), detail: String::new(), subtitle: String::new() };
+        let signed = owner_key::sign_owner_object(d, allow, &chip, prompt).unwrap();
+        PersistentAccessStore::open(d).unwrap().insert_signed(&signed).unwrap();
+        assert!(shell(&dovm, &pop), "the allowance opens its own subject, verb and device");
+        assert!(!shell(&pop, &dovm) && !shell(&me, &pop), "and nothing else");
+        let r = v(&rules(d).unwrap());
+        let name = hash_id(&signed.hash());
+        let never = r["rules"].as_array().unwrap().iter().find(|x| x["kind"] == "never").unwrap().clone();
+        let beside = never["allowances"].as_array().unwrap();
+        assert_eq!(beside.len(), 1, "{never}");
+        assert_eq!(beside[0]["name"], name.as_str());
+        assert_eq!(beside[0]["subject"], "pop-os");
+        assert_eq!(beside[0]["device"], "dovm");
+        assert_eq!(beside[0]["verb"], "shell");
+        assert_eq!(beside[0]["until"], Value::Null);
+        assert_eq!(r["allowances"].as_array().unwrap().len(), 1);
+        // End now: the chip key signs the revoke.
+        let end = json!({"op": "revoke", "name": name}).to_string();
+        assert!(v(&preview(d, &end).unwrap())["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os" && c["on"] == "dovm"));
+        apply(d, &end, &chip).unwrap();
+        assert!(!shell(&dovm, &pop), "ended");
+        assert!(v(&rules(d).unwrap())["allowances"].as_array().unwrap().is_empty());
+    }
+
     /// One queued change is confirmed or discarded by its name.
     #[test]
     fn one_queued_change_is_confirmed_or_discarded_by_its_name() {
@@ -516,7 +579,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         let name = first[0]["name"].as_str().unwrap().to_string();
 
-        let extend = json!({"op": "extend", "rule": name, "until": end + 3600}).to_string();
+        let extend = json!({"op": "extend", "name": name, "until": end + 3600}).to_string();
         let p = v(&preview(d, &extend).unwrap());
         assert_eq!(p["sentence"], "Extend: pop-os may send files to servers");
         let prompts = chip.prompts.lock().unwrap().len();
@@ -529,21 +592,21 @@ mod tests {
         assert_eq!(rules_in(d, "files", "revoked").len(), 1);
 
         let next = now[0]["name"].as_str().unwrap().to_string();
-        let revoke = json!({"op": "revoke", "rule": next}).to_string();
+        let revoke = json!({"op": "revoke", "name": next}).to_string();
         let p = v(&preview(d, &revoke).unwrap());
-        assert_eq!(p["sentence"], "Revoke: pop-os may send files to servers");
+        assert_eq!(p["sentence"], "End: pop-os may send files to servers");
         assert!(p["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os" && c["on"] == "dovm" && c["verb"] == "files"), "{p}");
         assert!(p["gains"].as_array().unwrap().is_empty(), "{p}");
         apply(d, &revoke, &chip).unwrap();
         assert!(rules_in(d, "files", "counts").is_empty());
-        assert!(matches!(apply(d, &revoke, &chip), Err(CoreError::Refused(_))), "revoked twice");
+        assert!(apply(d, &revoke, &chip).is_err(), "revoked twice: nothing is signed");
 
         // A never ends the same way; it has no end to move.
         let never = json!({"op": "never", "who": {"type": "device", "key": pop_id}, "verb": "shell", "on": {"type": "group", "id": servers}}).to_string();
         apply(d, &never, &chip).unwrap();
         let n = rules_in(d, "shell", "counts")[0]["name"].as_str().unwrap().to_string();
-        assert!(matches!(preview(d, &json!({"op": "extend", "rule": n, "until": end}).to_string()), Err(CoreError::Usage(_))));
-        apply(d, &json!({"op": "revoke", "rule": n}).to_string(), &chip).unwrap();
+        assert!(matches!(preview(d, &json!({"op": "extend", "name": n, "until": end}).to_string()), Err(CoreError::Usage(_))));
+        apply(d, &json!({"op": "revoke", "name": n}).to_string(), &chip).unwrap();
         assert!(rules_in(d, "shell", "counts").is_empty());
     }
 }
