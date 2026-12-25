@@ -12057,8 +12057,8 @@ async fn a_teardown_releases_the_rescue_hold() {
 
 /// A peer's relay offer never displaces a link THIS end sees flowing. The
 /// rescue candidate is built and parked as a standby; it installs only once
-/// this end's own verdict (the same flowing bound the stall watchdog uses)
-/// says the data path is stalled, and is discarded after the hold bound.
+/// this end's own stall ladder fired on the link (`rescue_may_displace`), and
+/// is discarded after the hold bound.
 #[tokio::test]
 async fn a_peers_rescue_never_displaces_a_link_this_end_sees_flowing() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -12085,10 +12085,12 @@ async fn a_peers_rescue_never_displaces_a_link_this_end_sees_flowing() {
     assert!(conn.links[pid].direct);
     assert!(conn.resil.rescue_parked.contains_key(pid));
 
-    // The data path stalls on this end too: the standby installs.
+    // The data path stalls on this end too (its ladder fired on data that
+    // made no progress): the standby installs.
     let stalled = FakeQuic::with(25_000, None, true, false, false);
     conn.links.get_mut(pid).unwrap().transport = Some(stalled);
-    assert!(!conn.link_flowing(pid), "premise: this end now sees the path stalled");
+    conn.resil.stall_repairs.entry(pid.to_string()).or_default().pending = true;
+    assert!(conn.rescue_may_displace(pid), "premise: this end now sees the path stalled");
     conn.settle_rescue_holds();
     assert!(!conn.links[pid].direct, "the parked relay did not install once this end saw the stall");
     assert!(!conn.resil.rescue_parked.contains_key(pid));
@@ -13300,5 +13302,62 @@ fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
     ] {
         assert!(!src.contains("transport_id = "), "{file} renews a transport id itself");
         assert!(!src.contains(".transport = Some(t"), "{file} attaches a new transport without Link::carry_transport");
+    }
+}
+
+/// An idle link is not a stalled link. A parked relay rescue never displaces
+/// a direct link that answers and on which this end's stall ladder has not
+/// fired, however long it has been idle; once this end has evidence it is
+/// broken (its ladder fired on data in flight that made no progress, the
+/// frozen data path), the rescue installs. Replacing an idle healthy link with
+/// a relay that never connected took a device offline (mesh-matrix
+/// fleet_mixed step 18).
+#[tokio::test]
+async fn a_parked_rescue_displaces_a_broken_link_never_an_idle_one() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-idle";
+    let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::flowing());
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    assert!(conn.resil.rescue_parked.contains_key(pid), "premise: the rescue is parked");
+
+    // Idle past the stall threshold, still answering, nothing in flight.
+    conn.links.get_mut(pid).unwrap().transport = Some(FakeQuic::with(25_000, None, true, false, false));
+    conn.observe_heartbeats();
+    assert!(conn.link_answers(pid) && !conn.link_flowing(pid), "premise: idle and answering");
+    conn.settle_rescue_holds();
+    assert!(conn.links[pid].direct, "an idle, healthy direct link was replaced by the parked relay");
+    assert!(conn.resil.rescue_parked.contains_key(pid), "the standby was dropped before its bound");
+
+    // The frozen data path: this end's ladder fired on data that made no
+    // progress. Now the standby installs.
+    conn.resil.stall_repairs.entry(pid.to_string()).or_default().pending = true;
+    conn.settle_rescue_holds();
+    assert!(!conn.links[pid].direct, "the parked relay did not install over a broken link");
+    assert!(!conn.resil.rescue_parked.contains_key(pid));
+}
+
+/// The same decision when the rescue lands: over an idle but answering
+/// incumbent it parks; over one that stopped answering it installs.
+#[tokio::test]
+async fn a_rescue_landing_over_an_idle_answering_link_parks() {
+    for (answering, parked) in [(true, true), (false, false)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-rescue-land-idle";
+        let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::with(25_000, None, true, false, false));
+        incumbent.generation = 7;
+        conn.links.insert(pid.into(), incumbent);
+        if answering {
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
+        }
+        assert_eq!(conn.link_answers(pid), answering, "premise");
+        let installed = install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await;
+        assert_eq!(installed, !parked, "answering={answering}");
+        assert_eq!(conn.resil.rescue_parked.contains_key(pid), parked, "answering={answering}");
+        assert_eq!(conn.links[pid].direct, parked, "answering={answering}");
     }
 }

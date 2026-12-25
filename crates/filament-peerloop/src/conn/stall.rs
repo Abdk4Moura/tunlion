@@ -1727,31 +1727,43 @@ pub(super) fn retire_replaced_path(
         Duration::from_millis(net::stall_ms().saturating_mul(4).max(10_000))
     }
 
+    /// May a relay rescue displace `pid`'s incumbent link? Only on evidence it
+    /// is broken: its liveness verdict failed (it does not answer), or this
+    /// end's own stall ladder fired on it (data in flight that made no
+    /// progress past the stall threshold: sent and not acknowledged, or
+    /// awaited and not arriving). "No recent flow" is not such evidence: an
+    /// idle direct link is a healthy one, and replacing it with a relay that
+    /// never connected took a device offline (mesh-matrix fleet_mixed step
+    /// 18). The one decision for parking and for installing a rescue.
+    pub(super) fn rescue_may_displace(&self, pid: &str) -> bool {
+        !self.link_answers(pid) || self.resil.stall_repairs.get(pid).is_some_and(|s| s.pending)
+    }
+
     /// Close each held direct link once the relay link that replaced it is Up,
     /// or when the bound passes. Called every loop tick.
     pub(super) fn settle_rescue_holds(&mut self) {
-        // Parked relay candidates: install once this end's own verdict agrees
-        // the data path is stalled; discard at the bound, or when the build
-        // they belong to is gone.
+        // Parked relay candidates: install once this end has evidence the
+        // incumbent is broken (`rescue_may_displace`); discard at the bound,
+        // or when the build they belong to is gone.
         let parked: Vec<String> = self.resil.rescue_parked.keys().cloned().collect();
         for pid in parked {
-            let still_flowing = self.link_liveness(&pid).answering() && self.link_flowing(&pid);
+            let working = !self.rescue_may_displace(&pid);
             let expired = self
                 .resil
                 .rescue_parked
                 .get(&pid)
                 .is_some_and(|(_, since, _)| since.elapsed() >= Self::rescue_hold_bound());
             let build_gone = !self.builds.builds.contains_key(&pid);
-            if still_flowing && !expired && !build_gone {
+            if working && !expired && !build_gone {
                 self.notify_parked_rescue(&pid);
                 continue;
             }
             let Some((built, _, _)) = self.resil.rescue_parked.remove(&pid) else { continue };
             if build_gone {
                 super::builds::discard_built(built);
-            } else if still_flowing {
+            } else if working {
                 self.log.debug(&format!(
-                    "tunlion: RESCUE-DISCARDED peer={pid}: this end never saw the direct link stall"
+                    "tunlion: RESCUE-DISCARDED peer={pid}: this end never saw the direct link broken"
                 ));
                 if let Some(state) = self.builds.builds.remove(&pid) {
                     super::builds::refuse_built_candidate(self.log.clone(), state, built, super::PathRefusal::IncumbentUp);

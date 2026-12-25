@@ -1278,22 +1278,15 @@ impl Conn {
             discard_built(built);
             return;
         }
-        // A proven, answering incumbent is never replaced by an unproven
-        // build: the candidate is discarded instead. (Retiring it is the
-        // Down path in heartbeat.rs, once a replacement has answered.)
-        // "Answering" means data is moving: a heartbeat-Up incumbent whose
-        // data path is frozen (idle past the flowing bound) must not block
-        // the rescue candidate - that discard strands relay establishment
-        // behind a heartbeat-alive, data-dead link.
-        if self.link_liveness(&built.peer_id).answering() && self.link_flowing(&built.peer_id)
-        {
-            if built.replace == Replace::RelayRescue {
-                // A peer's relay offer never displaces a link THIS end sees
-                // flowing. Keep the candidate as a standby: it installs when
-                // this end's own verdict agrees the data path is stalled, and
-                // is discarded at the hold bound (`settle_rescue_holds`).
+        // A relay rescue displaces the incumbent only on evidence it is
+        // broken (`rescue_may_displace`): a merely idle direct link is
+        // healthy. Otherwise the candidate waits as a standby: it installs
+        // when that evidence appears, and is discarded at the hold bound
+        // (`settle_rescue_holds`).
+        if built.replace == Replace::RelayRescue && !self.rescue_may_displace(&built.peer_id) {
+            {
                 self.log.debug(&format!(
-                    "tunlion: RESCUE-PARKED peer={}: this end still sees the direct link flowing",
+                    "tunlion: RESCUE-PARKED peer={}: this end sees the direct link working",
                     built.peer_id
                 ));
                 let pid = built.peer_id.clone();
@@ -1310,6 +1303,17 @@ impl Conn {
                 self.notify_parked_rescue(&pid);
                 return;
             }
+        }
+        // A proven, answering incumbent is never replaced by an unproven
+        // build: the candidate is discarded instead. (Retiring it is the
+        // Down path in heartbeat.rs, once a replacement has answered.)
+        // "Answering" means data is moving: a heartbeat-Up incumbent whose
+        // data path is frozen (idle past the flowing bound) must not block
+        // the candidate. A relay rescue was decided above.
+        if built.replace != Replace::RelayRescue
+            && self.link_liveness(&built.peer_id).answering()
+            && self.link_flowing(&built.peer_id)
+        {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
                 built.peer_id, built.caller
