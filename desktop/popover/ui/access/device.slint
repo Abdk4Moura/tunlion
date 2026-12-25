@@ -34,10 +34,15 @@ component GroupChip inherits Rectangle {
             width: 16px;
             y: (parent.height - self.height) / 2;
             text: "×";
-            spoken: "Remove " + Access.dev-name + " from " + root.name;
+            // On a chip already leaving, the same key takes the move back.
+            spoken: root.leaving ? "Keep " + Access.dev-name + " in " + root.name : "Remove " + Access.dev-name + " from " + root.name;
             enabled: !Access.busy;
             clicked => {
-                Access.leave(root.name);
+                if (root.leaving) {
+                    Access.cancel-change();
+                } else {
+                    Access.leave(root.name);
+                }
             }
         }
     }
