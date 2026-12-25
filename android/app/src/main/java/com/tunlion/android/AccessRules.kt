@@ -194,11 +194,12 @@ internal fun RefusedCard(refusal: AccessRefusal, rules: List<AccessRule>, onView
 
 /** The Rules screen: "Who can do what". */
 @Composable
-internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: Boolean = false, now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+internal fun RulesScreen(core: TunlionCore, onGroups: () -> Unit, openComposer: Boolean = false, now: () -> Long = { System.currentTimeMillis() / 1000 },
+    openRule: String? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
     val scope = rememberCoroutineScope()
-    var expanded by rememberSaveable { mutableStateOf<String?>(null) }
+    var expanded by rememberSaveable { mutableStateOf(openRule) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf(if (openComposer) RuleDraft() else null) }

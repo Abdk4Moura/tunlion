@@ -94,6 +94,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }
     // Debug demo only: the Rules screen opens on its composer.
     var composeOnOpen by remember { mutableStateOf(false) }
+    // A rule to show expanded when Rules opens (a device's "From:" line).
+    var ruleOnOpen by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "send-code" -> navigation.navigate(Screen.SEND.name)
@@ -545,7 +547,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                         core.revokeCapability(device.name, action)
                                     }
                                 })
-                            if (device != null) DeviceAccessSection(core, device.name)
+                            if (device != null) DeviceAccessSection(core, device.name, onRule = { ruleOnOpen = it; navigate(Screen.RULES) })
                             pendingRemoval?.let { mode ->
                                 RemovalConfirmDialog(mode, device?.name ?: selectedDevice?.name.orEmpty(), busy,
                                     onDismiss = { pendingRemoval = null },
@@ -563,10 +565,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
                         Screen.RULES -> {
-                            RulesScreen(core, onGroups = { navigate(Screen.GROUPS) }, openComposer = composeOnOpen)
-                            LaunchedEffect(Unit) { composeOnOpen = false }
+                            RulesScreen(core, onGroups = { navigate(Screen.GROUPS) }, openComposer = composeOnOpen, openRule = ruleOnOpen)
+                            LaunchedEffect(Unit) { composeOnOpen = false; ruleOnOpen = null }
                         }
-                        Screen.GROUPS -> GroupsScreen(core)
+                        Screen.GROUPS -> GroupsScreen(core, onDevice = { name ->
+                            status.devices.firstOrNull { it.name == name }?.let { selectedDevice = it; removalOutcome = null; capabilityOutcome = null; navigate(Screen.DEVICE) }
+                        })
                         Screen.OWNER_KEY -> OwnerKeyScreen(core, onSensitiveScreen,
                             onChanged = { scope.launch { ownerKey = core.ownerKey() } })
                         Screen.SETTINGS -> {
