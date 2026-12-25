@@ -29,6 +29,8 @@ DB = os.path.join(ROOT, "comments.json")
 TIMES = os.path.join(ROOT, "timings.jsonl")
 REMOTE = os.environ.get("ACCESS_LIVE_HOST", "build-1")
 REMOTE_LIVE = "/var/tmp/access-live"
+# One ssh connection, kept open, for the watcher and every pull: a new one costs seconds.
+SSH = ["ssh", "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/access-live-%r@%h", "-o", "ControlPersist=600", "-o", "ServerAliveInterval=15"]
 REMOTE_WATCH = os.environ.get("ACCESS_LIVE_WATCH", "/work/builder/work/access-ui/desktop/live-preview/watch.py")
 LOCK = threading.Lock()
 COND = threading.Condition()
@@ -44,6 +46,12 @@ def now():
 def atomic(path, text):
     with open(path + ".tmp", "w") as f:
         f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def atomic_bytes(path, data):
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
     os.replace(path + ".tmp", path)
 
 
@@ -63,7 +71,7 @@ def bump():
 def clock_offset():
     """build-1's clock minus ours, from the midpoint of one round trip."""
     t0 = time.time()
-    r = subprocess.run(["ssh", REMOTE, "date +%s.%N"], capture_output=True, text=True, timeout=20)
+    r = subprocess.run(SSH + [REMOTE, "date +%s.%N"], capture_output=True, text=True, timeout=20)
     t1 = time.time()
     return float(r.stdout.strip()) - (t0 + t1) / 2
 
@@ -74,7 +82,18 @@ def pull(ev):
         return
     dest = os.path.join(SHOTS, src, plat)
     os.makedirs(dest, exist_ok=True)
-    subprocess.run(["rsync", "-a", "--delete", f"{REMOTE}:{REMOTE_LIVE}/out/{src}/{plat}/", dest + "/"], capture_output=True, timeout=120)
+    if ev.get("ok") and isinstance(ev.get("files"), dict):
+        import base64
+        for f, b64 in ev["files"].items():
+            if SAFE.match(f) and f.endswith(".png"):
+                atomic_bytes(os.path.join(dest, f), base64.b64decode(b64))
+        keep = set(ev.get("all") or [])
+        for f in os.listdir(dest):
+            if f.endswith(".png") and keep and f not in keep:
+                os.remove(os.path.join(dest, f))
+        atomic(os.path.join(dest, "status.json"), json.dumps({k: ev.get(k) for k in ("ok", "error", "render_ms", "t_done")}))
+    else:
+        subprocess.run(["rsync", "-a", "--delete", "-e", " ".join(SSH), f"{REMOTE}:{REMOTE_LIVE}/out/{src}/{plat}/", dest + "/"], capture_output=True, timeout=120)
     t_pulled = time.time()
     off = STATE["offset"]
     rec = {"source": src, "platform": plat, "ok": ev.get("ok"), "error": ev.get("error", ""),
@@ -96,9 +115,9 @@ def watcher():
         try:
             STATE["offset"] = clock_offset()
             STATE["watcher"] = "running"
-            p = subprocess.Popen(["ssh", "-o", "ServerAliveInterval=15", REMOTE, f"python3 -u {REMOTE_WATCH}"],
-                                 stdout=subprocess.PIPE, text=True)
-            for line in p.stdout:
+            p = subprocess.Popen(SSH + [REMOTE, f"python3 -u {REMOTE_WATCH}"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            for line in iter(p.stdout.readline, ""):
                 try:
                     ev = json.loads(line)
                 except ValueError:

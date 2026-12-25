@@ -115,6 +115,16 @@ def render(source, plat, changed, t_change):
         json.dump(status, open(os.path.join(out, "status.json"), "w"))
         shutil.rmtree(tmp, ignore_errors=True)
     else:
+        # A picture that did not change keeps its old file time, so the pull skips it.
+        same = 0
+        for f in os.listdir(tmp):
+            a, b = os.path.join(tmp, f), os.path.join(out, f)
+            if f.endswith(".png") and os.path.exists(b) and os.path.getsize(a) == os.path.getsize(b) and open(a, "rb").read() == open(b, "rb").read():
+                st = os.stat(b)
+                os.utime(a, (st.st_atime, st.st_mtime))
+                same += 1
+        status["unchanged"] = same
+        changed_png = [f for f in os.listdir(tmp) if f.endswith(".png") and not (os.path.exists(os.path.join(out, f)) and os.stat(os.path.join(tmp, f)).st_mtime == os.stat(os.path.join(out, f)).st_mtime)]
         json.dump(status, open(os.path.join(tmp, "status.json"), "w"))
         old = out + ".old"
         shutil.rmtree(old, ignore_errors=True)
@@ -122,6 +132,11 @@ def render(source, plat, changed, t_change):
             os.rename(out, old)
         os.rename(tmp, out)
         shutil.rmtree(old, ignore_errors=True)
+    if not err:
+        # The changed pictures ride on the event line itself: no second connection to fetch them.
+        import base64
+        status["all"] = sorted(f for f in os.listdir(out) if f.endswith(".png"))
+        status["files"] = {f: base64.b64encode(open(os.path.join(out, f), "rb").read()).decode() for f in changed_png} if sum(os.path.getsize(os.path.join(out, f)) for f in changed_png) < 12_000_000 else None
     emit(event="rendered", **status)
 
 
@@ -171,8 +186,35 @@ def sources():
         return DEFAULT_SOURCES
 
 
+def single():
+    """One watcher at a time: a new one (the page server restarted) ends the old, and a watcher
+    ends when the ssh that started it goes (its stdin closes)."""
+    import fcntl, signal
+    path = os.path.join(LIVE, "watch.pid")
+    try:
+        old = int(open(path).read().strip())
+        if old != os.getpid():
+            os.kill(old, signal.SIGTERM)
+            time.sleep(0.5)
+    except (OSError, ValueError):
+        pass
+    global _LOCK_FD
+    _LOCK_FD = open(path + ".lock", "w")
+    fcntl.flock(_LOCK_FD, fcntl.LOCK_EX)
+    open(path, "w").write(str(os.getpid()))
+
+    def stdin_gone():
+        while sys.stdin.read(4096):
+            pass
+        os._exit(0)
+
+    threading.Thread(target=stdin_gone, daemon=True).start()
+
+
 def main():
     os.makedirs(LIVE, exist_ok=True)
+    if "--once" not in sys.argv:
+        single()
     seen = {}
     busy = set()
     last_sync = 0.0
