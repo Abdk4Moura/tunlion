@@ -17,8 +17,8 @@ component GroupChip inherits Rectangle {
     accessible-role: none;
     row := HorizontalLayout {
         padding-left: Space.s8;
-        padding-right: root.fixed ? Space.s8 : Space.s2;
-        spacing: Space.s2;
+        padding-right: root.fixed ? Space.s8 : Space.s4;
+        spacing: Space.s4;
         Text {
             text: root.name;
             font-weight: 600;
@@ -29,6 +29,8 @@ component GroupChip inherits Rectangle {
         if !root.fixed: Button {
             kind: ButtonKind.quiet;
             height: 20px;
+            width: 16px;
+            y: (parent.height - self.height) / 2;
             text: "×";
             spoken: "Remove " + Access.dev-name + " from " + root.name;
             enabled: !Access.busy;
@@ -54,9 +56,10 @@ export component DeviceAccess inherits VerticalLayout {
         if Access.dev-groups.length == 0: GroupChip {
             name: "@default";
             fixed: true;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "In @default: no named group";
         }
         Button {
-            kind: ButtonKind.quiet;
             height: 24px;
             text: "+ group";
             spoken: "Add " + Access.dev-name + " to a group";

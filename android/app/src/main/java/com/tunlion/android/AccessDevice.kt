@@ -43,7 +43,8 @@ import kotlinx.coroutines.launch
  * and "On this device, others can", each line with the rule it comes from.
  */
 @Composable
-internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> Long = { System.currentTimeMillis() / 1000 },
+    onRule: ((String) -> Unit)? = null) {
     val tl = LocalTl.current
     val data = rememberAccess(core)
     val scope = rememberCoroutineScope()
@@ -61,12 +62,14 @@ internal fun DeviceAccessSection(core: TunlionCore, device: String, now: () -> L
             AccessChip("+ group") { picking = true }
         }
         val lines = AccessWords.othersCan(device, data.rules)
+        SectionLabel(AccessWords.OTHERS, Modifier.padding(start = 4.dp, top = 8.dp))
+        if (lines.isEmpty()) SecondaryText("No rule reaches $device now.")
         if (lines.isNotEmpty()) {
-            SectionLabel(AccessWords.OTHERS, Modifier.padding(start = 4.dp, top = 8.dp))
             Column(Modifier.fillMaxWidth().panel()) {
                 lines.forEachIndexed { i, l ->
                     if (i > 0) Hairline()
-                    Column(Modifier.fillMaxWidth().padding(horizontal = Sp.s16, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val open = onRule?.let { f -> Modifier.clickable(onClickLabel = "Show the rule") { f(l.rule) } } ?: Modifier
+                    Column(Modifier.fillMaxWidth().then(open).padding(horizontal = Sp.s16, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row {
                             Text(l.what, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = if (l.never) tl.bad else tl.ink,
                                 modifier = Modifier.weight(1f))

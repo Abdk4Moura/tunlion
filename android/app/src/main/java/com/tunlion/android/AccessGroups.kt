@@ -82,7 +82,11 @@ internal fun GroupsScreen(core: TunlionCore, start: String? = null, now: () -> L
 private fun GroupView(g: AccessGroup, data: AccessData, now: Long, onAdd: () -> Unit, onRemove: (String) -> Unit) {
     val tl = LocalTl.current
     Column(Modifier.fillMaxWidth().testTag("group:${g.name}"), verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
-        Text(g.name, style = TlType.title, color = tl.ink, modifier = Modifier.semantics { heading() })
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
+            Text(g.name, style = TlType.title, color = tl.ink, modifier = Modifier.semantics { heading() })
+            if (g.computed) Text("read-only", style = TlType.small, color = tl.sub,
+                modifier = Modifier.border(1.dp, tl.rule, androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 1.dp))
+        }
         Text(AccessWords.computedLine(g.name) ?: AccessWords.NAMED_LINE, style = TlType.small, color = tl.sub)
         Row(verticalAlignment = Alignment.CenterVertically) {
             SectionLabel("Members · ${g.members.size}", Modifier.weight(1f).padding(start = 4.dp))

@@ -172,6 +172,36 @@ export component GroupsPage inherits VerticalLayout {
         padding-top: Space.s12;
         spacing: Space.s8;
         Tabs { }
+        HorizontalLayout {
+            padding-top: Space.s8;
+            spacing: Space.s8;
+            alignment: start;
+            Text {
+                text: Access.group-name;
+                font-size: TypeSize.title;
+                font-weight: 650;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if Access.group-fixed: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 18px;
+                    width: ro.preferred-width + 2 * Space.s4;
+                    border-radius: Radius.badge;
+                    border-width: 1px;
+                    border-color: Theme.rule;
+                    ro := Text {
+                        text: "read-only";
+                        font-size: TypeSize.label;
+                        color: Theme.sub;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
         Text {
             text: Access.group-line;
             font-size: TypeSize.small;
