@@ -89,12 +89,12 @@ component NameSide inherits HorizontalLayout {
     in property <string> head;
     in property <[string]> names;
     in property <[string]> cut;
-    property <length> cell: 136px;
+    property <length> cell: 120px;
     spacing: Space.s12;
     accessible-role: AccessibleRole.text;
     accessible-label: head + ", " + names.length + (names.length == 1 ? " device" : " devices");
     VerticalLayout {
-        width: 112px;
+        width: 88px;
         alignment: start;
         Text {
             height: 18px;
@@ -208,6 +208,8 @@ export component RuleLine inherits Rectangle {
                 text: root.rule.who;
                 font-weight: 600;
                 color: Theme.ink;
+                overflow: elide;
+                min-width: Math.min(self.preferred-width, 48px);
                 vertical-alignment: center;
                 accessible-role: none;
             }
@@ -221,6 +223,8 @@ export component RuleLine inherits Rectangle {
             Text {
                 text: root.rule.middle;
                 color: Theme.ink;
+                overflow: elide;
+                min-width: Math.min(self.preferred-width, 32px);
                 vertical-alignment: center;
                 accessible-role: none;
             }
@@ -228,6 +232,8 @@ export component RuleLine inherits Rectangle {
                 text: root.rule.on;
                 font-weight: 600;
                 color: Theme.ink;
+                overflow: elide;
+                min-width: Math.min(self.preferred-width, 48px);
                 vertical-alignment: center;
                 accessible-role: none;
             }
@@ -237,6 +243,10 @@ export component RuleLine inherits Rectangle {
             }
             Text {
                 text: root.rule.reach;
+                overflow: elide;
+                min-width: Math.min(self.preferred-width, 72px);
+                // The sentence comes first: long names here give way.
+                max-width: 150px;
                 font-family: Words.mono;
                 font-size: TypeSize.small;
                 color: root.rule.queued ? Theme.sub.transparentize(30%) : Theme.sub;
@@ -250,9 +260,12 @@ export component RuleLine inherits Rectangle {
         if root.notes: HorizontalLayout {
             padding-left: 16px;
             spacing: Space.s12;
-            height: 26px;
+            min-height: 26px;
             if root.rule.except != "": Text {
                 text: root.rule.except;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                min-width: 64px;
                 font-size: TypeSize.small;
                 color: Theme.bad;
                 vertical-alignment: center;
@@ -260,6 +273,9 @@ export component RuleLine inherits Rectangle {
             }
             if root.rule.never: Text {
                 text: "Wins over every grant, whenever it was made.";
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                min-width: 64px;
                 font-size: TypeSize.small;
                 color: Theme.sub;
                 vertical-alignment: center;
@@ -293,7 +309,10 @@ export component RuleLine inherits Rectangle {
                 }
             }
             if root.rule.queued: Text {
-                text: "Queued. Nothing changes until you confirm with " + Words.proof + ".";
+                text: "Queued until you confirm.";
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                min-width: 64px;
                 font-size: TypeSize.small;
                 font-weight: 500;
                 color: Theme.acc;
@@ -350,6 +369,9 @@ export component RuleLine inherits Rectangle {
                         text: "Cut for " + (root.rule.cut.length == 1 ? root.rule.cut[0] : root.rule.cut.length == 2 ? root.rule.cut[0] + " and " + root.rule.cut[1] : root.rule.cut.length + " devices") + ": a never rule wins over this grant.";
                         font-size: TypeSize.small;
                         color: Theme.ink;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        min-width: 64px;
                         vertical-alignment: center;
                         accessible-role: AccessibleRole.text;
                     }
@@ -360,9 +382,6 @@ export component RuleLine inherits Rectangle {
                         clicked => {
                             root.go(root.rule.cut-by);
                         }
-                    }
-                    Rectangle {
-                        horizontal-stretch: 1;
                     }
                 }
                 // A never: what it takes away now.
@@ -389,6 +408,9 @@ export component RuleLine inherits Rectangle {
                 HorizontalLayout {
                     spacing: Space.s12;
                     Text {
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        min-width: 64px;
                         text: (root.rule.queued ? "Not in force: waits for owner proof" : root.rule.left != "" ? "In force, " + root.rule.left : "In force until revoked") + (root.rule.signed-by != "" ? " · signed by " + root.rule.signed-by : "");
                         font-size: TypeSize.small;
                         color: Theme.sub;
