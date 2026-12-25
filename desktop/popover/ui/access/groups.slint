@@ -67,6 +67,61 @@ component Tabs inherits HorizontalLayout {
     }
 }
 
+// A member's name: it opens that device's page (click, Space or Return).
+component MemberName inherits Rectangle {
+    in property <string> name;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: "Open " + root.name;
+    accessible-action-default => {
+        Access.open-device(root.name);
+    }
+    HorizontalLayout {
+        alignment: start;
+        t := Text {
+            text: root.name;
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height + t.preferred-height) / 2;
+        width: t.preferred-width;
+        height: 1px;
+        background: ta.has-hover ? Theme.ink : transparent;
+    }
+    ta := TouchArea {
+        width: t.preferred-width;
+        x: 0;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            Access.open-device(root.name);
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                Access.open-device(root.name);
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        x: -3px;
+        y: (parent.height - t.preferred-height) / 2 - 3px;
+        width: t.preferred-width + 6px;
+        height: t.preferred-height + 6px;
+        border-radius: Radius.control;
+        border-width: 2px;
+        border-color: Theme.ink;
+    }
+}
+
 export component GroupsPage inherits VerticalLayout {
     spacing: Space.s4;
     HorizontalLayout {
@@ -256,12 +311,8 @@ export component GroupsPage inherits VerticalLayout {
             accessible-role: list-item;
             accessible-label: m.name;
             HorizontalLayout {
-                Text {
-                    text: m.name;
-                    color: Theme.ink;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: none;
+                MemberName {
+                    name: m.name;
                 }
                 if m.removable: Button {
                     text: "Remove";

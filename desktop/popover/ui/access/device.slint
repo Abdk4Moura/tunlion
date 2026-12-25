@@ -8,21 +8,23 @@ import { Hairline, ChangeBox } from "parts.slint";
 component GroupChip inherits Rectangle {
     in property <string> name;
     in property <bool> fixed;
+    // A waiting move takes the device out of this group: shown, not yet saved.
+    property <bool> leaving: !root.fixed && Access.change-at == "device" && Access.change-group == root.name && Access.dev-groups.length > 0 && Access.change-effect != "" && !Access.change-add;
     height: 24px;
     width: row.preferred-width;
     border-radius: Radius.control;
     border-width: 1px;
-    border-color: Theme.rule;
-    background: Theme.soft;
+    border-color: root.leaving ? Theme.bad : Theme.rule;
+    background: root.leaving ? transparent : Theme.soft;
     accessible-role: none;
     row := HorizontalLayout {
         padding-left: Space.s8;
         padding-right: root.fixed ? Space.s8 : Space.s4;
         spacing: Space.s4;
         Text {
-            text: root.name;
+            text: root.leaving ? root.name + " (leaving)" : root.name;
             font-weight: 600;
-            color: Theme.ink;
+            color: root.leaving ? Theme.bad : Theme.ink;
             vertical-alignment: center;
             accessible-role: AccessibleRole.text;
         }
@@ -61,7 +63,7 @@ export component DeviceAccess inherits VerticalLayout {
         }
         Button {
             height: 24px;
-            text: "+ group";
+            text: Access.change-at == "device" && Access.change-add && Access.change-group != "" ? "+ group (" + Access.change-group + ")" : "+ group";
             spoken: "Add " + Access.dev-name + " to a group";
             clicked => {
                 Access.joining = !Access.joining;
