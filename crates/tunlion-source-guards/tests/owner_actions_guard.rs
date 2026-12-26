@@ -51,6 +51,18 @@ fn the_owner_actions_rule_has_one_owner() {
     assert!(bad.is_empty(), "owner action refusals are said by filament_peerloop::owner_actions only: {bad:#?}");
 }
 
+/// What a removal keeps by default is decided once, in `owner_plan.rs`: a
+/// client that pre-ticked items by a rule of its own would drop the devices
+/// the removed device enrolled on one screen and keep them on another.
+#[test]
+fn the_removal_keep_rule_has_one_owner() {
+    let bad = offenders(
+        &["fn default_keep", "fn plan_keep", "default_keep(", "plan_keep("],
+        &[("crates/filament-peerloop/src/owner_plan.rs", "the rule")],
+    );
+    assert!(bad.is_empty(), "what a removal keeps is filament_peerloop::owner_plan's only: {bad:#?}");
+}
+
 /// The chip key signs an owner object through `sign_owner_object` only.
 #[test]
 fn the_phone_signs_owner_objects_through_one_door() {

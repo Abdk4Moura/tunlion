@@ -847,6 +847,17 @@
       "guard": "crates/tunlion-source-guards/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
       "second_sources": []
     },
+    "removal_keeps": {
+      "says": "What a removal keeps when the person takes the defaults: the enrolment and the name the removed device's owner key signed for every other device, and the freezes and removals of devices that hold no live owner credential, are pre-ticked and re-signed in the one confirmation; nothing else is. Removing the device the mesh was set up on, after another device got an owner key, leaves the devices it enrolled in the mesh. The terminal, the core and the app render this one plan.",
+      "model": null,
+      "model_gap": "the model's remove changes only the removed device (r_remove): every device it enrolled stays a member, which is what the plan's defaults sign; the plan itself is a presentation rule the model does not observe",
+      "code": [
+        "crates/filament-peerloop/src/owner_plan.rs::default_keep",
+        "crates/filament-peerloop/src/owner_plan.rs::plan_keep"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/owner_actions_guard.rs::the_removal_keep_rule_has_one_owner",
+      "second_sources": []
+    },
     "engine_copy": {
       "says": "The daemon engine (peerloop) owns receive refusals, the mount store, the link-cut rule, next_ev, the warm open and HMAC-SHA256: the CLI re-exports them and keeps no second copy.",
       "model_gap": "a code-structure rule, not mesh state",
