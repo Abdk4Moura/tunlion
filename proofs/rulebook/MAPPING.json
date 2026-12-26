@@ -432,8 +432,9 @@
     },
     "owner_authority": {
       "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",
-      "model": null,
-      "model_gap": "a local key-custody decision; the model's `primary` history is its observable",
+      "model": [
+        "holds_credential_here"
+      ],
       "code": [
         "crates/filament-peerloop/src/owner_authority.rs"
       ],
