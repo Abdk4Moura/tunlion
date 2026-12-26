@@ -776,3 +776,38 @@ fn a_size_proof_is_asked_on_validation_growth_and_stall_and_only_it_trusts_a_fai
     answer_path(&mut p, &outs, PRIMARY, t4 + rtt * 2);
     assert_eq!(route_at(&mut p, direct, t4 + rtt * 2), vec![(PRIMARY, direct)], "the size proof answered: back to the direct path");
 }
+
+/// Two sessions of one path socket, each with a relay view on one
+/// allocation. Every view of the socket serves the endpoint's one tag, so
+/// the allocation hands a tagged packet to the view that served last: a
+/// packet of the second session can come through the first session's view,
+/// or through an earlier allocation's view the first keeps receiving on
+/// after a rotation. Its connection ID names its session: it goes to quinn
+/// as from the second session's peer, never handed to the first
+/// connection (which fails to authenticate it, a sane packet number and
+/// all, and the packet is lost).
+#[test]
+fn a_packet_through_another_sessions_relay_view_goes_to_its_own_connection() {
+    let (t1, t2) = (addr("127.0.0.1:50001"), addr("127.0.0.1:50002"));
+    let (cid1, cid2) = ([1u8; CID_LEN], [2u8; CID_LEN]);
+    let mut p = Paths::default();
+    for (theirs, slot, cid) in [(t1, 1, cid1), (t2, 2, cid2)] {
+        let i = p.remember(theirs);
+        p.peers[i].key = Some(KEY);
+        p.peers[i].current = None;
+        p.peers[i].relay = Some(Relay::new(theirs, Some((slot, theirs, Weak::new()))));
+        let now = Instant::now();
+        assert_eq!(p.arrived(slot, theirs, None, &short(cid), 60, now).0, theirs, "a session's own packet on its own view");
+    }
+    let now = Instant::now();
+    assert_eq!(p.arrived(1, t2, None, &short(cid2), 60, now).0, t2, "the second session's packet, through the first's view, went to the first connection");
+    assert_eq!(p.arrived(1, t1, None, &short(cid1), 60, now).0, t1);
+    // The first session rotates: its view moves to slot 3, slot 1 keeps
+    // receiving as an earlier allocation's view.
+    let i = p.index_of(t1).expect("first");
+    let r = p.peers[i].relay.as_mut().expect("relay");
+    r.leaving.push(1);
+    r.view = Some((3, t1, Weak::new()));
+    assert_eq!(p.arrived(1, t2, None, &short(cid2), 60, now).0, t2, "the second session's packet, through the first's leaving view");
+    assert_eq!(p.arrived(1, t1, None, &short(cid1), 60, now).0, t1, "the first session's own packet on its leaving view");
+}

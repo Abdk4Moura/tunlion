@@ -767,6 +767,19 @@ impl Paths {
     /// the stable address it left), or none.
     fn datagram_peer(&self, slot: Slot, from: SocketAddr, seg: &[u8]) -> Owner {
         if slot != PRIMARY {
+            // A packet's connection ID names its session, whichever view of
+            // this socket it came through: every view of one path socket
+            // serves the endpoint's one tag, so the allocation hands a
+            // packet to the view that served last, which may be another
+            // session's relay path or an earlier allocation's view.
+            // Attributed by the view alone, it went to quinn as from that
+            // view's peer, a packet for one connection handed to another.
+            if let Some(i) = dcid(seg).and_then(|cid| self.cids.iter().find(|(c, _)| *c == cid)).and_then(|(_, stable)| self.index_of(*stable)) {
+                let p = &self.peers[i];
+                let on_path = p.relay_path() == Some((slot, from));
+                let leaving = p.relay.as_ref().is_some_and(|r| r.leaving.contains(&slot));
+                return if on_path || leaving { Owner::Current(i) } else { Owner::Moved(i) };
+            }
             // A relay view receives only what its peer sends: from the
             // address its relay path goes to, or from a new one (the peer's
             // allocation moved or rotated).
