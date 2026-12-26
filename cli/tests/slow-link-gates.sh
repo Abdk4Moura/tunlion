@@ -17,15 +17,19 @@
 # queue. Signaling and the owner's links are not shaped. RTT is measured by
 # ping over the shaped path, not assumed.
 #
-# VARIANT=relayed is the owner's Mac's real transport: WebRTC over a TURN
-# relay. The hub drops everything forwarded between m1 and m2 (proved by the
-# drop counters), runs coturn on 10.77.0.2, hands it to the backend as the
-# ICE servers, and the member daemons are relay-only
-# (TUNLION_TEST_WEBRTC_RELAY_ONLY). Each member's path to the relay is shaped
-# the same way, both directions (the member's egress and the hub's egress
-# towards it), so the relayed m1 <-> m2 path crosses two shaped legs. The
-# pair's link must be route=webrtc, coturn must log an ALLOCATE success and
-# relay-port UDP must cross the shaped qdiscs, or the gate refuses.
+# VARIANT=relayed is a CLI pair with no direct path at all: its session is
+# born over the TURN relay, as a QUIC path under the session (docs/design/
+# durable-peer-session.md 6.2; owner decision 7: a relayed path is never a
+# link of its own). The hub drops everything forwarded between m1 and m2
+# (proved by the drop counters), runs coturn on 10.77.0.2 and hands it to the
+# backend as the ICE servers. Each member's path to the relay is shaped the
+# same way, both directions (the member's egress and the hub's egress towards
+# it), so the relayed m1 <-> m2 path crosses two shaped legs. The pair's
+# session must be a relayed QUIC session (route "relay via ..."), never a
+# WebRTC link, coturn must log an ALLOCATE success and relay-port UDP must
+# cross the shaped qdiscs, or the gate refuses. (It forced a relay-only
+# WebRTC link before, the owner's Mac's transport of 2026-12-22, which CLI
+# peers no longer carry a session on.)
 #
 # VARIANT=failover is the durable session's step 2 (docs/design/
 # durable-peer-session.md 6.2, 6.3): the members link directly, as in
@@ -198,7 +202,6 @@ for line in iter(r.readline, b""):
     w.flush()
 PY
 MEMBER_ENV=()
-[ "$VARIANT" = relayed ] && MEMBER_ENV=(TUNLION_TEST_WEBRTC_RELAY_ONLY=1)
 up_member() {  # $1 name, $2 namespace, $3 log level
   mkdir -p "$WORK/$1-drop"
   ip netns exec "$2" env "${MEMBER_ENV[@]}" TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG="$3" "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
@@ -227,6 +230,8 @@ if [ "$VARIANT" != relayed ]; then
     || fixture_die "setup: m1 has no direct link to m2"
 else
   wait_line "$WORK/up-m1.log" 'link opened \([a-z-]+\): .*"m2"' 120 || fixture_die "setup: m1 opened no link to m2"
+  wait_line "$WORK/up-m1.log" 'link verdict [A-Za-z]+ -> Up .*name="m2".*route=relay via' 120 \
+    || refuse "m1 holds no relayed QUIC session with m2: $(grep -F '"m2"' "$WORK/up-m1.log" | grep -E 'link (opened|verdict)' | tail -1)"
 fi
 "${M1[@]}" exec m2 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
   || fixture_die "setup: the first exec m1 -> m2 failed: $(cat "$WORK/first.err")"
@@ -235,7 +240,8 @@ fi
 pair_link=$(grep -F 'link opened' "$WORK/up-m1.log" | grep -F '"m2"' | tail -1)
 echo "## m1 -> m2 link: $pair_link"
 if [ "$VARIANT" = relayed ]; then
-  case "$pair_link" in *route=webrtc*) ;; *) refuse "the m1 -> m2 link is not route=webrtc" ;; esac
+  pair_route=$(grep -F '"m2"' "$WORK/up-m1.log" | grep -E 'link verdict' | tail -1)
+  case "$pair_route" in *route=relay\ via*) ;; *) refuse "the m1 -> m2 session is not a relayed QUIC session: $pair_route" ;; esac
   grep -Eqi 'ALLOCATE.*success' "$WORK/coturn.log" || refuse "coturn logged no ALLOCATE success"
 fi
 
