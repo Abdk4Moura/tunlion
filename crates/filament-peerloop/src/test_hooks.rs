@@ -40,6 +40,24 @@ mod on {
         let Some(path) = std::env::var_os("TUNLION_TEST_DISK_STALL_FILE") else { return };
         let ms = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
         if ms > 0 {
+            if std::env::var_os("TUNLION_TEST_STALL_BT").is_some() {
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                let on = if bt.contains("runtime::blocking::pool") {
+                    "blocking"
+                } else if bt.contains("scheduler::multi_thread::worker") || bt.contains("scheduler::current_thread") {
+                    "WORKER"
+                } else {
+                    "other"
+                };
+                let frames: Vec<&str> = bt
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.contains(": filament_peerloop") || l.contains(": tunlion"))
+                    .filter(|l| !l.contains("test_hooks"))
+                    .take(14)
+                    .collect();
+                latmark(&format!("exec disk-stall on={on} {}", frames.join(" <- ")));
+            }
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
     }
