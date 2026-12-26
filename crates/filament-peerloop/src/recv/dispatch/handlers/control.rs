@@ -231,7 +231,8 @@ impl RecvLoop<'_> {
                 | crate::access_store::GOSSIP_BUCKETS_TYPE
                 | crate::access_store::GOSSIP_HASHES_TYPE
                 | crate::access_store::GOSSIP_WANT_TYPE
-                | crate::access_store::GOSSIP_OBJS_TYPE,
+                | crate::access_store::GOSSIP_OBJS_TYPE
+                | crate::access_store::GOSSIP_DELTA_TYPE,
             ) if self.conn.links.contains_key(&pid) => {
                 self.on_object_gossip(pid, v);
                 Step::Proceed

@@ -62,6 +62,7 @@ pub const GOSSIP_BUCKETS_TYPE: &str = "obj-gossip-buckets";
 pub const GOSSIP_HASHES_TYPE: &str = "obj-gossip-hashes";
 pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
+pub const GOSSIP_DELTA_TYPE: &str = "obj-gossip-delta";
 
 /// One debug line for a gossip message sent (`dir` "send") or received
 /// ("recv") on link `pid`, with the millisecond of the transport clock (since the
@@ -72,7 +73,7 @@ pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
     let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
     let n = match kind {
         "objs" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
-        "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
+        "want" | "hashes" | "delta" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
         _ => 0,
     };
     let ms = filament_transport::clock::now_ms();
@@ -3102,6 +3103,16 @@ pub enum GossipMsg {
         root: Hash,
         objects: Vec<Vec<u8>>,
     },
+    /// What this side holds that it did not when the two sides last agreed
+    /// (their fingerprints equal): sent in place of the bucket exchange
+    /// while every hash agreed on is still held, so a change costs a list
+    /// of what changed, not the buckets it fell in. The receiver wants what
+    /// it lacks, or answers with its fingerprint; fingerprints that still
+    /// differ after a delta go to the full exchange.
+    Delta {
+        root: Hash,
+        hashes: Vec<Hash>,
+    },
 }
 
 impl GossipMsg {
@@ -3111,7 +3122,8 @@ impl GossipMsg {
             | GossipMsg::Buckets { root, .. }
             | GossipMsg::Hashes { root, .. }
             | GossipMsg::Want { root, .. }
-            | GossipMsg::Objects { root, .. } => *root,
+            | GossipMsg::Objects { root, .. }
+            | GossipMsg::Delta { root, .. } => *root,
         }
     }
 
@@ -3165,6 +3177,11 @@ impl GossipMsg {
             }),
             GossipMsg::Want { root, hashes } => json!({
                 "type": GOSSIP_WANT_TYPE,
+                "root": hash_id(root),
+                "hashes": hashes.iter().map(hash_id).collect::<Vec<_>>(),
+            }),
+            GossipMsg::Delta { root, hashes } => json!({
+                "type": GOSSIP_DELTA_TYPE,
                 "root": hash_id(root),
                 "hashes": hashes.iter().map(hash_id).collect::<Vec<_>>(),
             }),
@@ -3236,6 +3253,10 @@ impl GossipMsg {
             GOSSIP_WANT_TYPE => {
                 let hashes = parse_hashes(v.get("hashes")?)?;
                 Some(GossipMsg::Want { root, hashes })
+            }
+            GOSSIP_DELTA_TYPE => {
+                let hashes = parse_hashes(v.get("hashes")?)?;
+                Some(GossipMsg::Delta { root, hashes })
             }
             GOSSIP_OBJS_TYPE => {
                 let arr = v.get("objects")?.as_array()?;
@@ -3431,6 +3452,16 @@ pub fn handle_gossip_msg(
             if !they_need.is_empty() {
                 let raws: Vec<Vec<u8>> = they_need.iter().filter_map(|h| store.get(h)).map(Signed::encode).collect();
                 chunk_objects(root, raws, &mut step.outgoing);
+            }
+        }
+        GossipMsg::Delta { mut hashes, .. } => {
+            hashes.sort_unstable();
+            hashes.dedup();
+            let need: Vec<Hash> = hashes.into_iter().filter(|h| store.get(h).is_none()).collect();
+            if need.is_empty() {
+                step.outgoing.push(make_fingerprint_msg(store, self_key, scope, now));
+            } else {
+                chunk_hashes_want(root, need, &mut step.outgoing);
             }
         }
         GossipMsg::Want { hashes, .. } => {
@@ -4272,6 +4303,39 @@ pub struct PersistentAccessStore {
     loaded_log_ino: Option<u64>,
     last_truncated_bytes: u64,
     revision: u64,
+    /// What this device last agreed with each peer on, for gossip deltas
+    /// ([`delta_since_agreed`]). In memory: a restart begins with a full
+    /// exchange.
+    gossip_sync: BTreeMap<DeviceKey, PeerSync>,
+}
+
+/// One peer's gossip agreement: the set this side showed it when its
+/// fingerprint last equalled ours, and our fingerprint the last delta to it
+/// covered.
+#[derive(Clone, Debug, Default)]
+struct PeerSync {
+    agreed: Option<BTreeSet<Hash>>,
+    delta_for: Option<Hash>,
+}
+
+/// THE decision whether gossip answers a peer with what changed since the
+/// two last agreed, and which hashes that is. Only while every hash agreed
+/// on is still shown (a set that lost one needs the full exchange), only
+/// once per state of ours (`delta_for`: fingerprints that still differ after
+/// a delta go to the full exchange, so two sides cannot answer each other's
+/// deltas forever), and only while it fits one message. `nonempty`: answer
+/// only when something is new here (a delta answering a delta).
+fn delta_since_agreed(sync: &mut PeerSync, visible: &BTreeSet<Hash>, mine: Hash, nonempty: bool) -> Option<Vec<Hash>> {
+    let agreed = sync.agreed.as_ref()?;
+    if sync.delta_for == Some(mine) || !agreed.is_subset(visible) {
+        return None;
+    }
+    let added: Vec<Hash> = visible.difference(agreed).copied().collect();
+    if added.len() > MAX_GOSSIP_HASHES_PER_MSG || (nonempty && added.is_empty()) {
+        return None;
+    }
+    sync.delta_for = Some(mine);
+    Some(added)
 }
 
 /// An immutable decision snapshot: the verified store and local state at
@@ -4910,6 +4974,7 @@ impl PersistentAccessStore {
             loaded_log_ino: self.loaded_log_ino,
             last_truncated_bytes: self.last_truncated_bytes,
             revision: self.revision,
+            gossip_sync: self.gossip_sync.clone(),
         }
     }
 
@@ -5038,6 +5103,7 @@ impl PersistentAccessStore {
             loaded_log_ino,
             last_truncated_bytes,
             revision: 1,
+            gossip_sync: BTreeMap::new(),
         };
         // FIRST-SIGHT: a held redemption whose sight was never written (a
         // crash between the append and the stamp, a salvaged local.json) is
@@ -5648,7 +5714,12 @@ impl PersistentAccessStore {
         msg: GossipMsg,
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>)> {
-        let step = handle_gossip_msg(
+        let heard = match &msg {
+            GossipMsg::Fingerprint { fp, .. } => Some(Some(*fp)),
+            GossipMsg::Delta { .. } => Some(None),
+            _ => None,
+        };
+        let mut step = handle_gossip_msg(
             &mut self.store,
             self_key,
             scope,
@@ -5656,6 +5727,9 @@ impl PersistentAccessStore {
             self.verifier.as_ref(),
             now,
         );
+        if let (Some(peer), Some(heard), true) = (peer_key, heard, step.exchange_valid) {
+            self.answer_by_delta(self_key, peer, scope, heard, &mut step, now);
+        }
 
         if !step.inserted.is_empty() {
             let frames: Vec<Vec<u8>> = step
@@ -5710,6 +5784,53 @@ impl PersistentAccessStore {
 
     /// Apply one incoming gossip message, persist new objects, and (for
     /// verified owner-enrolled peers only) advance `last_heard` and audit history.
+    /// Steer a step's answer to `peer` by what the two last agreed on: a
+    /// fingerprint equal to ours records the agreement; one that differs is
+    /// answered with the delta in place of the buckets, and a delta with our
+    /// own change, as [`delta_since_agreed`] decides.
+    fn answer_by_delta(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        peer: &DeviceKey,
+        scope: GossipPeerScope,
+        heard: Option<Hash>,
+        step: &mut GossipStep,
+        now: u64,
+    ) {
+        let visible: BTreeSet<Hash> = visible_hashes_at(&self.store, self_key, scope, now).into_iter().collect();
+        let sorted: Vec<Hash> = visible.iter().copied().collect();
+        let mine = gossip::fingerprint(&sorted);
+        let root = *self.store.root();
+        let sync = self.gossip_sync.entry(*peer).or_default();
+        match heard {
+            Some(fp) if fp == mine => {
+                sync.agreed = Some(visible);
+                sync.delta_for = None;
+            }
+            Some(_) => {
+                let at = step.outgoing.iter().position(|m| matches!(m, GossipMsg::Buckets { .. }));
+                if let Some(at) = at {
+                    if let Some(hashes) = delta_since_agreed(sync, &visible, mine, false) {
+                        step.outgoing[at] = GossipMsg::Delta { root, hashes };
+                    }
+                }
+            }
+            None => {
+                // Our own change goes with the answer: in place of the
+                // fingerprint, or ahead of the want for the peer's, so the
+                // peer's want for ours is answered before the fingerprint
+                // our applying its objects sends.
+                if let Some(hashes) = delta_since_agreed(sync, &visible, mine, true) {
+                    let delta = GossipMsg::Delta { root, hashes };
+                    match step.outgoing.iter().position(|m| matches!(m, GossipMsg::Fingerprint { .. })) {
+                        Some(at) => step.outgoing[at] = delta,
+                        None => step.outgoing.insert(0, delta),
+                    }
+                }
+            }
+        }
+    }
+
     pub fn apply_gossip(
         &mut self,
         self_key: Option<&DeviceKey>,
@@ -7553,6 +7674,91 @@ mod tests {
         }
         assert!(queue_ab.is_empty() && queue_ba.is_empty());
         (seen_msgs, last_audit)
+    }
+
+    /// Hash entries on the wire in `msgs`: the hash lists gossip sends.
+    fn listed_hashes(msgs: &[GossipMsg]) -> usize {
+        msgs.iter()
+            .map(|m| match m {
+                GossipMsg::Hashes { hashes, .. } | GossipMsg::Delta { hashes, .. } => hashes.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Two members that agreed on a set exchange only what changed since:
+    /// one new object costs a hash list of one, not the whole bucket it fell
+    /// in on both sides. On the relayed slow-link gate at 64 kbit/s (run 22)
+    /// each probe exec added a history entry and every exchange after it
+    /// sent the differing buckets in full: 135,909 hashes from m1 and 79,598
+    /// from m2 in 41 minutes, about 9 MB and 5 MB of a 64 kbit/s link, ahead
+    /// of the exec opens on the same control stream. A full list is sent
+    /// only when the fingerprints still differ after the delta.
+    #[test]
+    fn after_agreement_gossip_sends_only_what_changed() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol = |d: DeviceKey| sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None });
+        let mut objs = vec![genesis, mesh, enrol(a_dev), enrol(b_dev)];
+        for _ in 0..600 {
+            objs.push(enrol(gen_ed25519().1));
+        }
+        let open = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in &objs {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let scope = GossipPeerScope::OwnerEnrolled;
+        let (_da, mut a) = open("delta-a");
+        let (_db, mut b) = open("delta-b");
+        // Both sides hear the other's equal fingerprint: they agree.
+        exchange_until_settled(&mut a, &a_dev, &mut b, &b_dev, scope, scope, 500);
+        exchange_until_settled(&mut b, &b_dev, &mut a, &a_dev, scope, scope, 500);
+
+        // One new object on a, then the next exchange either way.
+        a.insert_signed(&enrol(gen_ed25519().1)).unwrap();
+        let (msgs, _) = exchange_until_settled(&mut a, &a_dev, &mut b, &b_dev, scope, scope, 500);
+        assert!(listed_hashes(&msgs) <= 1, "one change listed {} hashes: {msgs:?}", listed_hashes(&msgs));
+        assert_eq!(
+            make_fingerprint_msg(a.store(), Some(&a_dev), scope, 500),
+            make_fingerprint_msg(b.store(), Some(&a_dev), scope, 500),
+            "the change reached b"
+        );
+        // b hears a's next fingerprint, equal now: the two agree again.
+        let (msgs, _) = exchange_until_settled(&mut a, &a_dev, &mut b, &b_dev, scope, scope, 500);
+        assert_eq!(msgs.len(), 1, "an equal fingerprint is not answered: {msgs:?}");
+        // The change new on the side that hears the fingerprint first.
+        b.insert_signed(&enrol(gen_ed25519().1)).unwrap();
+        let (msgs, _) = exchange_until_settled(&mut a, &a_dev, &mut b, &b_dev, scope, scope, 500);
+        assert!(listed_hashes(&msgs) <= 1, "one change listed {} hashes: {msgs:?}", listed_hashes(&msgs));
+        assert_eq!(
+            make_fingerprint_msg(a.store(), Some(&a_dev), scope, 500),
+            make_fingerprint_msg(b.store(), Some(&a_dev), scope, 500),
+            "the change reached a"
+        );
+        // Both sides changed: each delta carries its own side's change.
+        exchange_until_settled(&mut b, &b_dev, &mut a, &a_dev, scope, scope, 500);
+        a.insert_signed(&enrol(gen_ed25519().1)).unwrap();
+        b.insert_signed(&enrol(gen_ed25519().1)).unwrap();
+        let (msgs, _) = exchange_until_settled(&mut a, &a_dev, &mut b, &b_dev, scope, scope, 500);
+        assert!(listed_hashes(&msgs) <= 2, "two changes listed {} hashes: {msgs:?}", listed_hashes(&msgs));
+        assert_eq!(
+            make_fingerprint_msg(a.store(), Some(&a_dev), scope, 500),
+            make_fingerprint_msg(b.store(), Some(&a_dev), scope, 500),
+            "both changes crossed"
+        );
     }
 
     /// A membership change is CONFIRMED by what the member's own fingerprint
