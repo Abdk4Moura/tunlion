@@ -248,9 +248,15 @@ mod imp {
             .unwrap_or(err.as_str())
             .to_string();
         if err.starts_with("failed: ") {
-            // Rejected after `exec-open` was sent: the link may have died with
-            // the local access expiring. Same classification as the cold path.
-            return WarmExec::Done(Err(warm_link_died(peer, None, None)));
+            // Rejected after `exec-open` was sent. The daemon ends that wait
+            // only on evidence and says which: the link verdict giving the
+            // link up is a dead link, anything else (the open could not be
+            // carried, the peer closed the stream) is said as it is, never
+            // read as a dead link.
+            if let Some(cause) = filament_peerloop::link_end::link_died_in(&v) {
+                return WarmExec::Done(Err(warm_link_died(peer, None, cause)));
+            }
+            return WarmExec::Done(Err(anyhow::anyhow!("{msg}")));
         }
         WarmExec::Done(Err(anyhow::anyhow!("{msg}")))
     }

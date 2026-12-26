@@ -44,9 +44,6 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
 
-/// How long the daemon waits for the peer's `exec-open-ack`. The cold path uses
-/// the same 10 s bound.
-const EXEC_ACK_WAIT: Duration = Duration::from_secs(10);
 /// How long a delivered `exec-close` may wait for announced tail bytes. Same
 /// bound as the cold path's drain.
 const EXEC_TAIL_DRAIN: Duration = Duration::from_secs(3);
@@ -126,6 +123,13 @@ async fn run_warm_exec(
 ) {
     // Keeps the receive loop on its fast tick for as long as this exec runs.
     let _live = crate::l2::mux::WarmExecLive::enter();
+    // From here the request is this session's: its slots, the open and the
+    // peer's answer come when the link carries them, and the answer is
+    // waited for until it comes or the link verdict gives the link up, never
+    // on a clock (`await_ack`). The client waits on that, not on its own
+    // bound for the first line.
+    let mut req = req;
+    control::send_reply(&mut req.sock, &json!({ "held": "the exec rides the warm link; waiting for the peer" })).await;
     // Our own two streams (stdout and stderr) wait, in order, for slots of
     // this end's own budget on the link (`Mux::reserve_local`): they never
     // count against the cap the peer's opens are held to.
@@ -193,8 +197,10 @@ async fn run_warm_exec(
     // anything (see `is_sid_in_use`).
     // The link's round trip: the transport's own estimate, else the one its
     // heartbeats measured.
+    let acked = await_ack(&mux, &mut ctl, &t, &board, &pid, sid, &peer).await;
+    // The links round trip, for the tail drain: the transports own
+    // estimate, else the one its heartbeats measured.
     let rtt_ms = t.rtt_ms().or_else(|| board.rtt_ms(&pid));
-    let acked = await_ack(&mux, &mut ctl, &t, sid, &peer, rtt_ms).await;
     crate::test_hooks::latmark("exec open-acked");
     let (ends, served) = match acked {
         Ack::Opened(e) => (e, None),
@@ -221,7 +227,7 @@ async fn run_warm_exec(
             req.reject(&format!("refused-frame: {frame}")).await;
             return;
         }
-        Ack::Failed(why) => {
+        Ack::Failed(end) => {
             // Release the streams first: on a starved link the close below
             // waits out its send bound, and streams held meanwhile count
             // against the link's cap, refusing the peer's own opens.
@@ -238,9 +244,15 @@ async fn run_warm_exec(
                 }))
                 .await;
             log.debug(&format!(
-                "warm-exec to '{peer}' failed before the ack: {why}"
+                "warm-exec to '{peer}' failed before the ack: {}",
+                end.text()
             ));
-            req.reject(&format!("failed: {why}")).await;
+            // The end rides typed (`end`, `cause`): the client reads it, never
+            // the sentence.
+            let mut answer = end.frame();
+            answer["ok"] = json!(false);
+            answer["err"] = json!(format!("failed: {}", end.text()));
+            req.reject_with(answer).await;
             return;
         }
     };
@@ -485,7 +497,7 @@ async fn run_warm_exec(
                 None => err_open = false,
             },
             _ = ticker.tick() => {
-                if let Some(end) = link_ended_for_exec(&board, &pid, t.is_dead()) {
+                if let Some(end) = link_ended_for_exec(&board, &pid, t.is_dead(), "during exec") {
                     terminal = Some(end.frame());
                     break;
                 }
@@ -681,19 +693,20 @@ enum Ack {
     /// The peer answered with a refusal: the exact `l2-close`/`link-revoked`
     /// frame, so the CLI can render its code/as/reinvite remedy.
     Refused(Value),
-    /// The open may have reached the peer, but no answer did. Never a fallback.
-    Failed(String),
+    /// The open may have reached the peer, but no answer did: how it ended.
+    /// Never a fallback.
+    Failed(crate::link_end::End),
 }
 
 async fn await_ack(
     mux: &Arc<Mux>,
     ctl: &mut mpsc::Receiver<Value>,
     t: &Arc<dyn Transport>,
+    board: &crate::conn::VerdictBoard,
+    pid: &str,
     sid: u32,
     peer: &str,
-    rtt_ms: Option<u64>,
 ) -> Ack {
-    let deadline = tokio::time::Instant::now() + crate::l2::answer_wait(EXEC_ACK_WAIT, rtt_ms);
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.tick().await;
     loop {
@@ -718,9 +731,9 @@ async fn await_ack(
                     }
                     return match mux.take_close_err(sid).await {
                         Some(reason) => Ack::Refused(reason.close_frame(sid)),
-                        None => Ack::Failed(format!(
+                        None => Ack::Failed(crate::link_end::End::other(&format!(
                             "'{peer}' closed the exec stream before answering"
-                        )),
+                        ))),
                     };
                 }
             },
@@ -728,12 +741,9 @@ async fn await_ack(
                 if let Some(v) = mux.link_revoked() {
                     return Ack::Refused(v);
                 }
-                if t.is_dead() {
-                    return Ack::Failed(crate::link_end::warm_link_died("before the peer answered", None));
+                if let Some(end) = link_ended_for_exec(board, pid, t.is_dead(), "before the peer answered") {
+                    return Ack::Failed(end);
                 }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                return Ack::Failed(super::no_answer_message(peer));
             }
         }
     }
@@ -760,12 +770,17 @@ async fn stream_ended(mux: &Arc<Mux>, peer: &str, sid: u32) -> Value {
 /// Has the link this exec rides ended? The transport latched dead, or the
 /// one link verdict (the registry's, as the loop last published it) gave it
 /// up. No timer of this session's own: a silent peer is the verdict's to call.
-fn link_ended_for_exec(board: &crate::conn::VerdictBoard, pid: &str, transport_dead: bool) -> Option<crate::link_end::End> {
+fn link_ended_for_exec(
+    board: &crate::conn::VerdictBoard,
+    pid: &str,
+    transport_dead: bool,
+    when: &str,
+) -> Option<crate::link_end::End> {
     if transport_dead {
-        return Some(crate::link_end::End::link_died("during exec"));
+        return Some(crate::link_end::End::link_died(when));
     }
     board.lost(pid).then(|| crate::link_end::End::LinkDied {
-        when: "during exec".into(),
+        when: when.into(),
         cause: Some("the device is unreachable: its session ended".into()),
     })
 }
@@ -792,14 +807,74 @@ mod tests {
         let board = crate::conn::VerdictBoard::default();
         for kept in [Liveness::Up { rtt_ms: 3 }, Liveness::Suspect, Liveness::Proving] {
             board.note("p", kept);
-            assert_eq!(link_ended_for_exec(&board, "p", false), None, "{kept:?}");
+            assert_eq!(link_ended_for_exec(&board, "p", false, "during exec"), None, "{kept:?}");
         }
         board.publish(vec![("p".into(), Liveness::Down)]);
-        let end = link_ended_for_exec(&board, "p", false).expect("a Down link ends the exec");
+        let end = link_ended_for_exec(&board, "p", false, "during exec").expect("a Down link ends the exec");
         assert!(matches!(&end, End::LinkDied { cause: Some(_), .. }), "{end:?}");
         assert_eq!(crate::link_end::link_died_in(&end.frame()).map(|c| c.is_some()), Some(true));
         board.note("p", Liveness::Up { rtt_ms: 3 });
-        assert_eq!(link_ended_for_exec(&board, "p", true), Some(End::link_died("during exec")), "a latched transport ends it too");
+        assert_eq!(link_ended_for_exec(&board, "p", true, "during exec"), Some(End::link_died("during exec")), "a latched transport ends it too");
+    }
+
+    struct Alive;
+    #[async_trait::async_trait]
+    impl Transport for Alive {
+        async fn send_control(&self, _msg: &Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1024
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The peer's answer to an exec open is waited for until it comes or the
+    /// link verdict gives the link up, never on a timer: on a starved link
+    /// the open and its answer queue behind seconds of other traffic (the
+    /// direct slow-link gate at 64 kbit/s, run 21: the open took 9 s to reach
+    /// the peer, its answer queued behind 7 s more, and the 10.6 s wait gave
+    /// up on a live session, which the CLI then printed as a dead link).
+    #[tokio::test]
+    async fn an_exec_open_answered_late_on_a_live_link_is_opened() {
+        use filament_proto::link_liveness::Liveness;
+        let t: Arc<dyn Transport> = Arc::new(Alive);
+        let mux = Mux::new(t.clone(), Arc::new(crate::host::NoHost));
+        let board = crate::conn::VerdictBoard::default();
+        board.note("p", Liveness::Suspect);
+        let sid = 0x8000_0011;
+        let (tx, mut ctl) = mpsc::channel(4);
+        tokio::spawn(async move {
+            // allowance: time. The answer comes later than the 10.6 s the
+            // wait once allowed a 200 ms link.
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let _ = tx.send(json!({ "type": "exec-open-ack", "sid": sid })).await;
+        });
+        let acked = await_ack(&mux, &mut ctl, &t, &board, "p", sid, "m2").await;
+        assert!(matches!(acked, Ack::Opened(None)), "{:?}", match acked { Ack::Failed(w) => w.text(), _ => "another answer".into() });
+        // The verdict giving the link up is what ends the wait.
+        let (_tx, mut ctl) = mpsc::channel::<Value>(4);
+        board.publish(vec![("p".into(), Liveness::Down)]);
+        let gone = await_ack(&mux, &mut ctl, &t, &board, "p", sid, "m2").await;
+        assert!(
+            matches!(&gone, Ack::Failed(e) if crate::link_end::link_died_in(&e.frame()).is_some()),
+            "{:?}",
+            match gone { Ack::Failed(w) => w.text(), _ => "another answer".into() }
+        );
     }
 
     /// Every wait for the peer's answer is the link's answer wait: no fixed
@@ -813,7 +888,7 @@ mod tests {
                 .expect("scanned");
             let prod = tunlion_source_scan::production(&text);
             for line in prod.lines() {
-                let fixed = line.contains("EXEC_ACK_WAIT") || line.contains("EXEC_TAIL_DRAIN") || line.contains("timeout(std::time::Duration::from_secs(10)") || line.contains("Instant::now() + std::time::Duration::from_secs(3)");
+                let fixed = line.contains("ACK_WAIT") || line.contains("EXEC_TAIL_DRAIN") || line.contains("timeout(std::time::Duration::from_secs(10)") || line.contains("Instant::now() + std::time::Duration::from_secs(3)");
                 assert!(!fixed || line.contains("const ") || line.contains("answer_wait("), "{path}: a fixed answer wait: {}", line.trim());
             }
         }

@@ -70,7 +70,8 @@ pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 /// three round trips, the probe timeout QUIC starts a path with (RFC 9002:
 /// smoothed RTT plus four times its variation, the variation half the first
 /// sample). A slow path is slow, not failed: every request/answer wait on a
-/// link is this one function (exec open, exec tail; cold and warm).
+/// link is this one function (the exec tail; the cold exec open). The warm
+/// exec open waits on the link verdict instead (`warm_exec::await_ack`).
 pub fn answer_wait(floor: std::time::Duration, rtt_ms: Option<u64>) -> std::time::Duration {
     floor + std::time::Duration::from_millis(rtt_ms.unwrap_or(0).saturating_mul(3))
 }

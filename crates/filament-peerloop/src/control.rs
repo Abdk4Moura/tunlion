@@ -305,7 +305,7 @@ impl Req {
         self.reject_with(reply).await;
     }
 
-    async fn reject_with(mut self, reply: Value) {
+    pub async fn reject_with(mut self, reply: Value) {
         let line = reply.to_string();
         let _ = self.sock.write_all(line.as_bytes()).await;
         let _ = self.sock.write_all(b"\n").await;
