@@ -327,7 +327,7 @@ fn signal_pid(ev: &Ev) -> Option<&str> {
         Ev::Signal(v) => v["from"].as_str(),
         Ev::ChannelReady(pid, ..)
         | Ev::DirectReady(pid, ..)
-        | Ev::DirectUpgradeReady(pid, ..)
+        | Ev::DirectPromoteReady(pid, ..)
         | Ev::DirectWorkersReady(pid, ..)
         | Ev::ReplayDeparture(pid, ..)
         | Ev::Control(pid, _)

@@ -916,6 +916,281 @@
       "guard": "crates/filament-peerloop/src/link_arbiter/tests.rs::two_arbiters_converge_on_one_link",
       "second_sources": []
     },
+    "peer_path": {
+      "says": "Where a link peer is reached: which peer a datagram from an address belongs to (its connection ID), when a new address becomes its path (an answer under the session key from that address), where each send goes (the validated path, a copy to a candidate within 3x what it sent) and the local address a send leaves from. A peer changing address never ends its link (docs/design/durable-peer-session.md 6.2, owner decision 5).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the rebind tests direct::tests::a_link_survives_its_accepting_end_changing_address and relay::socket_tests::a_link_survives_its_accepting_end_moving_to_a_new_allocation, and by the slow-link gate S2",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::datagram_peer",
+        "crates/filament-transport/src/direct/path_socket.rs::validated",
+        "crates/filament-transport/src/direct/path_socket.rs::send_to",
+        "crates/filament-transport/src/direct/path_socket.rs::send_source"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.rebind\\(|rebind_abstract\\(",
+          "allow": [],
+          "why": "a quinn endpoint moved to another socket: a path change made outside the path socket"
+        }
+      ]
+    },
+    "data_stream": {
+      "says": "Which QUIC stream a direct link data-lane write rides: the stream of its own L2 stream (sid), so one stream queued bulk never delays another stream bytes (a shell echo beside an exec output). Order holds within a sid. A message that ends a stream rides that stream, after its data: the stream it names, or for a pty-close the input stream of its session (DataStreams::follows). A data frame has one writer (write_data_frame) and one lane, its stream own (Lane::Data(sid)); a data lane without a stream cannot be named, and lane_stream is the one place a lane becomes a QUIC stream. The table of streams is a plain lock, never held across an await: opening a stream (which waits for the peer's stream credit) happens outside it, on that stream's own cell, so a control message never waits for a data stream's open; a stream is finished when its close is written, which hands the peer's credit back (held by direct::tests::a_control_message_never_waits_for_a_data_streams_credit).",
+      "model": null,
+      "model_gap": "transport scheduling is below the rule-book model; held by crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk (a 1 Mbit/s user-space bottleneck) and the slow-link gate S2 and direct::tests::input_written_before_a_pty_close_arrives_before_it; the single data writer by crates/tunlion-source-guards/tests/data_lane_guard.rs and direct::tests::a_data_frame_through_the_upgrade_hook_arrives_on_its_stream (test-hooks)",
+      "code": [
+        "crates/filament-transport/src/direct.rs::stream_for",
+        "crates/filament-transport/src/direct.rs::follows",
+        "crates/filament-transport/src/direct.rs::lane_stream",
+        "crates/filament-transport/src/lane.rs::frame_lane"
+      ],
+      "guard": "crates/filament-transport/src/direct/tests.rs::a_streams_few_bytes_do_not_wait_behind_another_streams_bulk",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "open_uni\\(",
+          "allow": [
+            "crates/filament-transport/src/direct.rs"
+          ],
+          "why": "a data stream opened outside DataStreams: data that can queue behind another stream again"
+        }
+      ]
+    },
+    "path_route": {
+      "says": "Which path carries a session datagrams, from each path state (path_state): the direct path while it is trusted; both while it is suspect (it keeps its trust, so a merely slow path loses nothing); the warm relay path under the same QUIC connection when the direct path failed and the relay is trusted; both when neither is trusted. A switch is a path event: no handshake, no new link; the route switches the moment a trust lapses. The path the session settles on changing (the relay once the direct path failed, the direct path again once it answers, a validated new direct IP) is the one place the connection is told its path changed (Paths::rerouted, Peer::settled_on; quinn Connection::path_changed on the Abdk4Moura/quinn fork, RFC 9000 9.4): a fresh congestion controller and RTT estimator for the new path, and what the old path swallowed declared lost and sent again at once without counting as congestion. Sending on both while the direct path is suspect is not settling elsewhere: it still carries and keeps its congestion state. A failed path is trusted again only by an answer to a challenge asked since it failed (Trust::failed_since) (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 3, 6, 7).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7 replaces the link models with a session and path model); held by crates/filament-transport/src/direct/path_socket_tests.rs and the transport tests direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_goes_silent and direct::tests::the_session_returns_to_the_direct_path_when_it_answers_again and direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down and direct::tests::a_suspect_direct_path_keeps_its_congestion_state",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::best_path"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bbest_path\\(|\\broute_now\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a session route chosen or changed outside the path socket: a path switch the session would see"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\.path_changed\\(\\)",
+          "allow": [
+            "crates/filament-transport/src/direct.rs"
+          ],
+          "why": "a connection told its path changed outside the change of the settled path: a fresh controller without a new path"
+        }
+      ]
+    },
+    "path_trust": {
+      "says": "Whether a session path is trusted: an answer, under the session key, to one of our challenges on that path arrived within the trust window (6.5 s, challenges every 2 s). A late answer counts as much as a prompt one: a slow path is slow, not dead; only silence lets trust lapse. Path trust only chooses the path; it never ends the session (docs/design/durable-peer-session.md 6.3, 6.4).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_late_answer_still_trusts_its_path_and_only_silence_lets_it_lapse",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::path_trusted"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bpath_trusted\\(|trusted_until",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a path judged trusted outside the path socket: a second answer to which path is alive"
+        }
+      ]
+    },
+    "path_probe_size": {
+      "says": "How long a path challenge is (Trust::probe_len): liveness is proven small, with bare probes; a size proof, as long as the session's current datagram (quinn's path MTU, proving_len), padded after its MAC as PLPMTUD probes are (RFC 8899 4.1), with its answer as long, is asked only when the path is not trusted (its validation, its return after it failed) or the session's datagram grew past the longest proof asked of it. A path is trusted for the size until a data stall fails it, and a failed path is trusted again only by an answered size proof: a path that passes small datagrams and drops full-size ones (an MTU black hole) stalls the session's data, fails, and stays failed, so the session moves to a path that carries it. Probes cost a session about 365 B/s per end in steady state, under 5 % of a 64 kbit/s link (docs/design/durable-peer-session.md 6.2, 6.3).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::a_challenge_and_its_answer_are_as_long_as_the_sessions_datagrams, ::a_size_proof_is_asked_on_validation_growth_and_stall_and_only_it_trusts_a_failed_path and ::probes_cost_a_small_fraction_of_a_64_kbit_link, the transport test direct::tests::a_stream_continues_over_the_relay_when_the_direct_path_black_holes_full_size_datagrams and the DST world crates/filament-peerloop/tests/dst_sim.rs::test_relay_rescues_a_blackholed_direct_data_path",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::proving_len",
+        "crates/filament-transport/src/direct/path_socket.rs::probe_len"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bproving_len\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a probe sized outside the path socket: a path trusted for less than the session sends"
+        }
+      ]
+    },
+    "relay_path_allocation": {
+      "says": "Which allocation of ours a session's relay path rides: the pool's current one. When the allocation rotates (a fresh one made before the old is released) or is lost and allocated anew, the relay path moves to the new allocation (its view added as the path, the old view removed, so the old allocation is let go of and released), our new relayed address is announced under the session key and probed, and the route follows; a session born over the relay rides the view it was born on as its relay path and moves the same way. An allocation's rotation or loss is a path event, never a session end (docs/design/durable-peer-session.md 6.2, 6.3; owner decisions 1 and 3).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/relay/socket_tests.rs::a_relay_born_session_rides_its_allocation_rotating and crates/filament-transport/src/relay/race_tests.rs::a_link_on_a_lost_allocation_lives_on_and_reports_it",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::reconcile_relays"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "relay_socket\\.get\\(\\)|fn ride_allocation",
+          "allow": [],
+          "why": "a link holding the allocation it was born on beside its path socket: the old allocation never let go of, and its loss ending the session"
+        }
+      ]
+    },
+    "path_learned_direct": {
+      "says": "Which direct addresses a session challenges to gain a direct path without a new link (design step 4): the addresses its peer announced in a probe MACed under the session key, challenged from the session endpoint's own UDP socket at the session datagram size while the session has no trusted direct path; only an answer from one of them, to its nonce, under the session key, makes it the direct path (validated), and best_path then carries the session there under the same connection.",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::an_announced_direct_address_becomes_the_path_only_once_it_answers and direct::tests::a_session_born_over_the_relay_gains_a_direct_path_once_one_answers",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::learn_direct"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.learned\\.push\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs"
+          ],
+          "why": "a direct address taken from somewhere other than the peer's MACed announce"
+        }
+      ]
+    },
+    "path_state": {
+      "says": "What a session path is now: trusted, suspect or failed, decided in one function (Trust::path_state). Failed: not trusted (no answer within the 6.5 s trust window, never validated), or the connection's in-flight data on it had no acknowledgement progress for 3 PTO (quinn Connection::ack_stalled on the Abdk4Moura/quinn fork, RFC 9002 6.2); a failed direct path is told to the peer over the relay path in a probe MACed under the session key, and the peer's direct path fails on it. Suspect: still trusted, but the connection's in-flight data on it had no acknowledgement progress for 1 PTO (Connection::ack_overdue), or the oldest challenge asked since its last answered one is unanswered for 3 times its windowed minimum round trip (each at least the queue bound's allowance, queue_bound::allowed_queue; the queue bound keeps the link's own queue near one base round trip, so that minimum is the path's); the session routes on both paths and the path loses nothing, and the suspicion ends when it answers a challenge asked since. Trusted otherwise. The path socket cannot read acknowledgements (they are encrypted), so the connection's evidence comes through the session task (direct::arm_path_probes) to Paths::evidence (docs/design/durable-peer-session.md 6.3, 6.4).",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs (a_path_is_suspect_on_the_first_sign_and_failed_only_on_a_stall_or_silence, a_challenge_unanswered_for_three_round_trips_sends_on_both_paths_until_the_path_answers, overdue_data_sends_on_both_paths_and_stalled_data_fails_the_path), direct::tests::the_heartbeat_is_answered_over_the_relay_before_the_verdict_would_say_down, and the quinn fork tests in quinn-proto/src/tests/mod.rs (in_flight_data_with_no_ack_progress_for_1_pto_is_overdue_once_before_it_stalls, in_flight_data_with_no_ack_progress_for_3_pto_signals_a_stall_once and their siblings)",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::path_state",
+        "crates/filament-transport/src/direct/path_socket.rs::evidence"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\.ack_stalled\\(|\\.ack_stalls\\(|\\.ack_overdue\\(|\\.ack_overdues\\(",
+          "allow": [
+            "crates/filament-transport/src/direct.rs"
+          ],
+          "why": "the connection's path evidence read outside the session task that hands it to the path socket"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\bpath_state\\(|\\bsuspect_at\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a path judged suspect or failed outside the path socket: a second answer to which path carries"
+        }
+      ]
+    },
+    "relay_view": {
+      "says": "Which view of a relay allocation a datagram from a peer address goes to. One owner per (allocation, peer address): the oldest view that claims it, passed on only when that view drops. A QUIC packet goes to the view whose endpoint tag its destination connection ID carries (each path socket endpoint issues IDs with its tag under a keyed mask); a packet opening a connection goes to the newest claimant; anything else to the owner. A second claimant of an address (two links between the same pair of allocations, a warm relay path beside a second build) is reached by connection ID, never by the address alone.",
+      "model": null,
+      "model_gap": "transport routing is below the rule-book model; held by crates/filament-transport/src/relay/socket_tests.rs::two_links_between_one_pair_of_allocations_keep_their_own_datagrams and ::a_link_survives_its_accepting_end_moving_to_a_new_allocation",
+      "code": [
+        "crates/filament-transport/src/relay/socket.rs::view_for",
+        "crates/filament-transport/src/relay/socket.rs::claim",
+        "crates/filament-transport/src/direct/path_socket.rs::cid_tag"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "by_peer\\.insert\\(|\\bview_for\\(",
+          "allow": [
+            "crates/filament-transport/src/relay/socket.rs"
+          ],
+          "why": "a relay datagram routed, or an address owned, outside the one decision: two links on one allocation taking each other datagrams"
+        }
+      ]
+    },
+    "link_queue": {
+      "says": "How much of a bottleneck queue a direct link own traffic may hold: CUBIC window, bounded so the lowest RTT over the last base RTT (what a standing queue raises and jitter does not) stays within one base RTT of queueing delay (never under a delayed ACK); over it, the window drains to one bandwidth-delay product of the rate delivered over the last round trip and grows back while the queue is within. A path with no queue is CUBIC alone. So the link control and liveness never wait behind its own bulk at the bottleneck.",
+      "model": null,
+      "model_gap": "a transport property below the rule-book model; held by direct::tests::control_does_not_wait_behind_the_links_own_bulk_in_a_deep_queue, direct::tests::the_queue_bound_costs_a_fast_path_nothing, the queue_bound unit tests and the slow-link gate S1",
+      "code": [
+        "crates/filament-transport/src/direct/queue_bound.rs::queue_verdict"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/queue_bound_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "congestion_controller_factory\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/handshake.rs"
+          ],
+          "why": "a QUIC link built with a controller that is not the queue-bounded one: its bulk can fill a deep queue ahead of its control again"
+        }
+      ]
+    },
+    "session_reach": {
+      "says": "A CLI peer's session (a direct QUIC link, Transport::durable_session) is never ended by its peer's silence: past the Down window it reads Unreachable, which keeps everything riding it (warm exec, the L2 mux, L3 routes, transfers) and asks for no new link; only its transport closing reads Down. A browser link keeps Down (docs/design/durable-peer-session.md 6.4, 6.8; owner decision 1).",
+      "model": null,
+      "model_gap": "design step 7 replaces the link models with a session and path model; held by crates/filament-proto/src/link_liveness.rs::a_durable_session_that_goes_silent_is_unreachable_and_never_ended_by_silence and crates/filament-peerloop/src/link_manager/liveness/registry.rs::a_silent_cli_session_is_unreachable_not_down_until_its_transport_closes",
+      "code": [
+        "crates/filament-proto/src/link_liveness.rs::verdict_at"
+      ],
+      "guard": "crates/filament-peerloop/src/link_manager/liveness/registry.rs::a_silent_cli_session_is_unreachable_not_down_until_its_transport_closes",
+      "second_sources": []
+    },
+    "verdict_redial": {
+      "says": "Whether a link verdict asks for a new link: Suspect and Down do on a browser link (a candidate beside it, then a redial); a CLI peer's durable session never does, its paths are repaired under it by the path socket (design 6.5: no redial_for_verdict for CLI peers).",
+      "model": null,
+      "model_gap": "design step 7; held by crates/filament-peerloop/src/conn/heartbeat.rs::only_a_browser_link_is_redialled_for_its_verdict",
+      "code": [
+        "crates/filament-peerloop/src/conn/heartbeat.rs::verdict_redials"
+      ],
+      "guard": "crates/filament-peerloop/src/conn/heartbeat.rs::only_a_browser_link_is_redialled_for_its_verdict",
+      "second_sources": []
+    },
+    "second_link": {
+      "says": "Whether this end may start building a link toward a peer, given the live link it holds with it: toward a CLI peer nothing is built beside a live link, no relayed link (QUIC over TURN or WebRTC-TURN), no upgrade probe and no repair dial; the session's direct and warm relay paths change under its one QUIC connection instead (owner decisions 1 and 7; docs/design/durable-peer-session.md 6.1, 6.2, 6.5). The one build beside a live link toward a CLI peer is the post-PAKE promotion of a pairing ceremony's WebRTC link, until design step 6. A browser keeps its own repair (6.8). A peer with no live link is dialled as before; a session born over the relay gains a direct path under its own connection from probe-learned direct addresses (design step 4, path_learned_direct), never a second link.",
+      "model": null,
+      "model_gap": "design step 7 replaces the link models with a session and path model; held by crates/filament-peerloop/src/resilience.rs::nothing_is_built_beside_a_cli_peers_session and ::a_session_always_resumes_on_itself, and the restated worlds crates/filament-peerloop/tests/dst_sim.rs::test_relay_establishes_under_direct_churn and ::test_a_mesh_members_dropped_link_is_redialled_within_the_bound",
+      "code": [
+        "crates/filament-peerloop/src/resilience.rs::may_build_link"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/second_link_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "resilience::may_build_link\\(",
+          "allow": [
+            "crates/filament-peerloop/src/conn/stall.rs"
+          ],
+          "why": "a build gated outside the one decision's caller: a second answer to whether a link may be built beside a live one"
+        }
+      ]
+    },
+    "link_device": {
+      "says": "Which device a link is, by key: a fleet-admitted sibling is the key it was admitted on; a link paired as a record, or a link keyed by a pair secret before it is a link (a LAN link), is the key that record holds, read from the record (the rule binds_another_device checks every proof against). A LAN link asks the build decision by that device, so a device holding a session under another local id gets no link beside it (owner decision 7; docs/design/durable-peer-session.md 6.1).",
+      "model": null,
+      "model_gap": "the rule-book model has no LAN links; held by crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_lan_link_toward_a_device_that_holds_a_session_is_refused",
+      "code": [
+        "crates/filament-peerloop/src/identity.rs::device_of",
+        "crates/filament-peerloop/src/conn/stall.rs::may_build_link_keyed"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/second_link_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "fn device_of\\b|fn device_of_link",
+          "allow": [
+            "crates/filament-peerloop/src/identity.rs"
+          ],
+          "why": "a second answer to which device a link is: two links to one device seen as two"
+        }
+      ]
+    },
     "link_protocol": {
       "says": "Do two builds link: only on one link protocol, with no compatibility mode (owner decision 2026-12-24). A peer of another version is refused at the handshake with a version reason: the direct ALPN (filament-direct/2, one offered and accepted; a mismatch is no_application_protocol, classified by handshake_refusal) and the channel key exchange's VERSION (parse refuses any other).",
       "model": [

@@ -193,6 +193,14 @@ pub const fn initial_mtu() -> u16 {
     L3_MTU + DATAGRAM_OVERHEAD
 }
 
+/// The largest UDP payload a session sends on any path: quinn's default
+/// path MTU discovery bound (1452, a 1500-byte IPv6 path), less the
+/// ChannelData header the relay path wraps each datagram in. A session runs
+/// on its direct and its relay path under one connection (`path_socket`),
+/// so its MTU is the smaller of the two: a switch to the relay then never
+/// meets datagrams too large for it (design 6.2).
+pub const SESSION_MAX_UDP_PAYLOAD: u16 = 1452 - crate::relay::turn_client::CHANNEL_DATA_HEADER as u16;
+
 /// How long a direct link hears nothing from its peer before QUIC closes it
 /// (the keepalive above is under a third of it).
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
@@ -234,8 +242,18 @@ pub fn release_bound(link_rtt: std::time::Duration, since_race: std::time::Durat
 }
 
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
+    transport_config_with(congestion_controller())
+}
+
+/// The link's transport config over congestion controller `cc`.
+pub(super) fn transport_config_with(
+    cc: Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync>,
+) -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.initial_mtu(initial_mtu());
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(SESSION_MAX_UDP_PAYLOAD);
+    tc.mtu_discovery_config(Some(mtud));
     tc.initial_rtt(INITIAL_RTT);
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(IDLE_TIMEOUT) {
@@ -257,8 +275,10 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     // tunnel's sender is application-limited most of the time, and with no
     // estimate `get_target_cwnd` returns the initial window. Not yet confirmed
     // inside quinn; to be reported upstream with this repro, and BBR revisited
-    // on a fixed quinn.
-    tc.congestion_controller_factory(congestion_controller());
+    // on a fixed quinn. CUBIC backs off only on loss, so behind a deep queue
+    // it fills the queue and the link's own control waits behind its bulk:
+    // its window is bounded by the queue it makes (`queue_bound`).
+    tc.congestion_controller_factory(cc);
     // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
     // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
     // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.
@@ -267,18 +287,20 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-/// The link's congestion controller: CUBIC (see `direct_transport_config`).
-/// A `test-hooks` build takes `TUNLION_TEST_QUIC_CC=bbr|newreno|cubic`, so the
-/// slow-link gate can measure the controllers against one bottleneck; never a
-/// product knob.
+/// The link's congestion controller: CUBIC bounded by the queue it makes
+/// (`queue_bound`; see `direct_transport_config`).
+/// A `test-hooks` build takes `TUNLION_TEST_QUIC_CC=bbr|newreno|cubic` (cubic:
+/// CUBIC without the bound), so the slow-link gate can measure the
+/// controllers against one bottleneck; never a product knob.
 fn congestion_controller() -> Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync> {
     #[cfg(feature = "test-hooks")]
     match std::env::var("TUNLION_TEST_QUIC_CC").as_deref() {
         Ok("bbr") => return Arc::new(quinn_proto::congestion::BbrConfig::default()),
         Ok("newreno") => return Arc::new(quinn_proto::congestion::NewRenoConfig::default()),
+        Ok("cubic") => return Arc::new(quinn_proto::congestion::CubicConfig::default()),
         _ => {}
     }
-    Arc::new(quinn_proto::congestion::CubicConfig::default())
+    Arc::new(super::queue_bound::QueueBoundedConfig::default())
 }
 
 pub(super) fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
@@ -422,20 +444,31 @@ pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()
 }
 
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
+    let socket = udp_socket()?;
+    let port = socket.local_addr().context("sock local addr")?.port();
+    let ep = endpoint_over(super::path_socket::PathSocket::over(super::path_socket::UdpSocket::new(socket)?)?)?;
+    Ok((ep, port))
+}
+
+/// A link's UDP socket: any port, its buffers sized, non-blocking.
+pub(crate) fn udp_socket() -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
     size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
-    let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
-    let ep = counted_endpoint(sock.into(), Some(server_config()?))?;
-    Ok((ep, port))
+    let socket: std::net::UdpSocket = sock.into();
+    socket.set_nonblocking(true).context("set nonblocking")?;
+    Ok(socket)
 }
 
-/// The one way a direct QUIC endpoint gets its UDP socket: `socket`, already
-/// bound, carries the census token (`live::SocketToken`) for exactly its life,
-/// and the endpoint dials with the direct client config.
+/// The one way a direct QUIC endpoint off the path socket (serve-tun, the LAN
+/// listener, a hole punch) gets its UDP socket: `socket`, already bound,
+/// carries the census token (`live::SocketToken`) for exactly its life, and
+/// the endpoint dials with the direct client config. A peer link's endpoint
+/// rides a path socket (`endpoint_over`), whose UDP socket holds its own token
+/// (`path_socket::UdpSocket`).
 pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
     socket.set_nonblocking(true).context("set nonblocking")?;
     let port = socket.local_addr().context("socket local addr")?.port();
@@ -490,6 +523,27 @@ impl quinn::AsyncUdpSocket for CountedSocket {
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
     }
+}
+
+/// A peer-link endpoint over `socket`, a path socket: the direct race's, and
+/// a relay allocation's view (`relay::path`).
+pub(crate) fn endpoint_over(socket: Arc<super::path_socket::PathSocket>) -> Result<Endpoint> {
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+    // The path socket and a relay allocation read destination connection
+    // IDs: their length is fixed and each carries the endpoint's tag
+    // (`path_socket::TaggedCids`). The path socket's probes are the datagrams with the fixed bit clear,
+    // so the endpoint never invites a peer to grease that bit.
+    let mut config = quinn::EndpointConfig::default();
+    config
+        .cid_generator({
+            let cids = socket.cids();
+            move || Box::new(cids)
+        })
+        .grease_quic_bit(false);
+    let mut ep = Endpoint::new_with_abstract_socket(config, Some(server_config()?), socket, runtime)?;
+    ep.set_default_client_config(client_config()?);
+    Ok(ep)
 }
 
 // ====================================================== authenticated handshake

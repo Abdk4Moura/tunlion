@@ -20,7 +20,7 @@ const SECRET: &str = "step-0-test-secret";
 /// An in-process TURN server on loopback with coturn's REST-API credential
 /// rule (`LongTermAuthHandler`: the username is the expiry, checked on every
 /// authenticated request).
-pub(super) async fn server() -> (Server, SocketAddr) {
+pub(crate) async fn server() -> (Server, SocketAddr) {
     let conn = Arc::new(
         tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
@@ -46,7 +46,7 @@ pub(super) async fn server() -> (Server, SocketAddr) {
     (server, addr)
 }
 
-pub(super) fn creds(valid_for: Duration) -> Credentials {
+pub(crate) fn creds(valid_for: Duration) -> Credentials {
     let (username, password) = generate_long_term_credentials(SECRET, valid_for).expect("creds");
     Credentials { username, password }
 }

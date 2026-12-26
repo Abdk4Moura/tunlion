@@ -294,17 +294,6 @@ pub(super) fn refuse_built_candidate(
     });
 }
 
-impl Conn {
-    pub(super) fn notify_parked_rescue(&mut self, pid: &str) {
-        let Some((built, _, notified)) = self.resil.rescue_parked.get_mut(pid) else { return };
-        if *notified { return; }
-        let Some(state) = self.builds.builds.get(pid) else { return };
-        let Some(t) = state.early.iter().find_map(|ev| candidate_transport(ev, built)) else { return };
-        *notified = true;
-        self.notify_path_refusal(pid, t, super::PathRefusal::RescueParked, false, None);
-    }
-}
-
 /// Move the build's own queued events into its bounded early buffer. Returns
 /// false when a bound was hit; the caller cancels that build. Nothing from the
 /// previous link can enter this channel, so everything here is candidate-local.
@@ -591,10 +580,10 @@ impl Conn {
         }
     }
 
-    /// The stall ladder's relay escalation: build the relay beside a direct
-    /// link whose data path is wedged but whose heartbeat the verdict gate
-    /// keeps Up. `relay_committed` and that surviving incumbent otherwise
-    /// make `prepare_build` return no plan, and the relay never forms.
+    /// The stall ladder's relay escalation for a browser's link (rung d):
+    /// build the relay-only link beside the wedged one, whose heartbeat the
+    /// verdict gate may keep Up. A CLI peer never gets one
+    /// (`resilience::may_build_link`).
     #[track_caller]
     pub(super) fn establish_relay_rescue(
         &mut self,
@@ -735,14 +724,6 @@ impl Conn {
         {
             return Ok(None);
         }
-        let rescues_direct = replace == Replace::RelayRescue
-            && self.links.get(&peer_id).is_some_and(|l| l.direct);
-        if self.resil.relay_committed.contains(&peer_id)
-            && self.links.contains_key(&peer_id)
-            && !rescues_direct
-        {
-            return Ok(None);
-        }
         if replace == Replace::NeverLive && self.has_live_transport(&peer_id) {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={peer_id} caller={caller}: \
@@ -757,6 +738,19 @@ impl Conn {
             // path takes the slot. Nothing is reattributed: the announcement
             // names the serving Arc, never a replaced one.
             self.claim_live_unbound_link(&peer_id, carried_secret);
+            return Ok(None);
+        }
+        // The one rule for every build: nothing is built beside a live link
+        // toward a CLI peer (`resilience::may_build_link`).
+        if !self.may_build_link(&peer_id, crate::resilience::BuildIntent::Establish) {
+            return Ok(None);
+        }
+        // A known CLI device's session is QUIC, direct or over the relay
+        // inside the session; WebRTC is for browsers (design step 6).
+        if !self.webrtc_build_allowed(&peer_id, carried_secret.as_ref()) {
+            self.log.debug(&format!(
+                "tunlion: BUILD-REFUSED peer={peer_id} caller={caller}: a known CLI device's session is QUIC (direct or over the relay); no WebRTC build"
+            ));
             return Ok(None);
         }
         if self.builds.builds.contains_key(&peer_id) {
@@ -1278,41 +1272,14 @@ impl Conn {
             discard_built(built);
             return;
         }
-        // A relay rescue displaces the incumbent only on evidence it is
-        // broken (`rescue_may_displace`): a merely idle direct link is
-        // healthy. Otherwise the candidate waits as a standby: it installs
-        // when that evidence appears, and is discarded at the hold bound
-        // (`settle_rescue_holds`).
-        if built.replace == Replace::RelayRescue && !self.rescue_may_displace(&built.peer_id) {
-            {
-                self.log.debug(&format!(
-                    "tunlion: RESCUE-PARKED peer={}: this end sees the direct link working",
-                    built.peer_id
-                ));
-                let pid = built.peer_id.clone();
-                // One rescue build per pid: its state was removed above and no
-                // second build can start while it is registered.
-                debug_assert!(
-                    !self.builds.builds.contains_key(&pid) && !self.resil.rescue_parked.contains_key(&pid),
-                    "a second rescue candidate for {pid} while one is parked"
-                );
-                self.builds.builds.insert(pid.clone(), state);
-                if let Some((old, _, _)) = self.resil.rescue_parked.insert(pid.clone(), (built, Instant::now(), false)) {
-                    discard_built(old);
-                }
-                self.notify_parked_rescue(&pid);
-                return;
-            }
-        }
         // A proven, answering incumbent is never replaced by an unproven
         // build: the candidate is discarded instead. (Retiring it is the
         // Down path in heartbeat.rs, once a replacement has answered.)
         // "Answering" means data is moving: a heartbeat-Up incumbent whose
         // data path is frozen (idle past the flowing bound) must not block
-        // the candidate. A relay rescue was decided above.
-        if built.replace != Replace::RelayRescue
-            && self.link_liveness(&built.peer_id).answering()
-            && self.link_flowing(&built.peer_id)
+        // the rescue candidate - that discard strands relay establishment
+        // behind a heartbeat-alive, data-dead link.
+        if self.link_liveness(&built.peer_id).answering() && self.link_flowing(&built.peer_id)
         {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
@@ -1507,17 +1474,7 @@ impl Conn {
         // a direct install starved a relay build that was still forming.
         let (old, _events) = self.unlink_inner(&built.peer_id, false, built.replace.replaced_reason());
         if let Some(old) = old {
-            if built.replace == Replace::RelayRescue && old.direct {
-                // Make before break: the relay has not connected yet, and the
-                // peer's own ladder may not have cut over. Keep the direct
-                // link open until the relay link is Up (`settle_rescue_holds`).
-                self.resil.rescue_hold.insert(
-                    built.peer_id.clone(),
-                    super::stall::RescueHold { link: old, since: Instant::now() },
-                );
-            } else {
-                close_dropped_link(old);
-            }
+            close_dropped_link(old);
         }
         if webrtc_only {
             self.direct.webrtc_only.insert(built.peer_id.clone());
@@ -1577,15 +1534,6 @@ impl Conn {
             if let Some(l) = self.links.get_mut(&built.peer_id) {
                 l.attempts = l.attempts.max(rung);
             }
-        }
-        // #892: a WebRTC link for a relay-committed pid has the upgrade
-        // prober as its only way back to direct, however it was built: by
-        // our own dial, or as the responder to the peer's re-dial (which
-        // installs before our dial's relay branch ever runs). Arm it here,
-        // held to a running flap cooldown's end.
-        if self.resil.relay_committed.contains(&built.peer_id) {
-            let until = self.direct_cooldown_for(&built.peer_id, None);
-            self.rearm_committed_prober(&built.peer_id, until);
         }
         if built.active_on_apply || pending_active || selected_while_building {
             self.active = Some(built.peer_id.clone());
@@ -1797,6 +1745,17 @@ impl Conn {
 
     /// The current device store is the authority for a re-pair's binding. A
     /// hint, a stale envelope, or an arbitrary new string is not enough.
+    /// May a WebRTC build start toward `pid` (`resilience::webrtc_build_allowed`)?
+    /// A known device is one whose binding (carried, or the one a direct dial
+    /// toward it holds) is a pairing the store holds or the fleet binding.
+    pub(crate) fn webrtc_build_allowed(&self, pid: &str, binding: Option<&(String, String)>) -> bool {
+        let pending = self.direct_pending.get(pid).map(|p| &p.secret);
+        let known = binding.into_iter().chain(pending).any(|(name, secret)| {
+            super::direct::is_fleet_binding(name) || self.store_holds_binding(secret)
+        });
+        crate::resilience::webrtc_build_allowed(self.direct.webrtc_only.contains(pid), self.direct_ok, known)
+    }
+
     pub(super) fn store_holds_binding(&self, secret: &str) -> bool {
         !secret.is_empty() && self.store_devices().iter().any(|(_, held)| held == secret)
     }
@@ -1965,26 +1924,6 @@ impl Conn {
                 && !self.direct_auth_survives_forget(pid, &pending.auth);
             if revoked_device || doomed_attempt {
                 push_target(pid, pending.attempt, &mut direct_targets);
-            }
-        }
-        // A standby may already have consumed its pending. Its immutable attempt
-        // and authorization snapshot still identify exactly what to retire.
-        for (pid, probe) in &self.resil.upgrade_probe {
-            let Some(attempt) = probe.token else {
-                continue;
-            };
-            let Some(auth) = probe.auth.as_ref() else {
-                continue;
-            };
-            let revoked_device = auth.domain == DirectAuthDomain::Device
-                && auth
-                    .device_binding
-                    .as_ref()
-                    .is_some_and(|(_, secret)| revoked_secrets.contains(secret));
-            let doomed_attempt =
-                doomed_pids.contains(pid.as_str()) && !self.direct_auth_survives_forget(pid, auth);
-            if revoked_device || doomed_attempt {
-                push_target(pid, attempt, &mut direct_targets);
             }
         }
         for (pid, promotion) in &self.promote.entries {
@@ -2228,9 +2167,7 @@ impl Conn {
             let was_active = self.is_active(pid);
             let rung = l.attempts + 1;
             let binding = l.expected_secret.clone().filter(|_| {
-                rung < MAX_ATTEMPTS
-                    && !self.resil.relay_committed.contains(pid)
-                    && self.direct.buffered_offers.contains_key(pid)
+                rung < MAX_ATTEMPTS && self.direct.buffered_offers.contains_key(pid)
             });
             if let Some(binding) = binding {
                 // `retire_link` discards the buffered offer and the target

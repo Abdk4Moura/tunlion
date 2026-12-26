@@ -264,106 +264,6 @@ pub fn signaling_silence_ms() -> u64 {
         .unwrap_or(SIGNALING_SILENCE_MS_DEFAULT)
 }
 
-/// P3 (GAP-3): is the WARM redundant transport opt-in override set?
-///
-/// Warm redundancy keeps one alternate transport READY so a detected stall cuts
-/// over INSTANTLY (rung b) instead of paying the cold re-establish latency of
-/// the direct-repair rungs (a)/(c). It costs a second live path, so it is
-/// SELECTIVE: ON only for long-lived / interactive sessions (PTY, L2 tunnels,
-/// `up --shell` acceptors), OFF for one-shot file `send` (the P0/P1 ladder is
-/// already fine there, the on-disk partial + resume make a cold repair correct
-/// and bounded, and a warm standby isn't worth a second socket for a single
-/// transfer).
-///
-/// The session kind decides the default (set on `Conn::warm_standby` at
-/// construction). This knob is the explicit override:
-///   `TUNLION_WARM_STANDBY=1` forces it ON  (e.g. a sustained transfer standing
-///                                            in for an interactive session in a
-///                                            test / power-user case),
-///   `TUNLION_WARM_STANDBY=0` forces it OFF (kill switch / A-B baseline).
-/// Returns `None` when unset, so the session-kind default stands.
-pub fn warm_standby_override() -> Option<bool> {
-    match std::env::var("TUNLION_WARM_STANDBY").ok().as_deref() {
-        Some("1") | Some("true") | Some("on") => Some(true),
-        Some("0") | Some("false") | Some("off") => Some(false),
-        _ => None,
-    }
-}
-
-// --- P5 (GAP-6): relay->direct auto-upgrade prober knobs ---------------------
-//
-// P1 makes a peer FALL to relay when direct stalls; `relay_committed` then stops
-// the known-bad direct path from re-winning the race during cutover. But that
-// makes relay a ONE-WAY TRAPDOOR: once on relay the peer STAYS there even after
-// the network heals and direct would work again. P5 fixes that: a background
-// prober keeps probing for a direct path while serving on relay and SEAMLESSLY
-// upgrades back when one is confirmed STABLE (verify-before-upgrade). Relay
-// becomes a way-station, not a destination.
-
-/// Is the relay->direct upgrade prober ENABLED? (`TUNLION_UPGRADE_PROBE=0`
-/// disables it, the kill switch the resilience plan calls for. Default ON.)
-/// A no-op under `--no-relay` (that path never reaches relay) regardless of
-/// this knob, the caller also gates on `relay_forbidden()`.
-pub fn upgrade_prober_enabled() -> bool {
-    match std::env::var("TUNLION_UPGRADE_PROBE").ok().as_deref() {
-        Some("0") | Some("false") | Some("off") => false,
-        _ => true,
-    }
-}
-
-/// FIRST direct re-probe delay after a peer falls to relay (ms). Soon, because
-/// the cause is often transient (a momentary NAT/path hiccup that heals in
-/// seconds). `TUNLION_UPGRADE_FIRST_MS`, default ~5 s.
-pub const UPGRADE_FIRST_MS_DEFAULT: u64 = 5_000;
-pub fn upgrade_first_ms() -> u64 {
-    std::env::var("TUNLION_UPGRADE_FIRST_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(UPGRADE_FIRST_MS_DEFAULT)
-}
-
-/// STEADY re-probe cadence once direct keeps failing (ms). Backs off from the
-/// eager first probe to a calm cadence so a symmetric-NAT peer that will NEVER
-/// get direct doesn't get hammered (CPU/battery). `TUNLION_UPGRADE_STEADY_MS`,
-/// default ~25 s. The schedule is: first probe at `first_ms`, then each failed
-/// probe doubles the interval toward this cap.
-pub const UPGRADE_STEADY_MS_DEFAULT: u64 = 25_000;
-pub fn upgrade_steady_ms() -> u64 {
-    std::env::var("TUNLION_UPGRADE_STEADY_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(UPGRADE_STEADY_MS_DEFAULT)
-}
-
-/// VERIFY-before-upgrade window (ms): once a direct standby CONNECTS alongside
-/// the live relay link, it must move real data CONTINUOUSLY for at least this
-/// long before we cut over. Prevents thrash on a flaky direct path that
-/// connects then immediately re-stalls. `TUNLION_UPGRADE_VERIFY_MS`, default
-/// ~2.5 s of sustained progress.
-pub const UPGRADE_VERIFY_MS_DEFAULT: u64 = 2_500;
-pub fn upgrade_verify_ms() -> u64 {
-    std::env::var("TUNLION_UPGRADE_VERIFY_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(UPGRADE_VERIFY_MS_DEFAULT)
-}
-
-/// VERIFY-before-upgrade idle guard (ms): during the verify window, if the
-/// direct standby goes idle for this long it is judged regressed and DISCARDED
-/// (we stay on relay). Tighter than `stall_ms` so a flaky standby fails fast.
-/// `TUNLION_UPGRADE_VERIFY_IDLE_MS`, default ~1.2 s.
-pub const UPGRADE_VERIFY_IDLE_MS_DEFAULT: u64 = 1_200;
-pub fn upgrade_verify_idle_ms() -> u64 {
-    std::env::var("TUNLION_UPGRADE_VERIFY_IDLE_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(UPGRADE_VERIFY_IDLE_MS_DEFAULT)
-}
-
 // ------------------------------------------------------------------ events --
 
 /// Immutable identity of the transport attempt that produced an event. Allocated
@@ -531,14 +431,12 @@ pub enum Ev {
     /// (rung-1) or `holepunched` (rung-2), a direct link has no WebRTC
     /// `route()` to query, so the winning rung tells us which path it used.
     DirectReady(String, Arc<dyn Transport>, &'static str),
-    /// P5 (GAP-6): a relay->direct UPGRADE probe's fresh authenticated direct
-    /// transport CONNECTED alongside the live relay link (peer sid, transport,
-    /// route label). Unlike `DirectReady` this MUST NOT clobber the serving relay
-    /// link: the handler stashes it as a warm DIRECT standby and runs the
-    /// verify-before-upgrade dance, only cutting over once it is confirmed moving
-    /// data. Distinct event so the normal `adopt_direct` path is never reached for
-    /// a probe.
-    DirectUpgradeReady(String, Arc<dyn Transport>, &'static str),
+    /// A post-PAKE promotion's fresh authenticated direct transport CONNECTED
+    /// alongside the serving WebRTC link (peer sid, transport, route label). Unlike `DirectReady` this MUST NOT clobber the serving
+    /// WebRTC link: the handler stashes it as the standby of the post-PAKE
+    /// promotion's make-before-break handoff. Distinct event so the normal
+    /// `adopt_direct` path is never reached for a promotion.
+    DirectPromoteReady(String, Arc<dyn Transport>, &'static str),
     /// Async completion: K-1 worker transports connected and ready for
     /// multi-stream striping. Carries (peer sid, workers, originating primary
     /// source) so a stale ready from a replaced primary cannot authorize old
@@ -662,7 +560,7 @@ impl Ev {
             Ev::BuildWake => "BuildWake",
             Ev::ChannelReady(..) => "ChannelReady",
             Ev::DirectReady(..) => "DirectReady",
-            Ev::DirectUpgradeReady(..) => "DirectUpgradeReady",
+            Ev::DirectPromoteReady(..) => "DirectPromoteReady",
             Ev::DirectWorkersReady(..) => "DirectWorkersReady",
             Ev::ReplaySource(..) => "ReplaySource",
             Ev::ReplayDeparture(..) => "ReplayDeparture",
@@ -700,19 +598,6 @@ impl Ev {
             None => Ev::ChannelReady(pid, transport),
         }
     }
-}
-
-/// How long a transport's network path has lived, and whether the network
-/// ended it (see `Transport::path_life`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PathLife {
-    /// Milliseconds from the transport's birth to the loss when `lost`, else
-    /// to now.
-    pub lived_ms: u64,
-    /// The path was lost to the network: QUIC idle timeout (no keepalive
-    /// answered for the idle window), a reset, or a read error. A close that
-    /// either end chose (a one-shot finishing, a supersede) is not a loss.
-    pub lost: bool,
 }
 
 #[async_trait]
@@ -808,6 +693,13 @@ pub trait Transport: Send + Sync {
     fn is_alive(&self) -> bool {
         true
     }
+    /// A durable session (docs/design/durable-peer-session.md 6.1): the
+    /// QUIC session of a CLI peer, whose path changes underneath it. Silence
+    /// pauses it; only its transport closing ends it. A browser link
+    /// (WebRTC) is not one.
+    fn durable_session(&self) -> bool {
+        false
+    }
     /// The carrier can accept requests on a negotiated heartbeat lane.
     fn heartbeat_ready(&self) -> bool {
         false
@@ -847,16 +739,6 @@ pub trait Transport: Send + Sync {
     /// end sends no keepalive, and direct QUIC has its own keepalive verdict
     /// in `is_alive`. See `DC_PEER_SILENT`.
     fn keepalive_silence_ms(&self) -> Option<u64> {
-        None
-    }
-    /// The life of this transport's network PATH, for the per-device direct
-    /// flap memory (`link_manager::DirectFlap`): how long it has lived, and
-    /// whether it ended because the network lost it (an idle timeout, a
-    /// reset, a read error) rather than by a close either end chose. `None`
-    /// for a transport that does not track it; only direct QUIC does, since
-    /// only direct QUIC is chosen over a path the flap memory can steer away
-    /// from.
-    fn path_life(&self) -> Option<PathLife> {
         None
     }
     /// Latch this transport dead from outside: a caller judged it unable to
@@ -963,8 +845,9 @@ pub trait Transport: Send + Sync {
 
     /// The link went quiet: check what it rides, off the caller. A link on
     /// an allocation of ours asks the TURN server whether the allocation is
-    /// still there, and a refusal or no answer makes the link dead
-    /// (`is_dead`). Nothing for any other path.
+    /// still there; a refusal or no answer latches it lost, so the pool
+    /// allocates anew and the session's relay path moves to the new one (a
+    /// path event, never the session's end). Nothing for any other path.
     fn check_path(&self) {}
     /// The underlying QUIC connection, when this transport has one.
     ///

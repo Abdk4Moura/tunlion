@@ -224,7 +224,6 @@ pub(crate) mod link_fixture {
             false,
             None,
             false,
-            false,
             Arc::new(NoLog),
             host,
         );

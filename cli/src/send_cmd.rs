@@ -947,8 +947,7 @@ pub(crate) async fn send_cmd(
         tx.clone(),
         my_uid,
         relay,                    // relay_only
-        to.as_ref().map(|a| a.address_form().to_string()), // to_filter
-        false,                    // warm_standby default (one-shot send)
+        to.as_ref().map(|a| a.address_form().to_string()),
         direct::direct_enabled(), // direct_ok: env gate only (file transfer keeps WebRTC default)
         send_log.clone(),
         crate::host_impl::cli_host(),
@@ -1901,11 +1900,8 @@ pub(crate) async fn send_cmd(
                 }
             }
         }
-        // P5 (GAP-6): relay->direct upgrade prober (send side). Probe for a direct
-        // path while serving on relay; verify-before-upgrade cuts over only when a
-        // direct standby is confirmed stable. No-op unless a peer is relay-committed
-        // on an eligible session.
-        conn.tick_upgrade_prober().await;
+        // The per-tick link upkeep (verdicts, the path prober, redials).
+        conn.tick_links().await;
         let Some(ev) = ev else { continue };
 
         let Some((ev, event_source)) = conn.stage_event(ev) else { continue };
@@ -1962,10 +1958,6 @@ pub(crate) async fn send_cmd(
                     conn.my_id = id.to_string();
                 }
                 sess.note_issued(&v);
-                // P5 (GAP-6): a fresh signaling welcome (reconnect) is a moment a
-                // new direct path may have appeared, re-probe immediately for any
-                // relay-committed peer rather than waiting out the backoff.
-                conn.reprobe_on_network_event();
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         if !code_peer_event_allowed(
@@ -2300,19 +2292,6 @@ pub(crate) async fn send_cmd(
                     // exchange; an offer without `proto` is an older build).
                     let peer_server_public = data["server_public"].as_str().map(String::from);
                     let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
-                    // P5 (GAP-6): a `probe:true` offer is a relay->direct UPGRADE
-                    // probe from the other end. If we're serving this peer on relay
-                    // and have no probe of our own yet, ARM one so the symmetric
-                    // direct dial can complete (a later re-send of the offer, the
-                    // peer re-emits 6x, is consumed by our now-armed pending). The
-                    // winner posts DirectUpgradeReady (verify-before-upgrade), never
-                    // clobbering the serving relay link.
-                    if data["probe"].as_bool() == Some(true) {
-                        // `relay_only`: the peer's stall ladder is moving the
-                        // link onto the relay (rung d over QUIC).
-                        let relay_only = data["relay_only"].as_bool() == Some(true);
-                        conn.answer_upgrade_probe(&from, None, relay_only).await;
-                    }
                     // Bug 2: same buffer-and-replay as the recv-side handler.
                     // The receiver's re-dial transport-offer may arrive before
                     // our DirectPending exists (our start_direct hasn't returned
@@ -2522,13 +2501,10 @@ pub(crate) async fn send_cmd(
                     crate::ui::debug(&format!("worker transports ready: {pid} {count} workers"));
                 }
             }
-            // P5 (GAP-6): a relay->direct upgrade probe's direct standby connected
-            // ALONGSIDE the live relay link. Do NOT adopt it (that would clobber the
-            // serving relay link); stash it as a warm standby and enter VERIFY. The
-            // per-tick prober (judge_upgrade_standby) decides whether to cut over
-            // (sustained progress) or discard (no flap).
-            Ev::DirectUpgradeReady(pid, t, route) => {
-                conn.stash_upgrade_standby(&pid, t, route);
+            // A post-PAKE promotion's direct race won beside the serving WebRTC
+            // link: a standby for the handoff, never adopted here.
+            Ev::DirectPromoteReady(pid, t, route) => {
+                conn.stash_promote_standby(&pid, t, route);
             }
             Ev::ChannelReady(pid, t) => {
                 // Already proved itself to be a DIFFERENT sibling. Stay polite,

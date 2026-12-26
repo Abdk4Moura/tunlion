@@ -1,6 +1,6 @@
 use super::direct::DirectReadyCheck;
 use super::{
-    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
+    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason, PendingSource,
 };
 use crate::handoff::{self, HandoffTransport};
 use crate::sim_rt::SimHashMap;
@@ -234,6 +234,90 @@ impl Conn {
 
 
     // --- POST-PAKE PROMOTION: the make-before-break handoff (see `handoff`) ---
+
+    /// A post-PAKE promotion's direct race won (`Ev::DirectPromoteReady`):
+    /// validate the winner against the promotion that armed it and hand it to
+    /// the make-before-break handoff as a standby. It never touches `links`:
+    /// the serving WebRTC link keeps serving until the handoff resolves.
+    pub fn stash_promote_standby(
+        &mut self,
+        pid: &str,
+        t: Arc<dyn Transport>,
+        route: &'static str,
+    ) {
+        let Some(source) = t.source_id() else {
+            self.log.debug(&format!(
+                "tunlion: STANDBY-REFUSED peer={pid}: transport has no source identity"
+            ));
+            t.force_close();
+            return;
+        };
+        let Some(attempt) = t.attempt_id() else {
+            self.log.debug(&format!(
+                "tunlion: STANDBY-REFUSED peer={pid}: transport has no attempt identity"
+            ));
+            t.force_close();
+            return;
+        };
+        // Validate its ownership BEFORE inserting a pending source or
+        // consuming pending state.
+        {
+            let (expected, auth, held, handed) = {
+                let Some(st) = self.promote.entries.get(pid) else {
+                    t.force_close();
+                    return;
+                };
+                (
+                    st.attempt,
+                    st.auth.clone(),
+                    st.standby.as_ref().map(|(held, _)| held.clone()),
+                    st.handed,
+                )
+            };
+            if handed {
+                if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, &t)) {
+                    return;
+                }
+                t.force_close();
+                return;
+            }
+            let Some(expected) = expected else {
+                t.force_close();
+                return;
+            };
+            if self
+                .direct_pending
+                .get(pid)
+                .is_some_and(|pending| pending.attempt != expected)
+            {
+                t.force_close();
+                return;
+            }
+            match self.check_direct_ready(pid, &t, expected, auth.as_ref(), held.as_ref()) {
+                DirectReadyCheck::Duplicate => return,
+                DirectReadyCheck::Reject => {
+                    self.log.debug(&format!(
+                        "tunlion: STANDBY-REFUSED peer={pid}: promotion failed validation"
+                    ));
+                    t.force_close();
+                    return;
+                }
+                DirectReadyCheck::Accept { .. } => {}
+            }
+            self.sources.pending_sources.insert(
+                source,
+                PendingSource {
+                    pid: pid.to_string(),
+                    attempt: Some(attempt),
+                    at: Instant::now(),
+                    events: std::collections::VecDeque::new(),
+                    bytes: 0,
+                },
+            );
+            self.on_promote_standby(pid, t, route);
+        }
+    }
+
 
     /// Our promotion race won: an authenticated direct link is up beside the
     /// serving WebRTC link, which keeps carrying the transfer. The lead end
@@ -587,12 +671,8 @@ impl Conn {
                         // (moved on a win, declined at its deadline).
                         st.asked = true;
                     }
-                } else if role.is_none() {
-                    // No promotion on this link: a send moving onto a
-                    // relayed link's upgraded path (`on_upgrade_path_promote`).
-                    self.on_upgrade_path_promote(pid).await;
                 } else if let Some(t) = self.transport_of(pid) {
-                    // No direct link is coming at this end.
+                    // No promotion's direct link is coming at this end.
                     let msg = handoff::message(handoff::PATH_DECLINED);
                     let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
                 }
@@ -600,16 +680,9 @@ impl Conn {
             handoff::PATH_PROMOTED => {
                 if role == Some(PromoteRole::Lead) {
                     self.lead_moves(pid);
-                } else if role.is_none() {
-                    // A send this end moves at a relayed link's upgrade: it
-                    // continues on the link's path now.
-                    crate::l2::warm_send::answer_handoff(pid, self.transport_of(pid));
                 }
             }
             handoff::PATH_DECLINED => {
-                if role.is_none() {
-                    crate::l2::warm_send::answer_handoff(pid, None);
-                }
                 if role == Some(PromoteRole::Lead)
                     && !self.promote.entries.get(pid).is_some_and(|s| s.handed)
                 {

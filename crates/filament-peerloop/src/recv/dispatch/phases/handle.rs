@@ -84,10 +84,10 @@ impl RecvLoop<'_> {
                 self.on_direct_workers_ready(pid, workers, primary_source);
                 Step::Proceed
             }
-            // P5 (GAP-6): relay->direct upgrade standby connected (receiver side).
-            // Stash + VERIFY rather than adopt, see the send-loop twin.
-            Ev::DirectUpgradeReady(pid, t, route) => {
-                self.on_direct_upgrade_ready(pid, t, route);
+            // A post-PAKE promotion's standby connected beside the serving
+            // WebRTC link: held for the handoff, never adopted here.
+            Ev::DirectPromoteReady(pid, t, route) => {
+                self.on_direct_promote_ready(pid, t, route);
                 Step::Proceed
             }
             Ev::ChannelReady(pid, t) => {

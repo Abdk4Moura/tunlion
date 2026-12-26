@@ -344,7 +344,6 @@ async fn test_conn_with_host(
         false,
         None,
         false,
-        false,
         Arc::new(crate::host::NoLog),
         host,
     );
@@ -1912,7 +1911,6 @@ fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPe
         endpoint: None,
         punch_sock: None,
         peer_relay: Default::default(),
-        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -2892,8 +2890,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
-            relay_only: false,
-            my_srflx: None,
+                my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
@@ -2986,8 +2983,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
-            relay_only: false,
-            my_srflx: None,
+                my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
@@ -3042,7 +3038,6 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
                 endpoint: None,
                 punch_sock: None,
                 peer_relay: Default::default(),
-                relay_only: false,
                 my_srflx: None,
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -3125,8 +3120,7 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
-            relay_only: false,
-            my_srflx: None,
+                my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
@@ -3191,6 +3185,8 @@ struct Rec {
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    /// It is a peer's durable session (`Transport::durable_session`).
+    durable: AtomicBool,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -3202,6 +3198,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
     fn without_source(
@@ -3217,6 +3214,7 @@ impl Rec {
             source: None,
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
     fn with_attempt(
@@ -3232,6 +3230,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            durable: AtomicBool::new(false),
         })
     }
 }
@@ -3272,6 +3271,9 @@ impl Transport for Rec {
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
         self.closed.notify_one();
+    }
+    fn durable_session(&self) -> bool {
+        self.durable.load(Ordering::Relaxed)
     }
     fn sever(&self) {
         self.log.lock().unwrap().push(format!("{}:severed", self.name));
@@ -3329,8 +3331,7 @@ fn armed_promotion(
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
-            relay_only: false,
-            my_srflx: None,
+                my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
@@ -3370,8 +3371,7 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
             endpoint: None,
             punch_sock: None,
             peer_relay: Default::default(),
-            relay_only: false,
-            my_srflx: None,
+                my_srflx: None,
             peer_server_public: None,
             server_public_dialed: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
@@ -4198,7 +4198,6 @@ fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectP
         endpoint: None,
         punch_sock: None,
         peer_relay: Default::default(),
-        relay_only: false,
         my_srflx: None,
         peer_server_public: None,
         server_public_dialed: Arc::new(AtomicBool::new(false)),
@@ -5023,13 +5022,13 @@ async fn relay_escalation_keeps_the_pair_binding() {
 }
 
 /// A direct link whose data path is frozen but whose heartbeat still answers
-/// is not retired by the stall ladder (the verdict gate refuses
-/// `StallTeardown` against Up). The relay escalation must then build its
-/// relay beside it: `relay_committed` plus the surviving incumbent used to
-/// make `prepare_build` return no plan, so the relay was never built and the
-/// transfer sat on the black-holed direct path (CI relay upgrade gate, RUN F).
+/// gets no relay link beside it, restated for owner decision 7 (the relay is
+/// the session's warm path, never a second link): it asserted that the
+/// relay escalation built one there. The stall ladder resumes on the link,
+/// and no build starts toward the peer, from the ladder or from a direct
+/// redial.
 #[tokio::test(flavor = "current_thread")]
-async fn relay_escalation_builds_beside_a_frozen_heartbeat_live_direct_link() {
+async fn a_frozen_heartbeat_live_link_to_a_cli_peer_gets_no_relay_beside_it() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-escalate-frozen";
     let frozen = FakeQuic::with(25_000, None, true, false, false);
@@ -5047,13 +5046,18 @@ async fn relay_escalation_builds_beside_a_frozen_heartbeat_live_direct_link() {
     );
     assert!(!conn.link_flowing(pid), "premise: the incumbent's data is not flowing");
     test_inline::set(false);
-    conn.escalate_to_relay(pid).await;
+    for _ in 0..crate::limits::STALL_MAX_REPAIRS + 2 {
+        conn.correct_stall(pid).await;
+    }
+    conn.establish_relay_rescue(json!({ "id": pid, "name": "peer" }), None).await.unwrap();
+    conn.start_direct(pid, "secret").await;
     test_inline::set(true);
-    assert!(conn.links.contains_key(pid), "the gate must keep a heartbeat-live incumbent");
+    assert!(conn.links.contains_key(pid), "the link was retired");
     assert!(
-        conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
-        "no relay build was started beside the frozen direct link"
+        !conn.builds.builds.contains_key(pid) && !conn.builds.build_deferred.contains_key(pid),
+        "a relay build was started beside the frozen link"
     );
+    assert!(!conn.direct_pending.contains_key(pid), "a direct dial was started beside the frozen link");
 }
 
 /// Peer-left cancels a candidate that has no installed link, matching the
@@ -5897,35 +5901,11 @@ async fn revocation_cleans_only_matching_promotion_probe_and_sources() {
         },
     );
 
-    let probe_pid = "sid-revoke-probe";
-    let probe_attempt = net::AttemptId::next();
-    let probe_standby: Arc<dyn Transport> = Rec::new("probe-standby", &log);
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(probe_attempt);
-    probe.auth = Some(DirectAuth::device(8, "dev", "old-secret"));
-    probe.standby = Some(probe_standby.clone());
-    probe.verify_started = Some(Instant::now());
-    conn.resil.upgrade_probe.insert(probe_pid.into(), probe);
-    conn.sources.pending_sources.insert(
-        net::SourceId::next(),
-        PendingSource {
-            pid: probe_pid.into(),
-            attempt: Some(probe_attempt),
-            at: Instant::now(),
-            events: std::collections::VecDeque::new(),
-            bytes: 0,
-        },
-    );
-
     let keep_pid = "sid-keep-direct";
     let keep_attempt = net::AttemptId::next();
     let mut keep = direct_pending_with(keep_attempt, ("dev", "current-secret"));
     keep.auth = DirectAuth::device(9, "dev", "current-secret");
     conn.direct_pending.insert(keep_pid.into(), keep);
-    let mut keep_probe = UpgradeProbe::armed();
-    keep_probe.token = Some(net::AttemptId::next());
-    keep_probe.auth = Some(DirectAuth::device(9, "dev", "current-secret"));
-    conn.resil.upgrade_probe.insert(keep_pid.into(), keep_probe);
     let keep_source = net::SourceId::next();
     conn.sources.pending_sources.insert(
         keep_source,
@@ -5941,18 +5921,16 @@ async fn revocation_cleans_only_matching_promotion_probe_and_sources() {
     let mut dropped = HashSet::new();
     dropped.insert("old-secret".to_string());
     conn.invalidate_peers(
-        &[(promo_pid.into(), "dev".into()), (probe_pid.into(), "dev".into())],
+        &[(promo_pid.into(), "dev".into())],
         &dropped,
     );
     assert!(!conn.promote.entries.contains_key(promo_pid));
-    assert!(!conn.resil.upgrade_probe.contains_key(probe_pid));
-    assert!(promo_standby.is_dead() && probe_standby.is_dead());
+    assert!(promo_standby.is_dead());
     assert!(conn
         .sources.pending_sources
         .values()
-        .all(|pending| pending.pid != promo_pid && pending.pid != probe_pid));
+        .all(|pending| pending.pid != promo_pid));
     assert!(conn.direct_pending.contains_key(keep_pid));
-    assert!(conn.resil.upgrade_probe.contains_key(keep_pid));
     assert!(conn.sources.pending_sources.contains_key(&keep_source));
 }
 
@@ -6099,79 +6077,6 @@ async fn revoked_binding_is_rejected_before_adoption_mutation() {
     assert_eq!(link.generation, 7);
     assert!(conn.is_active(pid));
     assert!(conn.direct_pending.contains_key(pid));
-}
-
-/// A revoked or retired upgrade standby is refused before relay commitment,
-/// active state, serving link, probe, or pending can be mutated.
-#[tokio::test]
-async fn revoked_or_retired_upgrade_is_rejected_pre_mutation() {
-    for retired in [false, true] {
-        let (mut conn, _far, _rx) = test_conn().await;
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let pid = if retired { "sid-upgrade-retired" } else { "sid-upgrade-revoked" };
-        let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-        let mut link = direct_link(pid, "dev", "dev", serving.clone());
-        link.generation = 7;
-        link.expected_secret = Some(("dev".into(), "old-secret".into()));
-        conn.links.insert(pid.into(), link);
-        conn.active = Some(pid.into());
-        conn.resil.relay_committed.insert(pid.into());
-        let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-        let attempt = incoming.attempt_id().unwrap();
-        let mut pending = direct_pending_with(attempt, ("dev", "old-secret"));
-        pending.auth = DirectAuth::device(8, "dev", "old-secret");
-        conn.direct_pending.insert(pid.into(), pending);
-        let mut probe = UpgradeProbe::armed();
-        probe.token = Some(attempt);
-        probe.auth = Some(DirectAuth::device(8, "dev", "old-secret"));
-        conn.resil.upgrade_probe.insert(pid.into(), probe);
-        if retired {
-            conn.direct.retired_attempts.insert(
-                attempt,
-                RetiredAttempt::new(pid),
-            );
-        } else {
-            conn.builds.revoked_bindings.insert("old-secret".into());
-        }
-        conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-        assert!(incoming.is_dead());
-        let link = &conn.links[pid];
-        assert!(Arc::ptr_eq(link.transport.as_ref().unwrap(), &serving));
-        assert_eq!(link.generation, 7);
-        assert!(conn.is_active(pid));
-        assert!(conn.resil.relay_committed.contains(pid));
-        assert!(conn.resil.upgrade_probe.contains_key(pid));
-        assert!(conn.direct_pending.contains_key(pid));
-    }
-}
-
-/// A same-attempt different-Arc upgrade ready is rejected before the
-/// serving link or probe state is touched.
-#[tokio::test]
-async fn upgrade_same_attempt_different_arc_rejected_pre_mutation() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-different-arc";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let attempt = serving.attempt_id().unwrap();
-    let mut link = direct_link(pid, "peer", "peer", serving.clone());
-    link.generation = 7;
-    link.attempt = Some(attempt);
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    let incoming: Arc<dyn Transport> = Rec::with_attempt("incoming", &log, attempt);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(incoming.is_dead());
-    assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &serving));
-    assert_eq!(conn.links[pid].generation, 7);
-    assert!(conn.is_active(pid));
-    assert!(conn.resil.relay_committed.contains(pid));
-    assert!(conn.resil.upgrade_probe.contains_key(pid));
 }
 
 /// An authorized normal ready adopts the exact pending attempt.
@@ -6552,38 +6457,6 @@ async fn the_driver_sdp_tail_holds_during_a_pending_direct_attempt() {
     assert!(p.raw_pc().local_description().await.is_some(), "the offer was not applied");
 }
 
-/// The upgrade adoption site discards a hold too.
-#[tokio::test]
-async fn upgrade_adoption_discards_a_held_offer() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-held";
-    conn.direct.held_signals.insert(
-        pid.to_string(),
-        HeldSignals {
-            since: Instant::now(),
-            pc: Some(1),
-            has_offer: true,
-            signals: std::collections::VecDeque::new(),
-            bytes: 0,
-        },
-    );
-    let t: Arc<dyn Transport> = Rec::new("upgrade", &log);
-    let attempt = t.attempt_id().unwrap();
-    let adopted = conn.adopt_direct_transport(
-        pid,
-        t,
-        "direct-quic",
-        attempt,
-        Some(("peer".into(), "secret".into())),
-        None,
-        Some(DirectAuth::device(1, "peer", "secret")),
-        None,
-    );
-    assert!(matches!(adopted, DirectAdoption::Adopted { .. }));
-    assert!(!conn.direct.held_signals.contains_key(pid), "upgrade adopted but the offer stayed held");
-}
-
 /// A hold whose direct attempt ended with nothing built to take it is
 /// purged by the next reaper call; one still pending is kept.
 #[tokio::test]
@@ -6696,214 +6569,6 @@ async fn fleet_direct_adoption_over_webrtc_does_not_gain_pair_trust() {
     );
 }
 
-/// An authorized upgrade adopts the verified standby exactly once.
-#[tokio::test]
-async fn authorized_perform_upgrade_succeeds() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-authorized";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving);
-    link.generation = 7;
-    link.expected_secret = Some(("peer".into(), "secret".into()));
-    link.identity_device_pub = Some([7; 32]);
-    link.identity_state = IdentityState::Resolved;
-    link.identity_binding = BindingStrength::Proven;
-    link.trusted = false;
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    let attempt = incoming.attempt_id().unwrap();
-    conn.direct_pending
-        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(!incoming.is_dead());
-    assert!(conn.links[pid].direct);
-    assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &incoming));
-    // Order fix: the relay commitment clears only at the proven edge, and
-    // the probe entry stays while the switch is pending.
-    assert!(conn.resil.relay_committed.contains(pid));
-    assert!(conn.resil.upgrade_probe.contains_key(pid));
-    assert!(!conn.direct_pending.contains_key(pid));
-    assert!(conn.is_active(pid));
-    // The carried identity (Inferred after the adopt downgrade) is the
-    // release identity; heartbeat ACKs then take the verdict Up.
-    assert_eq!(conn.links[pid].identity_binding, BindingStrength::Inferred);
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.resil.relay_committed.contains(pid));
-    assert!(!conn.resil.upgrade_probe.contains_key(pid));
-}
-
-
-/// The relay->direct upgrade carries the serving link's authenticated
-/// identity across the swap: the standby was dialed with the pair secret for
-/// this same pid and passed `check_direct_ready`, so the device key the relay
-/// link resolved is this peer's key on the new link too (downgraded to
-/// Inferred: the proof was made over the old transport). Without the carry
-/// the adopted link reads Pending/None, `peer_device_key` is `None`, and the
-/// receiver's daemon gate declines the sender's resume re-offer on the new
-/// link with NOCHAIN before identity re-resolves there (the relay-upgrade
-/// gate's missing-file shape: upgrade banner, then the file never lands).
-#[tokio::test]
-async fn upgrade_carries_authenticated_identity_across_the_swap() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-identity";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving);
-    link.generation = 7;
-    link.expected_secret = Some(("peer".into(), "secret".into()));
-    link.identity_device_pub = Some([7; 32]);
-    link.identity_state = IdentityState::Resolved;
-    link.identity_binding = BindingStrength::Proven;
-    // A WebRTC relay link stands trusted=false (its identity rides the
-    // cert/proof, not the pair-trusted flag); the carry must still land.
-    link.trusted = false;
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    let attempt = incoming.attempt_id().unwrap();
-    conn.direct_pending
-        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.links[pid].direct, "the upgrade did not adopt the standby");
-    assert_eq!(
-        conn.authenticated_device_key(pid),
-        Some([7; 32]),
-        "the adopted link lost the serving link's authenticated device key"
-    );
-    assert_ne!(
-        conn.links[pid].identity_binding,
-        BindingStrength::Proven,
-        "the old transport's proof must not read as proven on the new transport"
-    );
-}
-
-/// When the serving (relay) link never resolved an identity, the upgrade
-/// adoption resolves it from the pair record at adopt time, synchronously:
-/// the adopted link's `verified_name` is the pair-secret-authenticated name
-/// for this pid, and resolve-at-adopt is what every other adoption path does
-/// in its ChannelReady handler. Leaving it Pending until that handler runs
-/// loses the race against the sender's resume re-offer on the new transport:
-/// the offer is dequeued first, `peer_device_key` reads `None`, and the
-/// daemon gate declines the resume with NOCHAIN (the relay-upgrade gate's
-/// missing-file shape). Resolving in `adopt_direct_transport` makes the
-/// answer independent of event-queue order.
-#[tokio::test]
-async fn upgrade_adoption_resolves_identity_from_the_record_at_adopt() {
-    let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
-    let cert =
-        filament_id::DeviceCert::certify_with(&owner, [0x41; 32], filament_id::now_secs(), 3600).unwrap();
-    let host = Arc::new(TestHost {
-        devices: vec![("peer".into(), "secret".into())],
-        certs: vec![("peer".to_string(), cert.clone())],
-        ..Default::default()
-    });
-    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-resolve";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving);
-    link.generation = 7;
-    link.expected_secret = Some(("peer".into(), "secret".into()));
-    link.trusted = false;
-    // Identity deliberately left Pending/None, as a relay link that never
-    // completed the WebRTC-path identity exchange stands.
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    let attempt = incoming.attempt_id().unwrap();
-    conn.direct_pending
-        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.links[pid].direct, "the upgrade did not adopt the standby");
-    assert_eq!(
-        conn.authenticated_device_key(pid),
-        Some(cert.device_pub),
-        "the adopted link did not resolve the record's device key at adopt time"
-    );
-    assert_eq!(
-        conn.links[pid].identity_binding,
-        BindingStrength::Inferred,
-        "record resolution is Inferred, never Proven possession"
-    );
-}
-
-/// Upgrade adoption returns the worker key from stored DEVICE authorization,
-/// and a non-device/no-key adoption remains safe. Fresh workers are accepted
-/// only under the new primary source.
-#[tokio::test]
-async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-key";
-    let t: Arc<dyn Transport> = Rec::new("upgrade", &log);
-    let attempt = t.attempt_id().unwrap();
-    let expected_key = direct::transport_key("secret");
-    let adopted = conn.adopt_direct_transport(
-        pid,
-        t,
-        "direct-quic",
-        attempt,
-        Some(("peer".into(), "secret".into())),
-        None,
-        Some(DirectAuth::device(1, "peer", "secret")),
-        None,
-    );
-    assert!(matches!(
-        adopted,
-        DirectAdoption::Adopted { attempt: seen, tkey: Some(key) }
-            if seen == attempt && key == expected_key
-    ));
-    let source = conn.links[pid].source;
-    let fresh_worker: Arc<dyn Transport> = Rec::new("upgrade-worker", &log);
-    let fresh_source = fresh_worker.source_id().unwrap();
-    assert!(conn.accept_workers_ready(pid, vec![fresh_worker], source));
-    assert!(conn.links[pid].worker_sources.contains(&fresh_source));
-    assert!(matches!(
-        conn.stage_event(Ev::Sourced {
-            pid: pid.into(),
-            source: fresh_source,
-            inner: Box::new(Ev::Control(pid.into(), json!({ "type": "fresh" }))),
-        }),
-        Some((Ev::Control(..), Some(source))) if source == fresh_source
-    ));
-
-    let no_key_pid = "sid-upgrade-no-key";
-    let no_key: Arc<dyn Transport> = Rec::new("no-key", &log);
-    let no_key_attempt = no_key.attempt_id().unwrap();
-    assert!(matches!(
-        conn.adopt_direct_transport(
-            no_key_pid,
-            no_key,
-            "direct-quic",
-            no_key_attempt,
-            None,
-            None,
-            Some(DirectAuth::ephemeral(2)),
-            None,
-        ),
-        DirectAdoption::Adopted { tkey: None, .. }
-    ));
-    assert!(conn.links.contains_key(no_key_pid));
-}
 
 /// A queued ready for the revoked old attempt cannot consume the newer
 /// same-pid pending; that pending can still adopt its own exact attempt.
@@ -6936,10 +6601,10 @@ async fn old_revoked_ready_cannot_consume_new_same_pid_pending() {
     ));
 }
 
-/// Newer same-pid probe and promotion attempts survive retirement of an
-/// older pending, including their source registration.
+/// A newer same-pid promotion attempt survives retirement of an older
+/// pending, including its source registration.
 #[tokio::test]
-async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
+async fn newer_same_pid_promotion_survives_old_retirement() {
     let host = Arc::new(TestHost {
         devices: vec![("dev".into(), "new-secret".into())],
         ..Default::default()
@@ -6957,10 +6622,6 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
     pending.auth = DirectAuth::device(7, "dev", "old-secret");
     conn.direct_pending.insert(pid.into(), pending);
     let newer_attempt = net::AttemptId::next();
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(newer_attempt);
-    probe.auth = Some(DirectAuth::device(9, "dev", "new-secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
     let mut promotion = PromoteState::new(PromoteRole::Lead);
     promotion.attempt = Some(newer_attempt);
     promotion.auth = Some(DirectAuth::device(9, "dev", "new-secret"));
@@ -6982,10 +6643,6 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
     assert!(!conn.direct_pending.contains_key(pid));
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert_eq!(
-        conn.resil.upgrade_probe.get(pid).and_then(|p| p.token),
-        Some(newer_attempt)
-    );
-    assert_eq!(
         conn.promote.entries.get(pid).and_then(|p| p.attempt),
         Some(newer_attempt)
     );
@@ -6993,7 +6650,7 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
 }
 
 /// drop_link retires only the removed link attempt and leaves a newer
-/// same-pid pending, probe, and source untouched.
+/// same-pid pending and source untouched.
 #[tokio::test]
 async fn exact_drop_link_preserves_unrelated_new_state() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -7009,10 +6666,6 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
     let mut pending = direct_pending_with(newer_attempt, ("dev", "new-secret"));
     pending.auth = DirectAuth::device(9, "dev", "new-secret");
     conn.direct_pending.insert(pid.into(), pending);
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(newer_attempt);
-    probe.auth = Some(DirectAuth::device(9, "dev", "new-secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
     let source = net::SourceId::next();
     conn.sources.pending_sources.insert(
         source,
@@ -7027,7 +6680,6 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
     conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(conn.direct_pending.contains_key(pid));
-    assert!(conn.resil.upgrade_probe.contains_key(pid));
     assert!(conn.sources.pending_sources.contains_key(&source));
 }
 
@@ -7054,16 +6706,16 @@ async fn promotion_helpers_reject_before_mutation() {
     let held: Arc<dyn Transport> = Rec::with_attempt("held", &log, attempt);
     conn.promote.entries.get_mut(pid).unwrap().standby = Some((held.clone(), "direct-quic"));
     let no_source: Arc<dyn Transport> = Rec::without_source("nosource", &log, attempt);
-    conn.stash_upgrade_standby(pid, no_source.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, no_source.clone(), "direct-quic");
     assert!(no_source.is_dead());
     let different: Arc<dyn Transport> = Rec::with_attempt("different", &log, attempt);
-    conn.stash_upgrade_standby(pid, different.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, different.clone(), "direct-quic");
     assert!(different.is_dead());
     assert!(!held.is_dead());
     conn.promote.entries.get_mut(pid).unwrap().standby = None;
     conn.builds.revoked_bindings.insert("secret".into());
     let revoked: Arc<dyn Transport> = Rec::with_attempt("revoked", &log, attempt);
-    conn.stash_upgrade_standby(pid, revoked.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, revoked.clone(), "direct-quic");
     assert!(revoked.is_dead());
     conn.builds.revoked_bindings.remove("secret");
     conn.direct.retired_attempts.insert(
@@ -7071,7 +6723,7 @@ async fn promotion_helpers_reject_before_mutation() {
         RetiredAttempt::new(pid),
     );
     let retired: Arc<dyn Transport> = Rec::with_attempt("retired", &log, attempt);
-    conn.stash_upgrade_standby(pid, retired.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, retired.clone(), "direct-quic");
     assert!(retired.is_dead());
     assert!(conn.promote.entries.contains_key(pid));
     assert!(conn.direct_pending.contains_key(pid));
@@ -7098,7 +6750,7 @@ async fn handed_promotion_duplicate_leaves_no_orphan() {
     promotion.auth = Some(DirectAuth::device(1, "peer", "secret"));
     conn.promote.entries.insert(pid.into(), promotion);
     let incoming: Arc<dyn Transport> = Rec::with_attempt("incoming", &log, attempt);
-    conn.stash_upgrade_standby(pid, incoming.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, incoming.clone(), "direct-quic");
     assert!(incoming.is_dead());
     assert!(conn.promote.entries.get(pid).is_some_and(|p| p.handed));
     assert!(conn.sources.pending_sources.values().all(|p| p.pid != pid));
@@ -7236,10 +6888,6 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
         other.into(),
         direct_pending_with(net::AttemptId::next(), ("dev", "secret")),
     );
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(net::AttemptId::next());
-    probe.auth = Some(DirectAuth::device(1, "dev", "secret"));
-    conn.resil.upgrade_probe.insert(other.into(), probe);
     conn.builds.pending_bindings
         .insert("sid-lan-provision".into(), ("dev".into(), "secret".into()));
 
@@ -7260,7 +6908,6 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     assert!(!t.is_dead());
     assert!(!conn.direct_pending.contains_key(pid), "LAN reservation survived adoption");
     assert!(conn.direct_pending.contains_key(other));
-    assert!(conn.resil.upgrade_probe.contains_key(other));
     assert!(conn.builds.pending_bindings.contains_key("sid-lan-provision"));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
@@ -7445,53 +7092,6 @@ async fn retired_lan_attempt_cannot_resurrect() {
     ));
     await_path_close(&mut conn, fresh_pid, fresh.as_ref()).await;
     assert!(!conn.links.contains_key(fresh_pid));
-}
-
-/// A FULL retirement drain refuses new direct attempts, but not the relay
-/// recovery or the no-op returns, which consume no drain capacity. With
-/// the check first, a relay-committed peer with no link was refused its
-/// relay re-establish whenever the drain was full, and stayed disconnected.
-#[tokio::test]
-async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
-    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
-        devices: vec![("peer".into(), "pair-secret".into()), ("peer2".into(), "pair-secret-2".into())],
-        ..TestHost::default()
-    })).await;
-    conn.direct_ok = true;
-    let log = Arc::new(crate::host::VecLog::new());
-    conn.log = log.clone() as Arc<dyn LogSink>;
-    // Live producers: the backstop cannot reap any of them.
-    for _ in 0..MAX_RETIRED_ATTEMPTS {
-        conn.direct.retired_attempts
-            .insert(net::AttemptId::next(), RetiredAttempt::new("sid-other"));
-    }
-    let pid = "sid-relay";
-    // Present: a rebuild is made only from a roster entry.
-    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "peer", "uid": "uid-relay" }));
-    conn.resil.relay_committed.insert(pid.into());
-    conn.start_direct(pid, "pair-secret").await;
-    assert!(
-        conn.links.contains_key(pid),
-        "the relay re-establish was refused by a full drain"
-    );
-    assert!(!conn.direct_pending.contains_key(pid), "a direct attempt was armed");
-    let lines = log.take();
-    assert!(
-        !lines.iter().any(|(_, l)| l.contains("retirement drain capacity full")),
-        "the relay recovery was counted as a refused direct attempt: {lines:?}"
-    );
-
-    // A peer that is NOT relay-committed is still refused, before any
-    // pending exists: the drain bound itself is unchanged.
-    let other = "sid-direct";
-    conn.start_direct(other, "pair-secret-2").await;
-    assert!(!conn.direct_pending.contains_key(other), "a full drain armed a direct attempt");
-    assert!(
-        log.take().iter().any(|(_, l)| l.contains(&format!(
-            "direct attempt for {other} refused: retirement drain capacity full"
-        ))),
-        "the full drain did not refuse the direct attempt"
-    );
 }
 
 /// The capacity backstop reaps a tombstone by age only once its producer
@@ -8154,89 +7754,6 @@ async fn unowned_ready_is_rejected() {
     assert!(!conn.links.contains_key(pid));
 }
 
-/// A rejected upgrade must not destroy the serving relay link, active flag,
-/// probe token, pending metadata, or relay commitment.
-#[tokio::test]
-async fn upgrade_mismatch_preserves_serving_state() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-mismatch";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving.clone());
-    link.generation = 7;
-    let pending_attempt = net::AttemptId::next();
-    link.attempt = Some(pending_attempt);
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let pending = direct_pending_with(pending_attempt, ("peer", "keep"));
-    conn.direct_pending.insert(pid.into(), pending);
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(pending_attempt);
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.links[pid]
-        .transport
-        .as_ref()
-        .is_some_and(|live| Arc::ptr_eq(live, &serving)));
-    assert_eq!(conn.links[pid].generation, 7);
-    assert!(conn.is_active(pid));
-    assert!(conn.resil.relay_committed.contains(pid));
-    assert_eq!(
-        conn.direct_pending.get(pid).map(|p| p.attempt),
-        Some(pending_attempt)
-    );
-    assert_eq!(
-        conn.resil.upgrade_probe.get(pid).and_then(|p| p.token),
-        Some(pending_attempt)
-    );
-    assert!(incoming.is_dead(), "the rejected standby must be closed");
-}
-
-/// A matching attempt with no source identity still fails before any
-/// destructive upgrade step.
-#[tokio::test]
-async fn upgrade_missing_source_preserves_serving_state() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-nosource";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving.clone());
-    link.generation = 7;
-    let try_attempt = net::AttemptId::next();
-    link.attempt = Some(try_attempt);
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    conn.direct_pending.insert(
-        pid.into(),
-        direct_pending_with(try_attempt, ("peer", "keep")),
-    );
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(try_attempt);
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    let incoming: Arc<dyn Transport> =
-        Rec::without_source("incoming", &log, try_attempt);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.links[pid]
-        .transport
-        .as_ref()
-        .is_some_and(|live| Arc::ptr_eq(live, &serving)));
-    assert_eq!(conn.links[pid].generation, 7);
-    assert!(conn.is_active(pid));
-    assert!(conn.resil.relay_committed.contains(pid));
-    assert_eq!(
-        conn.direct_pending.get(pid).map(|p| p.attempt),
-        Some(try_attempt)
-    );
-    assert_eq!(
-        conn.resil.upgrade_probe.get(pid).and_then(|p| p.token),
-        Some(try_attempt)
-    );
-    assert!(incoming.is_dead());
-}
-
 /// A matching pending with no armed probe must not be consumed by standby
 /// staging.
 #[tokio::test]
@@ -8251,39 +7768,10 @@ async fn standby_without_probe_preserves_pending() {
     );
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     let source = incoming.source_id().unwrap();
-    conn.stash_upgrade_standby(pid, incoming.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, incoming.clone(), "direct-quic");
     let pending = conn.direct_pending.get(pid).expect("pending was consumed");
     assert_eq!(pending.attempt, attempt);
     assert_eq!(pending.secret, ("peer".to_string(), "keep".to_string()));
-    assert!(!conn.sources.pending_sources.contains_key(&source));
-    assert!(incoming.is_dead());
-}
-
-/// A probe whose token does not match the pending must not consume pending
-/// metadata or replace the probe token.
-#[tokio::test]
-async fn standby_probe_mismatch_preserves_pending_and_token() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-standby-mismatch";
-    let attempt = net::AttemptId::next();
-    let other = net::AttemptId::next();
-    conn.direct_pending.insert(
-        pid.into(),
-        direct_pending_with(attempt, ("peer", "keep")),
-    );
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(other);
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    let source = incoming.source_id().unwrap();
-    conn.stash_upgrade_standby(pid, incoming.clone(), "direct-quic");
-    let pending = conn.direct_pending.get(pid).expect("pending was consumed");
-    assert_eq!(pending.attempt, attempt);
-    assert_eq!(
-        conn.resil.upgrade_probe.get(pid).and_then(|p| p.token),
-        Some(other)
-    );
     assert!(!conn.sources.pending_sources.contains_key(&source));
     assert!(incoming.is_dead());
 }
@@ -8303,7 +7791,7 @@ async fn standby_promotion_none_token_preserves_pending() {
         .insert(pid.into(), PromoteState::new(PromoteRole::Lead));
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     let source = incoming.source_id().unwrap();
-    conn.stash_upgrade_standby(pid, incoming.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, incoming.clone(), "direct-quic");
     let pending = conn.direct_pending.get(pid).expect("pending was consumed");
     assert_eq!(pending.attempt, attempt);
     assert_eq!(pending.secret, ("peer".to_string(), "keep".to_string()));
@@ -8343,30 +7831,6 @@ async fn on_promote_standby_none_token_is_rejected() {
     assert!(incoming.is_dead());
 }
 
-/// A duplicate upgrade carrying the active link transport is harmless.
-#[tokio::test]
-async fn upgrade_duplicate_is_harmless() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-upgrade-duplicate";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving.clone());
-    link.generation = 7;
-    let attempt = serving.attempt_id().unwrap();
-    link.attempt = Some(attempt);
-    conn.links.insert(pid.into(), link);
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, serving.clone(), "direct-quic").await;
-    assert!(conn.links[pid]
-        .transport
-        .as_ref()
-        .is_some_and(|live| Arc::ptr_eq(live, &serving)));
-    assert_eq!(conn.links[pid].generation, 7);
-    assert!(!serving.is_dead(), "duplicate upgrade closed the live link");
-}
-
 /// A race that won must not be expired or reaped while it waits beside the
 /// serving link: the old cleanup dropped any pending whose peer had a link.
 #[tokio::test]
@@ -8377,7 +7841,7 @@ async fn a_won_race_survives_the_deadline_and_the_linked_cleanup() {
     code_link(&mut conn, pid, Rec::new("webrtc", &log));
     let armed = armed_promotion(&mut conn, pid, PromoteRole::Follow, soon());
     let quic = Rec::with_attempt("quic", &log, armed);
-    conn.stash_upgrade_standby(pid, quic, "direct-quic");
+    conn.stash_promote_standby(pid, quic, "direct-quic");
     conn.direct_pending.get_mut(pid).unwrap().deadline = Instant::now() - Duration::from_millis(1);
     assert!(conn.expired_direct().is_empty());
     assert!(conn.direct_pending.contains_key(pid), "the won race's pending was reaped");
@@ -8398,7 +7862,7 @@ async fn the_lead_moves_frames_to_quic_only_after_the_peer_answers() {
     let stream = conn.transport_of(pid).unwrap(); // what a running stream_one holds
     stream.send_frame(1, 0, b"a").await.unwrap();
     let quic = Rec::with_attempt("quic", &log, armed);
-    conn.stash_upgrade_standby(pid, quic.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, quic.clone(), "direct-quic");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!conn.link(pid).unwrap().direct, "the serving link changed before the answer");
     let blocked = {
@@ -8442,7 +7906,7 @@ async fn the_follower_moves_when_asked_and_its_race_wins() {
     );
     assert!(rec_log(&log).is_empty(), "answered before it had a direct link");
     let quic = Rec::with_attempt("quic", &log, armed);
-    conn.stash_upgrade_standby(pid, quic.clone(), "direct-quic");
+    conn.stash_promote_standby(pid, quic.clone(), "direct-quic");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rec_log(&log), vec!["webrtc:path-promoted"]);
     let mut ready = None;
@@ -8510,7 +7974,7 @@ async fn a_declined_handoff_resumes_on_webrtc() {
     let armed = armed_promotion(&mut conn, pid, PromoteRole::Lead, soon());
     let stream = conn.transport_of(pid).unwrap();
     let quic = Rec::with_attempt("quic", &log, armed);
-    conn.stash_upgrade_standby(pid, quic, "direct-quic");
+    conn.stash_promote_standby(pid, quic, "direct-quic");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let held = {
         let s = stream.clone();
@@ -9172,7 +8636,7 @@ async fn a_winner_with_no_serving_link_is_adopted_at_once() {
     code_link(&mut conn, pid, webrtc.clone());
     let armed = armed_promotion(&mut conn, pid, PromoteRole::Lead, soon());
     webrtc.alive.store(false, Ordering::Relaxed);
-    conn.stash_upgrade_standby(pid, Rec::with_attempt("quic", &log, armed), "direct-quic");
+    conn.stash_promote_standby(pid, Rec::with_attempt("quic", &log, armed), "direct-quic");
     let readied = std::iter::from_fn(|| rx.try_recv().ok())
         .any(|ev| matches!(ev, Ev::DirectReady(ref p, _, _) if p == pid));
     assert!(readied, "the winner was not adopted");
@@ -9816,15 +9280,12 @@ async fn a_store_view_never_outlives_its_handler() {
     assert!(conn.store_view().is_none());
 }
 
-// --- #892: the direct flap memory and warm-hold's held link, on the Conn ---
+// --- #892: warm-hold's held link, on the Conn ---
 
-/// A direct-QUIC-shaped transport that reports how its path ended
-/// (`Transport::path_life`), with a real source and attempt so it can stand
-/// as an upgrade standby.
+/// A direct-QUIC-shaped transport with a real source and attempt so it can
+/// stand as an upgrade standby.
 struct FlapQuic {
     alive: AtomicBool,
-    lived_ms: u64,
-    lost: bool,
     source: net::SourceId,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
@@ -9837,11 +9298,9 @@ struct FlapQuic {
     noted: AtomicUsize,
 }
 impl FlapQuic {
-    fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
+    fn with(attempt: net::AttemptId) -> Arc<Self> {
         Arc::new(FlapQuic {
             alive: AtomicBool::new(true),
-            lived_ms,
-            lost,
             source: net::SourceId::next(),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
@@ -9850,16 +9309,8 @@ impl FlapQuic {
             noted: AtomicUsize::new(0),
         })
     }
-    /// The network lost this path `ms` after setup (QUIC idle timeout).
-    fn lost_after(ms: u64) -> Arc<Self> {
-        Self::with(net::AttemptId::next(), ms, true)
-    }
-    /// Closed by a choice (a one-shot finishing) after `ms`.
-    fn closed_after(ms: u64) -> Arc<Self> {
-        Self::with(net::AttemptId::next(), ms, false)
-    }
     fn healthy() -> Arc<Self> {
-        Self::with(net::AttemptId::next(), 0, false)
+        Self::with(net::AttemptId::next())
     }
 }
 #[async_trait::async_trait]
@@ -9922,22 +9373,9 @@ impl Transport for FlapQuic {
     fn attempt_id(&self) -> Option<net::AttemptId> {
         Some(self.attempt)
     }
-    fn path_life(&self) -> Option<net::PathLife> {
-        Some(net::PathLife {
-            lived_ms: self.lived_ms,
-            lost: self.lost,
-        })
-    }
 }
 
 const MAC_DEVICE: [u8; 32] = [0x3a; 32];
-const OTHER_DEVICE: [u8; 32] = [0x3b; 32];
-fn flap_key_of(device: [u8; 32]) -> String {
-    crate::link_manager::flap_keys(Some(&device)).remove(0)
-}
-fn mac_key() -> String {
-    flap_key_of(MAC_DEVICE)
-}
 
 fn mac_entry(pid: &str) -> Value {
     json!({ "id": pid, "name": "user@mac", "uid": "uid-mac", "channel": "channel-of-s-mac" })
@@ -9972,40 +9410,12 @@ async fn flap_conn() -> (Conn, tokio::net::TcpStream, mpsc::UnboundedReceiver<Ev
         ..Default::default()
     });
     let (mut conn, far, rx) = test_conn_with_host(host).await;
-    // A daemon session: direct is permitted and the upgrade prober eligible.
+    // A daemon session: direct is permitted.
     conn.direct_ok = true;
-    conn.resil.warm_standby = true;
-    conn.resil.flap_params = crate::link_manager::FlapParams::DEFAULT;
     (conn, far, rx)
 }
 
-/// Two direct paths to the mac's daemon lost 23 s and 26 s after setup.
-fn two_early_deaths(conn: &mut Conn) {
-    for (pid, lived) in [("sid-d1", 23_000), ("sid-d2", 26_000)] {
-        conn.roster.insert(pid.into(), mac_entry(pid));
-        conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(lived)));
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-}
 
-/// A fleet sibling that restarted comes back as a new sid. Its dial has no
-/// pairing (the fleet rendezvous secret keys it) and no link yet, so the only
-/// thing that says whose device the sid is is the presence name its roster
-/// entry carries, which a link of that device proved a key for. The cooldown the
-/// device earned is not forgotten by the restart: the new sid's dial goes to
-/// WebRTC (#892 gate F6).
-#[tokio::test]
-async fn a_restarted_fleet_sibling_in_cooldown_is_dialed_on_webrtc() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    conn.roster.insert("sid-new".into(), mac_entry("sid-new"));
-    conn.start_direct_fleet("sid-new", "fleet-rendezvous-secret").await;
-    assert!(
-        conn.resil.relay_committed.contains("sid-new"),
-        "the restarted device's new sid was dialed direct inside its cooldown"
-    );
-    assert!(!conn.direct_pending.contains_key("sid-new"));
-}
 
 /// A sibling met on the fleet channel is bound to the fleet label and the
 /// fleet rendezvous secret; no pairing holds that secret. Re-dialling its
@@ -10019,265 +9429,6 @@ async fn a_fleet_sibling_binding_is_redialled_as_a_fleet_dial() {
     conn.roster.insert("sid-f".into(), mac_entry("sid-f"));
     conn.redial_direct("sid-f", &(crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rendezvous-secret".into())).await;
     assert!(conn.direct_pending.contains_key("sid-f"), "a fleet binding was not re-dialled");
-}
-
-/// The name is a hint to cool a dial, never an identity: a peer announcing
-/// a name no proved link carried is not cooled.
-#[tokio::test]
-async fn an_unknown_name_is_not_cooled() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let mut e = mac_entry("sid-x");
-    e["name"] = json!("user@someone-else");
-    conn.roster.insert("sid-x".into(), e);
-    conn.start_direct_fleet("sid-x", "fleet-rendezvous-secret").await;
-    assert!(!conn.resil.relay_committed.contains("sid-x"));
-}
-
-/// #892: the first early death changes nothing; the second puts the device
-/// in a cooldown, and its next dial is built on WebRTC with the upgrade
-/// prober armed for the cooldown's end. Another device is untouched.
-#[tokio::test]
-async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    conn.links.insert("sid-d1".into(), mac_direct("sid-d1", FlapQuic::lost_after(23_000)));
-    conn.drop_link("sid-d1", DropReason::VerdictDown);
-    conn.roster.insert("sid-d2".into(), mac_entry("sid-d2"));
-    conn.start_direct("sid-d2", "s-mac").await;
-    assert!(
-        conn.direct_pending.contains_key("sid-d2"),
-        "one early death must not take direct away"
-    );
-    assert!(!conn.resil.relay_committed.contains("sid-d2"));
-    let _ = conn.take_direct_pending("sid-d2");
-
-    conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
-    conn.drop_link("sid-d2", DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(&mac_key()).copied().expect("no flap record");
-    assert_eq!(st.level, 1, "the second early death did not start a cooldown");
-
-    conn.roster.insert("sid-d3".into(), mac_entry("sid-d3"));
-    conn.start_direct("sid-d3", "s-mac").await;
-    assert!(!conn.direct_pending.contains_key("sid-d3"), "direct was raced during the cooldown");
-    assert!(conn.resil.relay_committed.contains("sid-d3"), "the dial was not committed to WebRTC");
-    assert!(
-        conn.links.contains_key("sid-d3") || conn.builds.builds.contains_key("sid-d3"),
-        "no WebRTC link was started for the device"
-    );
-    assert!(!conn.relay_only, "a flap cooldown must not force the session onto TURN");
-    let next_at = conn
-        .resil
-        .upgrade_probe
-        .get("sid-d3")
-        .and_then(|u| u.next_at)
-        .expect("the upgrade prober was not armed");
-    assert!(
-        next_at >= Instant::now() + Duration::from_secs(29 * 60),
-        "the first direct probe is not held to the cooldown's end"
-    );
-
-    // A device whose direct path never flapped still races direct first.
-    conn.roster.insert(
-        "sid-o".into(),
-        json!({ "id": "sid-o", "name": "user@other", "uid": "uid-other", "channel": "channel-of-s-other" }),
-    );
-    conn.start_direct("sid-o", "s-other").await;
-    assert!(conn.direct_pending.contains_key("sid-o"), "a stable device lost direct");
-    assert!(!conn.resil.relay_committed.contains("sid-o"));
-}
-
-/// A killed command process leaves the same idle timeout on our side as a
-/// lost path, and a one-shot closes early by choice: neither cools a device.
-#[tokio::test]
-async fn command_links_and_chosen_closes_never_cool_a_device() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for i in 0..6 {
-        let pid = format!("sid-c{i}");
-        let mut cli = mac_direct(&pid, FlapQuic::lost_after(20_000));
-        cli.peer_daemon = false;
-        conn.links.insert(pid.clone(), cli);
-        conn.drop_link(&pid, DropReason::VerdictDown);
-        let pid = format!("sid-q{i}");
-        conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
-        conn.drop_link(&pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
-    conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
-    conn.start_direct("sid-n", "s-mac").await;
-    assert!(conn.direct_pending.contains_key("sid-n"));
-}
-
-/// After the cooldown, direct comes back ONLY through the existing upgrade
-/// prober: no probe fires inside the cooldown (not even on a network
-/// change), the standby is not adopted before the verify window holds, and
-/// is adopted once it has. If that upgraded path dies early again, the
-/// device is on probation: one death re-cools it, for twice as long.
-#[tokio::test]
-async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let pid = "sid-w";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    // The WebRTC link the cooldown built, to the mac's daemon.
-    let serving = FlapQuic::healthy();
-    let mut l = relay_link(pid, "mac", "user@mac", serving.clone());
-    l.uid = Some("uid-mac".into());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    l.peer_daemon = true;
-    conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
-    conn.commit_flap_cooldown(pid, until).await;
-
-    // Inside the cooldown: a network-change re-probe does not dial direct.
-    conn.reprobe_on_network_event();
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.direct_pending.contains_key(pid), "the prober dialled direct inside the cooldown");
-    assert!(
-        conn.resil.upgrade_probe[pid].next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
-        "the probe was not pushed back to the cooldown's end"
-    );
-
-    // The cooldown ends: the prober fires a probe beside the WebRTC link.
-    for st in conn.resil.direct_flap.values_mut() {
-        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
-    }
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-    conn.tick_upgrade_prober().await;
-    let attempt = match conn.direct_pending.get(pid) {
-        Some(p) if p.probe => p.attempt,
-        _ => panic!("no upgrade probe once the cooldown ended"),
-    };
-    let serving_dyn: Arc<dyn Transport> = serving.clone();
-    assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &serving_dyn));
-
-    // The standby connects (its path will die 25 s in, but holds for now).
-    let standby = FlapQuic::with(attempt, 25_000, true);
-    let standby_dyn: Arc<dyn Transport> = standby.clone();
-    {
-        let up = conn.resil.upgrade_probe.get_mut(pid).unwrap();
-        up.standby = Some(standby_dyn.clone());
-        up.standby_route = "direct-quic";
-    }
-    conn.judge_upgrade_standby(pid).await; // starts the window
-    conn.judge_upgrade_standby(pid).await; // inside it
-    assert!(
-        conn.resil.relay_committed.contains(pid) && !conn.links[pid].direct,
-        "cut over to direct before the verify window held"
-    );
-    let held = Duration::from_millis(net::upgrade_verify_ms() + 100);
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().verify_started = Instant::now().checked_sub(held);
-    conn.judge_upgrade_standby(pid).await;
-    assert!(
-        conn.resil.relay_committed.contains(pid) && !conn.links[pid].direct,
-        "cut over on elapsed time alone, before the sustained-beat floor"
-    );
-    // Sustained samples: adoption only once the beat floor is met too.
-    for _ in 0..400 {
-        conn.judge_upgrade_standby(pid).await;
-    }
-    assert!(conn.links[pid].direct, "a standby that held the window was not adopted");
-    assert!(conn.links[pid].peer_daemon, "the upgrade forgot the far end is the daemon");
-    assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &standby_dyn));
-    // The relay commitment clears only at the proven edge (release), not at adoption.
-    assert!(conn.resil.relay_committed.contains(pid));
-
-    // The upgraded path dies 25 s in: one death on probation re-cools,
-    // doubled.
-    conn.drop_link(pid, DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(&mac_key()).copied().unwrap();
-    assert_eq!(st.level, 2, "probation did not re-cool on one early death");
-    let now = filament_transport::clock::now_ms();
-    let left = st.cooled_until_ms.unwrap().saturating_sub(now);
-    assert!(left > 59 * 60_000 && left <= 60 * 60_000, "second cooldown is {left} ms, not doubled");
-}
-
-/// Order invariant for the upgrade cutover: the relay is not torn down
-/// until the adopted direct link carries an authenticated identity and has
-/// reached verdict Up. Until then the verified standby sits adopted
-/// (ChannelReady drives the loop's identity proof, and the send loop gates
-/// any re-offer on that proof by epoch), the relay transport stays held in
-/// the probe, and only that edge releases it (no timer: unproven forever
-/// leaves the session on relay, direct death rolls back to it). The
-/// release identity is the carried Inferred one (the relay link's Proven
-/// downgraded at adopt), never a fresh Proven on the new transport.
-#[tokio::test]
-async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
-    let (mut conn, _far, mut rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let pid = "sid-w";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    let serving = FlapQuic::healthy();
-    let mut l = relay_link(pid, "mac", "user@mac", serving.clone());
-    l.uid = Some("uid-mac".into());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    l.peer_daemon = true;
-    // The relay link resolved this peer and proved it over the relay
-    // transport; the adopt carry downgrades that proof to Inferred.
-    l.identity_device_pub = Some(MAC_DEVICE);
-    l.identity_state = IdentityState::Resolved;
-    l.identity_binding = BindingStrength::Proven;
-    l.trusted = false;
-    conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
-    conn.commit_flap_cooldown(pid, until).await;
-    for st in conn.resil.direct_flap.values_mut() {
-        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
-    }
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-    conn.tick_upgrade_prober().await;
-    let attempt = conn.direct_pending.get(pid).expect("no upgrade probe").attempt;
-    let standby = FlapQuic::with(attempt, 25_000, true);
-    {
-        let up = conn.resil.upgrade_probe.get_mut(pid).unwrap();
-        up.standby = Some(standby.clone());
-        up.standby_route = "direct-quic";
-    }
-    conn.judge_upgrade_standby(pid).await;
-    conn.judge_upgrade_standby(pid).await;
-    let held = Duration::from_millis(net::upgrade_verify_ms() + 100);
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().verify_started = Instant::now().checked_sub(held);
-    for _ in 0..400 {
-        conn.judge_upgrade_standby(pid).await;
-    }
-    assert!(conn.links[pid].direct, "standby adopted into the link at perform");
-    assert!(
-        conn.resil.relay_committed.contains(pid),
-        "relay commitment cleared before the direct link proved Up"
-    );
-    assert!(
-        conn.resil.upgrade_probe[pid].retiring.is_some(),
-        "relay transport not held across the adoption"
-    );
-    while rx.try_recv().is_ok() {}
-
-    // The carried identity (Inferred after the adopt downgrade) is present
-    // from adoption; heartbeat acks land: verdict Up, and the edge releases.
-    assert_eq!(
-        conn.links[pid].identity_binding,
-        BindingStrength::Inferred,
-        "the relay proof must read Inferred, not Proven, on the new transport"
-    );
-    assert_eq!(
-        conn.authenticated_device_key(pid),
-        Some(MAC_DEVICE),
-        "carried identity not authenticated on the adopted link"
-    );
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    assert!(
-        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
-        "direct verdict not Up after proof+ack"
-    );
-    conn.tick_upgrade_prober().await;
-    assert!(
-        !conn.resil.relay_committed.contains(pid),
-        "relay not released after the switch was acknowledged by proof"
-    );
-    assert!(
-        !conn.resil.upgrade_probe.contains_key(pid),
-        "switch probe entry not cleared at release"
-    );
-    let _ = &serving;
 }
 
 /// #892 warm-hold: a FleetSibling CLI link of the mac (carrying, but not the
@@ -10356,475 +9507,7 @@ async fn an_exhausted_sid_stays_retired_until_it_signals() {
     }
 }
 
-/// #892: the peer's verify heartbeats on an unadopted upgrade standby are
-/// not buffered. They filled the source's event bound in half a second of
-/// the peer's verify window and the overflow closed the standby.
-#[tokio::test]
-async fn verify_heartbeats_never_overflow_an_unadopted_standby() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    let pid = "sid-hb";
-    let source = net::SourceId::next();
-    // Registered as `stash_upgrade_standby` registers a probe's standby.
-    conn.sources.pending_sources.insert(
-        source,
-        PendingSource {
-            pid: pid.into(),
-            attempt: None,
-            at: Instant::now(),
-            events: std::collections::VecDeque::new(),
-            bytes: 0,
-        },
-    );
-    for _ in 0..(MAX_BUILD_EVENTS * 4) {
-        conn.buffer_pending_source(
-            pid.to_string(),
-            source,
-            Ev::Chunk(
-                pid.to_string(),
-                crate::limits::VERIFY_PROBE_SID,
-                Some(0),
-                bytes::Bytes::from_static(b"upgrade-verify"),
-            ),
-        );
-    }
-    assert!(
-        conn.sources.pending_sources.get(&source).is_some_and(|p| p.events.is_empty()),
-        "verify heartbeats were buffered, or overflowed and dropped the standby"
-    );
-    conn.buffer_pending_source(
-        pid.to_string(),
-        source,
-        Ev::Chunk(pid.to_string(), 7, Some(0), bytes::Bytes::from_static(b"data")),
-    );
-    assert_eq!(
-        conn.sources.pending_sources[&source].events.len(),
-        1,
-        "real data was not buffered"
-    );
-}
-
-/// #892: when both ends are committed, the end with the larger signaling id
-/// defers its due probe once (the leader's probe is answered instead), then
-/// fires; the smaller id fires at once.
-#[tokio::test]
-async fn the_follower_end_defers_its_upgrade_probe_once() {
-    for (me, leads) in [("zz-later", false), ("aa-first", true)] {
-        let (mut conn, _far, _rx) = flap_conn().await;
-        conn.my_id = me.to_string();
-        let pid = "mm-peer";
-        conn.roster.insert(pid.into(), mac_entry(pid));
-        let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-        l.expected_secret = Some(("mac".into(), "s-mac".into()));
-        conn.links.insert(pid.into(), l);
-        conn.resil.relay_committed.insert(pid.into());
-        let mut up = UpgradeProbe::armed();
-        up.next_at = Some(Instant::now());
-        conn.resil.upgrade_probe.insert(pid.into(), up);
-        conn.tick_upgrade_prober().await;
-        assert_eq!(conn.direct_pending.contains_key(pid), leads, "{me}: first due tick");
-        if !leads {
-            assert!(conn.resil.upgrade_probe[pid].deferred);
-            conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-            conn.tick_upgrade_prober().await;
-            assert!(conn.direct_pending.contains_key(pid), "the follower never probed");
-        }
-    }
-}
-
 // --- #892 review: liveness of the cooldown ---------------------------------
-
-/// Review 1: a session that cannot run the upgrade prober (here: not a
-/// warm-standby session) never commits a cooling device to WebRTC, since
-/// nothing could bring it back: the dial stays direct-first.
-#[tokio::test]
-async fn no_prober_no_cooldown_commitment() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    conn.resil.warm_standby = false;
-    two_early_deaths(&mut conn);
-    assert!(conn.direct_cooldown_for("sid-x", Some("s-mac")).is_some(), "the device should be cooling");
-    conn.roster.insert("sid-x".into(), mac_entry("sid-x"));
-    conn.start_direct("sid-x", "s-mac").await;
-    assert!(conn.direct_pending.contains_key("sid-x"), "direct was withheld with no way back");
-    assert!(!conn.resil.relay_committed.contains("sid-x"));
-    assert!(!conn.resil.flap_committed.contains("sid-x"));
-}
-
-/// Review 1: a cooldown commitment with no prober left is lifted once the
-/// cooldown has passed; an escalation commitment is never lifted by it.
-#[tokio::test]
-async fn an_expired_cooldown_commitment_without_a_prober_is_lifted() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    conn.roster.insert("sid-c".into(), mac_entry("sid-c"));
-    conn.start_direct("sid-c", "s-mac").await;
-    assert!(conn.resil.flap_committed.contains("sid-c"));
-    conn.resil.relay_committed.insert("sid-esc".into());
-    // Inside the cooldown nothing is lifted, prober or not.
-    conn.resil.upgrade_probe.remove("sid-c");
-    conn.tick_upgrade_prober().await;
-    assert!(conn.resil.relay_committed.contains("sid-c"), "lifted inside the cooldown");
-    // The cooldown passes with no prober: lifted, and the next dial is direct.
-    for st in conn.resil.direct_flap.values_mut() {
-        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
-    }
-    conn.resil.upgrade_probe.remove("sid-c");
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.resil.relay_committed.contains("sid-c"), "a cooldown commitment outlived its cooldown");
-    assert!(!conn.resil.flap_committed.contains("sid-c"));
-    assert!(conn.resil.relay_committed.contains("sid-esc"), "an escalation was lifted");
-    conn.links.remove("sid-c");
-    conn.start_direct("sid-c", "s-mac").await;
-    assert!(conn.direct_pending.contains_key("sid-c"), "the device did not go back to direct-first");
-}
-
-/// Review 2: a WebRTC link dropped and re-dialled during the cooldown gets
-/// its prober back (the tick dropped it with the old link), held to the
-/// cooldown's end; after the cooldown the prober fires.
-#[tokio::test]
-async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let pid = "sid-r";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    conn.start_direct(pid, "s-mac").await;
-    assert!(conn.resil.upgrade_probe.contains_key(pid));
-    // The WebRTC link dies; the tick finds no link and no build and drops
-    // the prober.
-    conn.drop_link(pid, DropReason::VerdictDown);
-    conn.builds.builds.remove(pid);
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
-    // Re-dialled during the cooldown.
-    conn.start_direct(pid, "s-mac").await;
-    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
-    let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
-    assert!(
-        next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
-        "the rebuilt link has no prober held to the cooldown's end"
-    );
-    // The rebuilt link serves; the cooldown ends; the prober fires.
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.uid = Some("uid-mac".into());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    conn.links.insert(pid.into(), l);
-    for st in conn.resil.direct_flap.values_mut() {
-        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
-    }
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-    conn.tick_upgrade_prober().await;
-    assert!(
-        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
-        "no probe after the cooldown on the rebuilt link"
-    );
-}
-
-/// Re-review 2: the peer re-dials first and we answer as the responder, so
-/// the WebRTC link installs before our own dial's relay branch runs. The
-/// link still gets its prober, held to the cooldown's end.
-#[tokio::test]
-async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let pid = "sid-resp";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    conn.start_direct(pid, "s-mac").await;
-    assert!(conn.resil.flap_committed.contains(pid));
-    // The link dies; the tick drops the prober with it.
-    conn.drop_link(pid, DropReason::VerdictDown);
-    conn.builds.builds.remove(pid);
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the prober was dropped");
-    // The peer's re-dial arrives first: our adoption builds the responder
-    // link directly (`maybe_adopt`), never reaching `start_direct`.
-    conn.establish_as(mac_entry(pid), None).await.unwrap();
-    assert!(conn.links.contains_key(pid), "the responder link was not installed");
-    assert!(
-        conn.resil.upgrade_probe.contains_key(pid),
-        "a responder link for a committed pid came up with no prober"
-    );
-    // The responder link learns the device's name at pair-proof; until the
-    // cooldown ends the prober still holds off, then it fires.
-    conn.links.get_mut(pid).unwrap().verified_name = Some("mac".into());
-    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    conn.links.insert(pid.into(), l);
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.direct_pending.contains_key(pid), "probed inside the cooldown");
-    assert!(
-        conn.resil.upgrade_probe[pid].next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
-        "the prober is not held to the cooldown's end"
-    );
-    for st in conn.resil.direct_flap.values_mut() {
-        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
-    }
-    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
-    conn.tick_upgrade_prober().await;
-    assert!(
-        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
-        "no probe on the responder link after the cooldown"
-    );
-}
-
-/// Re-review 3: a browser's (untagged) `direct:false` holds back our upgrade
-/// probe too; only a peer whose hint said `cooldown: true` lets it through.
-#[tokio::test]
-async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
-    for (cooldown, probes) in [(false, false), (true, true)] {
-        let (mut conn, _far, _rx) = flap_conn().await;
-        let pid = "sid-h";
-        conn.roster.insert(pid.into(), mac_entry(pid));
-        let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-        l.expected_secret = Some(("mac".into(), "s-mac".into()));
-        conn.links.insert(pid.into(), l);
-        let mut hint = json!({ "type": "transport-hint", "v": 1, "direct": false });
-        if cooldown {
-            hint["cooldown"] = json!(true);
-        }
-        conn.accept_transport_hint(pid, &hint).await;
-        assert!(conn.direct.webrtc_only.contains(pid));
-        conn.resil.relay_committed.insert(pid.into());
-        conn.resil.upgrade_probe.insert(pid.into(), UpgradeProbe::armed());
-        conn.fire_upgrade_probe(pid, &("mac".to_string(), "s-mac".to_string())).await;
-        assert_eq!(
-            conn.direct_pending.get(pid).is_some_and(|p| p.probe),
-            probes,
-            "cooldown-tagged hint = {cooldown}"
-        );
-    }
-}
-
-/// #892 gate F6 shape: the peer's re-dial built our WebRTC link before our
-/// dial path committed this sid, so committing it must still tell the peer
-/// now (`cooldown: true` hint): without it a fresh peer daemon keeps a
-/// normal direct pending alive, answers our later upgrade probe with that
-/// pending instead of a probe standby, and adopts direct over the serving
-/// link, so the upgrade never happens.
-#[tokio::test]
-async fn committing_a_cooling_sid_tells_the_peer_even_when_its_link_is_already_up() {
-    use tokio::io::AsyncReadExt as _;
-    let (mut conn, mut far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn);
-    let pid = "sid-hint";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
-    conn.commit_flap_cooldown(pid, until).await;
-    // The loopback signaling client speaks masked websocket frames; unmask
-    // what arrived and look for the hint's payload.
-    fn unmasked(bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 2 <= bytes.len() {
-            let masked = bytes[i + 1] & 0x80 != 0;
-            let (len, mut hdr) = match bytes[i + 1] & 0x7f {
-                126 if i + 4 <= bytes.len() => (u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize, 4),
-                127 if i + 10 <= bytes.len() => {
-                    (u64::from_be_bytes(bytes[i + 2..i + 10].try_into().unwrap()) as usize, 10)
-                }
-                n => (n as usize, 2),
-            };
-            if masked {
-                hdr += 4;
-            }
-            if i + hdr + len > bytes.len() {
-                break;
-            }
-            if masked {
-                let key = &bytes[i + hdr - 4..i + hdr];
-                out.extend(bytes[i + hdr..i + hdr + len].iter().enumerate().map(|(j, b)| b ^ key[j % 4]));
-            } else {
-                out.extend_from_slice(&bytes[i + hdr..i + hdr + len]);
-            }
-            i += hdr + len;
-        }
-        out
-    }
-    let mut seen: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if unmasked(&seen).windows(b"transport-hint".len()).any(|w| w == b"transport-hint") {
-            break;
-        }
-        match tokio::time::timeout(Duration::from_millis(200), far.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => seen.extend_from_slice(&buf[..n]),
-            _ => {}
-        }
-    }
-    let text = String::from_utf8_lossy(&unmasked(&seen)).into_owned();
-    assert!(
-        text.contains("transport-hint") && text.contains("\"cooldown\":true"),
-        "committing the cooling sid sent no cooldown hint: {text:?}"
-    );
-}
-
-/// Review 5: a direct link whose sid left signaling first (a restart, a
-/// crash the server saw) ends by the departure, not by its path.
-#[tokio::test]
-async fn a_departed_peer_is_not_a_strike() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for pid in ["sid-a1", "sid-a2", "sid-a3"] {
-        conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(20_000)));
-        conn.on_known_peer_left(&json!({ "id": pid, "channel": "channel-of-s-mac" }));
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.is_empty(), "a departure counted as a strike");
-    assert!(conn.resil.departed.is_empty(), "departure marks leaked");
-}
-
-/// Review 8: an end that committed only to answer the peer's probe
-/// (UPGRADE-JOIN) un-commits when that upgrade fails.
-#[tokio::test]
-async fn a_failed_joined_upgrade_uncommits() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    let pid = "sid-j";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    conn.links.insert(pid.into(), l);
-    conn.answer_upgrade_probe(pid, None, false).await;
-    assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
-    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
-    conn.mark_probe_failed(pid);
-    assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
-    assert!(!conn.resil.upgrade_probe.contains_key(pid));
-}
-
-/// #892 gate F4-F6: this end restarted while the peer was cooling. The peer's
-/// `cooldown: true` hint reached us, so it is a WebRTC-only peer here, and its
-/// upgrade probe finds a fleet link with no pair binding (a certified sibling).
-/// Answering the probe must arm a probe-capable pending that accepts the
-/// standby, and commit this end to the upgrade with the fleet dial's name and
-/// secret kept on the probe. A plain fleet dial is held back by the hint, so
-/// it armed nothing and the peer's probe timed out every cycle, for ever.
-#[tokio::test]
-async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    let pid = "sid-fleet";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = None;
-    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
-    conn.links.insert(pid.into(), l);
-    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
-    assert!(conn.direct.cooldown_hinted.contains(pid));
-    conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
-    assert!(
-        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
-        "the probe of a cooling fleet sibling armed nothing here"
-    );
-    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
-    assert!(
-        conn.links.get(pid).is_some_and(|l| l.expected_secret.is_none()),
-        "the fleet binding was written onto the link (that would read as a pairing)"
-    );
-}
-
-/// #892 gate F4-F6, the restart race: this end restarted inside the peer's
-/// cooldown, and the peer's `cooldown: true` hint arrived while our fleet dial
-/// to its sid was still pending ("is WebRTC-only, cancelled the direct-QUIC
-/// wait"). The cancelled dial's binding, the fleet label and the fleet
-/// rendezvous secret, is carried onto the WebRTC link. When the upgrade
-/// prober comes due it must dial that binding as a fleet probe. A probe that
-/// named its dial by looking the secret up among the pairings found no record
-/// for a rendezvous secret, armed nothing, and came due again on every pass:
-/// the peer's probes were never answered and direct never came back.
-#[tokio::test]
-async fn a_cooldown_hint_during_a_pending_fleet_dial_leaves_a_prober_that_dials() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    let pid = "sid-fleet-restart";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    conn.start_direct_fleet(pid, "fleet-rv").await;
-    assert!(conn.direct_pending.contains_key(pid), "precondition: the fleet dial is pending");
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = None;
-    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
-    conn.links.insert(pid.into(), l);
-    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true }))
-        .await;
-    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint cancelled the pending fleet dial");
-    assert!(conn.direct.cooldown_hinted.contains(pid));
-    // Committed to WebRTC, the prober due now, and this end leads.
-    conn.my_id = String::new();
-    conn.resil.relay_committed.insert(pid.into());
-    let mut up = UpgradeProbe::armed();
-    up.next_at = Some(Instant::now());
-    conn.resil.upgrade_probe.insert(pid.into(), up);
-    conn.tick_upgrade_prober().await;
-    assert!(
-        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
-        "the due prober armed no dial for the fleet binding the hint carried onto the link"
-    );
-}
-
-/// A due probe that arms nothing still moves the prober's schedule: here a
-/// plain (browser-style) `direct:false` hint holds back every dial, so the
-/// probe is refused. Its prober must not come due again on the next pass; a
-/// refusal left `next_at` in the past and the prober fired on every pass, four
-/// times a second, for as long as the link lived (#892 gate F4-F6 logs).
-#[tokio::test]
-async fn a_due_probe_that_arms_nothing_moves_the_schedule() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    let pid = "sid-refused";
-    conn.roster.insert(pid.into(), mac_entry(pid));
-    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-    l.expected_secret = Some(("mac".into(), "s-mac".into()));
-    conn.links.insert(pid.into(), l);
-    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false })).await;
-    assert!(!conn.direct.cooldown_hinted.contains(pid));
-    conn.my_id = String::new();
-    conn.resil.relay_committed.insert(pid.into());
-    let mut up = UpgradeProbe::armed();
-    up.next_at = Some(Instant::now());
-    conn.resil.upgrade_probe.insert(pid.into(), up);
-    conn.tick_upgrade_prober().await;
-    assert!(!conn.direct_pending.contains_key(pid), "precondition: the hint refused the probe");
-    let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
-    assert!(
-        next_at.is_some_and(|at| at > Instant::now()),
-        "a probe that armed nothing left the prober due: it fires again on the next pass"
-    );
-}
-
-/// A link carrying a fleet binding (the fleet label over the rendezvous
-/// secret, carried from a fleet dial a cooldown hint cancelled) is a fleet
-/// link: the peer's probe is joined when its hello proved a device key, and
-/// answered with a fleet probe, whatever `verified_name` says. A fleet
-/// binding never stands for a verified pairing: without a proved device key
-/// the probe is not joined, even with a name on the link.
-#[tokio::test]
-async fn a_probe_over_a_link_carrying_a_fleet_binding_is_joined_by_its_device_key() {
-    for proved in [true, false] {
-        let (mut conn, _far, _rx) = flap_conn().await;
-        let pid = "sid-fleet-carried";
-        conn.roster.insert(pid.into(), mac_entry(pid));
-        let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
-        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
-        if proved {
-            l.verified_name = None;
-            l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
-        } else {
-            l.verified_name = Some("mac".into());
-        }
-        conn.links.insert(pid.into(), l);
-        conn.answer_upgrade_probe(pid, Some("fleet-rv"), false).await;
-        assert_eq!(
-            conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined),
-            proved,
-            "joined a fleet-binding link's probe with a proved device key = {proved}"
-        );
-        assert_eq!(
-            conn.direct_pending.get(pid).is_some_and(|p| p.probe && p.fleet),
-            proved,
-            "answered with a fleet probe with a proved device key = {proved}"
-        );
-    }
-}
 
 /// A live link whose far end is at `remote`.
 struct AtAddr {
@@ -11014,11 +9697,9 @@ async fn a_half_open_link_is_told_before_it_is_severed() {
 }
 
 #[test]
-fn the_incumbent_and_rescue_decisions_tell_the_candidate() {
+fn the_incumbent_decision_tells_the_candidate() {
     let builds = tunlion_source_scan::source!("builds.rs");
-    let parked = builds.split_once("RESCUE-PARKED peer=").unwrap().1;
     let refused = builds.split_once("the incumbent link is up").unwrap().1;
-    assert!(parked.split("return;").next().unwrap().contains("notify_parked_rescue("));
     assert!(refused.split("return;").next().unwrap().contains("refuse_built_candidate("));
 }
 
@@ -11682,7 +10363,6 @@ async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() 
         false,
         None,
         false,
-        false,
         Arc::new(CaptureLog(lines.clone())),
         Arc::new(TestHost::default()),
     );
@@ -11715,155 +10395,6 @@ async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() 
         captured.contains(&format!("drop_link({pid}) ordered by")) && captured.contains("warm_identity_tests"),
         "the drop log does not name the refusing caller: {captured}"
     );
-}
-
-/// The prober tick observes verdicts itself: a process with no receive
-/// loop (the one-shot CLI sender) must still advance an adopted link to
-/// verdict Up and release the held relay, without any manual observe call.
-#[tokio::test]
-async fn prober_tick_alone_advances_verdict_and_releases_relay() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-tick-observe";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    let mut link = direct_link(pid, "peer", "peer", serving);
-    link.generation = 7;
-    link.expected_secret = Some(("peer".into(), "secret".into()));
-    link.identity_device_pub = Some([7; 32]);
-    link.identity_state = IdentityState::Resolved;
-    link.identity_binding = BindingStrength::Proven;
-    link.trusted = false;
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
-    let attempt = incoming.attempt_id().unwrap();
-    conn.direct_pending
-        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.resil.upgrade_probe[pid].retiring.is_some(), "premise: relay held");
-    assert!(
-        !matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
-        "premise: verdict not yet Up (no observe call made)"
-    );
-    for _ in 0..4 {
-        conn.tick_upgrade_prober().await;
-    }
-    assert!(
-        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
-        "prober tick alone never advanced the verdict to Up"
-    );
-    assert!(
-        !conn.resil.relay_committed.contains(pid),
-        "relay not released by tick-observed Up edge"
-    );
-    assert!(
-        !conn.resil.upgrade_probe.contains_key(pid),
-        "switch probe entry not cleared at release"
-    );
-}
-
-/// Rollback on verdict Down: an adopted direct link that goes silent
-/// (transport still alive, heartbeat acks gone, verdict Down) must roll
-/// back to the held relay snapshot at the prober tick. Waiting forever
-/// for transport death strands the transfer on a frozen adopted link
-/// with the relay held in the probe (CI RUN F e2 shape: flaky standby
-/// adopted, then frozen, file never completes on relay). Deterministic:
-/// ack stamps are aged in the registry clock space, no wall-clock waits.
-#[tokio::test]
-async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
-    let (mut conn, _far, mut rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-rollback-down";
-    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
-    // Serving identity deliberately Pending/None (the default TestHost holds
-    // no record to resolve from), so the adopted link carries no device key:
-    // finish cannot fire on Up alone, and the verdict is the only mover.
-    let mut link = direct_link(pid, "peer", "peer", serving.clone());
-    link.generation = 7;
-    link.expected_secret = Some(("peer".into(), "secret".into()));
-    conn.links.insert(pid.into(), link);
-    conn.active = Some(pid.into());
-    conn.resil.relay_committed.insert(pid.into());
-    let incoming = FlapQuic::healthy();
-    let attempt = incoming.attempt_id().unwrap();
-    conn.direct_pending
-        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
-    let mut probe = UpgradeProbe::armed();
-    probe.token = Some(attempt);
-    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.resil.upgrade_probe.insert(pid.into(), probe);
-    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
-    assert!(conn.resil.upgrade_probe[pid].retiring.is_some(), "premise: relay held");
-
-    // Age the adopted link in registry-clock space: one valid ack stamped
-    // at 0 (verdict Up at that instant), then ack silence to Down. The
-    // transport itself stays alive throughout (frozen, not dead). The
-    // finish call reads the stored verdict directly (no tick-observe
-    // refresh in between), exactly as the prober tick does after its
-    // observe in prod where ack silence ages in real time.
-    *incoming.ack_stamp.lock().unwrap() = Some(0);
-    let tid = conn.links[pid].transport_id;
-    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 0);
-    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 0);
-    assert!(
-        matches!(
-            conn.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ),
-        "premise: adopted link verdict Up at the aged instant"
-    );
-    assert!(
-        conn.resil.upgrade_probe[pid].retiring.is_some(),
-        "premise: finish waits (no authenticated identity) with relay held"
-    );
-    incoming.acks_on.store(false, Ordering::Relaxed);
-    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 10_000);
-    assert!(
-        matches!(
-            conn.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Down
-        ),
-        "premise: adopted link verdict Down but transport alive"
-    );
-    assert!(!incoming.is_dead(), "premise: transport not dead");
-    // The daemon receive loop must skip this pid's redial intent (the tick
-    // finish owns it): pin the predicate it checks.
-    assert!(
-        conn.switch_pending(pid),
-        "pending switch not marked for the receive-loop skip"
-    );
-
-    conn.finish_upgrade_switch(pid).await;
-    assert!(
-        conn.links[pid]
-            .transport
-            .as_ref()
-            .is_some_and(|t| Arc::ptr_eq(t, &serving)),
-        "verdict-Down adopted link did not roll back to the held relay transport"
-    );
-    assert!(
-        conn.resil.relay_committed.contains(pid),
-        "rollback must keep the relay commitment (session still relay's)"
-    );
-    assert!(
-        conn.resil
-            .upgrade_probe
-            .get(pid)
-            .is_some_and(|u| u.retiring.is_none()),
-        "rollback must clear the held relay snapshot from the probe"
-    );
-    let mut relay_ready = false;
-    while let Ok(ev) = rx.try_recv() {
-        if matches!(&ev, Ev::Sourced { inner, .. } if matches!(&**inner, Ev::ChannelReady(_, t) if Arc::ptr_eq(t, &serving))) {
-            relay_ready = true;
-        }
-    }
-    assert!(relay_ready, "rollback did not re-announce the relay link");
 }
 
 /// Install a locally built candidate for `pid` over whatever link is there;
@@ -12037,144 +10568,6 @@ async fn a_deferred_leave_is_reaped_past_the_stall_threshold_only() {
             "idle {idle} ms against a {stall} ms stall threshold"
         );
     }
-}
-
-/// A real teardown ends a relay-rescue hold for its pid: the displaced direct
-/// link closes with it instead of outliving a peer that left.
-#[tokio::test]
-async fn a_teardown_releases_the_rescue_hold() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let pid = "sid-hold-teardown";
-    let wedged = FakeQuic::with(25_000, None, true, false, false);
-    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
-    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
-    assert!(conn.resil.rescue_hold.contains_key(pid), "premise: displaced link held");
-    conn.drop_link(pid, DropReason::Refused);
-    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived the teardown");
-}
-
-/// A peer's relay offer never displaces a link THIS end sees flowing. The
-/// rescue candidate is built and parked as a standby; it installs only once
-/// this end's own stall ladder fired on the link (`rescue_may_displace`), and
-/// is discarded after the hold bound.
-#[tokio::test]
-async fn a_peers_rescue_never_displaces_a_link_this_end_sees_flowing() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let pid = "sid-rescue-flowing";
-    let flowing = FakeQuic::with(0, None, true, false, false);
-    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    assert!(conn.link_flowing(pid), "premise: the direct link flows");
-
-    // The peer's rescue arrives: direct stays, the candidate waits.
-    assert!(
-        !install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
-        "a rescue candidate displaced a link this end sees flowing"
-    );
-    assert!(conn.links[pid].direct, "direct was displaced");
-    assert!(conn.resil.rescue_parked.contains_key(pid), "the candidate was not kept as a standby");
-    assert!(conn.builds.builds.contains_key(pid), "the build must stay pending so signals stage into it");
-
-    // Still flowing: settle changes nothing.
-    conn.settle_rescue_holds();
-    assert!(conn.links[pid].direct);
-    assert!(conn.resil.rescue_parked.contains_key(pid));
-
-    // The data path stalls on this end too (its ladder fired on data that
-    // made no progress): the standby installs.
-    let stalled = FakeQuic::with(25_000, None, true, false, false);
-    conn.links.get_mut(pid).unwrap().transport = Some(stalled);
-    conn.resil.stall_repairs.entry(pid.to_string()).or_default().pending = true;
-    assert!(conn.rescue_may_displace(pid), "premise: this end now sees the path stalled");
-    conn.settle_rescue_holds();
-    assert!(!conn.links[pid].direct, "the parked relay did not install once this end saw the stall");
-    assert!(!conn.resil.rescue_parked.contains_key(pid));
-}
-
-/// A parked rescue that this end never agrees with is discarded at the bound.
-#[tokio::test]
-async fn a_parked_rescue_is_discarded_at_the_hold_bound() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let pid = "sid-rescue-parked-bound";
-    let flowing = FakeQuic::with(0, None, true, false, false);
-    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
-    let bound = Conn::rescue_hold_bound();
-    conn.resil.rescue_parked.get_mut(pid).unwrap().1 =
-        Instant::now().checked_sub(bound).expect("clock");
-    conn.settle_rescue_holds();
-    assert!(!conn.resil.rescue_parked.contains_key(pid), "the standby outlived its bound");
-    assert!(!conn.builds.builds.contains_key(pid), "the build state was left behind");
-    assert!(conn.links[pid].direct, "direct must stay");
-}
-
-/// A relay rescue installed over a direct link keeps that link open until the
-/// relay link is Up: this end must not close the direct path alone, or the
-/// peer sees a lost connection before its own ladder has cut over and never
-/// answers the relay (CI relay upgrade gate, RUN F). After the bound it
-/// closes either way.
-#[tokio::test]
-async fn a_relay_rescue_holds_the_displaced_direct_link_until_the_relay_is_up() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let pid = "sid-rescue-hold";
-    let wedged = FakeQuic::with(25_000, None, true, false, false);
-    let mut incumbent = direct_link(pid, "peer", "peer", wedged.clone());
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
-    assert!(
-        install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
-        "the rescue candidate did not install over the wedged incumbent"
-    );
-    assert!(conn.resil.rescue_hold.contains_key(pid), "the displaced direct link was not held");
-    assert!(!conn.links[pid].direct, "the relay link took the slot");
-    assert_eq!(wedged.closes.load(Ordering::Relaxed), 0, "the displaced direct link was closed at install");
-
-    // The relay is not up and the bound has not passed: still held.
-    conn.settle_rescue_holds();
-    assert!(conn.resil.rescue_hold.contains_key(pid), "released before the relay was up");
-
-    // The relay link goes Up: the displaced link is released.
-    let mut relay_up = direct_link(pid, "peer", "peer", FakeQuic::with(0, None, true, false, false));
-    relay_up.direct = false;
-    relay_up.generation = 9;
-    conn.links.insert(pid.into(), relay_up);
-    conn.observe_heartbeats();
-    conn.observe_heartbeats();
-    assert!(
-        matches!(
-            conn.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ),
-        "premise: the relay link's verdict is Up"
-    );
-    conn.settle_rescue_holds();
-    assert!(!conn.resil.rescue_hold.contains_key(pid), "not released once the relay was up");
-}
-
-/// The hold ends at its bound even when the relay never comes up.
-#[tokio::test]
-async fn a_relay_rescue_hold_ends_at_its_bound() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let pid = "sid-rescue-bound";
-    let wedged = FakeQuic::with(25_000, None, true, false, false);
-    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
-    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
-    let bound = Conn::rescue_hold_bound();
-    conn.resil.rescue_hold.get_mut(pid).unwrap().since =
-        Instant::now().checked_sub(bound).expect("clock");
-    conn.settle_rescue_holds();
-    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived its bound");
 }
 
 /// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)
@@ -12386,7 +10779,6 @@ async fn logged_conn() -> (Conn, Arc<crate::host::VecLog>, tokio::net::TcpStream
         "zz-me".to_string(),
         false,
         None,
-        false,
         false,
         log.clone(),
         Arc::new(TestHost::default()),
@@ -12719,11 +11111,13 @@ fn adopt_direct_reads_no_roster_name() {
 }
 
 /// Guard: a held binding is told fleet or pairing in one place
-/// (`is_fleet_binding`, by the binding's name), and an upgrade probe is handed
-/// the whole binding, so it never names its dial from the secret alone. A
-/// probe that looked the fleet rendezvous secret up among the pairings found
-/// no record, armed nothing, and its prober came due on every pass (#892 gate
-/// F4-F6).
+/// (`is_fleet_binding`, by the binding's name), and a probe dials the whole
+/// binding, so it never names its dial from the secret alone. A probe that
+/// looked the fleet rendezvous secret up among the pairings found no record,
+/// armed nothing, and came due on every pass (#892 gate F4-F6). Restated for
+/// the durable session (owner decision 7): the probe is the path prober's
+/// (`tick_path_prober`), and nothing answers a peer's probe with a dial
+/// beside a held link.
 #[test]
 fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
     let fleet_name = concat!("FLEET_LINK", "_NAME");
@@ -12748,39 +11142,31 @@ fn a_binding_is_told_fleet_by_one_function_and_probes_dial_the_whole_binding() {
         vec![format!("crates/filament-peerloop/src/conn/direct.rs: name == {fleet_name}")],
         "a binding is told fleet outside is_fleet_binding"
     );
-    let src = tunlion_source_scan::source!("direct.rs");
-    let start = src
-        .find(concat!("async fn start_upgrade", "_probe(&mut self, pid: &str, binding: &(String, String))"))
-        .expect("start_upgrade_probe takes the whole binding");
+    let src = tunlion_source_scan::source!("path_prober.rs");
+    let start = src.find("pub(crate) async fn tick_path_prober(").expect("tick_path_prober");
     let rest = &src[start..];
-    let body = &rest[..rest.find("\n    }\n").expect("the end of start_upgrade_probe")];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of tick_path_prober")];
     assert!(
-        body.contains(concat!("self.dial_name_for", "_binding(binding)")),
-        "start_upgrade_probe does not name its dial from the binding"
+        body.contains("self.path_probe_binding(pid)") && body.contains("for (pid, (name, secret)) in wanted"),
+        "the path prober does not dial the binding the link holds"
     );
+    assert!(!body.contains(concat!("label_for", "_secret(")), "the path prober names its dial from the secret alone");
+    let direct = tunlion_source_scan::source!("direct.rs");
     assert!(
-        !body.contains(concat!("label_for", "_secret(")),
-        "start_upgrade_probe names its dial from the secret alone"
+        direct.contains("let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && is_fleet_binding(name));"),
+        "a probe of a fleet binding is not a fleet dial"
     );
-    // The answer to a probe tells a fleet binding by `is_fleet_binding` too,
-    // never by the link carrying no binding at all.
-    let start = src.find(concat!("pub async fn answer_upgrade", "_probe(")).expect("answer_upgrade_probe");
-    let rest = &src[start..];
-    let body = &rest[..rest.find("\n    }\n").expect("the end of answer_upgrade_probe")];
-    assert!(body.contains(concat!("is_fleet", "_binding(")), "answer_upgrade_probe does not ask is_fleet_binding");
-    assert!(
-        !body.contains(concat!("expected_secret.is", "_none()")),
-        "answer_upgrade_probe tells a fleet link by a missing binding"
-    );
+    assert!(!direct.contains(concat!("fn answer_upgrade", "_probe(")), "a peer's probe is answered with a dial beside the link");
 }
 
-/// Guard: a probe is started in one place, `fire_upgrade_probe`, which sets
-/// the prober's schedule from what `start_upgrade_probe` answered. Any other
-/// production call could drop that answer and leave a due probe that armed
-/// nothing to fire again on every pass.
+/// Guard: a path probe is started in one place, `tick_path_prober`, which
+/// records a probe the dial path refused (`path_probe_refused`) so it is not
+/// asked again on every pass. Any other production probe could leave a
+/// refused one to fire again on every pass. Restated for the durable session
+/// (owner decision 7): the upgrade prober and its schedule are gone.
 #[test]
 fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
-    let call = concat!("start_upgrade", "_probe(");
+    let call = "DirectIntent::Probe)";
     let mut sites = Vec::new();
     for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
         if rel.ends_with("tests.rs") || rel.contains("/tests/") {
@@ -12788,7 +11174,7 @@ fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
         }
         for line in tunlion_source_scan::production(&text).lines() {
             let t = line.trim();
-            if t.starts_with("//") || t.contains(&format!("fn {call}")) {
+            if t.starts_with("//") {
                 continue;
             }
             if t.contains(call) {
@@ -12798,27 +11184,27 @@ fn a_probe_is_started_only_where_its_answer_sets_the_schedule() {
     }
     assert_eq!(
         sites,
-        vec![format!("crates/filament-peerloop/src/conn/direct.rs: let arm = self.{call}pid, binding).await;")],
-        "start_upgrade_probe is called outside fire_upgrade_probe"
+        vec!["crates/filament-peerloop/src/conn/path_prober.rs: self.start_direct_inner(&pid, &name, &secret, DirectIntent::Probe).await;".to_string()],
+        "a probe is started outside tick_path_prober"
     );
-    let src = tunlion_source_scan::source!("direct.rs");
-    let start = src.find(concat!("async fn fire_upgrade", "_probe(")).expect("fire_upgrade_probe");
+    let src = tunlion_source_scan::source!("path_prober.rs");
+    let start = src.find("pub(crate) async fn tick_path_prober(").expect("tick_path_prober");
     let rest = &src[start..];
-    let body = &rest[..rest.find("\n    }\n").expect("the end of fire_upgrade_probe")];
+    let body = &rest[..rest.find("\n    }\n").expect("the end of tick_path_prober")];
     assert!(
-        body.contains("!arm.running()") && body.contains(concat!("self.mark_probe", "_failed(pid)")),
-        "fire_upgrade_probe does not back off a probe that armed nothing"
+        body.contains("!self.direct_pending.contains_key(&pid)") && body.contains("path_probe_refused.insert("),
+        "tick_path_prober does not record a probe that armed nothing"
     );
 }
 
 /// An interface change is reported to the loop once, and an unchanged set is
 /// not a change.
 #[tokio::test]
-async fn tick_upgrade_prober_reports_an_interface_change_once() {
+async fn tick_links_reports_an_interface_change_once() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.resil.iface_snapshot = vec!["192.0.2.0/24".into()];
-    assert!(conn.tick_upgrade_prober().await, "a changed interface set reports");
-    assert!(!conn.tick_upgrade_prober().await, "the same set reports nothing");
+    assert!(conn.tick_links().await, "a changed interface set reports");
+    assert!(!conn.tick_links().await, "the same set reports nothing");
 }
 
 /// A link built on a binding no pairing holds (the fleet rendezvous secret)
@@ -12863,103 +11249,65 @@ async fn a_link_built_on_a_secret_no_pairing_holds_is_born_a_stranger() {
     }
 }
 
-/// A warm send already riding a live WebRTC link is moved onto the direct
-/// path at a frame boundary when cold adoption replaces that link; the old
-/// path stays readable until the handoff completes.
-#[tokio::test]
-async fn adopting_direct_over_a_serving_webrtc_link_hands_off_a_warm_send() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-cold-handoff";
-    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
-    conn.links
-        .insert(pid.into(), relay_link(pid, "peer", "peer", old.clone()));
-    let gate = crate::l2::warm_send::gate_for(pid, old.clone());
-    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
-    let attempt = quic.attempt_id().unwrap();
-    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
-    pending.fleet = true;
-    pending.auth = DirectAuth::fleet(1);
-    conn.direct_pending.insert(pid.into(), pending);
-    assert!(matches!(
-        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
-        DirectAdoption::Adopted { .. }
-    ));
-    let old_source = old.source_id().unwrap();
-    assert!(
-        conn.draining_for(pid, old_source),
-        "the replaced path stopped draining before the handoff"
-    );
-    let mut promoted = false;
-    for _ in 0..1000 {
-        if rec_log(&log).iter().any(|l| l == "webrtc:path-promote") {
-            promoted = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        promoted,
-        "adoption did not ask the send to move: {:?}",
-        rec_log(&log)
-    );
-    assert!(
-        crate::l2::warm_send::answer_handoff(pid, Some(quic.clone())),
-        "no warm send was waiting for the move to land"
-    );
-    let mut moved = false;
-    for _ in 0..1000 {
-        if gate.serves_on(&quic) {
-            moved = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(moved, "the warm send stayed on the replaced path");
-}
 
-/// A peer's path-promote that arrives while this end is still adopting the
-/// direct path is answered when the adoption lands, not declined early.
+/// A LAN link toward a device that already holds a session is refused:
+/// the LAN link arrives under a local id of its own, so the build decision
+/// is asked by device (the key the device's paired record holds), not by
+/// that id. Before, a LAN link was seeded and adopted beside the session,
+/// a second link to one device.
+#[cfg(feature = "sim")]
 #[tokio::test]
-async fn a_path_promote_before_cold_direct_adoption_is_answered_when_it_lands() {
-    let (mut conn, _far, _rx) = test_conn().await;
+async fn a_lan_link_toward_a_device_that_holds_a_session_is_refused() {
+    let host = Arc::new(TestHost { devices: vec![("dev".into(), "secret".into())], ..Default::default() });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-cold-handoff-early";
-    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
-    conn.links
-        .insert(pid.into(), relay_link(pid, "peer", "peer", old.clone()));
-    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
-    let attempt = quic.attempt_id().unwrap();
-    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
-    pending.fleet = true;
-    pending.auth = DirectAuth::fleet(1);
-    conn.direct_pending.insert(pid.into(), pending);
-    assert!(
-        conn.on_promote_control(pid, &handoff::message(handoff::PATH_PROMOTE))
-            .await
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let mut link = direct_link("sid-session", "dev", "dev", session.clone());
+    link.expected_secret = Some(("dev".into(), "secret".into()));
+    conn.links.insert("sid-session".into(), link);
+
+    let lan = Rec::new("lan", &log);
+    let (tx, _ev_rx) = mpsc::unbounded_channel();
+    let sink = conn.log.clone();
+    crate::lan_glue::on_linked(
+        &mut conn,
+        &tx,
+        filament_transport::lan::LanEvent::Linked {
+            pid: "sid-lan".into(),
+            name: "dev".into(),
+            secret: "secret".into(),
+            fleet: false,
+            attempt: net::AttemptId::next(),
+            transport: filament_transport::direct::UnreadTransport::from_sim(lan.clone()),
+            remote: "192.168.1.20:4500".parse().unwrap(),
+            dialer: true,
+        },
+        sink.as_ref(),
     );
-    assert!(
-        rec_log(&log).is_empty(),
-        "answered before the direct path was adopted: {:?}",
-        rec_log(&log)
+    assert!(lan.is_dead(), "the LAN link beside the session was not closed");
+    assert!(!conn.direct_pending.contains_key("sid-lan"), "the LAN link was seeded beside the session");
+    assert!(!session.is_dead(), "the session was touched");
+
+    // A device with no live link gets its LAN link.
+    session.force_close();
+    let lan2 = Rec::new("lan2", &log);
+    crate::lan_glue::on_linked(
+        &mut conn,
+        &tx,
+        filament_transport::lan::LanEvent::Linked {
+            pid: "sid-lan2".into(),
+            name: "dev".into(),
+            secret: "secret".into(),
+            fleet: false,
+            attempt: net::AttemptId::next(),
+            transport: filament_transport::direct::UnreadTransport::from_sim(lan2.clone()),
+            remote: "192.168.1.20:4501".parse().unwrap(),
+            dialer: true,
+        },
+        sink.as_ref(),
     );
-    assert!(matches!(
-        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
-        DirectAdoption::Adopted { .. }
-    ));
-    let mut answered = false;
-    for _ in 0..1000 {
-        if rec_log(&log).iter().any(|l| l == "quic:path-promoted") {
-            answered = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        answered,
-        "the waiting send was not told the move landed: {:?}",
-        rec_log(&log)
-    );
+    assert!(!lan2.is_dead() && conn.direct_pending.contains_key("sid-lan2"), "a device with no session lost its LAN link");
 }
 
 /// A dropped link whose transport already ended owes its peer no close: it is
@@ -13017,33 +11365,28 @@ async fn an_ended_link_to_a_departed_sid_is_retired_without_a_redial() {
     assert!(!conn.direct_pending.contains_key("sid-left"), "a sid that left was redialled");
 }
 
-/// A direct adoption that replaced a live path hands the old path's sessions
-/// to the new link and then waits for the old path to go quiet (up to
-/// `RELEASE_BOUND`, 30 s). The new link's transport belongs to the link; the
-/// waiter held it to its end, so a new link that ended in the meantime kept
-/// its endpoint and UDP socket for up to 30 s (idle-cpu I3: freed 30.05 s
-/// after the link ended, bound 3.04 s).
+/// A cold direct adoption that replaced a live path waits for the old path
+/// to go quiet (up to `RELEASE_BOUND`, 30 s). The new link's transport
+/// belongs to the link: the waiter held it to its end once, so a new link
+/// that ended in the meantime kept its endpoint and UDP socket for up to 30 s
+/// (idle-cpu I3: freed 30.05 s after the link ended, bound 3.04 s). Here the
+/// new link ends while the waiter runs: nothing but the link held it.
 #[tokio::test]
 async fn retiring_a_replaced_path_does_not_hold_the_new_link() {
     let (mut conn, _s, _rx) = test_conn().await;
     let next = FakeQuic::live();
     let old = FakeQuic::flowing();
+    conn.links.insert("sid-1".into(), direct_link("sid-1", "peer", "peer", next.clone()));
     let retiring = super::stall::RetiringLink {
         transport: Some(old.clone()),
         peer: None,
-        direct: false,
-        direct_route: "webrtc".into(),
-        transport_id: crate::conn::next_transport_id(),
-        generation: 1,
         source: net::SourceId::next(),
-        attempt: None,
-        identity_binding: BindingStrength::None,
-        identity_state: IdentityState::Pending,
     };
-    conn.retire_replaced_path("sid-1", retiring, next.clone());
+    conn.retire_replaced_path("sid-1", retiring);
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
+    conn.links.remove("sid-1");
     assert_eq!(Arc::strong_count(&next), 1, "the retiring path's waiter still holds the new link's transport");
     assert!(Arc::strong_count(&old) > 1, "the old path was released before it went quiet");
 }
@@ -13053,14 +11396,7 @@ fn retiring_link(t: Arc<dyn Transport>) -> super::stall::RetiringLink {
     super::stall::RetiringLink {
         transport: Some(t),
         peer: None,
-        direct: false,
-        direct_route: "webrtc".into(),
-        transport_id: crate::conn::next_transport_id(),
-        generation: 1,
         source: net::SourceId::next(),
-        attempt: None,
-        identity_binding: BindingStrength::None,
-        identity_state: IdentityState::Pending,
     }
 }
 
@@ -13085,7 +11421,7 @@ async fn run_for(secs: u64) {
 async fn a_replaced_path_nothing_rides_is_released_at_once() {
     let (mut conn, _s, _rx) = test_conn().await;
     let old = FakeQuic::flowing();
-    conn.retire_replaced_path("sid-q", retiring_link(old.clone()), FakeQuic::live());
+    conn.retire_replaced_path("sid-q", retiring_link(old.clone()));
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path nothing rides was held past its close grace");
 }
@@ -13097,8 +11433,8 @@ async fn a_replaced_path_nothing_rides_is_released_at_once() {
 async fn a_replaced_path_a_session_still_rides_is_kept() {
     let (mut conn, _s, _rx) = test_conn().await;
     let old = FakeQuic::flowing();
-    let session = crate::l2::warm_send::gate_for("sid-r", old.clone());
-    conn.retire_replaced_path("sid-r", retiring_link(old.clone()), FakeQuic::live());
+    let session = crate::l2::warm_send::ride("sid-r", old.clone());
+    conn.retire_replaced_path("sid-r", retiring_link(old.clone()));
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a session that still rides it");
     drop(session);
@@ -13106,14 +11442,16 @@ async fn a_replaced_path_a_session_still_rides_is_kept() {
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the session ended");
 }
 
-/// A relay-committed peer's sid leaves while its redial is on the way: the
-/// redial builds nothing. Its link was gone when the leave came, so nothing
-/// marked the departure, and the rebuild from a bare `{id, name}` built a
+/// A peer's sid leaves while a redial toward it is on the way: the redial
+/// builds nothing. Its link was gone when the leave came, so nothing marked
+/// the departure on a link, and a rebuild from a bare `{id, name}` built a
 /// WebRTC link toward a sid that could never answer; the link held its peer
 /// connection for the life of the daemon (I3 on build-1, run 12). A build is
-/// made only from a roster entry (`roster_info_to_build`).
+/// made only from a roster entry (`roster_info_to_build`). Restated for the
+/// durable session (owner decision 7): the redial came from the relay
+/// commitment, which is gone; the outcome holds for any dial toward the sid.
 #[tokio::test]
-async fn a_relay_committed_redial_builds_nothing_for_a_sid_that_left() {
+async fn a_redial_builds_nothing_for_a_sid_that_left() {
     let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
         devices: vec![("peer".into(), "pair-secret".into())],
         ..TestHost::default()
@@ -13121,15 +11459,14 @@ async fn a_relay_committed_redial_builds_nothing_for_a_sid_that_left() {
     conn.direct_ok = true;
     let pid = "sid-left-before-redial";
     conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "user@x", "uid": "uid-x", "channel": "ch-x" }));
-    conn.resil.relay_committed.insert(pid.into());
     assert!(conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" })), "premise: the entry went");
     conn.start_direct(pid, "pair-secret").await;
     assert!(!conn.links.contains_key(pid), "a link was built toward a sid that left");
     assert!(!conn.builds.builds.contains_key(pid), "a build is in flight toward a sid that left");
 }
 
-/// A stuck link whose rebuild is declined (a relay-committed peer's link
-/// exists, so `prepare_build` refuses) ends its ladder: the rung either
+/// A stuck link whose rebuild is declined (its intent was revoked, so
+/// `prepare_build` refuses) ends its ladder: the rung either
 /// rebuilds or ends, never neither. The declined rung used to leave the
 /// link with its watchdog spent and no retry scheduled, so a link that never
 /// proved its peer held its peer connection until shutdown.
@@ -13141,7 +11478,9 @@ async fn a_declined_rebuild_ends_the_stuck_ladder() {
     conn.stage_signal(&sdp_from(pid));
     conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
     assert!(conn.builds.stuck_retry.contains_key(pid), "premise: a retry is scheduled");
-    conn.resil.relay_committed.insert(pid.into());
+    // Its intent was revoked, so `prepare_build` declines the rebuild (the
+    // relay commitment that declined it before is gone, owner decision 7).
+    conn.builds.revoked_peers.insert(pid.into(), super::builds::RetiredIntent { generation: g, at: Instant::now() });
     conn.on_retry_due(pid, g).await.unwrap();
     assert!(!conn.builds.builds.contains_key(pid), "premise: the rebuild was declined");
     assert!(!conn.links.contains_key(pid), "the stuck link outlived its declined rebuild");
@@ -13197,23 +11536,25 @@ async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed
     assert!(crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&other)));
 }
 
-/// A WebRTC offer arriving on a direct link that holds no WebRTC peer is the
-/// peer's relay rescue only when the peer marks it relay-only: the peer's
-/// ordinary establishment offer (its WebRTC build that lost the race to the
-/// direct connection, delivered after this end adopted the direct one) builds
-/// nothing beside the direct link. Read as a rescue, it built an answering
-/// relay for a peer connection the peer had already freed; that relay
-/// replaced the healthy direct link once it went idle, and the device read
-/// offline until a fresh link came up (mesh-matrix fleet_mixed step 18,
-/// userspace lane).
+/// A WebRTC offer arriving on a direct link builds nothing beside it,
+/// relay-only or not. Read as a rescue, the peer's ordinary establishment
+/// offer (its WebRTC build that lost the race to the direct connection,
+/// delivered after this end adopted the direct one) built an answering relay
+/// for a peer connection the peer had already freed; that relay replaced the
+/// healthy direct link once it went idle, and the device read offline until
+/// a fresh link came up (mesh-matrix fleet_mixed step 18, userspace lane).
+/// Restated for the durable session (owner decision 7): the relay is a path
+/// of the session, never a second link, so even the peer's relay-only offer
+/// builds nothing, and the direct link stays.
 #[tokio::test(flavor = "current_thread")]
-async fn only_a_relay_only_offer_builds_a_rescue_beside_the_direct_link() {
+async fn no_offer_builds_a_relay_beside_the_direct_link() {
     for relay_only in [false, true] {
         let (mut conn, _far, _rx) = test_conn().await;
         let pid = "sid-offer-beside-direct";
         conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", FakeQuic::flowing()));
         conn.observe_heartbeats();
         conn.observe_heartbeats();
+        let before = conn.links[pid].transport_id;
         let mut offer = json!({ "type": "description", "pc": 2, "description": { "type": "offer", "sdp": "" } });
         if relay_only {
             offer["relay_only"] = json!(true);
@@ -13221,17 +11562,12 @@ async fn only_a_relay_only_offer_builds_a_rescue_beside_the_direct_link() {
         test_inline::set(false);
         let _ = conn.ensure_responder(pid, &offer).await;
         test_inline::set(true);
-        assert_eq!(
-            conn.resil.relay_committed.contains(pid),
-            relay_only,
-            "relay_only={relay_only}: committed to a relay the peer did not ask for, or ignored one it did"
-        );
-        assert_eq!(
-            conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
-            relay_only,
+        assert!(
+            !conn.builds.builds.contains_key(pid) && !conn.builds.build_deferred.contains_key(pid),
             "relay_only={relay_only}: an answering relay build beside the direct link"
         );
         assert!(conn.links[pid].direct, "the direct link stays");
+        assert_eq!(conn.links[pid].transport_id, before, "relay_only={relay_only}: the direct link was replaced");
     }
 }
 
@@ -13285,8 +11621,8 @@ async fn a_direct_adopted_in_place_carries_the_overlay_route() {
 /// Guard: a link takes a new transport through ONE decision,
 /// `Link::carry_transport` (a different transport, a new `transport_id`); the
 /// in-place direct adoption, ChannelReady and `mark_ready` all go through it.
-/// And the relay rescue beside a direct link is built on ONE decision,
-/// `offer_rescues_direct_link`.
+/// And no offer builds a relay beside a link this end holds (owner decision
+/// 7): `ensure_responder` refuses every offer for a held link at one place.
 #[test]
 fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
     let conn_src = tunlion_source_scan::source!("../conn.rs");
@@ -13295,7 +11631,11 @@ fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
         1,
         "a transport id is renewed outside Link::carry_transport"
     );
-    assert!(conn_src.contains("if offer_rescues_direct_link(&data, is_offer"), "the beside-direct relay is built on another decision");
+    assert!(!conn_src.contains("offer_rescues_direct_link"), "a decision to build a relay beside a direct link is back");
+    assert!(
+        conn_src.contains("// A peer we hold a link with gets no answering link built beside it"),
+        "ensure_responder no longer refuses an offer for a held link"
+    );
     for (file, src) in [
         ("conn/direct.rs", tunlion_source_scan::source!("direct.rs")),
         ("recv/dispatch/handlers/channel_ready.rs", tunlion_source_scan::source!("../recv/dispatch/handlers/channel_ready.rs")),
@@ -13305,66 +11645,82 @@ fn a_new_transport_and_a_rescue_offer_each_have_one_decision() {
     }
 }
 
-/// An idle link is not a stalled link. A parked relay rescue never displaces
-/// a direct link that answers and on which this end's stall ladder has not
-/// fired, however long it has been idle; once this end has evidence it is
-/// broken (its ladder fired on data in flight that made no progress, the
-/// frozen data path), the rescue installs. Replacing an idle healthy link with
-/// a relay that never connected took a device offline (mesh-matrix
-/// fleet_mixed step 18).
+/// An idle link is not a stalled link, and a broken path is not a broken
+/// session. Restated for the durable session (owner decisions 1 and 7): no
+/// relay is built beside a CLI peer's session, idle or broken, and the stall
+/// ladder never repairs, rebuilds or moves it: every rung resumes on the
+/// session, whose warm relay path carries what its direct path cannot
+/// (`test_relay_rescues_a_blackholed_direct_data_path`). Replacing an idle
+/// healthy link with a relay that never connected took a device offline
+/// (mesh-matrix fleet_mixed step 18).
 #[tokio::test]
-async fn a_parked_rescue_displaces_a_broken_link_never_an_idle_one() {
+async fn a_relay_never_displaces_a_session_idle_or_broken() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-rescue-idle";
-    let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::flowing());
-    incumbent.generation = 7;
-    conn.links.insert(pid.into(), incumbent);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let session_t: Arc<dyn Transport> = session.clone();
+    conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", session_t.clone()));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
-    assert!(conn.resil.rescue_parked.contains_key(pid), "premise: the rescue is parked");
-
-    // Idle past the stall threshold, still answering, nothing in flight.
-    conn.links.get_mut(pid).unwrap().transport = Some(FakeQuic::with(25_000, None, true, false, false));
-    conn.observe_heartbeats();
-    assert!(conn.link_answers(pid) && !conn.link_flowing(pid), "premise: idle and answering");
-    conn.settle_rescue_holds();
-    assert!(conn.links[pid].direct, "an idle, healthy direct link was replaced by the parked relay");
-    assert!(conn.resil.rescue_parked.contains_key(pid), "the standby was dropped before its bound");
-
-    // The frozen data path: this end's ladder fired on data that made no
-    // progress. Now the standby installs.
-    conn.resil.stall_repairs.entry(pid.to_string()).or_default().pending = true;
-    conn.settle_rescue_holds();
-    assert!(!conn.links[pid].direct, "the parked relay did not install over a broken link");
-    assert!(!conn.resil.rescue_parked.contains_key(pid));
+    let before = conn.links[pid].transport_id;
+    // Idle: nothing may be built beside it.
+    assert!(
+        !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+        "a relay may be built beside an idle session"
+    );
+    // Broken: this end's ladder fires on it again and again. Every rung
+    // resumes on the session; nothing is built and the link is not replaced.
+    for attempt in 0..(crate::limits::STALL_MAX_REPAIRS + 2) {
+        assert_eq!(conn.correct_stall(pid).await, Rung::Resume, "attempt {attempt}: the ladder moved the session");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "attempt {attempt}: a relay may be built beside a broken session"
+        );
+    }
+    assert!(conn.builds.builds.is_empty(), "a build beside the session");
+    assert!(!conn.direct_pending.contains_key(pid), "a repair dial beside the session");
+    assert_eq!(conn.links[pid].transport_id, before, "the session was replaced");
+    assert!(conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)));
+    assert!(!session.is_dead(), "the session was closed");
 }
 
-/// The same decision when the rescue lands: over an idle but answering
-/// incumbent it parks; over one that stopped answering it installs.
-#[tokio::test]
-async fn a_rescue_landing_over_an_idle_answering_link_parks() {
-    for (answering, parked) in [(true, true), (false, false)] {
+/// The same rule when the peer's relay lands: over a session, answering or
+/// not, the peer's relay-only offer builds nothing and the session stays
+/// (owner decision 7). Before, over an idle but answering incumbent it
+/// parked, and over one that stopped answering it installed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_relay_landing_over_a_session_builds_nothing() {
+    for answering in [true, false] {
         let (mut conn, _far, _rx) = test_conn().await;
         let pid = "sid-rescue-land-idle";
-        let mut incumbent = direct_link(pid, "peer", "peer", FakeQuic::with(25_000, None, true, false, false));
-        incumbent.generation = 7;
-        conn.links.insert(pid.into(), incumbent);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", session.clone()));
         if answering {
             conn.observe_heartbeats();
             conn.observe_heartbeats();
         }
-        assert_eq!(conn.link_answers(pid), answering, "premise");
-        let installed = install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await;
-        assert_eq!(installed, !parked, "answering={answering}");
-        assert_eq!(conn.resil.rescue_parked.contains_key(pid), parked, "answering={answering}");
-        assert_eq!(conn.links[pid].direct, parked, "answering={answering}");
+        let before = conn.links[pid].transport_id;
+        let offer = json!({ "type": "description", "pc": 2, "relay_only": true, "description": { "type": "offer", "sdp": "" } });
+        test_inline::set(false);
+        let _ = conn.ensure_responder(pid, &offer).await;
+        test_inline::set(true);
+        assert!(
+            !conn.builds.builds.contains_key(pid) && !conn.builds.build_deferred.contains_key(pid),
+            "answering={answering}: a relay build beside the session"
+        );
+        assert!(conn.links[pid].direct, "answering={answering}: the session was displaced");
+        assert_eq!(conn.links[pid].transport_id, before, "answering={answering}: the session was replaced");
     }
 }
 
 /// Slow is not stalled: a direct link whose data keeps moving, each byte
 /// inside the stall threshold, with a transfer in flight, never opens a stall
-/// episode, so a parked relay rescue never displaces it.
+/// episode, and nothing may be built beside it (owner decision 7: no relay
+/// ever displaces it).
 #[tokio::test]
 async fn a_slow_link_that_keeps_moving_is_never_displaced() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -13374,8 +11730,6 @@ async fn a_slow_link_that_keeps_moving_is_never_displaced() {
     conn.links.insert(pid.into(), incumbent);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
-    assert!(conn.resil.rescue_parked.contains_key(pid), "premise: the rescue is parked");
     // Slow: the last byte arrived just inside the stall threshold, and a
     // transfer is in flight.
     let slow = FakeQuic::with(net::stall_ms() - 1, None, true, false, false);
@@ -13383,11 +11737,14 @@ async fn a_slow_link_that_keeps_moving_is_never_displaced() {
     for pass in 0..5 {
         conn.observe_heartbeats();
         assert!(conn.detect_stall(pid, true, true).is_none(), "pass {pass}: a slow, moving link read as stalled");
-        conn.settle_rescue_holds();
-        assert!(!conn.rescue_may_displace(pid), "pass {pass}: a slow, moving link may be displaced");
-        assert!(conn.links[pid].direct, "pass {pass}: the parked relay displaced a slow, moving link");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "pass {pass}: a relay may be built beside a slow, moving link"
+        );
+        assert!(conn.links[pid].direct, "pass {pass}: a slow, moving link was displaced");
+        assert_eq!(conn.links[pid].generation, 7, "pass {pass}: a slow, moving link was replaced");
     }
-    assert!(conn.resil.rescue_parked.contains_key(pid), "the standby was dropped before its bound");
+    assert!(conn.builds.builds.is_empty(), "a build beside a slow, moving link");
 }
 
 /// Make before break for a superseded daemon link: a proven replacement
@@ -13556,6 +11913,106 @@ async fn a_new_link_on_a_superseded_pid_is_not_superseded() {
     assert!(conn.links.contains_key("old-2"));
 }
 
+/// #892 gate F4-F6, the restart race, restated for the durable session
+/// (owner decision 7: there is no upgrade prober; a link that carries
+/// nothing yet keeps a path probe in flight, `tick_path_prober`). A link
+/// carrying a fleet binding (the fleet label over the rendezvous secret,
+/// carried from a fleet dial) is probed as a fleet dial: by the fleet label,
+/// as a fleet attempt, never by looking the secret up among the pairings,
+/// which found no record for a rendezvous secret, armed nothing, and left the
+/// device on its relay for good.
+#[tokio::test]
+async fn a_link_carrying_a_fleet_binding_is_probed_as_a_fleet_dial() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet-restart";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.establish_as(mac_entry(pid), Some(true)).await.expect("a build that carries nothing yet");
+    let link = conn.links.get_mut(pid).expect("premise: the build's link");
+    link.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+    assert!(link.transport.is_none(), "premise: the link carries nothing yet");
+    conn.tick_path_prober().await;
+    let pending = conn.direct_pending.get(pid).expect("the path prober armed no dial for the fleet binding the link carries");
+    assert!(pending.probe, "the dial is not a path probe");
+    assert!(pending.fleet, "a fleet binding was dialled as a pairing");
+    assert_eq!(pending.secret.0, crate::limits::FLEET_LINK_NAME, "the fleet binding was dialled by another name");
+}
+
+/// A probe the dial path refuses is not asked again on every pass. Here a
+/// plain (browser-style) `direct:false` hint holds back every dial, so the
+/// path probe arms nothing; asked again on the next pass, it fired four
+/// times a second for as long as the link lived (#892 gate F4-F6 logs).
+/// Restated for the durable session (owner decision 7): the upgrade prober's
+/// schedule is gone; the path prober records the refusal for the link's
+/// generation, and a new generation is asked again.
+#[tokio::test]
+async fn a_path_probe_the_dial_path_refuses_is_not_asked_again() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-refused";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.establish_as(mac_entry(pid), Some(true)).await.expect("a build that carries nothing yet");
+    conn.links.get_mut(pid).unwrap().expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false })).await;
+    assert!(conn.path_probe_binding(pid).is_some(), "premise: the link wants a probe");
+    conn.tick_path_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "premise: the hint refused the probe");
+    assert!(
+        conn.path_probe_binding(pid).is_none(),
+        "a probe that armed nothing is asked again on the next pass"
+    );
+    let log = Arc::new(crate::host::VecLog::new());
+    conn.log = log.clone() as Arc<dyn LogSink>;
+    for _ in 0..4 {
+        conn.tick_path_prober().await;
+    }
+    assert!(!conn.direct_pending.contains_key(pid));
+    assert!(log.take().is_empty(), "the refused probe was asked again");
+    // A new generation of the link is a new build: it is asked again.
+    conn.links.get_mut(pid).unwrap().generation += 1;
+    conn.direct.webrtc_only.remove(pid);
+    assert!(conn.path_probe_binding(pid).is_some(), "a new generation of the link is never probed");
+}
+
+/// A fleet binding never stands for a verified pairing, and a binding alone
+/// never moves a link. Restated for the durable session (owner decisions 5
+/// and 7): the peer's probe is no longer joined by a dial beside the link;
+/// a session gains its direct path inside the one connection, from an
+/// address the peer announced under the session key
+/// (`direct::tests::a_session_born_over_the_relay_gains_a_direct_path_once_one_answers`).
+/// So a link carrying a fleet binding gets no dial beside it, proved device
+/// key or not, and keeps its transport.
+#[tokio::test]
+async fn a_link_carrying_a_fleet_binding_gets_no_dial_beside_it() {
+    for proved in [true, false] {
+        let (mut conn, _far, _rx) = flap_conn().await;
+        let pid = "sid-fleet-carried";
+        conn.roster.insert(pid.into(), mac_entry(pid));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let session_t: Arc<dyn Transport> = session.clone();
+        let mut l = relay_link(pid, "mac", "user@mac", session_t.clone());
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rv".into()));
+        if proved {
+            l.verified_name = None;
+            l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+        } else {
+            l.verified_name = Some("mac".into());
+        }
+        conn.links.insert(pid.into(), l);
+        conn.tick_path_prober().await;
+        conn.start_direct_fleet(pid, "fleet-rv").await;
+        assert!(!conn.direct_pending.contains_key(pid), "proved={proved}: a dial beside the session");
+        assert!(
+            !conn.may_build_link(pid, crate::resilience::BuildIntent::Establish),
+            "proved={proved}: a build may start beside the session"
+        );
+        assert!(
+            conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)),
+            "proved={proved}: the session was replaced"
+        );
+    }
+}
+
 /// A superseded link is kept for its session only while it answers. Once its
 /// verdict leaves Up (the peer's daemon was stopped past the idle timeout and
 /// its link stopped answering, while the transport still reads open), it is
@@ -13599,4 +12056,126 @@ async fn a_superseded_link_that_stops_answering_is_retired_though_a_session_ride
     );
     assert!(!conn.links.contains_key("old-3"));
     assert!(conn.links.contains_key("new-3"), "the replacement stays");
+}
+
+/// Owner decision 1: a CLI peer's session ends only when it is closed, cut
+/// or superseded by a proof, never because the peer's signaling socket came
+/// back under a new sid. At 64 kbit/s under a 2 MB exec (slow-link gate
+/// direct S2) the session missed heartbeats behind its bulk (Suspect, a
+/// transfer in flight) when the peer's address changed; the same device's
+/// new sid superseded it as Replaced, its transport closed, and the warm exec
+/// on it died ("the link's liveness verdict is down"). The session stays,
+/// whatever its verdict, and nothing is built for the new sid.
+#[tokio::test]
+async fn a_signaling_reconnect_never_replaces_a_session() {
+    for answering in [true, false] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let session_t: Arc<dyn Transport> = session.clone();
+        let mut l = linked_direct("sid-old", "m2", "uid-m2", session_t.clone());
+        l.expected_secret = Some(("m2".into(), "s-m2".into()));
+        conn.links.insert("sid-old".into(), l);
+        if answering {
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
+        }
+        conn.resil.in_flight_since.insert("sid-old".into(), Instant::now());
+        conn.maybe_adopt(&json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }), true).await.unwrap();
+        assert!(
+            conn.links.get("sid-old").and_then(|l| l.transport.as_ref()).is_some_and(|t| Arc::ptr_eq(t, &session_t)),
+            "answering={answering}: the session was replaced by the peer's new sid"
+        );
+        assert!(!session.is_dead(), "answering={answering}: the session was closed");
+        assert!(!conn.links.contains_key("sid-new"), "answering={answering}: a link was built beside the session");
+    }
+}
+
+/// Owner decision 7: a probe that finds only a relay path is never an
+/// upgrade. On the link model a probe meant to find a direct path could win
+/// over the relay, and its winner was adopted as an "upgrade" beside the
+/// relayed link that already carried the session: both ends switched and
+/// handed the warm send over at once, the handoff's ask was never answered,
+/// and the send died (relay-quic gate R5, rc 6). A link holding a session is
+/// never probed (`path_probe_binding`), and a probe winner that lands while
+/// the link has a transport, whatever its route, is closed: no switch, no
+/// handoff, the session's transport is untouched.
+#[tokio::test]
+async fn a_probe_that_finds_only_a_relay_path_is_never_an_upgrade() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-relay-session";
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let session_t: Arc<dyn Transport> = session.clone();
+    let mut l = relay_link(pid, "peer", "peer", session_t.clone());
+    l.expected_secret = Some(("peer".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+    let before = conn.links[pid].transport_id;
+    assert!(conn.path_probe_binding(pid).is_none(), "a link holding a session is probed");
+    conn.tick_path_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "a probe beside the session");
+    // A probe's winner over the relay, landing anyway (a probe armed before
+    // the session came up): closed, never adopted.
+    let winner = Rec::with_attempt("relay-winner", &log, net::AttemptId::next());
+    conn.stash_promote_standby(pid, winner.clone(), "relay via tunlion");
+    assert!(winner.is_dead(), "the relay-only probe winner was kept");
+    assert!(conn.promote.entries.is_empty(), "a switch was started");
+    assert_eq!(conn.links[pid].transport_id, before, "the session's transport was replaced");
+    assert!(conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)));
+    assert!(!session.is_dead(), "the session was closed");
+}
+
+/// Design step 6 (owner decision 7): a known CLI device's session is QUIC,
+/// direct or over the relay inside the session, never a WebRTC link. Its
+/// establishment armed a direct dial and built a WebRTC link beside it
+/// ("link opened (built) ... route=webrtc" in every slow-link gate run, the
+/// direct connection then adopted over it), and a direct dial that ran out
+/// of budget fell back to WebRTC. Now neither builds one: the establish
+/// builds nothing, and an expired direct dial is dialled again (its race
+/// carries the relay legs). A browser (`webrtc_only`, its own hint) and a
+/// peer met only through a code ceremony keep WebRTC.
+#[tokio::test]
+async fn a_cli_pairs_establishment_opens_no_webrtc_link() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    let pid = "sid-cli-peer";
+    let info = json!({ "id": pid, "name": "user@peer", "uid": "uid-cli-peer" });
+    conn.roster.insert(pid.into(), info.clone());
+    conn.note_binding(pid, ("peer".into(), "pair-secret".into()));
+    conn.start_direct(pid, "pair-secret").await;
+    conn.establish_as(info.clone(), None).await.expect("establish");
+    assert!(!conn.links.contains_key(pid), "a WebRTC link was built toward a known CLI device");
+    assert!(!conn.builds.builds.contains_key(pid), "a WebRTC build is in flight toward a known CLI device");
+    assert!(conn.direct_pending.contains_key(pid), "the direct dial (with its relay legs) is not armed");
+    // The direct dial runs out of budget: it is dialled again, never a WebRTC fallback.
+    conn.direct_pending.get_mut(pid).unwrap().deadline = Instant::now();
+    for (p, i, b) in conn.expired_direct() {
+        conn.direct_fallback(&p, i, b).await.expect("fallback");
+    }
+    assert!(!conn.links.contains_key(pid) && !conn.builds.builds.contains_key(pid), "the expired dial fell back to WebRTC");
+    assert!(conn.direct_pending.contains_key(pid), "the expired dial was not dialled again");
+
+    // A browser keeps WebRTC.
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    conn.roster.insert(pid.into(), info.clone());
+    conn.note_binding(pid, ("peer".into(), "pair-secret".into()));
+    conn.direct.webrtc_only.insert(pid.into());
+    test_inline::set(false);
+    conn.establish_as(info, None).await.expect("establish");
+    test_inline::set(true);
+    assert!(
+        conn.links.contains_key(pid) || conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
+        "a browser lost its WebRTC build"
+    );
 }

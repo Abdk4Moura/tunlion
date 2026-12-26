@@ -18,8 +18,6 @@ pub const MAX_ATTEMPTS: u32 = 5;
 /// transport in place, a fresh direct dial / ICE-restart).
 pub const STALL_MAX_REPAIRS: u32 = 5;
 
-/// P5 (GAP-6): reserved sid for the relay->direct upgrade VERIFY heartbeat.
-pub const VERIFY_PROBE_SID: u32 = 0x7FFF_FFFF;
 
 /// Display name for a fleet link before its certificate names it.
 pub const FLEET_LINK_NAME: &str = "fleet: unverified";
