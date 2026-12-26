@@ -64,17 +64,10 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
             Some(peer_user != own_user)
         })
         .unwrap_or(false);
-    let verdict = access_gate::decide_for(
-        conn.host.as_ref(),
-        conn.access_cache(),
-        device_pub,
-        &access_gate::use_ask(Verb::Shell),
-    );
-    let cover = if verdict.allowed {
-        access_gate::shell_cover_for(conn.host.as_ref(), conn.access_cache(), device_pub)
-    } else {
-        tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false }
-    };
+    // The decision and the accounts it covers, over one store snapshot and
+    // one translation of it for the engine: this runs on the daemon's loop
+    // for every shell-class open.
+    let (verdict, cover) = access_gate::shell_decision_for(conn.host.as_ref(), conn.access_cache(), device_pub);
     ShellGate { device, device_pub, verdict, cover, stale_cert }
 }
 
@@ -283,6 +276,24 @@ mod tests {
         let rig = Rig::new();
         rig.mesh.grant(rig.peer, tunlion_objects::Verb::Files);
         assert!(!rig.gate(Some(rig.peer), None).await.allowed());
+    }
+
+    /// An admission decides and finds the accounts the grant covers over one
+    /// translation of the store for the engine. It translated the store twice
+    /// (once to decide, once for the cover), on the daemon's loop, for every
+    /// warm `exec`: with a fleet-sized log 16-23 ms of the loop's CPU on a CI
+    /// runner, a pass at the edge of its 25 ms budget.
+    #[tokio::test]
+    async fn an_admission_translates_the_store_once() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let host = rig.host();
+        let (conn, _far) = conn_with(host.clone(), link(host, Some(rig.peer), None)).await;
+        let before = crate::access_store::bridges_in_process();
+        let gate = shell_gate(&conn, PID);
+        let translated = crate::access_store::bridges_in_process() - before;
+        assert!(gate.allowed(), "a held grant allows");
+        assert_eq!(translated, 1, "the admission translated the store {translated} times");
     }
 
     /// A link met on an access channel: no pair, no certificate, no proved

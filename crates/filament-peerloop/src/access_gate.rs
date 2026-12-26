@@ -1028,16 +1028,71 @@ fn decide_or_busy(
     ask: &Ask,
     admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
+    decide_over(host, cache, peer, ask, admission, |v| v, |store, local, self_key, peer, now, own| {
+        decide_in_at(store, local, self_key, peer, ask, now, own)
+    })
+}
+
+/// A shell-class admission: the decision, and the accounts it covers when it
+/// allows, from one store snapshot and one translation of it for the engine
+/// ([`decide_with_cover_in_at`]). Deciding and then asking
+/// [`shell_cover_for`] translated the store twice on the daemon's loop for
+/// every open. A busy store is refused as busy, as [`decide_for`] refuses it.
+pub fn shell_decision_for(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+) -> (Verdict, tunlion_access::ShellCover) {
+    let none = || tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    decide_over(host, cache, peer, &use_ask(Verb::Shell), true, |v| (v, none()), |store, local, self_key, peer, now, _| {
+        decide_with_cover_in_at(store, local, self_key, peer, now)
+    })
+    .unwrap_or_else(|StoreBusy| (Verdict::refused(Reason::Busy), none()))
+}
+
+/// [`shell_decision_for`] over a held store. Pure.
+pub fn decide_with_cover_in_at(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> (Verdict, tunlion_access::ShellCover) {
+    access_store::with_bridge_memo(|| {
+        let verdict = decide_in_at(store, local, self_key, peer, &use_ask(Verb::Shell), clock_now, &OwnAddrs::default());
+        let cover = if verdict.allowed {
+            shell_cover_in_at(store, local, self_key, peer, clock_now)
+        } else {
+            tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false }
+        };
+        (verdict, cover)
+    })
+}
+
+/// The one way a daemon picks the store an access question is answered over
+/// (see the comments in the body), and the refusals made before any store is
+/// read; `decide` answers over the store picked, `refused` maps a refusal
+/// made before it.
+#[allow(clippy::type_complexity)]
+fn decide_over<R>(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+    admission: bool,
+    refused: impl Fn(Verdict) -> R,
+    decide: impl FnOnce(&Store, &LocalState, &DeviceKey, &DeviceKey, u64, &OwnAddrs) -> R,
+) -> std::result::Result<R, StoreBusy> {
     #[cfg(test)]
     DECISIONS.with(|n| n.set(n.get() + 1));
-    let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
+    let Some(peer) = peer else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     if locally_refused(host, &peer) {
-        return Ok(Verdict::refused(Reason::Freeze));
+        return Ok(refused(Verdict::refused(Reason::Freeze)));
     }
-    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(Verdict::refused(Reason::NoChain)) };
+    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Ok(Verdict::refused(Reason::NoChain));
+        return Ok(refused(Verdict::refused(Reason::NoChain)));
     }
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
@@ -1064,7 +1119,7 @@ fn decide_or_busy(
         return Err(StoreBusy);
     }
     if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
-        return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
+        return Ok(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
     }
     let snap = if admission && !cache.lock_free(&dir) {
         None
@@ -1072,14 +1127,19 @@ fn decide_or_busy(
         cache.decision_snapshot(&dir)
     };
     if let Some(snap) = snap {
-        return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
+        return Ok(decide(&snap.store, &snap.local, &self_key, &peer, now, &own));
     }
+    let mut decide = Some(decide);
+    let mut answer = None;
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
+        if let Some(decide) = decide.take() {
+            answer = Some(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
+        }
+        Ok(())
     }) {
-        Ok(v) => Ok(v),
+        Ok(()) => Ok(answer.unwrap_or_else(|| refused(Verdict::refused(Reason::NoChain)))),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
-        Err(_) => Ok(Verdict::refused(Reason::NoChain)),
+        Err(_) => Ok(refused(Verdict::refused(Reason::NoChain))),
     }
 }
 
