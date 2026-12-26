@@ -679,11 +679,13 @@ fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
     }
     let Ok(v) = serde_json::from_slice::<Value>(payload) else { return };
     let kind = v["type"].as_str().unwrap_or("");
-    if !(kind.starts_with("exec-") || kind == "l2-close") {
+    // An access-gossip frame too, with its size: what shares the link with a
+    // session's bytes while a burst goes round.
+    if !(kind.starts_with("exec-") || kind == "l2-close" || kind.starts_with("obj-gossip")) {
         return;
     }
     let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-    eprintln!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane}", std::process::id(), v["sid"]);
+    eprintln!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane} len={}", std::process::id(), v["sid"], payload.len());
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -691,11 +693,11 @@ fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
 fn quic_mark(_what: &str, _lane: &str, _payload: &[u8]) {}
 
 /// Test-hooks (`TUNLION_TEST_LATMARK`): marks a keystroke-sized data frame
-/// (at most 512 bytes: an echo carries the terminal's redraw) where QUIC takes it and where the reader hands it on,
+/// (at most 4 KiB: an echo carries the terminal's redraw) where QUIC takes it and where the reader hands it on,
 /// so a keystroke's echo splits into the same parts an exec's frames do.
 #[cfg(feature = "test-hooks")]
 fn quic_mark_data(what: &str, sid: u32, len: usize) {
-    if len > 512 || std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+    if len > 4096 || std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
         return;
     }
     let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
@@ -907,6 +909,7 @@ impl DirectTransport {
         self.write_progressing(&mut s, payload, budget, "body").await?;
         let body_us = t_body_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         drop(s);
+        quic_mark_data("quic-sent-data", sid, payload.len());
         let total_us = t_total_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

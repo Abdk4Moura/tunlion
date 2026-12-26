@@ -243,7 +243,8 @@ exec_budget=$((2 * rtt_int + 50))
 # be waiting on outside the marks: the kernel's IO and CPU pressure stall
 # totals (PSI, microseconds), the CPUs' steal time, and every thread of the
 # daemons and of a running `tunlion` command in uninterruptible sleep (D)
-# with the kernel function it waits in (wchan). l3-sampler.txt; a spike's
+# with the kernel function it waits in (wchan), its system call and the file
+# that call names. l3-sampler.txt; a spike's
 # window then says whether its processes were blocked on the disk, starved,
 # or neither.
 cat >"$WORK/l3-sampler.py" <<'PY'
@@ -279,7 +280,17 @@ while True:
             state = st.rsplit(")", 1)[-1].split()[0]
             if state == "D":
                 comm = read(f"/proc/{pid}/task/{tid}/comm").strip().replace(" ", "_")
-                blocked.append(f"{pid}/{tid}({comm}):{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}")
+                # The call it is in, and the file it names (fsync, write: the
+                # first argument is the descriptor), so a stall names its file.
+                sc = read(f"/proc/{pid}/task/{tid}/syscall").split()
+                what = ""
+                if len(sc) > 1 and sc[0].isdigit():
+                    try:
+                        fd = int(sc[1], 16)
+                        what = f":sys{sc[0]}:{os.path.basename(os.readlink(f'/proc/{pid}/fd/{fd}'))}"
+                    except (OSError, ValueError):
+                        what = f":sys{sc[0]}"
+                blocked.append(f"{pid}/{tid}({comm}):{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}{what}")
     dirty = sum(int(l.split()[1]) for l in read("/proc/meminfo").splitlines() if l.startswith(("Dirty:", "Writeback:")))
     line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} dirty_kb={dirty} D=[{' '.join(sorted(blocked))}]"
     if line != last or blocked:
