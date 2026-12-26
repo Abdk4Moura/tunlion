@@ -8646,9 +8646,12 @@ mod tests {
         assert!(fsyncs() - before >= 1, "an enrolment was accepted before it was durable");
     }
 
-    /// A store that gained only an audit record translates as it did: the
-    /// held translation is used, not a new one made (the verify mode of tests
-    /// checks it against a fresh one of the new store).
+    /// A store that gained only an audit record translates as it did: its
+    /// translation key is unchanged, so the held translation is used, not a
+    /// new one made (the verify mode of tests checks a held translation
+    /// against a fresh one of the new store). Compared by key, not by a count
+    /// of translations: the held translations are the process's, and tests on
+    /// other threads replace them.
     #[test]
     fn an_audit_record_does_not_make_the_store_translate_again() {
         let dir = TempDir::new("translate-history");
@@ -8669,11 +8672,13 @@ mod tests {
         }
         let local = LocalState::default();
         let first = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
-        let before = bridges_in_process();
+        let key = translation_key(ps.store(), Some(&a_dev), &local, 100);
+        let len = ps.store().len();
         ps.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        assert_eq!(ps.store().len(), len + 1, "premise: the record was taken");
         let again = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
         assert_eq!(first, again);
-        assert_eq!(bridges_in_process() - before, 0, "an audit record made the store translate again");
+        assert_eq!(translation_key(ps.store(), Some(&a_dev), &local, 100), key, "an audit record made the store translate again");
     }
 
     /// An object that changes a decision (a removal, a freeze, a revocation)
