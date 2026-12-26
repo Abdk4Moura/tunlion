@@ -259,13 +259,15 @@ while True:
             if not st: continue
             state = st.rsplit(")", 1)[-1].split()[0]
             if state == "D":
-                blocked.append(f"{pid}/{tid}:{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}")
+                comm = read(f"/proc/{pid}/task/{tid}/comm").strip().replace(" ", "_")
+                blocked.append(f"{pid}/{tid}({comm}):{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}")
     line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} D=[{' '.join(sorted(blocked))}]"
     if line != last or blocked:
         out.write(f"{time.time_ns() // 1000} {line}\n")
         last = line
     time.sleep(0.01)
 PY
+echo "## sampler pids: owner=$O_PID m1=$M1_PID m2=$M2_PID"
 python3 "$WORK/l3-sampler.py" "$WORK/l3-sampler.txt" "$O_PID" "$M1_PID" "$M2_PID" &
 sampler_pid=$!
 times=()
