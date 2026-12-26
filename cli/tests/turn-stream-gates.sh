@@ -554,6 +554,18 @@ resume_cell() {
   else bad "$cell: overlap $overlap of $size: the first stream kept sending beside the resumed one" "$cell"; fi
   if [ "$builds" -eq 1 ]; then ok "$cell: one link build (a same-link resume, not a rebuild)"
   else bad "$cell: the CLI built the link $builds times" "$cell"; fi
+  # The browser (controlling) nominates its first working pair and then a
+  # better one, usually with the file already moving; the CLI must move with
+  # it. On 7ad46f091 it kept the first (the browser's TURN-over-TLS relay):
+  # the pair the browser had selected received 0 bytes in 115 of 115 samples
+  # while the file crawled in at 0.6 MB/s over the one it had left.
+  local samples followed
+  samples=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep -c '^\[stats .* st=succeeded .*dc\[tunlion:open\]')
+  followed=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep '^\[stats .* st=succeeded .*dc\[tunlion:open\]' | grep -cv ' tx=[0-9]* rx=0 ')
+  note "stats samples with the file moving: $samples; with bytes on the browser's selected pair: $followed"
+  if [ "$samples" -gt 0 ] && [ $((followed * 2)) -ge "$samples" ]; then
+    ok "$cell: the CLI sent on the pair the browser selected ($followed of $samples samples)"
+  else bad "$cell: the browser's selected pair received nothing in $((samples - followed)) of $samples samples: the CLI sent on a pair the browser had left" "$cell"; fi
 }
 
 # shell_cell CELL FORM: see C10/C11 above.
