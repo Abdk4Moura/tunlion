@@ -251,15 +251,22 @@ pub(crate) async fn grant_cmd(
     yes: bool,
 ) -> Result<()> {
     // What can be checked without any state is checked first: a bad verb or
-    // end is a usage error (exit 2) on any device.
+    // end is a usage error (exit 2) on any device. Only words a shell made of
+    // an unquoted `*` need the store to tell apart, so they wait for it.
     let now = now_utc_secs();
+    let checked = match more.is_empty() {
+        true => Some((parse_grant_verb(&verb)?, grant_until(until.as_deref(), now)?)),
+        false => None,
+    };
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     crate::access_target::set_group_labels(ps.store());
     let (from, verb) = rule_words(from, verb, more, on.as_deref(), crate::access_target::file_here, |w| known_word(ps.store(), w))?;
-    let verb = parse_grant_verb(&verb)?;
-    let until = grant_until(until.as_deref(), now)?;
+    let (verb, until) = match checked {
+        Some(c) => c,
+        None => (parse_grant_verb(&verb)?, grant_until(until.as_deref(), now)?),
+    };
     let (accounts_spec, on_target) = split_on(on.as_deref());
     let words = crate::access_target::Words::of(ps.store());
     let from_g = crate::access_target::parse_who(&from, ps.store(), &words)?;
@@ -626,6 +633,10 @@ pub(crate) async fn never_cmd(
     json_out: bool,
     yes: bool,
 ) -> Result<()> {
+    // A bad verb is a usage error (exit 2) on any device, before any state.
+    if more.is_empty() {
+        parse_use_verb(&verb)?;
+    }
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
@@ -693,6 +704,27 @@ pub(crate) async fn never_cmd(
 
 #[cfg(test)]
 mod tests {
+    /// A bad verb or end is a usage error (exit 2) on any device, before any
+    /// state: a fresh config directory with no identity and no access store
+    /// still says "unknown verb", never "run setup first".
+    #[tokio::test]
+    async fn a_bad_verb_is_a_usage_error_before_any_state() {
+        let _cfg = crate::tests::scratch_config_dir("grant-verb-first");
+        let auth = crate::cli_def::OwnerAuthArgs::default();
+        let e = grant_cmd("g22peer".into(), "nosuchcap".into(), vec![], None, None, false, auth.clone(), true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), crate::exit_codes::ExitKind::Usage, "{e}");
+        assert!(e.to_string().contains("unknown verb 'nosuchcap'"), "{e}");
+        let e = grant_cmd("g22peer".into(), "shell".into(), vec![], None, Some("soon".into()), false, auth.clone(), true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), crate::exit_codes::ExitKind::Usage, "{e}");
+        let e = never_cmd("g22peer".into(), "nosuchcap".into(), vec![], None, false, false, auth, true, true).await.unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), crate::exit_codes::ExitKind::Usage, "{e}");
+        assert!(e.to_string().contains("unknown verb"), "{e}");
+    }
+
     use super::*;
     use tunlion_objects::PublicKey;
 
