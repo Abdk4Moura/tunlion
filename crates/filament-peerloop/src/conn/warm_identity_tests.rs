@@ -12057,3 +12057,72 @@ async fn a_superseded_link_that_stops_answering_is_retired_though_a_session_ride
     assert!(!conn.links.contains_key("old-3"));
     assert!(conn.links.contains_key("new-3"), "the replacement stays");
 }
+
+/// Owner decision 1: a CLI peer's session ends only when it is closed, cut
+/// or superseded by a proof, never because the peer's signaling socket came
+/// back under a new sid. At 64 kbit/s under a 2 MB exec (slow-link gate
+/// direct S2) the session missed heartbeats behind its bulk (Suspect, a
+/// transfer in flight) when the peer's address changed; the same device's
+/// new sid superseded it as Replaced, its transport closed, and the warm exec
+/// on it died ("the link's liveness verdict is down"). The session stays,
+/// whatever its verdict, and nothing is built for the new sid.
+#[tokio::test]
+async fn a_signaling_reconnect_never_replaces_a_session() {
+    for answering in [true, false] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let session_t: Arc<dyn Transport> = session.clone();
+        let mut l = linked_direct("sid-old", "m2", "uid-m2", session_t.clone());
+        l.expected_secret = Some(("m2".into(), "s-m2".into()));
+        conn.links.insert("sid-old".into(), l);
+        if answering {
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
+        }
+        conn.resil.in_flight_since.insert("sid-old".into(), Instant::now());
+        conn.maybe_adopt(&json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }), true).await.unwrap();
+        assert!(
+            conn.links.get("sid-old").and_then(|l| l.transport.as_ref()).is_some_and(|t| Arc::ptr_eq(t, &session_t)),
+            "answering={answering}: the session was replaced by the peer's new sid"
+        );
+        assert!(!session.is_dead(), "answering={answering}: the session was closed");
+        assert!(!conn.links.contains_key("sid-new"), "answering={answering}: a link was built beside the session");
+    }
+}
+
+/// Owner decision 7: a probe that finds only a relay path is never an
+/// upgrade. On the link model a probe meant to find a direct path could win
+/// over the relay, and its winner was adopted as an "upgrade" beside the
+/// relayed link that already carried the session: both ends switched and
+/// handed the warm send over at once, the handoff's ask was never answered,
+/// and the send died (relay-quic gate R5, rc 6). A link holding a session is
+/// never probed (`path_probe_binding`), and a probe winner that lands while
+/// the link has a transport, whatever its route, is closed: no switch, no
+/// handoff, the session's transport is untouched.
+#[tokio::test]
+async fn a_probe_that_finds_only_a_relay_path_is_never_an_upgrade() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-relay-session";
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let session_t: Arc<dyn Transport> = session.clone();
+    let mut l = relay_link(pid, "peer", "peer", session_t.clone());
+    l.expected_secret = Some(("peer".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+    let before = conn.links[pid].transport_id;
+    assert!(conn.path_probe_binding(pid).is_none(), "a link holding a session is probed");
+    conn.tick_path_prober().await;
+    assert!(!conn.direct_pending.contains_key(pid), "a probe beside the session");
+    // A probe's winner over the relay, landing anyway (a probe armed before
+    // the session came up): closed, never adopted.
+    let winner = Rec::with_attempt("relay-winner", &log, net::AttemptId::next());
+    conn.stash_promote_standby(pid, winner.clone(), "relay via tunlion");
+    assert!(winner.is_dead(), "the relay-only probe winner was kept");
+    assert!(conn.promote.entries.is_empty(), "a switch was started");
+    assert_eq!(conn.links[pid].transport_id, before, "the session's transport was replaced");
+    assert!(conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)));
+    assert!(!session.is_dead(), "the session was closed");
+}

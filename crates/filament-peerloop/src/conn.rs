@@ -2526,6 +2526,14 @@ impl Conn {
         if l.transport.is_none() {
             return false;
         }
+        // A CLI peer's session ends only by `session_end` (closed, cut, or
+        // superseded by a proof of the device), never by its verdict: a
+        // signaling reconnect under a new sid is not one, however slow or
+        // silent the session is (owner decision 1). Replaced here, it closed
+        // under a warm exec at 64 kbit/s (slow-link gate direct S2).
+        if self.live_link_kind(pid) == Some(crate::resilience::LinkKind::Session) {
+            return true;
+        }
         // The registry's verdict, and nothing read off the transport here: Up
         // means the peer's daemon answered a heartbeat within the window, and
         // a transport that is closed, dead or half-closed is never Up.

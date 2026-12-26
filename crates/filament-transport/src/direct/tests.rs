@@ -2785,3 +2785,24 @@ fn release_bound_is_the_grace_plus_three_ptos() {
     assert_eq!(DROP_CLOSE_GRACE, ms(2000));
     assert_eq!(INITIAL_RTT, ms(333));
 }
+
+/// A close of an L2 stream this end never wrote data on (a refusal of the
+/// peer's open, "too many streams") rides the control stream: there is no
+/// data of it for the close to overtake. Opening a data stream only to carry
+/// it waited for the peer's stream credit, on the daemon's loop when the
+/// refusal was sent from there (slow-link gate failover at 64 kbit/s: the
+/// loop stalled 120 s and the daemon exited under a warm exec). A pty-close
+/// of a session whose input was never written rides it too.
+#[test]
+fn a_close_of_a_stream_this_end_never_wrote_rides_the_control_stream() {
+    let mut d = DataStreams::default();
+    let refusal = serde_json::json!({ "type": "l2-close", "sid": 7, "err": "too many streams" });
+    assert_eq!(d.follows(&refusal), None, "a refusal opened a data stream of its own");
+    assert_eq!(d.follows(&serde_json::json!({ "type": "exec-close", "sid": 9 })), None);
+    assert_eq!(d.follows(&serde_json::json!({ "type": "pty-open", "session": "s1", "sid": 11 })), None);
+    assert_eq!(
+        d.follows(&serde_json::json!({ "type": "pty-close", "session": "s1" })),
+        None,
+        "a pty-close with no input written opened a data stream"
+    );
+}
