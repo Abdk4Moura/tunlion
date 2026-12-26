@@ -105,6 +105,60 @@ fn a_digest_readoption_holds_the_peers_it_dials() {
     assert!(held.intercept(Ev::PeerLeft(json!({ "id": "b" })), false).is_some());
 }
 
+fn keystroke(pid: &str) -> Ev {
+    Ev::Sourced {
+        pid: pid.into(),
+        source: filament_transport::net::SourceId::next(),
+        inner: Box::new(Ev::Chunk(pid.into(), 7, None, bytes::Bytes::from_static(b"x"))),
+    }
+}
+
+/// A keystroke typed into a peer's open shell while the peer's announcement
+/// waits for a store read is handled now: a session's bytes do not depend on
+/// the read, and an announcement opens no session. (Behind the disk, a
+/// re-announcement held every keystroke of the peer's shells for the read.)
+#[test]
+fn a_keystroke_does_not_wait_behind_a_held_announcement() {
+    let mut held = held_reads::HeldReads::default();
+    assert!(held.intercept(known("a", 1), false).is_none());
+    assert!(held.intercept(Ev::Signal(json!({ "from": "a" })), false).is_none(), "signaling still waits");
+    assert!(held.intercept(keystroke("a"), false).is_some(), "the keystroke waited for the read");
+}
+
+/// Behind a held link event (a file offer, a new link) a data frame still
+/// waits, and so does every later frame: a session's bytes follow what
+/// opened it.
+#[test]
+fn a_data_frame_waits_behind_a_held_link_event() {
+    let mut held = held_reads::HeldReads::default();
+    let offer = Ev::Sourced {
+        pid: "a".into(),
+        source: filament_transport::net::SourceId::next(),
+        inner: Box::new(Ev::Control("a".into(), json!({ "type": "file-offer", "sid": 7 }))),
+    };
+    assert!(held.intercept(offer, false).is_none(), "a file offer waits for its read");
+    assert!(held.intercept(keystroke("a"), false).is_none(), "its bytes wait behind it");
+    assert!(held.intercept(keystroke("b"), false).is_some(), "another peer's do not");
+}
+
+/// The decision itself: only a link's data frame is let past, and only past
+/// an event that is not a link's.
+#[test]
+fn which_events_a_held_read_gates() {
+    let data = keystroke("a");
+    for (h, gated) in [
+        (known("a", 1), false),
+        (Ev::KnownPeerLeft(json!({ "id": "a" })), false),
+        (Ev::Signal(json!({ "from": "a" })), false),
+        (Ev::Synced(json!({ held_reads::DIGEST_ADOPT: [{ "id": "a" }] })), false),
+        (keystroke("a"), true),
+        (Ev::Control("a".into(), json!({ "type": "exec-open" })), true),
+    ] {
+        assert_eq!(held_reads::waits_behind(&h, &data), gated, "{}", h.kind());
+        assert!(held_reads::waits_behind(&h, &Ev::Signal(json!({ "from": "a" }))), "non-data always waits: {}", h.kind());
+    }
+}
+
 // ---- reads are tied to the requests that queued them ----
 
 fn view_n(n: usize) -> Arc<crate::conn::StoreView> {
@@ -635,12 +689,17 @@ fn a_peers_held_backlog_is_bounded_by_count() {
 }
 
 /// The same bound in bytes: chunks held behind a read that does not come
-/// back.
+/// back (behind a file offer, a link event: a data frame waits behind those).
 #[test]
 fn a_peers_held_backlog_is_bounded_by_bytes() {
     let mut seqs = held_reads::ReadSeqs::default();
     let mut held = held_reads::HeldReads::default();
-    assert!(held.intercept(known("a", 1), false).is_none());
+    let offer = Ev::Sourced {
+        pid: "a".into(),
+        source: filament_transport::net::SourceId::next(),
+        inner: Box::new(Ev::Control("a".into(), json!({ "type": "file-offer", "sid": 1 }))),
+    };
+    assert!(held.intercept(offer, false).is_none());
     let _r = held.start_read(&mut seqs).expect("a read");
     let mib = bytes::Bytes::from(vec![0u8; 1024 * 1024]);
     for _ in 0..held_reads::PEER_HELD_BYTES / (1024 * 1024) {

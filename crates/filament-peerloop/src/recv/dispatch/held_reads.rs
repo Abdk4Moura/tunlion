@@ -20,7 +20,14 @@
 //! Every later event about a peer that has an event waiting here (its
 //! signaling, and its links' events: a dial it made meanwhile, their frames)
 //! waits behind it, so a peer's events are still handled in the order they
-//! arrived. A link event is held before it is staged, and staged when it is
+//! arrived. One exception, decided in one place (`waits_behind`): a data
+//! frame of a link (a session's bytes: a keystroke, an exec's output) waits
+//! only behind its peer's held LINK events. Its meaning does not depend on a
+//! read of the store, and a peer's announcement or signaling held for a read
+//! opens and orders no session, so a shell's keystrokes never wait for the
+//! disk behind a re-announcement. Behind a held link event (a file offer, a
+//! new link, a frame held before it) it waits as before, so a session's
+//! bytes still follow what opened it. A link event is held before it is staged, and staged when it is
 //! handed back, so the source checks run against the links as they are then.
 //!
 //! Each read carries the sequence number it was queued with (`ReadSeq`), and
@@ -346,6 +353,32 @@ fn signal_pid(ev: &Ev) -> Option<&str> {
     }
 }
 
+/// A data frame of a link: a session's bytes (a keystroke, an exec's
+/// output), as a link delivers it (`Sourced`) or untagged.
+pub(super) fn is_link_data(ev: &Ev) -> bool {
+    match ev {
+        Ev::Sourced { inner, .. } => matches!(inner.as_ref(), Ev::Chunk(..)),
+        Ev::Chunk(..) => true,
+        _ => false,
+    }
+}
+
+/// Whether `later`, an event about the same peer as `held`, waits behind it.
+/// The one decision of which events a held read gates beside its own: every
+/// later event of the peer waits (its order is kept), except a link's data
+/// frame behind an event that is not a link's (an announcement, signaling,
+/// a digest's re-adoption). Those open no session and order none of its
+/// bytes; the frame's meaning does not depend on the read.
+pub(super) fn waits_behind(held: &Ev, later: &Ev) -> bool {
+    if !is_link_data(later) {
+        return true;
+    }
+    !matches!(
+        held,
+        Ev::KnownPeer(_) | Ev::KnownPeerLeft(_) | Ev::PeerLeft(_) | Ev::PeerJoined(_) | Ev::Signal(_) | Ev::Synced(_)
+    )
+}
+
 /// Is `ev` (held) about `pid`? A digest's re-adoption is about each peer it
 /// would dial.
 fn mentions(ev: &Ev, pid: &str) -> bool {
@@ -394,12 +427,12 @@ impl HeldReads {
         std::mem::take(&mut self.overflowed)
     }
 
-    fn holds_pid(&self, pid: &str) -> bool {
+    /// Every event held now: waiting, in a read, or ready to hand back.
+    fn held(&self) -> impl Iterator<Item = &Ev> {
         self.waiting
             .iter()
             .chain(self.inflight.iter().flat_map(|(_, evs)| evs.iter()))
             .chain(self.ready.iter().map(|(_, e, _)| e))
-            .any(|e| mentions(e, pid))
     }
 
     /// Hold `ev` until a store read queued after it is applied, when it needs
@@ -412,7 +445,7 @@ impl HeldReads {
         }
         // A digest from the server is never held for its own sake.
         let needs = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..)) || is_file_offer(&ev);
-        let behind = signal_pid(&ev).is_some_and(|p| self.holds_pid(p));
+        let behind = signal_pid(&ev).is_some_and(|p| self.held().any(|h| mentions(h, p) && waits_behind(h, &ev)));
         if !(needs || behind) {
             return Some(ev);
         }
