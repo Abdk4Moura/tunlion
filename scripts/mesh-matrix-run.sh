@@ -14,7 +14,7 @@ case "$mode" in
             run proofs.rulebook.gate_remove_refuses --mesh netns --service "$service" --tunlion "$PWD/bin/tunlion" --backend-py "$MESH_PY" --backend-dir "$PWD/backend" \
               | tee "mesh-out/remove-refuses-$lane.txt"; [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1 ;;
   fuzz) run proofs.rulebook.fuzz "${args[@]}" --seqs "${SEQS_PER_SHARD:-20}" --len "${RULEBOOK_LEN:-8}" \
-          --seed "$((shard * 1000 + $(date +%s) % 1000))" --lane "$lane" --out "mesh-out/fuzz-$lane-$shard.json"; rc=$? ;;
+          --seed "${FUZZ_SEED:-$((shard * 1000 + $(date +%s) % 1000))}" --lane "$lane" --out "mesh-out/fuzz-$lane-$shard.json"; rc=$? ;;
 esac
 sudo chown -R "$(id -u):$(id -g)" mesh-out
 exit $rc
