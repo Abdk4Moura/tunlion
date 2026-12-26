@@ -555,18 +555,18 @@ impl Session {
         let transport = self.mux.as_ref().map(|mux| mux.transport());
         let connected = end_link_connected(conn.link_liveness(pid));
         let step = self.end_exchange.poll(std::time::Instant::now(), connected);
-        let mut failed = false;
+        let deadline = self.end_exchange.deadline();
+        let mut unsent = None;
         for message in step.messages {
-            let Some(transport) = &transport else { failed = true; break; };
             let frame = json!({"type":message.wire(),"v":1,"id":self.binding.offer_id});
-            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), transport.send_control(&frame)).await, Ok(Ok(()))) {
-                failed = true;
-                break;
-            }
+            let sent = send_end_frame(transport.as_ref(), &frame, deadline).await;
+            if sent != EndSend::Sent { unsent = Some(sent); break; }
         }
-        let outcome = step.outcome.or_else(|| if failed {
-            self.end_exchange.poll(std::time::Instant::now(), false).outcome
-        } else { None });
+        let failed = unsent.is_some();
+        // Late: the deadline has passed, so the exchange times out. Closed: the link is gone.
+        let outcome = step.outcome.or_else(|| unsent.and_then(|sent| {
+            self.end_exchange.poll(std::time::Instant::now(), connected && sent != EndSend::Closed).outcome
+        }));
         let Some(outcome) = outcome else { return false; };
         if !failed {
             if let Some(mux) = &self.mux { drain_final_control(mux).await; }
@@ -596,10 +596,77 @@ fn end_link_connected(verdict: filament_peerloop::link_manager::liveness::Livene
     verdict.usable_for_continuity()
 }
 
+/// What became of one end-exchange frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndSend {
+    Sent,
+    /// Still pending at the exchange's deadline: the exchange times out.
+    Late,
+    /// The transport refused it: the link is gone.
+    Closed,
+}
+
+/// Send one end-exchange frame. How long a send takes says nothing about the
+/// link: a busy box can take seconds, and calling that a disconnect threw away
+/// a receipt on its way. So a slow send waits, up to the exchange's own
+/// deadline, and only the transport refusing the frame (or having none) is
+/// Closed. Whether the peer is gone is the link's state, never a send's latency.
+async fn send_end_frame(transport: Option<&Arc<dyn filament_transport::net::Transport>>, frame: &Value,
+    deadline: Option<std::time::Instant>) -> EndSend {
+    let Some(transport) = transport else { return EndSend::Closed; };
+    let send = transport.send_control(frame);
+    let sent = match deadline {
+        Some(deadline) => tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), send).await,
+        None => Ok(send.await),
+    };
+    match sent {
+        Ok(Ok(())) => EndSend::Sent,
+        Ok(Err(_)) => EndSend::Closed,
+        Err(_) => EndSend::Late,
+    }
+}
+
 #[cfg(test)]
 mod end_link_tests {
-    use super::end_link_connected;
+    use super::{EndSend, end_link_connected, send_end_frame};
     use filament_peerloop::link_manager::liveness::Liveness;
+    use filament_transport::net::Transport;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A control lane that takes `delay` per send, or refuses it (closed).
+    struct Lane { delay: Duration, closed: bool }
+    #[async_trait::async_trait]
+    impl Transport for Lane {
+        async fn send_control(&self, _msg: &Value) -> anyhow::Result<()> {
+            if self.closed { anyhow::bail!("transport closed"); }
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        async fn flush(&self) -> anyhow::Result<()> { Ok(()) }
+        fn max_payload(&self) -> usize { 64 * 1024 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+    fn lane(delay_ms: u64, closed: bool) -> Arc<dyn Transport> { Arc::new(Lane { delay: Duration::from_millis(delay_ms), closed }) }
+
+    #[tokio::test]
+    async fn a_slow_end_send_waits_within_the_exchange_and_only_a_closed_link_is_a_disconnect() {
+        let frame = json!({"type":"access-end","v":1,"id":"x"});
+        let budget = Some(Instant::now() + Duration::from_secs(5));
+        // A busy box: the send takes longer than a second, well inside the budget.
+        assert_eq!(send_end_frame(Some(&lane(1_500, false)), &frame, budget).await, EndSend::Sent, "a slow send is not a disconnect");
+        // The transport refusing the frame is the link's own state.
+        assert_eq!(send_end_frame(Some(&lane(0, true)), &frame, budget).await, EndSend::Closed);
+        assert_eq!(send_end_frame(None, &frame, budget).await, EndSend::Closed);
+        // A send still pending at the exchange's deadline stops there, and is
+        // late (the exchange times out), not a disconnect.
+        let started = Instant::now();
+        let near = Some(started + Duration::from_millis(300));
+        assert_eq!(send_end_frame(Some(&lane(10_000, false)), &frame, near).await, EndSend::Late);
+        assert!(started.elapsed() < Duration::from_secs(2), "the wait is bounded by the exchange deadline");
+    }
 
     #[test]
     fn a_suspect_link_still_carries_the_end_exchange_and_only_down_ends_it() {
