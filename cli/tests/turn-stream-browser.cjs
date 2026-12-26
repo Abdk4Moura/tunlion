@@ -21,7 +21,8 @@
 // TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
 // TSG_STATS=1          once a second, each live link's ICE state from getStats():
 //                      the selected pair (its candidates and bytes each way,
-//                      consent requests and responses) and every data
+//                      consent requests and responses, the pair's current
+//                      round trip as rttMs) and every data
 //                      channel's bytes and bufferedAmount, as "[stats ...]"
 //                      lines, so a stall names the layer that stopped.
 const { chromium } = require('playwright');
@@ -90,7 +91,8 @@ async function serveDist(context, origin, dist) {
           if (sel) {
             s += ` pair=${c(by.get(sel.localCandidateId))}>${c(by.get(sel.remoteCandidateId))} st=${sel.state}`
               + ` tx=${sel.bytesSent} rx=${sel.bytesReceived} rxAgeMs=${sel.lastPacketReceivedTimestamp ? Math.round(Date.now() - sel.lastPacketReceivedTimestamp) : '-'}`
-              + ` req=${sel.requestsSent}/${sel.responsesReceived} inreq=${sel.requestsReceived}/${sel.responsesSent} consent=${sel.consentRequestsSent ?? '-'}`;
+              + ` req=${sel.requestsSent}/${sel.responsesReceived} inreq=${sel.requestsReceived}/${sel.responsesSent} consent=${sel.consentRequestsSent ?? '-'}`
+              + ` rttMs=${typeof sel.currentRoundTripTime === 'number' ? Math.round(sel.currentRoundTripTime * 1000) : '-'}`;
           } else s += ' pair=none';
           rep.forEach((r) => {
             if (r.type === 'data-channel') s += ` dc[${r.label}:${r.state}]=tx${r.bytesSent}/rx${r.bytesReceived}`;
