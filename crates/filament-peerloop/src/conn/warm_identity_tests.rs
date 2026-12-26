@@ -12002,17 +12002,24 @@ async fn a_link_carrying_a_fleet_binding_gets_no_dial_beside_it() {
 }
 
 /// Owner decision 1: a CLI peer's session ends only when it is closed, cut
-/// or superseded by a proof, never because the peer's signaling socket came
-/// back under a new sid. At 64 kbit/s under a 2 MB exec (slow-link gate
-/// direct S2) the session missed heartbeats behind its bulk (Suspect, a
-/// transfer in flight) when the peer's address changed; the same device's
-/// new sid superseded it as Replaced, its transport closed, and the warm exec
-/// on it died ("the link's liveness verdict is down"). The session stays,
-/// whatever its verdict, and nothing is built for the new sid.
+/// or superseded by a proof of the device. At 64 kbit/s under a 2 MB warm
+/// exec (slow-link gate direct S2) the session missed heartbeats behind its
+/// bulk when the peer's signaling came back under a new sid, and the
+/// same-device reconnect rule closed it as Replaced: the exec on it died.
+/// Kept instead as the device's link while its peer had restarted (gates.sh
+/// 14b), a send waited on the dead session and gave up. So a session the
+/// peer still answers on stays the device's link and nothing is dialled; one
+/// it does not answer on stays open (what rides it finishes there) while the
+/// new sid is dialled and takes the send, and its proof supersedes the old.
 #[tokio::test]
-async fn a_signaling_reconnect_never_replaces_a_session() {
+async fn a_signaling_reconnect_never_closes_a_session() {
     for answering in [true, false] {
-        let (mut conn, _far, _rx) = test_conn().await;
+        let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+            devices: vec![("m2".into(), "s-m2".into())],
+            ..TestHost::default()
+        }))
+        .await;
+        conn.direct_ok = true;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let session = Rec::new("session", &log);
         session.durable.store(true, Ordering::Relaxed);
@@ -12020,18 +12027,28 @@ async fn a_signaling_reconnect_never_replaces_a_session() {
         let mut l = linked_direct("sid-old", "m2", "uid-m2", session_t.clone());
         l.expected_secret = Some(("m2".into(), "s-m2".into()));
         conn.links.insert("sid-old".into(), l);
+        conn.active = Some("sid-old".into());
         if answering {
             conn.observe_heartbeats();
             conn.observe_heartbeats();
+        } else {
+            // Silent with a transfer in flight: the S2 and 14b shape.
+            conn.resil.in_flight_since.insert("sid-old".into(), Instant::now());
         }
-        conn.resil.in_flight_since.insert("sid-old".into(), Instant::now());
         conn.maybe_adopt(&json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }), true).await.unwrap();
         assert!(
             conn.links.get("sid-old").and_then(|l| l.transport.as_ref()).is_some_and(|t| Arc::ptr_eq(t, &session_t)),
-            "answering={answering}: the session was replaced by the peer's new sid"
+            "answering={answering}: the session was closed by the peer's new sid"
         );
         assert!(!session.is_dead(), "answering={answering}: the session was closed");
-        assert!(!conn.links.contains_key("sid-new"), "answering={answering}: a link was built beside the session");
+        if answering {
+            assert!(!conn.direct_pending.contains_key("sid-new"), "a dial beside a session the peer answers on");
+            assert!(conn.is_active("sid-old") && !conn.builds.pending_active.contains("sid-new"), "the send moved off a session the peer answers on");
+        } else {
+            assert!(conn.direct_pending.contains_key("sid-new"), "the new sid of a silent session's device was not dialled");
+            assert!(conn.builds.pending_active.contains("sid-new"), "the send stayed on a session its peer does not answer on");
+        }
+        assert!(!conn.links.get("sid-new").is_some_and(|l| l.direct_route == "webrtc"), "a WebRTC link toward a known device");
     }
 }
 

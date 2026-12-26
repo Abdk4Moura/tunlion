@@ -186,6 +186,28 @@ mod remember_wait_tests {
 /// The error for a stall ladder that ran out on the active link: once a
 /// channel was up, the receiver is unreachable after the time the link has
 /// been down (`send_liveness::ladder_exhausted_message`).
+/// The link that takes over the send's target: another live link to the
+/// same known device (its pair channel). `answering` is how the successor
+/// must read: a live transport when the active one ended, and an answering
+/// peer when the active one only stopped answering, as a restarted daemon's
+/// session does (owner decision 1: a session never idles out, so the old one
+/// is superseded by the device's new session, not waited out).
+fn successor_link(
+    conn: &Conn,
+    channel: &str,
+    answering: impl Fn(&str) -> bool,
+) -> Option<(String, std::sync::Arc<dyn filament_transport::net::Transport>)> {
+    conn.links
+        .iter()
+        .filter(|(pid, _)| conn.active.as_deref() != Some(pid.as_str()))
+        .find(|(pid, l)| {
+            l.expected_secret.as_ref().is_some_and(|(_, s)| channel_of(s) == channel)
+                && l.transport.as_ref().is_some_and(|t| !Conn::transport_severed(t.as_ref()))
+                && answering(pid)
+        })
+        .and_then(|(pid, l)| l.transport.clone().map(|t| (pid.clone(), t)))
+}
+
 fn ladder_exhausted(established: bool, link_down_since: Option<Instant>, by_code: bool) -> String {
     let down = established.then(|| link_down_since.map_or(0, |t| t.elapsed().as_secs()));
     crate::send_liveness::ladder_exhausted_message(down, MAX_ATTEMPTS, by_code)
@@ -577,6 +599,8 @@ pub(crate) async fn send_cmd(
     let send_present =
         crate::send_progress::send_screen(crate::host_impl::cli_screen(), exit_codes::json_mode());
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+    // The link a supersession last handed the send to (`successor_link`).
+    let mut superseded_to: Option<String> = None;
     // Local discovery (docs/protocol/local-discovery.md): a send to a paired
     // device dials its remembered addresses at once, beside signaling, and
     // does not give up when the server is unreachable.
@@ -1395,6 +1419,26 @@ pub(crate) async fn send_cmd(
         // (LINK_UP_CONFIRM), and a receiver that keepalives but has been silent
         // for the whole window counts as down.
         conn.observe_heartbeats();
+        // The device came back on a new session while the target's session
+        // stopped answering (a restarted daemon): that session supersedes it
+        // now and takes the send (offers with resume, a fresh delivery-ack
+        // wait), as it would once the old one ended. A session never idles
+        // out (owner decision 1), so waiting for the old one to end held the
+        // send past its rejoin window (gates.sh 14b daemon-restart).
+        if let (Some((_, secret)), Some(active)) = (&known_target, conn.active.clone()) {
+            if !conn.link_answers(&active) {
+                let channel = channel_of(secret);
+                if let Some((next, t)) = successor_link(&conn, &channel, |pid| conn.link_answers(pid)) {
+                    if superseded_to.as_deref() != Some(next.as_str()) {
+                        ui::debug(&format!(
+                            "  {next} answers for the same device while {active} does not; the send moves there"
+                        ));
+                        superseded_to = Some(next.clone());
+                        let _ = tx.send(Ev::sourced_channel_ready(next, t));
+                    }
+                }
+            }
+        }
         let down_window = crate::send_liveness::link_down_window(
             conn.rejoin.rejoin_window,
             conn.rejoin.waiting_rejoin.is_some(),
@@ -3888,22 +3932,11 @@ pub(crate) async fn send_cmd(
                         .and_then(|a| conn.transport_of(a))
                         .is_none_or(|t| Conn::transport_severed(t.as_ref()));
                     let successor = if active_dead {
-                        conn.links
-                            .iter()
-                            .filter(|(pid, _)| conn.active.as_deref() != Some(pid.as_str()))
-                            .find(|(_, l)| {
-                                l.expected_secret
-                                    .as_ref()
-                                    .is_some_and(|(_, s)| channel_of(s) == channel)
-                                    && l.transport.as_ref().is_some_and(|t| {
-                                        !Conn::transport_severed(t.as_ref())
-                                    })
-                            })
-                            .map(|(pid, l)| (pid.clone(), l.transport.clone()))
+                        successor_link(&conn, &channel, |_| true)
                     } else {
                         None
                     };
-                    if let Some((next, Some(t))) = successor {
+                    if let Some((next, t)) = successor {
                         ui::debug(&format!(
                             "  {next} is a live link to the same device; resuming there"
                         ));

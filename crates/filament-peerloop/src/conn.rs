@@ -2526,14 +2526,6 @@ impl Conn {
         if l.transport.is_none() {
             return false;
         }
-        // A CLI peer's session ends only by `session_end` (closed, cut, or
-        // superseded by a proof of the device), never by its verdict: a
-        // signaling reconnect under a new sid is not one, however slow or
-        // silent the session is (owner decision 1). Replaced here, it closed
-        // under a warm exec at 64 kbit/s (slow-link gate direct S2).
-        if self.live_link_kind(pid) == Some(crate::resilience::LinkKind::Session) {
-            return true;
-        }
         // The registry's verdict, and nothing read off the transport here: Up
         // means the peer's daemon answered a heartbeat within the window, and
         // a transport that is closed, dead or half-closed is never Up.
@@ -2874,6 +2866,30 @@ impl Conn {
                 // old sid keeps serving and no link is created for the new sid.
                 self.log.debug(&format!("{name} reconnected, keeping active link"));
                 return Ok(self.is_active(&old_sid));
+            }
+            // A CLI peer's session ends only when a new session proves the
+            // device (owner decision 1, `Superseded`), never on a verdict: the
+            // same device under a new sid is dialled now, and its proof
+            // supersedes the old session, which keeps the sessions already
+            // riding it until they end (`retire_quiet_superseded`). Closed here
+            // as Replaced, it cut a warm exec at 64 kbit/s (slow-link gate
+            // direct S2); kept here as the device's link, a send waited on a
+            // restarted daemon's dead session (gates.sh 14b daemon-restart).
+            if self.live_link_kind(&old_sid) == Some(crate::resilience::LinkKind::Session) {
+                self.log.debug(&format!(
+                    "{name} reconnected under a new sid; dialling it, its proof supersedes the session on {old_sid}"
+                ));
+                let was_active = self.is_active(&old_sid);
+                let secret = self.links.get(&old_sid).and_then(|l| l.expected_secret.clone());
+                if was_active {
+                    self.note_active(&peer_id);
+                }
+                if let Some((name, secret)) = secret {
+                    self.note_binding(&peer_id, (name, secret.clone()));
+                    self.start_direct(&peer_id, &secret).await;
+                }
+                self.establish_as(v.clone(), None).await?;
+                return Ok(self.is_active(&peer_id));
             }
             self.log.debug(&format!("{name} reconnected, superseding old link"));
             let was_active = self.is_active(&old_sid);
