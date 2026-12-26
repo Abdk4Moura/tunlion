@@ -1762,6 +1762,35 @@ impl UdpSocket {
     }
 }
 
+/// Direct-flap gate hook (test-only): `TUNLION_TEST_DIRECT_PATH_FLAP_MS=N`
+/// makes every direct path of this process carry for N ms, then swallow
+/// everything sent on it for N ms, and so on (a carrier NAT that keeps
+/// losing the path), until `TUNLION_TEST_DIRECT_DIE_UNTIL_MS=M` ms of uptime,
+/// when the network heals. A path event under the session: the connection
+/// is never closed by it. Each change is logged once, for the gate.
+#[cfg(feature = "test-hooks")]
+fn test_direct_path_down() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CONF: std::sync::OnceLock<Option<(u64, Option<u64>, std::time::Instant)>> = std::sync::OnceLock::new();
+    static LAST: AtomicU8 = AtomicU8::new(2);
+    let Some((flap, until, start)) = *CONF.get_or_init(|| {
+        let flap = std::env::var("TUNLION_TEST_DIRECT_PATH_FLAP_MS").ok()?.parse::<u64>().ok().filter(|n| *n > 0)?;
+        let until = std::env::var("TUNLION_TEST_DIRECT_DIE_UNTIL_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        Some((flap, until, std::time::Instant::now()))
+    }) else {
+        return false;
+    };
+    let t = start.elapsed().as_millis() as u64;
+    let down = until.is_none_or(|u| t < u) && (t / flap) % 2 == 1;
+    if LAST.swap(down as u8, Ordering::Relaxed) != down as u8 {
+        eprintln!(
+            "[test] direct path {} at {t} ms (TUNLION_TEST_DIRECT_PATH_FLAP_MS)",
+            if down { "down" } else { "up" }
+        );
+    }
+    down
+}
+
 impl AsyncUdpSocket for UdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Poller(self))
@@ -1771,6 +1800,11 @@ impl AsyncUdpSocket for UdpSocket {
     /// except one from a pinned source the host no longer has, which the
     /// routed source carries instead.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if test_direct_path_down() {
+            // The path-flap hook: the direct path swallows what is sent.
+            return Ok(());
+        }
         let t = Transmit { src_ip: self.send_source(transmit.src_ip), ..*transmit };
         self.io.try_io(Interest::WRITABLE, || match self.state.try_send((&self.io).into(), &t) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
