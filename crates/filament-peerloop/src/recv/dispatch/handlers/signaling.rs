@@ -886,6 +886,11 @@ impl RecvLoop<'_> {
         // Apply it here, in the same ordered signal path as the offer,
         // so the direct-QUIC wait is cancelled and the WebRTC responder
         // is built immediately instead of after DIRECT_BUDGET.
+        // A session's path announce that no path of it could carry.
+        if data["type"].as_str() == Some("path-announce") {
+            conn.on_path_announce(&from, &data);
+            return Ok(Step::NextPass);
+        }
         if data["type"].as_str() == Some("transport-hint") {
             conn.accept_transport_hint(&from, &data).await;
             return Ok(Step::NextPass);

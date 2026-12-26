@@ -46,6 +46,7 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+mod path_announce;
 mod path_prober;
 pub(crate) use heartbeat::VerdictBoard;
 mod promote;

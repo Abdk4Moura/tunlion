@@ -1044,6 +1044,26 @@
         }
       ]
     },
+    "path_announce_signaling": {
+      "says": "When a session's path announce (our relayed address, our direct addresses) also goes through signaling to the peer's current sid: only when no path of the session can carry it, none trusted or suspect (announce_through_signaling, each probe round). It is the session's own probe, MACed under the session key, so the server and other members can neither forge nor read it; the peer takes it as an in-band announce (announced, learn_direct: a candidate, validated before bulk). Owner decision 2026-12-26: a TURN server restart remakes both ends' allocations and no path is left to tell either end the other's new relayed address.",
+      "model": null,
+      "model_gap": "no path in the rule-book model yet (design step 7); held by crates/filament-transport/src/direct/path_socket_tests.rs::the_path_announce_goes_through_signaling_only_when_no_path_carries_it, relay::socket_tests::both_allocations_remade_at_once_the_announce_goes_through_signaling and relay-quic gate R5",
+      "code": [
+        "crates/filament-transport/src/direct/path_socket.rs::announce_through_signaling"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/path_decision_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bannounce_through_signaling\\(|\\.owed\\.push\\(",
+          "allow": [
+            "crates/filament-transport/src/direct/path_socket.rs",
+            "crates/filament-transport/src/direct/path_socket_tests.rs"
+          ],
+          "why": "a path announce sent through signaling on another rule: the server asked to carry what a path could, or nothing sent when no path can"
+        }
+      ]
+    },
     "path_learned_direct": {
       "says": "Which direct addresses a session challenges to gain a direct path without a new link (design step 4): the addresses its peer announced in a probe MACed under the session key, challenged from the session endpoint's own UDP socket at the session datagram size while the session has no trusted direct path; only an answer from one of them, to its nonce, under the session key, makes it the direct path (validated), and best_path then carries the session there under the same connection.",
       "model": null,

@@ -38,7 +38,8 @@ fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String>
 }
 
 /// The path decisions, each one function of the path socket.
-const DECISIONS: [&str; 10] = [
+const DECISIONS: [&str; 11] = [
+    "announce_through_signaling",
     "best_path",
     "path_trusted",
     "send_to",
@@ -77,9 +78,10 @@ fn only_the_route_decision_moves_a_session_between_paths() {
     let mut hits = outside(PATH, &text, ".route = ", &["rerouted"]);
     hits.extend(outside(PATH, &text, "best_path(", &["best_path", "route_now"]));
     hits.extend(outside(PATH, &text, ".until = ", &["proven", "failed"]));
-    // A path's state is read for routing only through `route_now`, and its
+    // A path's state is read only through `path_states` (for routing, by
+    // `route_now`; for the signaling announce, by `round`), and its
     // suspicion by time only by `path_state` and the prober's wake.
-    hits.extend(outside(PATH, &text, ".path_state(", &["route_now"]));
+    hits.extend(outside(PATH, &text, ".path_state(", &["path_states"]));
     hits.extend(outside(PATH, &text, ".suspect_at()", &["path_state", "next_lapse"]));
     hits.extend(outside(PATH, &text, ".overdue = ", &["answered", "failed"]));
     // Trust fails early, or is put in doubt, only on the connection's

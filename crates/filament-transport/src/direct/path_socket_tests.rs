@@ -811,3 +811,46 @@ fn a_packet_through_another_sessions_relay_view_goes_to_its_own_connection() {
     assert_eq!(p.arrived(1, t2, None, &short(cid2), 60, now).0, t2, "the second session's packet, through the first's leaving view");
     assert_eq!(p.arrived(1, t1, None, &short(cid1), 60, now).0, t1, "the first session's own packet on its leaving view");
 }
+
+
+/// A session's path announce goes through signaling only while no path
+/// carries it (`announce_through_signaling`): nothing is owed while a path
+/// is trusted or suspect, and once none is, each probe round owes its
+/// announces, MACed under the session key, which the peer takes as an
+/// in-band announce.
+#[test]
+fn the_path_announce_goes_through_signaling_only_when_no_path_carries_it() {
+    use PathState::*;
+    for (d, r, want) in [
+        (Some(Trusted), None, false),
+        (Some(Suspect), Some(Failed), false),
+        (Some(Failed), Some(Trusted), false),
+        (None, Some(Suspect), false),
+        (Some(Failed), Some(Failed), true),
+        (None, Some(Failed), true),
+        (None, None, true),
+    ] {
+        assert_eq!(announce_through_signaling(d, r), want, "{d:?} {r:?}");
+    }
+    let (theirs, ours) = (addr("192.0.2.7:49152"), addr("192.0.2.9:40000"));
+    let mut p = Paths::default();
+    let i = p.remember(theirs);
+    p.peers[i].key = Some(KEY);
+    p.peers[i].current = None;
+    p.peers[i].relay = Some(Relay::new(theirs, Some((1, theirs, Weak::new()))));
+    p.peers[i].relay.as_mut().expect("relay").trust.proven(Instant::now());
+    p.ours = vec![addr("10.0.0.5:7000")];
+    p.round(Some(ours), Instant::now());
+    assert!(p.peers[i].owed.is_empty(), "owed to signaling while the relay path carries");
+    p.peers[i].relay.as_mut().expect("relay").trust = Trust::default();
+    p.round(Some(ours), Instant::now());
+    let kinds: Vec<u8> = p.peers[i].owed.iter().map(|b| parse_probe_with(b).expect("a probe").0).collect();
+    assert_eq!(kinds, [RELAYED, CANDIDATES]);
+    // The peer's table takes the relayed one as its relay path's address.
+    let mut q = Paths::default();
+    let j = q.remember(addr("192.0.2.9:1"));
+    q.peers[j].key = Some(KEY);
+    let (_, nonce, body, mac) = parse_probe_with(&p.peers[i].owed[0]).expect("relayed");
+    assert!(q.announced(&nonce, body, mac));
+    assert_eq!(q.peers[j].relay.as_ref().map(|r| r.theirs), Some(ours));
+}

@@ -84,6 +84,27 @@ fn test_block() -> bool {
     }
 }
 
+/// The path announces a direct link's session owes to signaling, taken
+/// (`path_socket::announce_through_signaling`: no path of the session can
+/// carry them). Each is a probe MACed under the session's key, for the
+/// peer's current sid; none for another kind of link.
+pub fn path_announces_owed(transport: &dyn Transport) -> Vec<Vec<u8>> {
+    let Some(d) = transport.as_any().downcast_ref::<DirectTransport>() else { return Vec::new() };
+    let stable = d.conn.remote_address();
+    d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)).map(|s| s.signal_announces(stable)).unwrap_or_default()
+}
+
+/// A path announce the peer of a direct link sent through signaling,
+/// handed to the link's path socket, which takes it as an in-band announce
+/// (MAC under the session key, validated before bulk goes there).
+pub fn path_announce_from_signaling(transport: &dyn Transport, bytes: &[u8]) {
+    let Some(d) = transport.as_any().downcast_ref::<DirectTransport>() else { return };
+    let stable = d.conn.remote_address();
+    if let Some(s) = d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)) {
+        s.signaled_announce(bytes);
+    }
+}
+
 /// Test-only: `TUNLION_TEST_DIRECT_DELAY_MS=N` holds an authenticated direct
 /// link for N ms before it is announced, modelling a slow direct-QUIC setup (a
 /// cross-network race that takes over a second to win). The make-before-break

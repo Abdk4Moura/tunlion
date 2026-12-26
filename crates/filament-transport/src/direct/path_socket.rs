@@ -207,6 +207,22 @@ pub(crate) fn best_path(direct: PathState, relay: Option<PathState>) -> Route {
     }
 }
 
+/// THE decision that a session's path announce (our relayed address, our
+/// direct addresses) also goes through signaling, to the peer's current
+/// sid: only when no path of the session can carry it, none trusted or
+/// suspect (`direct`, `relay`: each path's state, `None` without one).
+/// The announce is MACed under the session's key as the in-band one is,
+/// so the server and other members can neither forge nor read it, and the
+/// peer takes it as it takes an in-band announce: a candidate, validated
+/// before bulk goes there (owner, 2026-12-26). When both ends' allocations
+/// are remade at once (a TURN server restart) and no direct path answers,
+/// the announce that tells each end the other's new relayed address has
+/// no path to ride: before, the session stayed silent for good.
+pub(crate) fn announce_through_signaling(direct: Option<PathState>, relay: Option<PathState>) -> bool {
+    let carries = |s: Option<PathState>| matches!(s, Some(PathState::Trusted | PathState::Suspect));
+    !carries(direct) && !carries(relay)
+}
+
 /// THE decision of how long a challenge (and so its answer) is: the
 /// session's current datagram size, `session` (quinn's path MTU, the UDP
 /// payload its full-size packets fill), never shorter than a bare probe. A
@@ -433,6 +449,9 @@ struct Peer {
     learned: Vec<(SocketAddr, [u8; NONCE_LEN])>,
     /// The newest small datagrams quinn sent the peer, oldest first.
     recent: VecDeque<Vec<u8>>,
+    /// The session's path announces owed to signaling: the last probe
+    /// round's, while no path carries them ([`announce_through_signaling`]).
+    owed: Vec<Vec<u8>>,
     /// Woken when the path the session settles on changes ([`Paths::rerouted`]):
     /// the session's connection is told its path changed
     /// (`direct::arm_path_probes`).
@@ -454,9 +473,16 @@ type NetworkPath = Option<(Slot, IpAddr)>;
 
 impl Peer {
     fn route_now(&self, now: Instant) -> Route {
+        let (direct, relay) = self.path_states(now);
+        best_path(direct.unwrap_or(PathState::Failed), relay)
+    }
+
+    /// Each path's state now ([`Trust::path_state`]): the direct path's,
+    /// the relay path's, `None` for a path the session does not have.
+    fn path_states(&self, now: Instant) -> (Option<PathState>, Option<PathState>) {
         let relay = self.relay.as_ref().filter(|r| r.view.is_some()).map(|r| r.trust.path_state(now));
-        let direct = if self.current.is_some() { self.direct.path_state(now) } else { PathState::Failed };
-        best_path(direct, relay)
+        let direct = self.current.map(|_| self.direct.path_state(now));
+        (direct, relay)
     }
 
     /// The relay path's slot and address, once it has a view.
@@ -751,6 +777,7 @@ impl Paths {
             candidate: None,
             learned: Vec::new(),
             recent: VecDeque::new(),
+            owed: Vec::new(),
             changed: Arc::default(),
             direct: Trust::default(),
             relay,
@@ -1159,11 +1186,17 @@ impl Paths {
                 let (nonce, len) = r.trust.challenge(now, size);
                 out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
+            let (direct_state, relay_state) = peer.path_states(now);
+            let signal = announce_through_signaling(direct_state, relay_state);
+            peer.owed.clear();
             if let Some(ours) = ours {
                 let body = addr_bytes(ours);
                 for (slot, to) in direct.map(|to| (PRIMARY, to)).into_iter().chain(relay) {
                     let bytes = probe_with(RELAYED, &fresh_nonce(), &body, &key);
                     out.push(Out { slot, to, from: None, bytes });
+                }
+                if signal {
+                    peer.owed.push(probe_with(RELAYED, &fresh_nonce(), &body, &key));
                 }
             }
             if !self.ours.is_empty() {
@@ -1174,6 +1207,9 @@ impl Paths {
                 for (slot, to) in direct.map(|to| (PRIMARY, to)).into_iter().chain(relay) {
                     let bytes = probe_with(CANDIDATES, &fresh_nonce(), &body, &key);
                     out.push(Out { slot, to, from: None, bytes });
+                }
+                if signal {
+                    peer.owed.push(probe_with(CANDIDATES, &fresh_nonce(), &body, &key));
                 }
             }
             out.extend(self.challenge_learned(i, now));
@@ -1486,6 +1522,40 @@ impl PathSocket {
     /// new one added as a path and the old one removed).
     pub(crate) fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
         *self.relay.lock().expect("relay") = Some(pool);
+        self.probe_round();
+    }
+
+    /// The path announces the session with the peer quinn knows at
+    /// `stable` owes to signaling ([`announce_through_signaling`]), taken:
+    /// each round's are new, so a later call gets the next round's.
+    pub(crate) fn signal_announces(&self, stable: SocketAddr) -> Vec<Vec<u8>> {
+        let mut paths = self.paths.lock().expect("paths");
+        paths.index_of(stable).map(|i| std::mem::take(&mut paths.peers[i].owed)).unwrap_or_default()
+    }
+
+    /// A path announce the peer sent through signaling: taken as an in-band
+    /// one is (its MAC under a session key of this socket, a relayed
+    /// address made the relay path's candidate, direct addresses
+    /// challenged), and the session's paths probed at once. Anything else
+    /// (another kind of probe, a MAC under no key here) is ignored.
+    pub(crate) fn signaled_announce(&self, bytes: &[u8]) {
+        let Some((kind, nonce, body, mac)) = parse_probe_with(bytes) else { return };
+        let outs = {
+            let mut paths = self.paths.lock().expect("paths");
+            match kind {
+                RELAYED => {
+                    if !paths.announced(&nonce, body, mac) {
+                        return;
+                    }
+                    Vec::new()
+                }
+                CANDIDATES => paths.learn_direct(&nonce, body, mac, Instant::now()),
+                _ => return,
+            }
+        };
+        for out in outs {
+            self.send_probe(out);
+        }
         self.probe_round();
     }
 
