@@ -514,7 +514,14 @@ impl RecvLoop<'_> {
                             st.pending_proven.lock().unwrap().remove(&pid)
                         } {
                             // Release held ChannelReady: Proven settled before timeout.
-                            let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
+                            let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), held_t));
+                        }
+                        // File offers deferred for this link's identity are
+                        // decided on its proof, not at the end of their grace.
+                        for mut ov in crate::recv::fleet::take_deferred_for(fleet_deferred_offers, &pid) {
+                            log.debug(&format!("fleet: offer from {pid} decided on its identity proof"));
+                            ov.value["__fleet_waited"] = serde_json::Value::Bool(true);
+                            let _ = tx.send(ov.into_event(&pid));
                         }
                     }
                 }

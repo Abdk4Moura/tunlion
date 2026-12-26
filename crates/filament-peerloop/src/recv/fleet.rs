@@ -522,15 +522,24 @@ pub fn end_standing_on_adoption(
 /// secret. The fleet rendezvous secret proves membership of a meeting place,
 /// not identity, so a link carrying it still waits. A link that is not known
 /// waits too (nothing proves it).
+///
+/// A link whose identity proof is applied (it holds a proven device key) is
+/// no longer pending: the proof says who the peer is, and the store says what
+/// it is (a sibling or not). Waiting on for a fleet hello then waits on a fact
+/// that is already decided: a stranger's send (`send --room` to a `receive`
+/// on another primary device) waited out the whole grace, 8 s, on every
+/// transfer, with its proof logged 2 ms after the offer was deferred.
 pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool, pairings: &[crate::recv::store::Pairing]) -> bool {
-    let link = conn.link(pid).map(|l| (l.trusted, l.expected_secret.as_ref().map(|(_, s)| s.as_str())));
+    let link = conn.link(pid).map(|l| {
+        (l.trusted, l.expected_secret.as_ref().map(|(_, s)| s.as_str()), crate::access_gate::peer_device_key(l).is_some())
+    });
     identity_is_pending(link, pending, verified, pairings)
 }
 
 /// The rule behind [`identity_pending`] over the link's `(trusted, bound
-/// secret)`, `None` when no such link is held. Pure.
+/// secret, identity proven)`, `None` when no such link is held. Pure.
 pub fn identity_is_pending(
-    link: Option<(bool, Option<&str>)>,
+    link: Option<(bool, Option<&str>, bool)>,
     pending: bool,
     verified: bool,
     pairings: &[crate::recv::store::Pairing],
@@ -538,7 +547,16 @@ pub fn identity_is_pending(
     if !pending || verified {
         return false;
     }
-    link.is_none_or(|(trusted, secret)| link_is_shaped(trusted, secret, pairings))
+    link.is_none_or(|(trusted, secret, proven)| !proven && link_is_shaped(trusted, secret, pairings))
+}
+
+/// The file offers deferred for `pid`'s identity, taken out: its proof was
+/// applied, so they are decided now (the one event that ends the deferral
+/// before its grace).
+pub fn take_deferred_for<T, I>(deferred: &mut Vec<(String, T, I)>, pid: &str) -> Vec<T> {
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(deferred).into_iter().partition(|(p, _, _)| p == pid);
+    *deferred = rest;
+    mine.into_iter().map(|(_, v, _)| v).collect()
 }
 
 #[cfg(test)]
@@ -552,13 +570,33 @@ mod identity_pending_tests {
     #[test]
     fn a_link_on_the_rendezvous_secret_still_waits_for_its_hello() {
         let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
-        assert!(identity_is_pending(Some((false, Some("rv-secret"))), true, false, &pairings), "the rendezvous secret");
-        assert!(identity_is_pending(Some((false, None)), true, false, &pairings), "no secret");
+        assert!(identity_is_pending(Some((false, Some("rv-secret"), false)), true, false, &pairings), "the rendezvous secret");
+        assert!(identity_is_pending(Some((false, None, false)), true, false, &pairings), "no secret");
         assert!(identity_is_pending(None, true, false, &pairings), "no such link");
-        assert!(!identity_is_pending(Some((false, Some("pair-secret"))), true, false, &pairings), "a pairing's secret proves it");
-        assert!(!identity_is_pending(Some((true, None)), true, false, &pairings), "the pair proof");
-        assert!(!identity_is_pending(Some((false, None)), false, false, &pairings), "no hello coming");
-        assert!(!identity_is_pending(Some((false, None)), true, true, &pairings), "already verified");
+        assert!(!identity_is_pending(Some((false, Some("pair-secret"), false)), true, false, &pairings), "a pairing's secret proves it");
+        assert!(!identity_is_pending(Some((true, None, false)), true, false, &pairings), "the pair proof");
+        assert!(!identity_is_pending(Some((false, None, false)), false, false, &pairings), "no hello coming");
+        assert!(!identity_is_pending(Some((false, None, false)), true, true, &pairings), "already verified");
+    }
+
+    /// A link whose identity proof is applied waits for nothing more: the
+    /// proof names the device and the store says whether it is a sibling. A
+    /// stranger's file offer (no fleet hello will verify it) was held the full
+    /// grace on every send, its proof applied 2 ms after it was deferred.
+    #[test]
+    fn a_proven_link_waits_for_no_fleet_hello() {
+        assert!(!identity_is_pending(Some((false, None, true)), true, false, &[]), "the identity proof is applied");
+        assert!(!identity_is_pending(Some((false, Some("rv-secret"), true)), true, false, &[]), "proven on the rendezvous secret");
+    }
+
+    /// The proof's event takes out the offers deferred for that link only.
+    #[test]
+    fn the_proof_releases_that_links_deferred_offers() {
+        let at = std::time::Instant::now();
+        let mut d = vec![("a".to_string(), 1, at), ("b".to_string(), 2, at), ("a".to_string(), 3, at)];
+        assert_eq!(super::take_deferred_for(&mut d, "a"), vec![1, 3]);
+        assert_eq!(d.iter().map(|(p, v, _)| (p.as_str(), *v)).collect::<Vec<_>>(), vec![("b", 2)]);
+        assert!(super::take_deferred_for(&mut d, "a").is_empty());
     }
 }
 
