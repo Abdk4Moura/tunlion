@@ -102,18 +102,25 @@ fi
 PHONE_NAME="phone-vpn"
 # Pair by spoken code. A code for the owner's own device enrols the phone in
 # the mesh: the host answers the owner's "Add it?" question in its PTY.
-WORD="amber otter $RANDOM"
-code_file="$WORK/pair.code"
+# The words are fixed: a trailing group of digits in them changes the code's
+# shape (one or two digits stay in the words, three to five are dropped), and
+# the code is read from the host's join link, not guessed from its shape.
+WORD="amber otter"
+# The pairing driver holds this FIFO open until it has the code, so the read
+# below ends on that event: one line with the code, or end of file when add
+# ended without one.
+mkfifo "$WORK/pair-code"
 $SUDO env TUNLION_CONFIG_DIR="$WORK/host" TUNLION_SERVER=http://127.0.0.1:8188 \
     python3 "$ROOT/android/acceptance/vpn_pair.py" --bin "$BIN" --config-dir "$WORK/host" \
-    --word "$WORD" --code-file "$code_file" --log "$WORK/pair.log" >/dev/null 2>"$WORK/pair.err" &
+    --word "$WORD" --code-out "$WORK/pair-code" --log "$WORK/pair.log" >/dev/null 2>"$WORK/pair.err" &
 PIDS+=("$!")
-PAIR_CODE=""
-for _ in $(seq 1 100); do
-    if [ -s "$code_file" ]; then PAIR_CODE="$($SUDO cat "$code_file" | tr -d '\r\n')"; break; fi
-    sleep 0.1
-done
-[ -n "$PAIR_CODE" ] || { echo "host made no pairing code"; cat "$WORK/pair.err" 2>/dev/null; exit 1; }
+PAIR_CODE="$(timeout 60 head -n 1 "$WORK/pair-code" | tr -d '\r\n')" || true
+if [ -z "$PAIR_CODE" ]; then
+    echo "host made no pairing code"
+    cat "$WORK/pair.err" 2>/dev/null
+    $SUDO cat "$WORK/pair.log" 2>/dev/null | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g'
+    exit 1
+fi
 echo "::add-mask::$PAIR_CODE"
 
 # Two local HTTP services: one on the mesh overlay only (host exposes it),
