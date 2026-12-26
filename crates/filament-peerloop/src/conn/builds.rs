@@ -499,6 +499,11 @@ pub struct BuildPipeline {
     /// generation retired. A same-pid rebuild is refused unless it carries a
     /// fresh authorized binding; a new-signaling-session pid is a new peer.
     pub(super) revoked_peers: SimHashMap<String, RetiredIntent>,
+    /// Sessions whose sid the server said left signaling (`session_end`).
+    pub(crate) left_sids: SimHashSet<String>,
+    /// New presences of a departed session's device one reconnect attempt
+    /// was made toward (`session_successor`).
+    pub(crate) reconnects_tried: SimHashSet<String>,
     /// Stable device secrets the store has forgotten. A build carrying one is
     /// refused regardless of pid, so a reconnect cannot re-use a stale label;
     /// only an authenticated re-pair/vouch clears that exact secret. Fleet
@@ -549,6 +554,8 @@ impl BuildPipeline {
             cancelled_intents: SimHashMap::default(),
             current_intent: SimHashMap::default(),
             revoked_peers: SimHashMap::default(),
+            left_sids: SimHashSet::default(),
+            reconnects_tried: SimHashSet::default(),
             revoked_bindings: SimHashSet::default(),
             candidate_wake: Arc::new(AtomicBool::new(false)),
             ice_cache: SharedIceCache::default(),

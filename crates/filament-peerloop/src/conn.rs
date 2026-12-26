@@ -3971,6 +3971,12 @@ impl Conn {
         // moot, and a direct link to it ends by its departure, not its path.
         self.digest.retired_at.remove(pid);
         self.digest.retired_from_live.remove(pid);
+        // The session's sid left signaling: one input of `session_end`,
+        // recorded whatever the session reads now (a killed daemon's sid
+        // leaves while its session still reads Up).
+        if self.links.contains_key(pid) {
+            self.builds.left_sids.insert(pid.to_string());
+        }
         // Only a link that carries traffic keeps the entry. An attempt still
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let

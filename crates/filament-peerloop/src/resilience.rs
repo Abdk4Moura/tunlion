@@ -67,6 +67,60 @@ fn only_a_browser_an_end_without_direct_or_an_unknown_peer_gets_webrtc() {
     assert!(webrtc_build_allowed(false, true, false), "a peer no device is known as yet");
 }
 
+/// What became of the device's new presence when a session's sid left
+/// signaling (`session_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Successor {
+    /// No new presence of the device: a reconnect to it fails at once.
+    None,
+    /// A new presence, a session toward it being dialled or built.
+    Dialing,
+    /// A new presence, and the one reconnect attempt toward it failed.
+    Failed,
+    /// A new presence that answers on a session of its own (its proof
+    /// supersedes the old session).
+    Up,
+}
+
+/// Does a CLI session end? The one decision (owner, 2026-12-26): a session
+/// never expires while both daemons run (decision 1). It ends here only when
+/// the server has said the peer's sid left signaling (`sid_left`), the
+/// session answers on no path (`verdict` Unreachable: paused, not merely
+/// slow), and one reconnect attempt to the device's new presence failed, or
+/// there is none to make. A frozen daemon keeps its sid (paused, resumes);
+/// a slow one answers (never ends); a killed one leaves at once with no new
+/// presence (ends once Unreachable); a long cut ends only after the server's
+/// departure and a failed reconnect. The end says the device is
+/// unreachable, never that its daemon is gone: a cut looks the same.
+pub fn session_end(
+    sid_left: bool,
+    verdict: filament_proto::link_liveness::Liveness,
+    successor: Successor,
+) -> bool {
+    sid_left
+        && verdict == filament_proto::link_liveness::Liveness::Unreachable
+        && matches!(successor, Successor::None | Successor::Failed)
+}
+
+#[cfg(test)]
+#[test]
+fn a_session_ends_only_when_its_sid_left_it_answers_nowhere_and_a_reconnect_failed() {
+    use filament_proto::link_liveness::Liveness;
+    // Killed: the sid left at once, no new presence, and it went silent.
+    assert!(session_end(true, Liveness::Unreachable, Successor::None), "killed");
+    // Frozen: still on signaling (the server keeps its socket): paused.
+    assert!(!session_end(false, Liveness::Unreachable, Successor::None), "frozen");
+    // Long cut: the server's departure, a reconnect still being tried, then failed.
+    assert!(!session_end(true, Liveness::Unreachable, Successor::Dialing), "cut, reconnecting");
+    assert!(session_end(true, Liveness::Unreachable, Successor::Failed), "cut, reconnect failed");
+    // A new presence that answers supersedes it instead.
+    assert!(!session_end(true, Liveness::Unreachable, Successor::Up));
+    // Slow: it answers, late or not.
+    for v in [Liveness::Up { rtt_ms: 4000 }, Liveness::Suspect, Liveness::Proving] {
+        assert!(!session_end(true, v, Successor::None), "{v:?}");
+    }
+}
+
 /// Which correction action the stall ladder should take this tick. Pure
 /// classification of `Conn::correct_stall`'s nested branches; the caller performs
 /// the matching side effect and maps it to the public `Rung`.

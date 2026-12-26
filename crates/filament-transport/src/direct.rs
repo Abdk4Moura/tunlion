@@ -710,6 +710,15 @@ struct DataStreams {
     /// The PTY sessions this end opened on the link, oldest first, with the
     /// stream their input rides: a `pty-close` names its session, not a sid.
     sessions: VecDeque<(String, u32)>,
+    /// Streams whose first end went by the control stream (nothing had been
+    /// written on them), most recent last: every later end of one goes there
+    /// too, so the ends of one stream keep their order. An exec that wrote
+    /// no output sent its `exec-close` by the control stream, then the
+    /// end-of-pipe frame opened the sid's data stream and the `l2-close`
+    /// after it followed that stream: two QUIC streams, so the `l2-close`
+    /// could arrive first and the initiator reported "exec session ended
+    /// without a delivered exit status" for a command that exited 0.
+    ended_on_control: VecDeque<u32>,
 }
 
 /// The PTY sessions a link remembers for [`DataStreams::follows`].
@@ -783,7 +792,17 @@ impl DataStreams {
                 self.sessions.remove(i)?.1
             }
         };
-        self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
+        if self.ended_on_control.contains(&sid) {
+            return None;
+        }
+        let open = self.open.iter().any(|(s, _, _)| *s == sid);
+        if !open {
+            if self.ended_on_control.len() >= SESSIONS_MAX {
+                self.ended_on_control.pop_front();
+            }
+            self.ended_on_control.push_back(sid);
+        }
+        open.then_some(sid)
     }
 
     /// `sid` sent its end (an empty data frame, or a close): its stream is
@@ -807,6 +826,30 @@ fn finish_streams(streams: Vec<DataStream>) {
         }
     }
 }
+
+/// Test-hooks (`TUNLION_TEST_LATMARK`): marks an exec's control frames where
+/// QUIC takes them (`quic-send-start`, before the stream's send lock;
+/// `quic-sent`, written) and where the reader hands them on (`quic-recv`),
+/// in the gate's `LATMARK <us> <pid> <what>` form. A network leg of an exec
+/// then splits into waiting to write, the wire, and waiting to be handled.
+/// Only the exec's own frames (`exec-*`, `l2-close`), so the marks stay few.
+#[cfg(feature = "test-hooks")]
+fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
+    if std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(payload) else { return };
+    let kind = v["type"].as_str().unwrap_or("");
+    if !(kind.starts_with("exec-") || kind == "l2-close") {
+        return;
+    }
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+    eprintln!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane}", std::process::id(), v["sid"]);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn quic_mark(_what: &str, _lane: &str, _payload: &[u8]) {}
 
 /// The L2 stream a message names.
 fn sid_of(msg: &Value) -> Option<u32> {
@@ -883,6 +926,7 @@ impl DirectTransport {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
+        quic_mark("quic-send-start", "control", payload);
         let budget = write_stall_budget(kind);
         let mut hdr = [0u8; 5];
         hdr[0] = kind;
@@ -912,6 +956,7 @@ impl DirectTransport {
         if trace && lock_us + hdr_us + body_us > 1000 {
             dlog!("[TRACE direct write_control] lock={}us hdr={}us body={}us payload_len={} kind={}", lock_us, hdr_us, body_us, payload.len(), kind);
         }
+        quic_mark("quic-sent", "control", payload);
         Ok(())
     }
 
@@ -979,11 +1024,13 @@ impl DirectTransport {
         let mut hdr = [0u8; 5];
         hdr[0] = KIND_CONTROL;
         hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        quic_mark("quic-send-start", "data", payload);
         let stream = self.lane_stream(Lane::Data(sid)).await?;
         let mut s = self.lock_stream(stream, send_lock_budget(KIND_CONTROL)).await?;
         self.write_progressing(&mut s, &hdr, budget, "hdr").await?;
         self.write_progressing(&mut s, payload, budget, "body").await?;
         drop(s);
+        quic_mark("quic-sent", "data", payload);
         // A stream may end with more than one close (an exec's `exec-close`,
         // then its `l2-close`), and each must follow the one before it on
         // this stream: it stays in the table, the first to go when the table
@@ -1657,6 +1704,7 @@ fn reader_task(
             frames += 1;
             match kind {
                 KIND_CONTROL => {
+                    quic_mark("quic-recv", "-", &body);
                     match crate::control_limits::decode_control(&body) {
                         Some(v) => {
                             let _ = tx.send(crate::net::Ev::Sourced {

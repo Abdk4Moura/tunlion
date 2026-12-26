@@ -12196,3 +12196,44 @@ async fn a_cli_pairs_establishment_opens_no_webrtc_link() {
         "a browser lost its WebRTC build"
     );
 }
+
+/// A killed daemon's sid leaves signaling while its session still reads Up
+/// (the server sees the socket close at once; the session goes silent a few
+/// seconds later). The departure was recorded only for a link that did not
+/// answer, so the session to a killed daemon never ended and an exec on it
+/// hung (daemon-path E2, rc=124). The departure is now an input of
+/// `session_end` whatever the session reads, and the device's new presence,
+/// if any, gets one reconnect attempt before the session may end (owner,
+/// 2026-12-26).
+#[tokio::test]
+async fn a_departed_sessions_device_gets_one_reconnect_then_none() {
+    use crate::resilience::Successor;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("m2".into(), "s-m2".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let mut l = linked_direct("sid-old", "m2", "uid-m2", session.clone());
+    l.expected_secret = Some(("m2".into(), "s-m2".into()));
+    conn.links.insert("sid-old".into(), l);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_answers("sid-old"), "premise: the session reads Up");
+    conn.on_known_peer_left(&json!({ "id": "sid-old" }));
+    assert!(conn.builds.left_sids.contains("sid-old"), "the departure of a session that still reads Up was not recorded");
+    // Killed: no new presence, so the reconnect fails at once.
+    assert_eq!(conn.session_successor("sid-old"), Successor::None);
+    // A new presence of the device: one reconnect attempt, then failed.
+    conn.roster.insert("sid-new".into(), json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }));
+    assert_eq!(conn.session_successor("sid-old"), Successor::Dialing, "a new presence was not tried");
+    conn.reconnect_once("sid-old").await;
+    assert!(conn.builds.reconnects_tried.contains("sid-new"));
+    assert!(conn.direct_pending.contains_key("sid-new"), "the reconnect attempt dialled nothing");
+    assert_eq!(conn.session_successor("sid-old"), Successor::Dialing, "a dial in flight is not a failure");
+    let _ = conn.take_direct_pending("sid-new");
+    assert_eq!(conn.session_successor("sid-old"), Successor::Failed, "the failed reconnect was not read as failed");
+}

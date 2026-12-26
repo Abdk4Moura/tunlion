@@ -654,6 +654,7 @@ impl Conn {
         for intent in intents {
             self.act_on_redial(&intent).await;
         }
+        self.end_departed_sessions().await;
         // Read on every tick: the member redial reads it.
         self.note_network_change()
     }

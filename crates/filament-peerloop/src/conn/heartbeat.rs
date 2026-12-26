@@ -280,6 +280,93 @@ impl Conn {
         self.link_ended(pid)
     }
 
+    /// What became of the device's new presence after `pid`'s sid left
+    /// (`resilience::Successor`): another sid of the same device (its uid) in
+    /// the roster that answers, one being dialled, or one the single
+    /// reconnect attempt failed toward. Pure over the link table.
+    pub(crate) fn session_successor(&self, pid: &str) -> crate::resilience::Successor {
+        use crate::resilience::Successor;
+        let Some(uid) = self.links.get(pid).and_then(|l| l.uid.clone()) else {
+            return Successor::None;
+        };
+        let others: Vec<&String> = self
+            .roster
+            .iter()
+            .filter(|(p, v)| p.as_str() != pid && v["uid"].as_str() == Some(uid.as_str()))
+            .map(|(p, _)| p)
+            .collect();
+        if others.is_empty() {
+            return Successor::None;
+        }
+        if others.iter().any(|o| self.link_answers(o)) {
+            return Successor::Up;
+        }
+        let in_flight = |o: &str| {
+            self.direct_pending.contains_key(o)
+                || self.builds.builds.contains_key(o)
+                || self.links.get(o).is_some_and(|l| l.transport.as_ref().is_some_and(|t| !t.is_dead()))
+        };
+        if others.iter().any(|o| in_flight(o) || !self.builds.reconnects_tried.contains(o.as_str())) {
+            return Successor::Dialing;
+        }
+        Successor::Failed
+    }
+
+    /// End each CLI session `resilience::session_end` says has ended: its sid
+    /// left signaling, it answers on no path, and the one reconnect attempt
+    /// to the device's new presence failed or there was none. Makes that one
+    /// attempt toward each new presence not yet tried. The end is the
+    /// device's unreachability (`DropReason::PeerGone`), never a claim that
+    /// its daemon is gone: a long network cut ends the same way.
+    pub(crate) async fn end_departed_sessions(&mut self) {
+        let links = &self.links;
+        self.builds.left_sids.retain(|p| links.contains_key(p));
+        let left: Vec<String> = self.builds.left_sids.iter().cloned().collect();
+        for pid in left {
+            if self.live_link_kind(&pid) != Some(crate::resilience::LinkKind::Session) {
+                continue;
+            }
+            let verdict = self.link_liveness(&pid);
+            if verdict != Liveness::Unreachable {
+                continue;
+            }
+            let successor = self.session_successor(&pid);
+            if successor == crate::resilience::Successor::Dialing {
+                self.reconnect_once(&pid).await;
+                continue;
+            }
+            if crate::resilience::session_end(true, verdict, successor) {
+                let name = self.links.get(&pid).map(|l| l.name.clone()).unwrap_or_default();
+                self.log.say(&format!(
+                    "the session to '{name}' ended: it left the server, answers on no path, and did not come back; the device is unreachable"
+                ));
+                self.builds.left_sids.remove(&pid);
+                self.drop_link(&pid, DropReason::PeerGone);
+            }
+        }
+    }
+
+    /// The one reconnect attempt toward each new presence of `pid`'s device
+    /// not yet tried: a direct dial with the session's binding.
+    pub(crate) async fn reconnect_once(&mut self, pid: &str) {
+        let Some(uid) = self.links.get(pid).and_then(|l| l.uid.clone()) else { return };
+        let binding = self.links.get(pid).and_then(|l| l.expected_secret.clone());
+        let untried: Vec<String> = self
+            .roster
+            .iter()
+            .filter(|(p, v)| p.as_str() != pid && v["uid"].as_str() == Some(uid.as_str()))
+            .map(|(p, _)| p.clone())
+            .filter(|p| !self.builds.reconnects_tried.contains(p))
+            .collect();
+        for other in untried {
+            self.builds.reconnects_tried.insert(other.clone());
+            if let Some((name, secret)) = binding.clone() {
+                self.note_binding(&other, (name, secret.clone()));
+                self.start_direct(&other, &secret).await;
+            }
+        }
+    }
+
     pub fn link_liveness(&self, pid: &str) -> Liveness {
         let Some(link) = self.links.get(pid) else {
             return Liveness::Down;
