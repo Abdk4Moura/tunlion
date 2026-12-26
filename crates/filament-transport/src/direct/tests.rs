@@ -2786,6 +2786,33 @@ fn release_bound_is_the_grace_plus_three_ptos() {
     assert_eq!(INITIAL_RTT, ms(333));
 }
 
+/// The ends of one stream keep their order. An exec that wrote no output
+/// ends its stream by the control stream (`exec-close`, nothing written to
+/// follow); the end-of-pipe frame written after it opens the sid's data
+/// stream, and the `l2-close` after that must not take the data stream,
+/// where it could overtake the `exec-close` (seen: 1-4 of 20 warm execs of
+/// `true` failed with "exec session ended without a delivered exit status").
+/// A stream whose data came first keeps every end on its data stream.
+#[tokio::test]
+async fn every_end_of_a_stream_rides_the_channel_its_first_end_took() {
+    let ((conn, _send, _recv), _peer) = connected_pair().await;
+    let mut d = DataStreams::default();
+    let quiet = 0x8000_0003u32;
+    assert_eq!(d.follows(&serde_json::json!({ "type": "exec-close", "sid": quiet, "status": 0 })), None);
+    // The end-of-pipe frame opens the sid's data stream.
+    let _ = d.insert(quiet, Arc::new(Mutex::new(conn.open_uni().await.expect("a stream"))));
+    assert_eq!(
+        d.follows(&serde_json::json!({ "type": "l2-close", "sid": quiet })),
+        None,
+        "the l2-close took the data stream while the exec-close before it took the control stream"
+    );
+    // Output first: the exit and the close both follow it on its data stream.
+    let talky = 0x8000_0005u32;
+    let _ = d.insert(talky, Arc::new(Mutex::new(conn.open_uni().await.expect("a stream"))));
+    assert_eq!(d.follows(&serde_json::json!({ "type": "exec-close", "sid": talky, "status": 0 })), Some(talky));
+    assert_eq!(d.follows(&serde_json::json!({ "type": "l2-close", "sid": talky })), Some(talky));
+}
+
 /// A close of an L2 stream this end never wrote data on (a refusal of the
 /// peer's open, "too many streams") rides the control stream: there is no
 /// data of it for the close to overtake. Opening a data stream only to carry
