@@ -101,6 +101,73 @@ fn exec_spawn_plan(
 /// shell documents for an account whose passwd home is missing). `HOME` still
 /// names the account's passwd home, so the exception is named here rather than
 /// silently substituting the daemon's identity.
+/// Why an exec was not started: the `l2-close` reason, and whether the
+/// daemon's log says it too.
+pub(crate) struct ExecRefused {
+    pub(crate) err: String,
+    pub(crate) say: bool,
+}
+
+/// From an `exec-open` to a running child: the program resolved on the
+/// child's PATH, the account to run as and its environment, the working
+/// directory, and the spawn. Blocking (it reads the disk and waits for the
+/// child's exec): run on a blocking thread.
+pub(crate) fn prepare_exec(
+    process: &dyn ExecProcess,
+    argv: &[String],
+    explicit_env: &[(String, String)],
+    cwd: Option<PathBuf>,
+    tty: bool,
+    shell_user: Option<&str>,
+    log: &dyn LogSink,
+) -> Result<Box<dyn ExecChild>, ExecRefused> {
+    let quiet = |err: &str| ExecRefused { err: err.to_string(), say: false };
+    let said = |err: String| ExecRefused { err, say: true };
+    // argv[0] resolves on the PATH the child gets: an explicit `--env PATH`
+    // when the initiator sent one, else the account's default.
+    let explicit_path = explicit_env
+        .iter()
+        .rev()
+        .find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" })
+        .map(|(_, v)| v.as_str());
+    let resolved = match explicit_path {
+        Some(path) => process.resolve_program_on(&argv[0], path),
+        None => process.resolve_program(&argv[0]),
+    };
+    // The wording is wire contract (initiators map it to 127); the PATH
+    // searched is the child's, see `resolve_program`.
+    let program = resolved.ok_or_else(|| quiet("argv[0] not found on daemon PATH"))?;
+    // tty/pty is a later slice: refuse loudly rather than silently serving
+    // pipes to an initiator that is showing a terminal (wrong rendering, and
+    // the user would blame the remote command, not the missing pty).
+    if tty {
+        return Err(quiet("tty not supported in this build"));
+    }
+    // --shell-user: the same account drop the PTY gets, or no exec at all.
+    // Never the daemon user when an operator configured a lesser one.
+    let plan = exec_spawn_plan(process, &program, &argv[1..], shell_user).map_err(said)?;
+    let dropped = plan.run_as.is_some();
+    let user = process.user_context(plan.run_as.as_deref()).map_err(said)?;
+    let cwd = cwd.unwrap_or_else(|| default_exec_cwd(&user));
+    if !cwd.is_dir() {
+        // Fail closed: a requested directory that does not exist refuses
+        // rather than silently running somewhere else.
+        return Err(quiet("cwd does not exist"));
+    }
+    let account = process.account_environment();
+    if cfg!(windows) {
+        if let Err(why) = &account {
+            log.debug(&format!(
+                "l2: account environment unavailable ({why}); keeping the filtered Windows baseline"
+            ));
+        }
+    }
+    let env = build_env(process, explicit_env, &user, dropped, account).map_err(said)?;
+    let spec = ExecSpawnSpec { program: plan.program, args: plan.args, cwd, env };
+    crate::test_hooks::latmark("exec spawn");
+    process.spawn(spec).map_err(|e| quiet(&format!("spawn failed: {e}")))
+}
+
 fn default_exec_cwd(user: &ExecUserContext) -> PathBuf {
     user.home
         .is_dir()
@@ -283,112 +350,33 @@ pub async fn serve_exec(
     // (same value the initiator registered before sending): allocating a
     // second sid here would name a stream nobody listens on.
     let err_sid = req.err_sid;
-    // When this command was admitted: an end before it is never why it closes.
-    // argv[0] resolves on the PATH the child gets: an explicit `--env PATH`
-    // when the initiator sent one, else the account's default.
-    let explicit_path = req
-        .env
-        .iter()
-        .rev()
-        .find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" })
-        .map(|(_, v)| v.as_str());
-    let resolved = match explicit_path {
-        Some(path) => process.resolve_program_on(&req.argv[0], path),
-        None => process.resolve_program(&req.argv[0]),
+    // Everything between the open and a running child reads the disk (the
+    // program's resolution on PATH, the account's records and home, the
+    // spawn itself, which waits for the child's exec): on a blocking thread,
+    // never a runtime worker. A disk whose journal is behind held a worker
+    // here for 323 ms on a CI runner, and every task that worker owed waited.
+    let prepared = {
+        let process = process.clone();
+        let argv = req.argv.clone();
+        let env = req.env.clone();
+        let cwd = req.cwd.clone();
+        let tty = req.tty;
+        let shell_user = shell_user.clone();
+        let log = log.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_exec(process.as_ref(), &argv, &env, cwd, tty, shell_user.as_deref(), log.as_ref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(ExecRefused { err: format!("spawn failed: {e}"), say: false }))
     };
-    let program = match resolved {
-        Some(p) => p,
-        None => {
-            let _ = t
-                .send_control(
-                    // The wording is wire contract (initiators map it to 127);
-                    // the PATH searched is the child's, see `resolve_program`.
-                    &json!({ "type": "l2-close", "sid": sid, "err": "argv[0] not found on daemon PATH" }),
-                )
-                .await;
-            return;
-        }
-    };
-    // tty/pty is a later slice: refuse loudly rather than silently serving
-    // pipes to an initiator that is showing a terminal (wrong rendering, and
-    // the user would blame the remote command, not the missing pty).
-    if req.tty {
-        let _ = t
-            .send_control(
-                &json!({ "type": "l2-close", "sid": sid, "err": "tty not supported in this build" }),
-            )
-            .await;
-        return;
-    }
-    // --shell-user: the same account drop the PTY gets, or no exec at all.
-    // Never the daemon user when an operator configured a lesser one.
-    let plan = match exec_spawn_plan(
-        process.as_ref(),
-        &program,
-        &req.argv[1..],
-        shell_user.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(reason) => {
-            log.say(&format!("l2: {reason}"));
-            let _ = t
-                .send_control(&json!({ "type": "l2-close", "sid": sid, "err": reason }))
-                .await;
-            return;
-        }
-    };
-    let dropped = plan.run_as.is_some();
-    let user = match process.user_context(plan.run_as.as_deref()) {
-        Ok(user) => user,
-        Err(reason) => {
-            log.say(&format!("l2: {reason}"));
-            let _ = t
-                .send_control(&json!({ "type": "l2-close", "sid": sid, "err": reason }))
-                .await;
-            return;
-        }
-    };
-    let cwd = req.cwd.clone().unwrap_or_else(|| default_exec_cwd(&user));
-    if !cwd.is_dir() {
-        // Fail closed: a requested directory that does not exist refuses
-        // rather than silently running somewhere else.
-        let _ = t
-            .send_control(&json!({ "type": "l2-close", "sid": sid, "err": "cwd does not exist" }))
-            .await;
-        return;
-    }
-    let account = process.account_environment();
-    if cfg!(windows) {
-        if let Err(why) = &account {
-            log.debug(&format!(
-                "l2: account environment unavailable ({why}); keeping the filtered Windows baseline"
-            ));
-        }
-    }
-    let env = match build_env(process.as_ref(), &req.env, &user, dropped, account) {
-        Ok(env) => env,
-        Err(reason) => {
-            log.say(&format!("l2: {reason}"));
-            let _ = t
-                .send_control(&json!({ "type": "l2-close", "sid": sid, "err": reason }))
-                .await;
-            return;
-        }
-    };
-    let spec = ExecSpawnSpec {
-        program: plan.program,
-        args: plan.args,
-        cwd,
-        env,
-    };
-    crate::test_hooks::latmark("exec spawn");
-    let mut child = match process.spawn(spec) {
+    let mut child = match prepared {
         Ok(child) => child,
-        Err(e) => {
+        Err(refused) => {
+            if refused.say {
+                log.say(&format!("l2: {}", refused.err));
+            }
             let _ = t
-                .send_control(
-                    &json!({ "type": "l2-close", "sid": sid, "err": format!("spawn failed: {e}") }),
-                )
+                .send_control(&json!({ "type": "l2-close", "sid": sid, "err": refused.err }))
                 .await;
             return;
         }
