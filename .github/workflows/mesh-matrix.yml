@@ -33,6 +33,12 @@ on:
       previous_ref:
         description: "The previous build for the fleet journeys (a tag or commit; default: the last release)"
         default: ""
+      seed:
+        description: "Fuzz seed for every shard (default: shard * 1000 + the clock, as on a push). Set it to replay a failing shard's seed"
+        default: ""
+      lane:
+        description: "Fuzz service lane only: root or user (default: both)"
+        default: ""
   workflow_call:
     inputs:
       previous_ref: {type: string, default: ""}
@@ -51,6 +57,9 @@ env:
   SHARDS: ${{ inputs.shards || '5' }}
   SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '20' }}
   SIM_SEQS: ${{ inputs.sim_seqs || '10000' }}
+  # A manual run can pin the fuzz seed to replay a failing shard; empty keeps
+  # the clock-derived seed (scripts/mesh-matrix-run.sh).
+  FUZZ_SEED: ${{ github.event_name == 'workflow_dispatch' && inputs.seed || '' }}
 
 jobs:
   plan:
@@ -144,7 +153,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [root, user]
+        service: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.lane != '' && format('["{0}"]', inputs.lane) || '["root","user"]') }}
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
