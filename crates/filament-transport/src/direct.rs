@@ -759,21 +759,14 @@ impl DataStreams {
         self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
     }
 
-    /// `sid` sent its end of data (an empty data frame): its stream is the
-    /// first to go when the table is full.
+    /// `sid` sent its end (an empty data frame, or a close): its stream is
+    /// the first to go when the table is full.
     fn ended(&mut self, sid: u32) {
         if let Some(e) = self.open.iter_mut().find(|(s, _, _)| *s == sid) {
             e.2 = true;
         }
     }
 
-    /// `sid` is closed from this end (its close followed its data): the
-    /// stream leaves the table, to be finished now, which hands the peer's
-    /// stream credit back as soon as the peer has read it.
-    fn closed(&mut self, sid: u32) -> Option<DataStream> {
-        let i = self.open.iter().position(|(s, _, _)| *s == sid)?;
-        Some(self.open.remove(i).1)
-    }
 }
 
 /// Finish each stream once its writers are done; the peer reads it to its
@@ -963,13 +956,14 @@ impl DirectTransport {
         let mut s = self.lock_stream(stream, send_lock_budget(KIND_CONTROL)).await?;
         self.write_progressing(&mut s, &hdr, budget, "hdr").await?;
         self.write_progressing(&mut s, payload, budget, "body").await?;
-        // The close is the stream's last frame: finish it now, so the peer's
-        // credit for it comes back once the peer has read it, instead of when
-        // the table next fills.
-        let _ = s.finish();
         drop(s);
-        let closed = self.data_streams().closed(sid);
-        drop(closed);
+        // A stream may end with more than one close (an exec's `exec-close`,
+        // then its `l2-close`), and each must follow the one before it on
+        // this stream: it stays in the table, the first to go when the table
+        // fills. Finished and dropped at the first close, the second took the
+        // control stream and overtook the data and the exit status
+        // (exec-gates gateH).
+        self.data_streams().ended(sid);
         Ok(())
     }
 
