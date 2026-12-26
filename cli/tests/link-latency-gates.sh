@@ -220,6 +220,54 @@ fi
 # ----------------------------------------------------------------------- L3 --
 rtt_int=$(python3 -c "print(round(float('$rtt')))")
 exec_budget=$((2 * rtt_int + 50))
+# While the warm execs run, a sampler records every 10 ms what a spike would
+# be waiting on outside the marks: the kernel's IO and CPU pressure stall
+# totals (PSI, microseconds), the CPUs' steal time, and every thread of the
+# daemons and of a running `tunlion` command in uninterruptible sleep (D)
+# with the kernel function it waits in (wchan). l3-sampler.txt; a spike's
+# window then says whether its processes were blocked on the disk, starved,
+# or neither.
+cat >"$WORK/l3-sampler.py" <<'PY'
+import os, sys, time
+out = open(sys.argv[1], "w", buffering=1)
+daemons = set(sys.argv[2:])
+def read(p):
+    try:
+        with open(p) as f: return f.read()
+    except OSError: return ""
+def psi(kind):
+    t = {}
+    for line in read(f"/proc/pressure/{kind}").splitlines():
+        parts = line.split()
+        t[parts[0]] = parts[-1].split("=")[1]
+    return f"{t.get('some', '-')}/{t.get('full', '-')}"
+def steal():
+    f = read("/proc/stat").split("\n", 1)[0].split()
+    return f[8] if len(f) > 8 else "-"
+last = None
+while True:
+    pids = set(daemons)
+    for d in os.listdir("/proc"):
+        if d.isdigit() and b"tunlion" in (read(f"/proc/{d}/comm").encode()):
+            pids.add(d)
+    blocked = []
+    for pid in pids:
+        try: tids = os.listdir(f"/proc/{pid}/task")
+        except OSError: continue
+        for tid in tids:
+            st = read(f"/proc/{pid}/task/{tid}/stat")
+            if not st: continue
+            state = st.rsplit(")", 1)[-1].split()[0]
+            if state == "D":
+                blocked.append(f"{pid}/{tid}:{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}")
+    line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} D=[{' '.join(sorted(blocked))}]"
+    if line != last or blocked:
+        out.write(f"{time.time_ns() // 1000} {line}\n")
+        last = line
+    time.sleep(0.01)
+PY
+python3 "$WORK/l3-sampler.py" "$WORK/l3-sampler.txt" "$O_PID" "$M1_PID" "$M2_PID" &
+sampler_pid=$!
 times=()
 fails=0
 for ((i = 1; i <= CALLS; i++)); do
@@ -229,6 +277,30 @@ for ((i = 1; i <= CALLS; i++)); do
   times+=($(( (e - s) / 1000000 )))
   echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
 done
+kill "$sampler_pid" 2>/dev/null; wait "$sampler_pid" 2>/dev/null
+# Per call, from the sampler: the IO and CPU stall time (PSI some/full, ms)
+# and the steal ticks over the call's window, and the threads seen blocked.
+python3 - "$WORK" <<'PY' || true
+import os, re, sys
+w = sys.argv[1]
+rows = []
+for line in open(os.path.join(w, "l3-sampler.txt"), errors="replace"):
+    m = re.match(r"(\d+) io=(\d+)/(\d+) cpu=(\d+)/(\d+) steal=(\d+) D=\[(.*)\]", line.strip())
+    if m:
+        rows.append((int(m.group(1)), [int(m.group(k)) for k in range(2, 7)], m.group(7)))
+def at(us):
+    best = None
+    for t, v, _ in rows:
+        if t <= us: best = v
+    return best
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    a, b = at(s), at(e)
+    if not a or not b: continue
+    d = [(y - x) for x, y in zip(a, b)]
+    blocked = sorted({x for t, _, bl in rows if s <= t <= e for x in bl.split() if x})
+    print(f"## stalls {i} io_some={d[0] // 1000}ms io_full={d[1] // 1000}ms cpu_some={d[2] // 1000}ms steal={d[4]} blocked={' '.join(blocked)[:600]}")
+PY
 echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
 # Where each call spent its time: the marks of the client (exec.N.err), the
 # member daemon (up-m1.log) and the acceptor (up-m2.log), in ms from the
