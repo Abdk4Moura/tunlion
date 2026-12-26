@@ -185,7 +185,7 @@ say "E4: a fleet device never lists the box"
 LAPTOP_LIST=""
 for _ in $(seq 1 30); do
   LAPTOP_LIST=$(env TUNLION_CONFIG_DIR="$WORK/laptop" "$BIN" devices 2>&1)
-  printf '%s' "$LAPTOP_LIST" | grep -q 'desk' && break
+  grep -q 'desk' <<<"$LAPTOP_LIST" && break
   sleep 1
 done
 printf '%s\n' "$LAPTOP_LIST" >"$WORK/E4.out"

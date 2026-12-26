@@ -83,7 +83,7 @@ sys.stdout.write(t)' "$PHRASE"
 raw() { tmux -L "$SOCK" capture-pane -p -J -t t -S - -E -; }
 # The arm's precondition: the visible screen's first row starts the prompt.
 on_top() { # on_top TEXT
-  if tmux -L "$SOCK" capture-pane -p -t t | head -1 | grep -qF -- "${1:0:20}"; then TOP=1
+  if grep -qF -- "${1:0:20}" <<<"$(tmux -L "$SOCK" capture-pane -p -t t | head -1)"; then TOP=1
   else TOP=0; echo "## the prompt is not on the top row:"; tmux -L "$SOCK" capture-pane -p -t t | head -3; fi
 }
 type_line() { tmux -L "$SOCK" send-keys -t t -l "$1"; }
@@ -97,7 +97,7 @@ run() { # run CMD
   sleep 0.3; tmux -L "$SOCK" clear-history -t t
 }
 wait_for() { # wait_for REGEX SECONDS
-  for _ in $(seq 1 $((${2:-30} * 4))); do raw | grep -qE "$1" && return 0; sleep 0.25; done
+  for _ in $(seq 1 $((${2:-30} * 4))); do grep -qE "$1" <<<"$(raw)" && return 0; sleep 0.25; done
   return 1
 }
 # Checks read the raw capture; only what is printed is redacted (a phrase

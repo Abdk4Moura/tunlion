@@ -96,7 +96,7 @@ say "work:   $WORK"
 
 # pre-flight: refuse to start on a taken port (stale leftovers).
 for p in "$PORT" "$PROXY_PORT"; do
-  if ss -ltn 2>/dev/null | grep -q ":$p "; then
+  if grep -q ":$p " <<<"$(ss -ltn 2>/dev/null)"; then
     echo "ERROR: port $p already in use — a stale run is still alive. Free it first."; exit 2
   fi
 done

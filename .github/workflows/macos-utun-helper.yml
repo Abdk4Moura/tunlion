@@ -41,6 +41,7 @@ on:
       - "cli/tests/overlay-chaos-gates.sh"
       - "cli/tests/lib/backend.sh"
       - "cli/tests/lib/wait_log.sh"
+      - "cli/tests/lib/output.sh"
       - "scripts/macos-utun-helper-*.sh"
       - ".github/workflows/macos-utun-helper.yml"
   push:

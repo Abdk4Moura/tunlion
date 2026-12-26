@@ -120,7 +120,7 @@ start_a() {
 start_a
 env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxb --allow shell --out "$WORK/inv.txt" --yes >"$WORK/add.log" 2>&1
 env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" --name boxb --no-interactive >"$WORK/join.log" 2>&1
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
+if ! grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
 access_allow "$DA" "$DB" shell >"$WORK/grant.log" 2>&1 \
@@ -332,7 +332,7 @@ DC="$WORK/cfg-C"; mkdir -p "$DC" "$WORK/C-drop"
 env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxc --allow shell --out "$WORK/invc.txt" --yes >"$WORK/addc.log" 2>&1
 env TUNLION_CONFIG_DIR="$DC" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/invc.txt" --name boxc --no-interactive >"$WORK/joinc.log" 2>&1
 access_allow "$DA" "$DC" shell >"$WORK/grantc.log" 2>&1
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxc; then
+if ! grep -q boxc <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   bad "F1b: setup: boxc did not join"; tail -5 "$WORK/addc.log" "$WORK/joinc.log" "$WORK/grantc.log"
 else
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DC" "$BIN" --server "$SERVER" up --dir "$WORK/C-drop" >>"$WORK/C-up.log" 2>&1 &
@@ -370,7 +370,7 @@ else
     echo "$ST" | head -2 | sed 's/^/    /'
     grep -E 'link-revoked to |closed the link to' "$WORK/f1c-a.log" | tail -4
     if [ "$frc" = 0 ] && [ "$f_ms" -lt "$BUDGET_MS" ] && [ "$src" = 0 ] && [ "$s_ms" -lt "$BUDGET_MS" ] \
-       && echo "$ST" | grep -qE "up( but degraded)? \(pid $ADAEMON\)" \
+       && grep -qE "up( but degraded)? \(pid $ADAEMON\)" <<<"$ST" \
        && grep -qE "closed the link to 'boxc'" "$WORK/f1c-a.log" && [ "$outcome" = yes ] \
        && ! grep -qE 'link-revoked to [^ ]+: acknowledged by the peer' "$WORK/f1c-a.log"; then
       ok "F1b: with c frozen, the forget answered in ${f_ms}ms and status by ${s_ms}ms (< ${BUDGET_MS}ms); the refusal is logged unconfirmed"

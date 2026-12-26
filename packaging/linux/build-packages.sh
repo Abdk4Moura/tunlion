@@ -36,8 +36,8 @@ fi
 if [ "$channel" = stable ] && [[ "$version" == *+edge.* ]]; then
   die "a stable package must not carry an +edge. version, got $version"
 fi
-if file "$bin" 2>/dev/null | grep -q ELF; then
-  file "$bin" | grep -qi "static" || die "$bin is not a static binary"
+if grep -q ELF <<<"$(file "$bin" 2>/dev/null)"; then
+  grep -qi "static" <<<"$(file "$bin")" || die "$bin is not a static binary"
 fi
 command -v nfpm >/dev/null || die "nfpm is required"
 

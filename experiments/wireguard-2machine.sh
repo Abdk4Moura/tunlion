@@ -185,7 +185,7 @@ say "4. wait for the link to go direct and the reconcile to fire"
 # The reconcile ticks every 10s and only acts on a DIRECT link, so allow several
 # ticks plus the relay-to-direct upgrade.
 for i in $(seq 1 30); do
-  ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0' | grep -q . && break
+  grep -q . <<<"$(ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0')" && break
   sleep 8
 done
 grep -E "WireGuard|DIRECT-CONNECT" "$W/rtr.log" | tail -3 | sed 's/^/    /'

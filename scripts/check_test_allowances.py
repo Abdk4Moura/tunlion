@@ -49,6 +49,17 @@ RERUN_CMD = re.compile(r"run\s+rerun\b|rerun\s+--failed")
 TIMEOUT_LINE = re.compile(r"timeout-minutes:\s*(\d+)")
 RETRY_LOOP = re.compile(r"\bseq\s+\d+\b|\bwhile\b[^\n]*\battempts?\b")
 
+
+def loop_head(body: str) -> str:
+    """A retry loop's head: the line up to its first `do`, or the whole line.
+
+    A removed line and an added line with the same head in the same file are
+    one loop whose body changed, not a new retry: same bound, same pause.
+    """
+    text = body.strip()
+    m = re.search(r";\s*do\b", text)
+    return text[:m.end()] if m else text
+
 RULES = [
     ("ignored-test", IGNORE_ATTR),
     ("sleep-as-readiness", SLEEP_CALL),
@@ -91,6 +102,9 @@ def scan_diff(diff_text: str) -> list[dict]:
     in_jobs = False
     current_job: str | None = None
     current_step: str | None = None
+    # Retry-loop heads removed per file: each excuses one added loop with
+    # the same head (the loop stayed, its body changed).
+    removed_loops: dict[tuple[str, str], int] = {}
 
     def track(body: str) -> None:
         nonlocal in_jobs, current_job, current_step
@@ -129,6 +143,9 @@ def scan_diff(diff_text: str) -> list[dict]:
         indent = len(body) - len(body.lstrip())
         step_key = current_step if indent >= 8 else None
         if raw.startswith("-"):
+            if is_test_path(current_file) and RETRY_LOOP.search(body):
+                key = (current_file, loop_head(body))
+                removed_loops[key] = removed_loops.get(key, 0) + 1
             tm = TIMEOUT_LINE.search(body)
             if tm:
                 key = (current_file, current_job, step_key)
@@ -157,6 +174,16 @@ def scan_diff(diff_text: str) -> list[dict]:
                     })
             window = window[-4:]
         new_lineno += 1
+
+    kept = []
+    for f in findings:
+        if f["kind"] == "retry-loop":
+            key = (f["file"], loop_head(f["text"]))
+            if removed_loops.get(key, 0) > 0:
+                removed_loops[key] -= 1
+                continue
+        kept.append(f)
+    findings[:] = kept
 
     for path, job, step, lineno, minutes, issue in added_timeouts:
         was = removed_timeouts.get((path, job, step))

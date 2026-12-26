@@ -71,7 +71,7 @@ want() { # want PATTERN WHAT [FILE]: a line matching PATTERN shows up
   echo "FAIL: $2 (no line matching '$1' in $(basename "$f")):"; cat "$f" 2>/dev/null; fails=$((fails + 1))
 }
 fresh() { # fresh ID [WHAT]: the last approve of ID came right after a requests --json
-  grep -B1 "^requests approve $1 " "$calls" | tail -2 | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the command${2:+ ($2)}" || { echo "FAIL: no fresh read before approve $1${2:+ ($2)}"; fails=$((fails + 1)); }
+  grep -q '^requests --json$' <<<"$(grep -B1 "^requests approve $1 " "$calls" | tail -2 | head -1)" && echo "ok: a fresh read before the command${2:+ ($2)}" || { echo "FAIL: no fresh read before approve $1${2:+ ($2)}"; fails=$((fails + 1)); }
 }
 never() { # never PATTERN WHAT: no such call within 3 s
   sleep 3

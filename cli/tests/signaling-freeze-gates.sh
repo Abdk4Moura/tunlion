@@ -117,7 +117,7 @@ sleep 3
 # boxb's daemon on an owner files grant on boxb, signed by boxa.
 env TUNLION_CONFIG_DIR="$DB" "$BIN" set name boxb >/dev/null 2>&1
 access_allow "$DA" "$DB" >"$WORK/grant.log" 2>&1 || { echo "setup: boxb did not become boxa's device"; cat "$WORK/grant.log"; exit 2; }
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
+if ! grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   echo "setup: boxb did not join"; tail -5 "$WORK/member-cfg-B.owner.log" "$WORK/member-cfg-B.join.log"; exit 2
 fi
 env TUNLION_CONFIG_DIR="$DA" "$BIN" grant "$(access_key "$DA")" files --on "$(access_key "$DB")" --json >>"$WORK/grant.log" 2>&1

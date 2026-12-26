@@ -31,6 +31,22 @@ pub trait TunDevice: Send + Sync {
     async fn recv(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
     /// Inject one INBOUND bare IP packet (received from a peer) into the local stack.
     async fn send(&self, packet: &[u8]) -> anyhow::Result<usize>;
+    /// The kernel interface index of the device this process opened, read
+    /// while its descriptor was held: what makes an interface of this name
+    /// ours rather than another process's. `None` where the backend has no
+    /// kernel interface it can name by index.
+    fn index(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// The kernel's index for interface `name` now, or `None` if there is none.
+#[cfg(unix)]
+pub fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: if_nametoindex reads a NUL-terminated interface name.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 /// Why the Windows Wintun backend could not start.

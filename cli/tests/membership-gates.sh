@@ -50,7 +50,7 @@ for name in bravo charlie; do
   other="charlie"; [ "$name" = "bravo" ] || other="bravo"
   fs_cli 45 env TUNLION_CONFIG_DIR="$local_cfg" "$BIN" --server "$SERVER" devices 2>&1
   out=$(fs_out)
-  echo "$out" | sed -n '/FLEET/,/^$/p' | grep -q "$other" \
+  grep -q "$other" <<<"$(echo "$out" | sed -n '/FLEET/,/^$/p')" \
     && ok "gateA: $name lists sibling $other under FLEET" \
     || bad "gateA: $name did not list $other under FLEET (out: $out)"
 done
@@ -58,7 +58,7 @@ done
 # The owner must stop reading as EXTERNAL on a spoke.
 fs_cli 45 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" devices 2>&1
 bravo_out=$(fs_out)
-if echo "$bravo_out" | grep -q "FLEET" && echo "$bravo_out" | grep -q "alpha"; then
+if grep -q "FLEET" <<<"$bravo_out" && grep -q "alpha" <<<"$bravo_out"; then
   ok "gateA-owner: bravo files the owner under FLEET, not EXTERNAL"
 else
   bad "gateA-owner: bravo did not file the owner under FLEET (out: $bravo_out)"
@@ -72,7 +72,7 @@ reach_out=$(fs_out)
 # not mere absence of one error string: timeouts and crashes used to pass
 # this gate for the wrong reason (any output without 'no device named').
 echo "## (reach) rc=$rc_reach"
-if [ "$rc_reach" = "0" ] && { echo "$reach_out" | grep -q "pong" || echo "$reach_out" | grep -q "in your mesh"; }; then
+if [ "$rc_reach" = "0" ] && { grep -q "pong" <<<"$reach_out" || grep -q "in your mesh" <<<"$reach_out"; }; then
   ok "gateA2: reach charlie recognized the sibling (rc=0, positive proof)"
 else
   bad "gateA2: reach charlie did not recognizably succeed (rc=$rc_reach out: $reach_out)"
@@ -82,7 +82,7 @@ say "B: a frozen device is refused though its certificate is still valid"
 # bravo can shell the owner BEFORE the revoke (positive control, owner-equivalent shell).
 fs_cli 60 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- 'echo PRE-OK' 2>&1
 pre=$(fs_out)
-echo "$pre" | grep -q "PRE-OK" \
+grep -q "PRE-OK" <<<"$pre" \
   && ok "gateB-pre: bravo shells the owner before revoke" \
   || bad "gateB-pre: bravo could not shell before revoke (out: $pre)"
 # Freeze bravo on the owner, with owner proof. Its exit code is asserted: a revoke
@@ -114,7 +114,7 @@ echo "## (shell after revoke) rc=$rc owner refusals: $ref_before -> $ref_after"
 # A nonzero exit alone is satisfied by ANY failure (a dead link, a timeout, a
 # crash), none of which is a revocation. Require the refusal itself: the owner
 # logged it with the revoked reason, and the command never ran.
-if [ "$rc" -eq 0 ] || echo "$post" | grep -q "POST-OK"; then
+if [ "$rc" -eq 0 ] || grep -q "POST-OK" <<<"$post"; then
   bad "gateB: revoked bravo still got a shell (rc=$rc, out: $post)"
 elif [ "$ref_after" -le "$ref_before" ]; then
   bad "gateB: shell failed (rc=$rc) but the owner logged no freeze refusal, so this was not a revocation (out: $post)"
@@ -130,9 +130,9 @@ charlie_after=$(fs_out)
 # Assert on the FLEET section only, and require it to be there first: the
 # absence check below passes on EMPTY output (a crashed `devices`).
 fleet_block=$(echo "$charlie_after" | sed -n '/FLEET/,/^$/p')
-if ! echo "$charlie_after" | grep -q "FLEET"; then
+if ! grep -q "FLEET" <<<"$charlie_after"; then
   bad "gateB2: charlie's devices printed no FLEET section, so bravo's absence proves nothing (out: $charlie_after)"
-elif echo "$fleet_block" | grep -q "bravo"; then
+elif grep -q "bravo" <<<"$fleet_block"; then
   bad "gateB2: charlie still lists frozen bravo as a device (fleet: $fleet_block)"
 else
   ok "gateB2: charlie no longer lists frozen bravo once the freeze reached it"
@@ -146,7 +146,7 @@ wait "$WATCH" 2>/dev/null
 rc2=$(fs_rc)
 ref_again=$(refusals)
 echo "## (shell after refresh) rc=$rc2 owner refusals: $ref_after -> $ref_again"
-if [ "$rc2" -eq 0 ] || echo "$again" | grep -q "AGAIN-OK"; then
+if [ "$rc2" -eq 0 ] || grep -q "AGAIN-OK" <<<"$again"; then
   bad "gateB2: frozen bravo got a shell later (rc=$rc2, out: $again)"
 elif [ "$ref_again" -le "$ref_after" ]; then
   bad "gateB2: shell failed (rc=$rc2) but the owner logged no new freeze refusal (out: $again)"

@@ -459,7 +459,7 @@ else
 fi
 fwd=$(tr -d '\r' <"$WORK/fwd.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 printf '%s\n' "$fwd" | grep -avE '^\s*$' | sed 's/^/   /' | tail -6
-if printf '%s\n' "$fwd" | grep -q "cannot reach bravo"; then
+if grep -q "cannot reach bravo" <<<"$fwd"; then
   ok "F4: the forward said on stderr that it cannot reach bravo"
 else
   bad "F4: the forward never said the peer is unreachable"

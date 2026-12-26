@@ -26,4 +26,4 @@ wait_for 0 '(every arm held|check\(s\) failed)' 900
 wait_prompt 0 120
 sleep 3
 rec_stop "$CAST"
-shown 0 | grep -q 'every arm held'
+grep -q 'every arm held' <<<"$(shown 0)"

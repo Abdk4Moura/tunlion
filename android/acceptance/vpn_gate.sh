@@ -194,13 +194,13 @@ echo "host name visible to the phone: $HOST_NAME"
 
 # Wait for the host daemon to record the phone, then expose the mesh service.
 for _ in $(seq 1 60); do
-    H devices --json 2>/dev/null | grep -q "$PHONE_NAME" && break
+    grep -q "$PHONE_NAME" <<<"$(H devices --json 2>/dev/null)" && break
     sleep 0.5
 done
 H expose 18081 --to 127.0.0.1:18080 --peer "$PHONE_NAME" >/dev/null
 pass "host exposed a local port to the phone on the overlay"
 
-adb shell dumpsys notification --noredact 2>/dev/null | grep -q "Available for inbox transfers" \
+grep -q "Available for inbox transfers" <<<"$(adb shell dumpsys notification --noredact 2>/dev/null)" \
     && pass "persistent availability notification is shown while on" \
     || bad "no persistent notification while the VPN is on"
 

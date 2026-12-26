@@ -151,7 +151,7 @@ else
   # R3: the read-only socket, from another local account.
   RD=$(sudo -n -u nobody env RUNTIME_DIRECTORY="$RRT" "$BIN" devices --json 2>&1 | head -c 400)
   echo "## nobody devices: $RD"
-  if echo "$RD" | grep -q '"devices"\|\[\]\|boxa'; then ok "R3: another account reads devices from the read-only socket"; else bad "R3: nobody could not read devices"; fi
+  if grep -q '"devices"\|\[\]\|boxa' <<<"$RD"; then ok "R3: another account reads devices from the read-only socket"; else bad "R3: nobody could not read devices"; fi
   NO=$(sudo -n -u nobody "$PYV" - "$RRT/read.sock" <<'PY'
 import socket, sys
 out = []

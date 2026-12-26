@@ -42,7 +42,7 @@ rc=$?
 echo "$out"
 # The route label must come from the link, so assert a direct one by name
 # rather than merely "not relay": a blank label would pass that.
-if [ "$rc" = "0" ] && printf '%s\n' "$out" | grep -qE "pong via .*\((direct-quic|holepunched|direct[^)]*)\)"; then
+if [ "$rc" = "0" ] && grep -qE "pong via .*\((direct-quic|holepunched|direct[^)]*)\)" <<<"$out"; then
   ok "gate2: direct route named, rc=0"
 else
   bad "gate2: no direct line or rc=$rc (out: $out)"

@@ -112,7 +112,7 @@ sleep 3
 env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxb --out "$WORK/inv.txt" --yes >"$WORK/add.log" 2>&1
 env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" --name boxb --no-interactive >"$WORK/join.log" 2>&1
 kill "$ADAEMON" 2>/dev/null; sleep 2
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
+if ! grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
 # boxa sends to boxb's daemon on the owner's files grant on boxb (boxb joined

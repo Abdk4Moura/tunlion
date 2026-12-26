@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 fail=0
 
 echo "== 1. fixed design: inductive invariants (unbounded)"
-if ivy_check "$here/membership.ivy" > "$out/fixed.log" 2>&1 && tail -1 "$out/fixed.log" | grep -qx OK; then
+if ivy_check "$here/membership.ivy" > "$out/fixed.log" 2>&1 && grep -qx OK <<<"$(tail -1 "$out/fixed.log")"; then
   echo "PROVED membership.ivy ($(grep -c ' PASS$' "$out/fixed.log") obligations)"
 else
   echo "FAILED membership.ivy (see $out/fixed.log)"; grep ' FAIL$' "$out/fixed.log" | sort -u || true; fail=1

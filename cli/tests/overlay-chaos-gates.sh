@@ -28,6 +28,10 @@ MESH="cioverlay$((RANDOM % 100000))"
 BOUND_MS=30000
 
 fail() { echo "FAIL: $*" >&2; exit 2; }
+# Output is matched only after the command that wrote it finished: under
+# pipefail a piped grep -q reads a present line as missing (output.sh).
+# shellcheck source=cli/tests/lib/output.sh
+source "$ROOT/cli/tests/lib/output.sh"
 [ "$(id -u)" = 0 ] || fail "needs root on a disposable runner (run through sudo)"
 [ -x "$BIN" ] || fail "no tunlion binary at $BIN"
 [ -d "$BACKEND" ] || fail "no backend directory at $BACKEND"
@@ -41,10 +45,10 @@ if ! grep -Eq '^hosts:.*[[:space:]]resolve([[:space:]]|$)' /etc/nsswitch.conf 2>
   fail "systemd-resolved is not in the name-service path"
 fi
 ip link show dev tunlion0 >/dev/null 2>&1 && fail "runner is not clean: tunlion0 already exists"
-ip netns list 2>/dev/null | grep -Eq "^$NS([[:space:]]|$)" && fail "runner is not clean: namespace $NS exists"
+output_has -Eq "^$NS([[:space:]]|$)" ip netns list && fail "runner is not clean: namespace $NS exists"
 ip link show dev tlch0 >/dev/null 2>&1 && fail "runner is not clean: tlch0 already exists"
 ip link show dev tlch1 >/dev/null 2>&1 && fail "runner is not clean: tlch1 already exists"
-ss -ltn 2>/dev/null | grep -Eq "[:.]$PORT([[:space:]]|$)" && fail "runner is not clean: port $PORT already in use"
+output_has -Eq "[:.]$PORT([[:space:]]|$)" ss -ltn && fail "runner is not clean: port $PORT already in use"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tl-overlay-chaos.XXXXXX")"
 EV="$(mkdir -p "$EV" && cd "$EV" && pwd)"
@@ -88,6 +92,9 @@ cleanup() {
     ip link del tlch0 2>/dev/null || true
   fi
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && wait "$p" 2>/dev/null || true; done
+  # The daemons' own logs are the evidence a FAIL line points at; WORK goes.
+  [ -f "${HOST_LOG:-}" ] && cp "$HOST_LOG" "$EV/host.log" 2>/dev/null || true
+  [ -f "${PEER_LOG:-}" ] && cp "$PEER_LOG" "$EV/peer.log" 2>/dev/null || true
   [ -n "${WORK:-}" ] && rm -rf "$WORK"
   [ -d "${EV:-}" ] && chmod -R a+rX "$EV" 2>/dev/null || true
 }
@@ -176,7 +183,7 @@ wait_log "$HOST_LOG" "$HFROM" "names: 'peer' served on this host" 60 || die "own
 
 out=$(ping -6 -c1 -W 3 peer 2>&1); rc=$?
 printf '%s\n' "$out" > "$EV/baseline-ping.txt"
-if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "from $PEER_V6"; then
+if [ "$rc" = 0 ] && grep -qF "from $PEER_V6" <<<"$out"; then
   rec chaos-baseline-ping PASS "ping -6 peer answered from $PEER_V6 before the kill"
 else
   rec chaos-baseline-ping FAIL "rc=$rc out=$out"
@@ -277,7 +284,7 @@ if [ -n "$CHILD_PID" ]; then
     out=$(ping -6 -c1 -W 3 peer 2>&1); rc=$?
     T1=$(monotonic_ms); elapsed=$((T1 - T0))
     printf '%s\n' "$out" > "$EV/restart-ping.txt"
-    if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "from $PEER_V6"; then
+    if [ "$rc" = 0 ] && grep -qF "from $PEER_V6" <<<"$out"; then
       if [ "$elapsed" -le "$BOUND_MS" ]; then
         rec chaos-ping-by-name PASS "ping -6 peer answered from $PEER_V6 ${elapsed}ms after SIGKILL (bound ${BOUND_MS}ms)"
       else
@@ -321,20 +328,32 @@ HOLD_READY=$(timeout 30 /bin/cat "$HOLD_FIFO" 2>/dev/null | tr -d '\r\n')
 case "$HOLD_READY" in
   ''|*[!0-9]*) rec chaos-second-interface FAIL "holder did not open tunlion0: $HOLD_READY";;
   *)
-    ip -6 addr add "$OWNER_V6/128" dev tunlion0
-    ip -4 addr add "$OWNER_V4/32" dev tunlion0
-    ip link set tunlion0 up
+    # A setup step that failed is the gate's, never the daemon's.
+    setup_err=$( { ip -6 addr add "$OWNER_V6/128" dev tunlion0 \
+                   && ip -4 addr add "$OWNER_V4/32" dev tunlion0 \
+                   && ip link set tunlion0 up; } 2>&1 ) || setup_err="${setup_err:-failed}"
     HFROM=$(( $(wc -l < "$HOST_LOG") + 1 ))
-    start_host
-    if wait_log "$HOST_LOG" "$HFROM" 'L3 disabled:' 60; then
-      if ip -6 addr show dev tunlion0 2>/dev/null | grep -qF "$OWNER_V6/128" \
-         && kill -0 "$HOLD_PID" 2>/dev/null; then
-        rec chaos-second-interface PASS "daemon failed closed on the foreign tunlion0 owner and left $OWNER_V6/128 untouched"
-      else
-        rec chaos-second-interface FAIL "the daemon removed the foreign interface or address"
-      fi
+    if [ -n "$setup_err" ]; then
+      rec chaos-second-interface FAIL "the gate could not configure the foreign tunlion0: $setup_err"
     else
-      rec chaos-second-interface FAIL "daemon did not report the conflicting second interface: $(tail -30 "$HOST_LOG")"
+      start_host
+      if wait_log "$HOST_LOG" "$HFROM" 'L3 disabled:' 60; then
+        # One read of the interface, kept as evidence, then each fact on its own.
+        held=$(ip -d addr show dev tunlion0 2>&1); held_rc=$?
+        { echo "holder pid $HOLD_PID"; echo "ip -d addr show dev tunlion0 (rc=$held_rc):"; printf '%s\n' "$held"; } \
+          > "$EV/second-interface.txt"
+        if ! kill -0 "$HOLD_PID" 2>/dev/null; then
+          rec chaos-second-interface FAIL "the foreign holder $HOLD_PID exited (interface state in second-interface.txt)"
+        elif [ "$held_rc" != 0 ]; then
+          rec chaos-second-interface FAIL "the foreign tunlion0 is gone while its holder lives: $held"
+        elif ! grep -qF "$OWNER_V6/128" <<<"$held"; then
+          rec chaos-second-interface FAIL "the foreign tunlion0 lost $OWNER_V6/128: $held"
+        else
+          rec chaos-second-interface PASS "daemon failed closed on the foreign tunlion0 owner and left $OWNER_V6/128 untouched"
+        fi
+      else
+        rec chaos-second-interface FAIL "daemon did not report the conflicting second interface: $(tail -30 "$HOST_LOG")"
+      fi
     fi
     kill -9 "$HOLD_PID" 2>/dev/null || true
     wait "$HOLD_PID" 2>/dev/null || true;;

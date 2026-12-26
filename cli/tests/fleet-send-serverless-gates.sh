@@ -52,7 +52,7 @@ source "$HERE/lib/fixture.sh"
 trap fixture_cleanup EXIT
 KNOWN_RED_ALLOW=()
 
-if uname -s | grep -qiE "mingw|msys|cygwin|windows"; then
+if grep -qiE "mingw|msys|cygwin|windows" <<<"$(uname -s)"; then
   echo "SKIP: the daemon link path is unix only"; exit 0
 fi
 

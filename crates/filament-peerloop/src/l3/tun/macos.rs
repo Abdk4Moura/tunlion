@@ -164,6 +164,9 @@ pub struct KernelTun {
     name: String,
     /// The helper session that owns this utun; `None` for a root daemon's own.
     session_end: Option<utun_helper::SessionEnd>,
+    /// The interface index of the utun this descriptor holds, read while it
+    /// was held.
+    index: Option<u32>,
 }
 
 impl KernelTun {
@@ -208,8 +211,10 @@ impl KernelTun {
             let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL, 0);
             libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
+        // Read while this descriptor holds the utun: the name is ours now.
+        let index = super::interface_index(&name);
         let fd = AsyncFd::new(owned).context("register utun fd with the reactor")?;
-        Ok(KernelTun { fd, name, session_end })
+        Ok(KernelTun { fd, name, session_end, index })
     }
 
     /// Read one IP packet. utun prepends a 4-byte address-family word; readv lands
@@ -289,6 +294,9 @@ impl crate::l3::tun::TunDevice for KernelTun {
     }
     async fn send(&self, packet: &[u8]) -> Result<usize> {
         KernelTun::send(self, packet).await
+    }
+    fn index(&self) -> Option<u32> {
+        self.index
     }
 }
 

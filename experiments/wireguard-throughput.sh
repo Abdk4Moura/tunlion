@@ -245,13 +245,13 @@ bench() { # $1 = label
 
 say "4. first plane (wireguard=${WG_FIRST:-off})"
 for i in $(seq 1 20); do
-  ip netns exec srr ip -6 route show 2>/dev/null | grep -q tunlion0 && break; sleep 3
+  grep -q tunlion0 <<<"$(ip netns exec srr ip -6 route show 2>/dev/null)" && break; sleep 3
 done
 sleep 15
 # Say which plane this number belongs to, rather than trusting the label: if
 # wireguard is meant to be on and no tunnel is live, the number is a QUIC
 # measurement wearing the wrong name.
-if ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0' | grep -q .; then
+if grep -q . <<<"$(ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0')"; then
   echo "  (a WireGuard tunnel IS live for this measurement)"
 else
   echo "  (no WireGuard tunnel: this is the QUIC-datagram plane)"
@@ -275,10 +275,10 @@ ip netns exec srr env TUNLION_CONFIG_DIR="$W/rtr" TUNLION_LOG="${FLOG:-info}" se
 rsh "$KILL_REMOTE; sleep 2; setsid nohup bash -c 'ip netns exec srp env TUNLION_CONFIG_DIR=$RDIR TUNLION_LOG=debug $RBIN up' >>$RDIR/up.log 2>&1 & echo up" 90 >/dev/null
 echo "  waiting for the link to go direct again and the 10s reconcile to fire"
 for i in $(seq 1 40); do
-  ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0' | grep -q . && break
+  grep -q . <<<"$(ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0')" && break
   sleep 8
 done
-if ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0' | grep -q .; then
+if grep -q . <<<"$(ip netns exec srr wg show tunlion-wg latest-handshakes 2>/dev/null | awk '$2>0')"; then
   ok "WireGuard tunnel is live"
   ip netns exec srr wg show tunlion-wg 2>/dev/null | grep -E "endpoint|handshake" | sed 's/^/    /'
 else

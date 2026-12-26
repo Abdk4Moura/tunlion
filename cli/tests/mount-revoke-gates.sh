@@ -131,7 +131,7 @@ say "mount-revoke gate C"
 STILL=$(fs_bounded 15 ls "$WORK/mnt"); stC="$(fs_state)"
 if mountpoint -q "$WORK/mnt" 2>/dev/null; then mountedC=yes; else mountedC=no; fi
 echo "## listing after revoke: [$stC] mounted=$mountedC $STILL"
-if echo "$STILL" | grep -q "before.txt"; then
+if grep -q "before.txt" <<<"$STILL"; then
   bad "gateC: the revoked mount still serves its original contents"
 elif [ "$stC" = "wedged" ]; then
   bad "gateC: the listing did not return, but the client WEDGED (no denial reached it)"

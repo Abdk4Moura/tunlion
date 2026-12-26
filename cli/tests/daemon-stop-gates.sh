@@ -88,7 +88,7 @@ echo "## daemon $P1 state before down: $(awk '{print $3}' /proc/$P1/stat)"
 outA=$(T 60 down --yes 2>&1); rcA=$?
 stA=$(awk '{print $3}' "/proc/$P1/stat" 2>/dev/null || echo gone)
 echo "## down rc=$rcA, process state after: ${stA:-gone}"; echo "$outA" | sed 's/^/    /'
-if [ "$rcA" = "0" ] && gone "$P1" && echo "$outA" | grep -q "stopped (pid $P1)" && echo "$outA" | grep -q "SIGSTOP"; then
+if [ "$rcA" = "0" ] && gone "$P1" && grep -q "stopped (pid $P1)" <<<"$outA" && grep -q "SIGSTOP" <<<"$outA"; then
   ok "gateA: down on a suspended daemon returns only once it is gone, and says it resumed it"
 else
   bad "gateA: down on a suspended daemon (rc=$rcA, state after=${stA:-gone})"
@@ -101,8 +101,8 @@ echo "## up rc=$rcB"; echo "$outB" | sed 's/^/    /'
 P2=$(daemon_pid); [ -n "$P2" ] && pids+=("$P2")
 stB=$(T 20 status 2>&1)
 echo "$stB" | head -3 | sed 's/^/    /'
-if [ "$rcB" = "0" ] && echo "$outB" | grep -q "daemon detached" && ! echo "$outB" | grep -q "already running" \
-   && [ -n "$P2" ] && [ "$P2" != "$P1" ] && ! gone "$P2" && echo "$stB" | grep -q "up (pid $P2)"; then
+if [ "$rcB" = "0" ] && grep -q "daemon detached" <<<"$outB" && ! grep -q "already running" <<<"$outB" \
+   && [ -n "$P2" ] && [ "$P2" != "$P1" ] && ! gone "$P2" && grep -q "up (pid $P2)" <<<"$stB"; then
   ok "gateB: after down, up --detach starts a fresh daemon (pid $P2) and status agrees"
 else
   bad "gateB: up --detach after down (rc=$rcB, new pid=${P2:-none})"
@@ -116,8 +116,8 @@ outC=$(T 30 --server "$SERVER" up --detach --dir "$WORK/drop" 2>&1); rcC=$?
 echo "## up rc=$rcC"; echo "$outC" | sed 's/^/    /'
 outC2=$(T 60 down --yes 2>&1); rcC2=$?
 echo "## down rc=$rcC2"; echo "$outC2" | sed 's/^/    /'
-if [ "$rcC" != "0" ] && echo "$outC" | grep -q "suspended" && ! echo "$outC" | grep -q "already running" \
-   && [ "$rcC2" = "0" ] && echo "$outC2" | grep -q "stopped (pid $P2)" && gone "$P2"; then
+if [ "$rcC" != "0" ] && grep -q "suspended" <<<"$outC" && ! grep -q "already running" <<<"$outC" \
+   && [ "$rcC2" = "0" ] && grep -q "stopped (pid $P2)" <<<"$outC2" && gone "$P2"; then
   ok "gateC: up refuses to call a suspended lock holder running, and down still stops it"
 else
   bad "gateC: orphaned suspended holder (up rc=$rcC, down rc=$rcC2, gone=$(gone "$P2" && echo yes || echo no))"
@@ -134,7 +134,7 @@ stop_backend
 degraded=""
 for _ in $(seq 1 40); do
   stD=$(T 20 status 2>&1)
-  echo "$stD" | grep -q "degraded" && { degraded=yes; break; }
+  grep -q "degraded" <<<"$stD" && { degraded=yes; break; }
   sleep 0.5
 done
 stDj=$(T 20 status --json 2>/dev/null)
@@ -146,11 +146,11 @@ start_backend
 back=""
 for _ in $(seq 1 90); do
   stE=$(T 20 status 2>&1)
-  if echo "$stE" | grep -q "up (pid $P3)" && ! echo "$stE" | grep -q "degraded"; then back=yes; break; fi
+  if grep -q "up (pid $P3)" <<<"$stE" && ! grep -q "degraded" <<<"$stE"; then back=yes; break; fi
   sleep 0.5
 done
 echo "## server back: $(echo "$stE" | head -1)"
-if echo "$st0" | grep -q "up (pid $P3)" && [ "$degraded" = "yes" ] \
+if grep -q "up (pid $P3)" <<<"$st0" && [ "$degraded" = "yes" ] \
    && echo "$stDj" | "$PYV" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("degraded") else 1)' \
    && echo "$docj" | "$PYV" -c 'import json,sys; d=json.load(sys.stdin)["daemon"]; sys.exit(0 if d["state"]=="degraded" and not d["healthy"] else 1)' \
    && [ "$back" = "yes" ]; then

@@ -58,7 +58,7 @@ remote_off() { # remote_off TAG PHRASE_FILE
   $T new-session -d -s "$1" -x 160 -y 20 \
     "env HOME=$WORK/home-charlie TUNLION_CONFIG_DIR=$WORK/charlie $BIN --server $SERVER set lockdown off --device bravo; echo rc=\$? > $WORK/$1.rc; sleep 5"
   local i
-  for i in $(seq 1 40); do $T capture-pane -p -t "$1" 2>/dev/null | grep -qi "recovery phrase" && break; sleep 0.5; done
+  for i in $(seq 1 40); do grep -qi "recovery phrase" <<<"$($T capture-pane -p -t "$1" 2>/dev/null)" && break; sleep 0.5; done
   $T send-keys -t "$1" "$(words "$2")" Enter
   for i in $(seq 1 60); do [ -s "$WORK/$1.rc" ] && break; sleep 0.5; done
   $T capture-pane -p -t "$1" >"$WORK/$1.out" 2>/dev/null
@@ -125,7 +125,7 @@ echo "## $(cat "$WORK/R3.rc" 2>/dev/null) $(grep -v '^$' "$WORK/R3.out" | tail -
 sleep 2
 status_off=$(as_node bravo status --json 2>/dev/null </dev/null | "$PYV" -c 'import json,sys; print(json.load(sys.stdin).get("lockdown"))')
 if grep -q "rc=0" "$WORK/R3.rc" 2>/dev/null && [ "$status_off" = False ] && grep -q "^lockdown off$" "$WORK/bravo/config" \
-   && tail -1 "$WORK/bravo/lockdown.journal" | grep -q "^off "; then
+   && grep -q "^off " <<<"$(tail -1 "$WORK/bravo/lockdown.journal")"; then
   ok "gateR3: from charlie, with the owner's phrase at its terminal, lockdown went off on bravo"
 else bad "gateR3: rc=$(cat "$WORK/R3.rc" 2>/dev/null) status lockdown=$status_off"; fi
 

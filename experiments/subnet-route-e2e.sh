@@ -225,7 +225,7 @@ run_phase() {
   echo "  receiver routing table (10.66.x):"
   ip netns exec srr ip route show | grep -E '10\.66\.' | sed 's/^/    /' || echo "    (none)"
   local installed=no reach
-  ip netns exec srr ip route show | grep -qE '10\.66\.0\.0/24' && installed=yes
+  grep -qE '10\.66\.0\.0/24' <<<"$(ip netns exec srr ip route show)" && installed=yes
   reach=$(ip netns exec srr ping -c3 -W3 "$LANHOST" >/dev/null 2>&1 && echo REACHABLE || echo UNREACHABLE)
   echo "  route installed: $installed    receiver -> $LANHOST : $reach"
   grep -E "not installed|routes via" "$W/rtr.log" | tail -2 | sed 's/^/    /'

@@ -78,7 +78,7 @@ ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED $1"; }
 
 # --- platform command mapping (the single porting point) ---
-if uname -s | grep -qiE "mingw|msys|cygwin|windows"; then
+if grep -qiE "mingw|msys|cygwin|windows" <<<"$(uname -s)"; then
     PLATFORM="windows"
     ECHO_BIN="cmd"; ECHO_PREFIX="/c echo"
     SH_BIN="cmd"; SH_C="/C"
@@ -142,7 +142,7 @@ OUTA=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BI
 rcA=$?
 echo "## (no-grant) rc=$rcA out='$OUTA'"
 if [ "$rcA" != "0" ] \
-   && ! echo "$OUTA" | grep -q "SHOULD-NOT-RUN" \
+   && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTA" \
    && grep -qi "refused\|not granted\|no shell cap" "$WORK/A.err"; then
   ok "gateA: ungranted exec REFUSED (nonzero + reason)"
 else
@@ -273,8 +273,8 @@ BPID=$(head -1 "$DB/up.pid" 2>/dev/null | tr -d '[:space:]')
 OUTS=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxB -- "$BIN" status 2>&1 </dev/null)
 rcS=$?
 echo "## (status via exec) rc=$rcS boxB pid=$BPID first='$(printf '%s' "$OUTS" | grep -m1 'up (pid\|not running')'"
-if [ -n "$BPID" ] && printf '%s' "$OUTS" | grep -q "up (pid $BPID)" \
-   && ! printf '%s' "$OUTS" | grep -qi "not running"; then
+if [ -n "$BPID" ] && grep -q "up (pid $BPID)" <<<"$OUTS" \
+   && ! grep -qi "not running" <<<"$OUTS"; then
   ok "gateS: status run through exec sees the daemon that served it (pid $BPID)"
 else
   echo "-- S out --"; printf '%s\n' "$OUTS"
@@ -699,7 +699,7 @@ rcC=$?
 elC=$(( $(now_ms) - t0 ))
 echo "## (no daemon link) rc=$rcC out='$OUTC' ${elC}ms"
 if [ "$rcC" != "0" ] && [ "$rcC" != "124" ] && [ "$elC" -lt 15000 ] \
-   && ! echo "$OUTC" | grep -q "SHOULD-NOT-RUN" \
+   && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTC" \
    && grep -q "the daemon holds none now\|link this device's daemon holds" "$WORK/Wcold.err"; then
   ok "gateW2: a member with no daemon link is refused at once (${elC}ms), saying its daemon holds the only link, nothing ran"
 else
@@ -961,7 +961,7 @@ elR=$(( $(date +%s) - t0 ))
 echo "## (before remove) rc=$rcR0 out='$OUTR0'; (remove+confirm) rc=$rcRF; (after) rc=$rcR in ${elR}s out='$OUTR'"
 if [ "$rcR0" = "0" ] && [ "$OUTR0" = "BEFORE-REMOVE" ] && [ "$rcRF" = "0" ] \
    && [ "$rcR" != "0" ] && [ "$elR" -lt 40 ] \
-   && ! echo "$OUTR" | grep -q "SHOULD-NOT-RUN" \
+   && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTR" \
    && grep -q "device revoked\|removed from this mesh" "$WORK/R.err" \
    && ! grep -qi "tunnel up\|serving is off\|tunlion grant" "$WORK/R.err"; then
   ok "gateR: after remove, exec was refused as revoked in ${elR}s (rc=$rcR, no tunnel claim, nothing ran)"

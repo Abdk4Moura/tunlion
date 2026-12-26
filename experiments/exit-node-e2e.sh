@@ -225,7 +225,7 @@ fi
 
 # The link that carries the route must survive the route. If signaling or the
 # peer endpoint were captured, this is where it shows up.
-if ip netns exec srr ip route show table 51820 2>/dev/null | grep -q .; then
+if grep -q . <<<"$(ip netns exec srr ip route show table 51820 2>/dev/null)"; then
   ok "the exit table is populated, and the link carrying it is still up"
 else
   bad "the exit table is empty"

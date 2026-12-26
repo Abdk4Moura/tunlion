@@ -115,7 +115,7 @@ wait "$HOLDER"
 sleep 6
 DURING=$(tail -n +"$((MARK + 1))" "$WORK/runner.log")
 echo "## probes:"; cat "$WORK/probe.log"
-if printf '%s\n' "$DURING" | grep -q "event loop stalled"; then
+if grep -q "event loop stalled" <<<"$DURING"; then
   printf '%s\n' "$DURING" | grep "event loop"
   bad "gateH1: the box's event loop stalled while its access lock was held"
 else
@@ -129,7 +129,7 @@ if [ "$N" -ge 3 ] && [ "$SLOW" = 0 ] && [ "$RAN" = 0 ]; then
 else
   bad "gateH2: of $N execs during the hold, $RAN ran and $SLOW took over 15 s (they must be refused, fast)"
 fi
-if printf '%s\n' "$DURING" | grep -q "died, dropping so it can re-connect"; then
+if grep -q "died, dropping so it can re-connect" <<<"$DURING"; then
   printf '%s\n' "$DURING" | grep "died, dropping"
   bad "gateH3: a link of the box died during the hold"
 else

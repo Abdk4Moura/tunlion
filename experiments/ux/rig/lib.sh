@@ -127,7 +127,7 @@ kill_ours() {
 # one finishing scenario would tear down another's live backend.
 reap_marked_backends() {
   for p in $(pgrep -f "app.py" 2>/dev/null); do
-    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "FIL_UX_RIG=1" && kill "$p" 2>/dev/null
+    grep -qx "FIL_UX_RIG=1" <<<"$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null)" && kill "$p" 2>/dev/null
   done
 }
 

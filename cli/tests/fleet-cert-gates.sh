@@ -325,7 +325,7 @@ SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
 if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
-   && { frozen_here "$WORK/E.err" || tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))"; } \
+   && { frozen_here "$WORK/E.err" || grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))" <<<"$(tail -n +"$E_OWNER_START" "$WORK/up.log")"; } \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
   ok "gateE: revoked certificate REFUSED ssh and sent no host keys ($(refused_where "$WORK/E.err"))"
 else

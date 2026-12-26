@@ -437,22 +437,30 @@ pub fn ifname() -> &'static str {
 /// the endpoint, routes, pumps or names that ride it.
 struct Endpoint {
     tun: tokio::sync::RwLock<Option<Arc<dyn TunDevice>>>,
-    name: std::sync::RwLock<String>,
+    /// The device last opened: its name and kernel index. Kept after the
+    /// device is cleared, so health can tell that an interface of this name
+    /// is no longer the one this process opened.
+    device: std::sync::RwLock<(String, Option<u32>)>,
 }
 
 impl Endpoint {
     /// `None`: no device yet (a kernel open the device's owner refused);
     /// overlay health opens it.
     fn new(tun: Option<Arc<dyn TunDevice>>) -> Endpoint {
-        let name = tun.as_ref().map(|t| t.name().to_string()).unwrap_or_default();
+        let device = tun.as_ref().map(|t| (t.name().to_string(), t.index())).unwrap_or_default();
         Endpoint {
             tun: tokio::sync::RwLock::new(tun),
-            name: std::sync::RwLock::new(name),
+            device: std::sync::RwLock::new(device),
         }
     }
 
     fn name(&self) -> String {
-        self.name.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.device.read().unwrap_or_else(|e| e.into_inner()).0.clone()
+    }
+
+    /// The kernel index of the device this process opened, if known.
+    fn index(&self) -> Option<u32> {
+        self.device.read().unwrap_or_else(|e| e.into_inner()).1
     }
 
     async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
@@ -481,7 +489,7 @@ impl Endpoint {
     }
 
     async fn replace(&self, tun: Arc<dyn TunDevice>) {
-        *self.name.write().unwrap_or_else(|e| e.into_inner()) = tun.name().to_string();
+        *self.device.write().unwrap_or_else(|e| e.into_inner()) = (tun.name().to_string(), tun.index());
         *self.tun.write().await = Some(tun);
     }
 }

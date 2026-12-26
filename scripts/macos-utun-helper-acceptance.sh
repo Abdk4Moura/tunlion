@@ -213,10 +213,10 @@ T status --json > "$EV/status-names.json" 2>&1
 LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
 [ -n "$OWNER_LABEL" ] && [ "$LABEL" = "$OWNER_LABEL" ] && rec names-label PASS "as a member this Mac has the owner's mesh label $LABEL, with no setup" || rec names-label FAIL "label '$LABEL', the owner's '$OWNER_LABEL'"
 LABEL="$OWNER_LABEL"
-for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $LABEL\$" && break; sleep 2; done
+for _ in $(seq 1 45); do grep -Eq "domain +: $LABEL\$" <<<"$(scutil --dns)" && break; sleep 2; done
 check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder" \
   bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $LABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
-for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
+for _ in $(seq 1 45); do grep -Eq "domain +: $MESH\$" <<<"$(scutil --dns)" && break; sleep 2; done
 scutil --dns > "$EV/scutil-dns.txt"
 for d in "$LABEL" "$MESH"; do
   check "names-registered-$d" "scutil --dns has a resolver for $d at the responder" \
@@ -272,7 +272,7 @@ chaos_ping() { # seconds
   local out rc
   out=$(bounded "$1" ping6 -c1 -i1 "$PEER_NAME" 2>&1); rc=$?
   printf '%s\n' "$out" > "$EV/chaos-ping.txt"
-  [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "from $PEER_V6"
+  [ "$rc" = 0 ] && grep -q "from $PEER_V6" <<<"$out"
 }
 chaos_cleanup() {
   [ -n "${CHILD_PID:-}" ] && kill -9 "$CHILD_PID" 2>/dev/null || true
@@ -541,7 +541,7 @@ for i in $(seq 2 20); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT ref
 [ $bad = 0 ] && rec sec-invalid PASS "19 invalid requests refused (defaults, halves, reserved, LAN $LAN24, public, another route's prefix, host bits, extra tokens, foreign addr, second open)" || rec sec-invalid FAIL "see security.txt"
 [[ "${replies[11]}" == *"public address space"* && "${replies[12]}" == *"public address space"* ]] && rec sec-public PASS "public prefixes refused: ${replies[11]}" || rec sec-public FAIL "${replies[11]} / ${replies[12]}"
 [[ "${replies[13]}" == *"existing route 10.20.0.0/16 via lo0"* && "${replies[14]}" == *"existing route"* ]] && rec sec-existing-route PASS "overlap with an existing route elsewhere refused: ${replies[13]}" || rec sec-existing-route FAIL "${replies[13]} / ${replies[14]}"
-[[ "${replies[15]}" == err* ]] && netstat -rn -f inet | grep -q '^10\.20/16 .*lo0' && rec sec-existing-not-deleted PASS "the pre-existing route cannot be deleted and is still there: ${replies[15]}" || rec sec-existing-not-deleted FAIL "${replies[15]}"
+[[ "${replies[15]}" == err* ]] && grep -q '^10\.20/16 .*lo0' <<<"$(netstat -rn -f inet)" && rec sec-existing-not-deleted PASS "the pre-existing route cannot be deleted and is still there: ${replies[15]}" || rec sec-existing-not-deleted FAIL "${replies[15]}"
 [ "${replies[21]}" = ok ] && [ "${replies[22]}" = ok ] && [ "${replies[23]}" = ok ] && [ "${replies[24]}" = ok ] && rec sec-control-valid PASS "an overlay v4 address, a private route and both overlay routes are accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[21]} / ${replies[22]} / ${replies[23]} / ${replies[24]}"
 [ "$(netstat -rn | grep -E '^default' | sort)" = "$DEF_BEFORE" ] && rec sec-default-intact PASS "default routes unchanged" || rec sec-default-intact FAIL "default routes changed"
 sudo route -n delete -net 10.20.0.0/16 -interface lo0 >>"$EV/mac.log" 2>&1
@@ -607,7 +607,7 @@ sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/he
 # The keys persist after scutil exits (they are configd state): checked first.
 $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS" "@hold" > "$EV/uninstall-hold.txt" 2>&1 &
 HOLD=$!
-for i in $(seq 20); do scutil --dns | grep -Eq "domain.*: $ALIAS\$" && break; sleep 0.5; done
+for i in $(seq 20); do grep -Eq "domain.*: $ALIAS\$" <<<"$(scutil --dns)" && break; sleep 0.5; done
 keys_before=$(printf 'list State:/Network/Service/autumated.tunlion.utun-helper.*\nquit\n' | scutil | grep -c DNS)
 T uninstall --yes > "$EV/uninstall.txt" 2>&1; rc=$?
 sleep 1

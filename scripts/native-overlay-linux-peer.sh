@@ -72,7 +72,7 @@ claimed=""; finished=""
 deadline=$(( $(date +%s) + 100*60 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   pgrep -f "$BIN up" >/dev/null || die "daemon exited"
-  if [ -z "$claimed" ] && T devices 2>/dev/null | grep -q "$WIN_NAME"; then
+  if [ -z "$claimed" ] && grep -q "$WIN_NAME" <<<"$(T devices 2>/dev/null)"; then
     claimed=1; log "claimed by $WIN_NAME"
     ids=$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq ".artifacts[] | select(.name==\"native-overlay-invite-$RUN\") | .id")
     for id in $ids; do gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && log "invitation artifact $id deleted"; done
@@ -80,7 +80,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   if grep -q 'GET /done' "$EV/http.log" 2>/dev/null; then finished=1; break; fi
   # The Windows job's evidence upload is its last step: if it exists and /done
   # never came, the Windows side ended without reaching us. Stop waiting.
-  if gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name' 2>/dev/null | grep -qx "native-overlay-windows-$RUN"; then
+  if grep -qx "native-overlay-windows-$RUN" <<<"$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name' 2>/dev/null)"; then
     sleep 5; grep -q 'GET /done' "$EV/http.log" 2>/dev/null && finished=1; break
   fi
   sleep 10

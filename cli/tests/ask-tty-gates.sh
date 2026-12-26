@@ -147,12 +147,12 @@ key() { tmux -L "$SOCK" send-keys -t t "$@"; }
 
 say "T1: the menu, and esc cancels without asking"
 run_a 30 shell boxb
-if wait_for "Ask for:" 30 && pane | grep -q "1 hour" && pane | grep -q "No end" && pane | grep -q "esc cancel"; then
+if wait_for "Ask for:" 30 && grep -q "1 hour" <<<"$(pane)" && grep -q "No end" <<<"$(pane)" && grep -q "esc cancel" <<<"$(pane)"; then
   pane > "$WORK/T1.pane"
   key Escape
   wait_for "RC=" 10
   pane >> "$WORK/T1.pane"; cat "$WORK/T1.pane"
-  if pane | grep -q "RC=4" && pane | grep -q "nothing was asked" && [ -z "$(newest_id)" ]; then
+  if grep -q "RC=4" <<<"$(pane)" && grep -q "nothing was asked" <<<"$(pane)" && [ -z "$(newest_id)" ]; then
     ok "gateT1: three choices with h/n/c, esc cancels (exit 4), nothing asked"
   else
     bad "gateT1: esc did not cancel cleanly"
@@ -166,7 +166,7 @@ run_a 30 shell boxb
 wait_for "Ask for:" 30; key h
 wait_for "Request [0-9]+ is waiting" 30; ID=$(newest_id)
 B requests deny "$ID" >/dev/null 2>&1
-if wait_for "RC=" 20 && pane | grep -q "denied request $ID" && pane | grep -q "RC=4"; then
+if wait_for "RC=" 20 && grep -q "denied request $ID" <<<"$(pane)" && grep -q "RC=4" <<<"$(pane)"; then
   pane; ok "gateT3: deny reached the waiting terminal (exit 4)"
 else
   pane; bad "gateT3: deny did not end the wait"
@@ -176,7 +176,7 @@ say "T4: no answer times out"
 WAITS=5 run_a 30 shell boxb
 wait_for "Ask for:" 30; key h
 wait_for "Request [0-9]+ is waiting" 30; ID=$(newest_id)
-if wait_for "RC=" 30 && pane | grep -q "has not answered request $ID" && pane | grep -q "RC=4" && [ "$(field "$ID" status)" = pending ]; then
+if wait_for "RC=" 30 && grep -q "has not answered request $ID" <<<"$(pane)" && grep -q "RC=4" <<<"$(pane)" && [ "$(field "$ID" status)" = pending ]; then
   pane; ok "gateT4: timed out (exit 4); request $ID still waits on boxb"
 else
   pane; bad "gateT4: the wait did not time out cleanly"
@@ -245,7 +245,7 @@ import json,sys
 rows=json.load(sys.stdin)['data']['devices']
 r=[d for d in rows if d.get('key')==sys.argv[1]]
 print('yes' if len(r)==1 and 'shell' in (r[0].get('caps') or []) and 'shell' not in (r[0].get('capEnds') or {}) else 'no')" "$(access_key "$DD")")
-  if pane | grep -q "RC=0" && [ "$NOEND" = yes ] && grep -q "NO END" "$WORK/T6-list.out"; then
+  if grep -q "RC=0" <<<"$(pane)" && [ "$NOEND" = yes ] && grep -q "NO END" "$WORK/T6-list.out"; then
     ok "gateT6: the row said NO END; y on the confirm granted shell with no end"
   else
     bad "gateT6: the no-end confirm did not grant as asked (noend=$NOEND)"

@@ -73,13 +73,13 @@ for _ in $(seq 1 60); do ready P && break; sleep 2; done
 ready P || die "peer kernel L3 never became ready"
 PEER_V6=$(P addr --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
 log "peer overlay $PEER_V6"
-for _ in $(seq 1 60); do O devices 2>/dev/null | grep -q peer && break; sleep 2; done
-O devices 2>&1 | tee -a "$EV/run.log" | grep -q peer || die "the owner does not list the peer"
+for _ in $(seq 1 60); do grep -q peer <<<"$(O devices 2>/dev/null)" && break; sleep 2; done
+grep -q peer <<<"$(O devices 2>&1 | tee -a "$EV/run.log")" || die "the owner does not list the peer"
 
 # What the service registered, then the lookup itself.
-for _ in $(seq 1 45); do resolvectl dns tunlion0 2>/dev/null | grep -q 'fdf1:1af7:c30d::53' && break; sleep 2; done
+for _ in $(seq 1 45); do grep -q 'fdf1:1af7:c30d::53' <<<"$(resolvectl dns tunlion0 2>/dev/null)" && break; sleep 2; done
 resolvectl status tunlion0 2>&1 | tee -a "$EV/run.log"
-resolvectl dns tunlion0 2>/dev/null | grep -q 'fdf1:1af7:c30d::53' || die "the service did not register the name responder with systemd-resolved"
+grep -q 'fdf1:1af7:c30d::53' <<<"$(resolvectl dns tunlion0 2>/dev/null)" || die "the service did not register the name responder with systemd-resolved"
 got=""
 for _ in $(seq 1 30); do got=$(getent ahostsv6 peer | awk '{print $1}' | sort -u | tr '\n' ' '); [ -n "$got" ] && break; sleep 2; done
 log "getent peer -> $got"

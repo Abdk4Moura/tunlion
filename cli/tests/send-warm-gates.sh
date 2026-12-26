@@ -64,7 +64,7 @@ cleanup() {
 trap cleanup EXIT
 
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
-if uname -s | grep -qiE "mingw|msys|cygwin|windows"; then
+if grep -qiE "mingw|msys|cygwin|windows" <<<"$(uname -s)"; then
   # The warm path needs the Unix control socket; Windows always builds its own
   # link, which every other send gate covers.
   echo "SKIP: the warm send path is unix only"; exit 0
@@ -156,7 +156,7 @@ rc=$?
 echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed s1.bin "$WORK/s1.bin" \
    && grep -q "$WARM" "$WORK/s1.err" && ! grep -q "$SERVER_LOOK" "$WORK/s1.err" \
-   && ! grep "on the tunlion server" "$WORK/s1.err" | grep -q "$BKEY" \
+   && ! grep -q "$BKEY" <<<"$(grep "on the tunlion server" "$WORK/s1.err")" \
    && "$PYV" - "$WORK/s1.json" "$(sha "$WORK/s1.bin")" <<'PY'
 import json, sys
 lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -221,7 +221,7 @@ if access_pair "$DB" boxb "$DP" boxp >"$WORK/pair-p.log" 2>&1; then
   FOUND_NAMED="found 'boxb' on the tunlion server"
   if [ "$rc" = 0 ] && landed s7.bin "$WORK/s7.bin" \
      && grep -q "$FOUND_NAMED" "$WORK/s7.err" \
-     && ! grep "on the tunlion server" "$WORK/s7.err" | grep -q "$BKEY"; then
+     && ! grep -q "$BKEY" <<<"$(grep "on the tunlion server" "$WORK/s7.err")"; then
     ok "S7: a pairing found through the server is named by its name, never its key (rc 0, byte-exact)"
   else
     echo "-- s7.err (server lines) --"; grep "on the tunlion server" "$WORK/s7.err"; echo "-- s7.err --"; tail -20 "$WORK/s7.err"

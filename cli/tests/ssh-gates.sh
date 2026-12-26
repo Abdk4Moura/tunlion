@@ -93,7 +93,7 @@ CFG
 /usr/sbin/sshd -f "$SSHD/sshd_config" -E "$SSHD/sshd.log" -D &
 pids+=($!)
 sleep 1
-ss -tlnp 2>/dev/null | grep -q ":$SSHD_PORT " || { echo "## sshd FAILED"; cat "$SSHD/sshd.log"; exit 2; }
+grep -q ":$SSHD_PORT " <<<"$(ss -tlnp 2>/dev/null)" || { echo "## sshd FAILED"; cat "$SSHD/sshd.log"; exit 2; }
 
 # --- two paired devices; boxa's authority on boxb is a grant in boxb's store ---
 DA="$WORK/A"; DB="$WORK/B"; DC="$WORK/C"; mkdir -p "$DA" "$DB" "$DC"
@@ -139,7 +139,7 @@ OUTB=$(timeout 60 "${C_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb -- 'echo SHOU
 rcB=$?
 echo "## (no grant) rc=$rcB out='$OUTB'"
 if [ "$rcB" != "0" ] \
-   && ! echo "$OUTB" | grep -q "SHOULD-NOT-RUN" \
+   && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTB" \
    && grep -qi "refused" "$WORK/sshB.err" \
    && grep -q "shell bootstrap refused" "$WORK/up.log" \
    && ! grep -q "Accepted publickey" "$SSHD/sshd.log"; then
@@ -171,7 +171,7 @@ ACCEPTOR_HOST=$(hostname)
 OUTA=$(timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb hostname 2>"$WORK/sshA.err" </dev/null)
 rcA=$?
 echo "## (granted) rc=$rcA out='$OUTA' expect-host='$ACCEPTOR_HOST'"
-if [ "$rcA" = "0" ] && echo "$OUTA" | grep -qx "$ACCEPTOR_HOST"; then
+if [ "$rcA" = "0" ] && grep -qx "$ACCEPTOR_HOST" <<<"$OUTA"; then
   ok "gateA: tunlion ssh returned the peer's hostname with the user's own key (rc=0)"
 else
   echo "-- sshA.err --"; tail -25 "$WORK/sshA.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
@@ -196,7 +196,7 @@ OUTNC=$(timeout 60 env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa 
   ssh -F "$WORK/ssh_config" -p "$SSHD_PORT" "$USERNAME@boxb.tl" 'echo PROXY-NC-OK' 2>"$WORK/sshNC.err")
 rcNC=$?
 echo "## (proxy nc) rc=$rcNC out='$OUTNC'"
-if [ "$rcNC" = "0" ] && echo "$OUTNC" | grep -q "PROXY-NC-OK"; then
+if [ "$rcNC" = "0" ] && grep -q "PROXY-NC-OK" <<<"$OUTNC"; then
   ok "gateNC: plain ssh with ProxyCommand tunlion nc %n %p ran a command (rc=0)"
 else
   echo "-- sshNC.err --"; tail -25 "$WORK/sshNC.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
@@ -223,7 +223,7 @@ KH="$DA/ssh/known_hosts"
 # A member known only by its key is pinned under its key name (the one name this device has for it).
 HOST="tunlion-$(access_key "$DB" | cut -c1-20)"
 WANT_HK=$(awk '{print $1" "$2}' "$SSHD/hostkey.pub")
-if [ -f "$KH" ] && grep "^$HOST " "$KH" | awk '{print $2" "$3}' | grep -qxF "$WANT_HK"; then
+if [ -f "$KH" ] && grep -qxF "$WANT_HK" <<<"$(grep "^$HOST " "$KH" | awk '{print $2" "$3}')"; then
   cp "$AK" "$WORK/ak.before-d"
   OUTD=$(timeout 20 ssh \
       -o IdentityFile="$WORK/userkey" -o IdentitiesOnly=yes \
@@ -235,7 +235,7 @@ if [ -f "$KH" ] && grep "^$HOST " "$KH" | awk '{print $2" "$3}' | grep -qxF "$WA
   rcD=$?
   cp "$WORK/ak.before-d" "$AK"
   echo "## (strict-pin) rc=$rcD out='$OUTD'"
-  if [ "$rcD" = "0" ] && echo "$OUTD" | grep -q "PIN-OK"; then
+  if [ "$rcD" = "0" ] && grep -q "PIN-OK" <<<"$OUTD"; then
     ok "gateD: the pinned host key is the sshd's own and matched under StrictHostKeyChecking=yes"
   else
     echo "-- sshD.err --"; tail -15 "$WORK/sshD.err"; echo "-- known_hosts --"; cat "$KH"

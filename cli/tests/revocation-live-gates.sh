@@ -156,7 +156,7 @@ timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" send "$WORK/after-forget.txt"
 rcLC=$?
 sleep 2
 OWNER_SAME=0; kill -0 "$OWNER_PID" 2>/dev/null && OWNER_SAME=1
-LANDED=0; ls "$WORK/Adrop" 2>/dev/null | grep -q "after-forget" && LANDED=1
+LANDED=0; grep -q "after-forget" <<<"$(ls "$WORK/Adrop" 2>/dev/null)" && LANDED=1
 echo "## (send after forget) rc=$rcLC landed=$LANDED owner_same_process=$OWNER_SAME"
 if [ "$rcLC" != "0" ] && [ "$LANDED" = "0" ] && [ "$OWNER_SAME" = "1" ]; then
   ok "gateLC: the forgotten spoke's send was refused by the same running daemon, nothing landed"
@@ -171,7 +171,7 @@ say "LD: the forgotten spoke's exec is refused"
 OUTLD=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/LD.err" </dev/null)
 rcLD=$?
 echo "## (exec after forget) rc=$rcLD out='$OUTLD'"
-if [ "$rcLD" != "0" ] && ! echo "$OUTLD" | grep -q "SHOULD-NOT-RUN" && kill -0 "$OWNER_PID" 2>/dev/null; then
+if [ "$rcLD" != "0" ] && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTLD" && kill -0 "$OWNER_PID" 2>/dev/null; then
   ok "gateLD: the forgotten spoke's exec was refused by the same running daemon"
 else
   echo "-- LD.err --"; cat "$WORK/LD.err"
@@ -180,7 +180,7 @@ fi
 
 # ==================================================================== GATE LE ==
 say "LE: the owner names the link it closed"
-if tail -n +"$((LOG_MARK + 1))" "$WORK/up.log" | grep -q "closed the link to '.*': it was forgotten or revoked here"; then
+if grep -q "closed the link to '.*': it was forgotten or revoked here" <<<"$(tail -n +"$((LOG_MARK + 1))" "$WORK/up.log")"; then
   ok "gateLE: the owner logged closing the forgotten device's link"
 else
   echo "-- owner log since the forget --"; tail -n +"$((LOG_MARK + 1))" "$WORK/up.log" | tail -20

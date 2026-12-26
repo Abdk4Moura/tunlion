@@ -38,7 +38,7 @@ wait_code() { local f="$1" n=0 c=""; while [ $n -lt 80 ]; do
 
 # kill only tunlion procs whose env points at the given cfg-dir prefix
 kill_by_cfg() { local pfx="$1"; for p in $(pgrep -f "$TUNLION" 2>/dev/null); do
-  tr '\0' ' ' < /proc/$p/environ 2>/dev/null | grep -q "TUNLION_CONFIG_DIR=$pfx" && kill "$p" 2>/dev/null; done; }
+  grep -q "TUNLION_CONFIG_DIR=$pfx" <<<"$(tr '\0' ' ' < /proc/$p/environ 2>/dev/null)" && kill "$p" 2>/dev/null; done; }
 
 # Payload lives under the per-scenario UX_TMP so parallel rigs never race on a
 # shared file (each isolated rig gets its own /tmp/ux/<id>).
@@ -64,8 +64,8 @@ sc_01_pair() {
   a "$(TUNLION_CONFIG_DIR="$DA" "$TUNLION" devices 2>/dev/null)"
   b "$(TUNLION_CONFIG_DIR="$DB" "$TUNLION" devices 2>/dev/null)"
   local okA okB
-  okA=$(TUNLION_CONFIG_DIR="$DA" "$TUNLION" devices 2>/dev/null | grep -q phone && echo 1 || echo 0)
-  okB=$(TUNLION_CONFIG_DIR="$DB" "$TUNLION" devices 2>/dev/null | grep -q laptop && echo 1 || echo 0)
+  okA=$(grep -q phone <<<"$(TUNLION_CONFIG_DIR="$DA" "$TUNLION" devices 2>/dev/null)" && echo 1 || echo 0)
+  okB=$(grep -q laptop <<<"$(TUNLION_CONFIG_DIR="$DB" "$TUNLION" devices 2>/dev/null)" && echo 1 || echo 0)
   [ "$okA" = "1" ] && [ "$okB" = "1" ] && pass "paired; A lists phone, B lists laptop" || fail "mutual recognition missing (A→phone=$okA B→laptop=$okB)"
 }
 
@@ -222,7 +222,7 @@ CFG
     OUT=$(timeout 35 env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=server \
        TUNLION_SSH_PORT="$PORT" TUNLION_SSH_USER="$USERNAME" \
        "$TUNLION" --server "$UX_SERVER" ssh server 'echo OK-OVER-TUNLION' 2>"$W/ssh.err" </dev/null)
-    rc=$?; echo "$OUT" | grep -q OK-OVER-TUNLION && break
+    rc=$?; grep -q OK-OVER-TUNLION <<<"$OUT" && break
     tries=$((tries+1)); sleep 2
   done
   a "remote stdout: ${OUT:-<none>}   (attempts: $((tries+1)))"
@@ -230,7 +230,7 @@ CFG
   # tear down OUR throwaway sshd so it doesn't linger and contend with later runs
   [ -f "$SSHD/sshd.pid" ] && kill "$(cat "$SSHD/sshd.pid")" 2>/dev/null
   pkill -f "sshd_config.*$W/sshd" 2>/dev/null
-  echo "$OUT" | grep -q OK-OVER-TUNLION \
+  grep -q OK-OVER-TUNLION <<<"$OUT" \
     && pass "shell granted; ssh ran a remote command over the tunnel" \
     || fail "ssh over tunnel did not return remote output (rc=$rc); tunlion ssh ProxyCommand calls 'tunlion nc'"
 }

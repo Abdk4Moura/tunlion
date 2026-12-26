@@ -48,7 +48,7 @@ touch_key() { touch $VKD/touch; }
 export HOME=$J/home TUNLION_CONFIG_DIR=$J/cfg; mkdir -p $HOME
 T="tmux -L rk"
 pane() { $T capture-pane -p -t rk; }
-waitfor() { for i in $(seq 1 ${2:-60}); do pane | grep -qF -- "$1" && return 0; sleep 1; done; echo "TIMEOUT waiting for: $1" >> $out/stages.log; return 1; }
+waitfor() { for i in $(seq 1 ${2:-60}); do grep -qF -- "$1" <<<"$(pane)" && return 0; sleep 1; done; echo "TIMEOUT waiting for: $1" >> $out/stages.log; return 1; }
 cap() { pane > $out/cap-$1.txt; }
 # Each step starts at a fresh shell prompt, whatever the last one left.
 run() { rm -f $VKD/touch; $T send-keys -t rk C-c; sleep 0.5; $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }

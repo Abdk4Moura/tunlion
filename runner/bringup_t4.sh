@@ -72,7 +72,7 @@ if [ "$INSTALL_RCLONE" = "1" ] && ! need rclone; then
 fi
 
 # sanity: confirm NVENC is actually present (informational — jobs may fall back)
-if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc; then
+if grep -q h264_nvenc <<<"$(ffmpeg -hide_banner -encoders 2>/dev/null)"; then
   log "ffmpeg h264_nvenc encoder present"
   command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name --format=csv,noheader | head -1 | sed 's/^/[bringup] GPU: /'
 else

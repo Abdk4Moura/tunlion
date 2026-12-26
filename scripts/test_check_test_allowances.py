@@ -108,4 +108,25 @@ check("a time-marked added sleep passes",
       diff_of("cli/tests/x.rs", ["// allowance: time (an idle hold)", "std::thread::sleep(Duration::from_secs(20));"]),
       False)
 
+check("an existing loop whose body changed is not a new retry",
+      diff_of("cli/tests/some-gates.sh",
+              ['for _ in $(seq 1 40); do grep -qi x <<<"$(pane)" && break; sleep 0.5; done'],
+              ["for _ in $(seq 1 40); do pane | grep -qi x && break; sleep 0.5; done"]),
+      False)
+check("a loop whose bound changed is a new retry",
+      diff_of("cli/tests/some-gates.sh",
+              ["for _ in $(seq 1 80); do pane | grep -qi x && break; sleep 0.5; done"],
+              ["for _ in $(seq 1 40); do pane | grep -qi x && break; sleep 0.5; done"]),
+      True)
+check("one removed loop excuses one added loop, not two",
+      diff_of("cli/tests/some-gates.sh",
+              ["for _ in $(seq 1 40); do a && break; sleep 1; done",
+               "for _ in $(seq 1 40); do b && break; sleep 1; done"],
+              ["for _ in $(seq 1 40); do c && break; sleep 1; done"]),
+      True)
+check("a loop removed from another file excuses nothing",
+      diff_of("cli/tests/b-gates.sh", ["for _ in $(seq 1 40); do a && break; sleep 1; done"])
+      + diff_of("cli/tests/a-gates.sh", [], ["for _ in $(seq 1 40); do a && break; sleep 1; done"]),
+      True)
+
 print("test_check_test_allowances: all fixtures pass")

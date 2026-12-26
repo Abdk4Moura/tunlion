@@ -73,7 +73,7 @@ INV=$(on "$A" "sudo base64 -w0 $W/inv.key")
 on "$B" "echo $INV | base64 -d > $W/inv.key && chmod 600 $W/inv.key && sudo chown root $W/inv.key && $(T join --invite-file $W/inv.key --name demo-b --yes) 2>&1 | tail -2; $(T set l3-mode kernel) | tail -1"
 on "$B" "setsid nohup $(T up --dir $W/drop) >$W/up.log 2>&1 </dev/null & echo daemon started"
 for _ in $(seq 1 60); do
-  on "$B" "ping -c1 -W1 $AV4 >/dev/null 2>&1 && echo up" | grep -q up && break
+  grep -q up <<<"$(on "$B" "ping -c1 -W1 $AV4 >/dev/null 2>&1 && echo up")" && break
   sleep 2
 done
 on "$B" "ping -c1 -W2 $AV4 >/dev/null" && ok "B reaches A over the overlay (ping $AV4)" || { bad "no overlay path from B to A"; on "$B" "tail -20 $W/up.log"; exit 1; }

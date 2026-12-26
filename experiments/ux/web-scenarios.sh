@@ -65,7 +65,7 @@ if [ "$ID" = "08" ]; then
     wait_log "$CLICAST" 'invoice.pdf|send:' 12 0.15 || sleep 2
     node web/recv-by-code.js "$UX_SERVER/" "x" "$VID" >"$UX_WORK/$ID-web.log" 2>&1
     # kill the sender FIRST so the timeout-boxed cast can exit, then reap the cast
-    for p in $(pgrep -f "$TUNLION"); do tr '\0' ' ' </proc/$p/environ 2>/dev/null | grep -q "TUNLION_CONFIG_DIR=$DS" && kill $p 2>/dev/null; done
+    for p in $(pgrep -f "$TUNLION"); do grep -q "TUNLION_CONFIG_DIR=$DS" <<<"$(tr '\0' ' ' </proc/$p/environ 2>/dev/null)" && kill $p 2>/dev/null; done
     kill $CASTPID 2>/dev/null; wait $CASTPID 2>/dev/null
     grep -q "DOWNLOAD READY" "$UX_WORK/$ID-web.log" && { PASSWEB=yes; break; }
     echo "[web] 08 attempt $try did not reach DOWNLOAD READY — retrying"; sleep 2
@@ -115,7 +115,7 @@ elif [ "$ID" = "09" ]; then
   sleep 3
   timeout 45 node web/send-to-cli.js "$UX_SERVER/" "$UX_WORK/web-$ID.bin" "$VID" >"$UX_WORK/$ID-web.log" 2>&1 || true
   sleep 2
-  for p in $(pgrep -f "$TUNLION"); do tr '\0' ' ' </proc/$p/environ 2>/dev/null | grep -q "TUNLION_CONFIG_DIR=$DR" && kill $p 2>/dev/null; done
+  for p in $(pgrep -f "$TUNLION"); do grep -q "TUNLION_CONFIG_DIR=$DR" <<<"$(tr '\0' ' ' </proc/$p/environ 2>/dev/null)" && kill $p 2>/dev/null; done
   kill $CASTPID 2>/dev/null; wait $CASTPID 2>/dev/null
 
   DETAIL="VERIFY pass (no recorder): sha256 $([ "$H2" = "$H" ] && echo MATCHES || echo MISMATCH). GIF is a best-effort visual; single-host browser→CLI WebRTC can't complete while the webm recorder runs (recording-contention, not a product break)."
@@ -153,7 +153,7 @@ PY
   node web/pair-with-cli.js "$UX_SERVER/" "$C" "$VID" >"$UX_WORK/$ID-web.log" 2>&1
   WEB_RC=$?
   wait $CASTPID 2>/dev/null
-  for p in $(pgrep -f "$TUNLION"); do tr '\0' ' ' </proc/$p/environ 2>/dev/null | grep -q "TUNLION_CONFIG_DIR=$DS" && kill $p 2>/dev/null; done
+  for p in $(pgrep -f "$TUNLION"); do grep -q "TUNLION_CONFIG_DIR=$DS" <<<"$(tr '\0' ' ' </proc/$p/environ 2>/dev/null)" && kill $p 2>/dev/null; done
   # success: browser stored the device AND the CLI store now lists 'browser'
   STORED=$(grep -q "SECRET STORED" "$UX_WORK/$ID-web.log" && echo yes || echo no)
   CLIHAS=$(TUNLION_CONFIG_DIR="$DS" "$TUNLION" devices 2>/dev/null | grep -c "browser")

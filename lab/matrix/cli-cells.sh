@@ -40,7 +40,7 @@ tm_new() { tmux kill-session -t "$1" 2>/dev/null; tmux new-session -d -s "$1" -x
 tm_keys() { tmux send-keys -t "$1" "${@:2}"; }
 tm_cap() { tmux capture-pane -p -J -S -300 -t "$1"; }
 tm_wait() { # <session> <regex> <seconds>
-  local i; for ((i=0;i<$3*2;i++)); do tm_cap "$1" | grep -qE "$2" && return 0; sleep 0.5; done
+  local i; for ((i=0;i<$3*2;i++)); do grep -qE "$2" <<<"$(tm_cap "$1")" && return 0; sleep 0.5; done
   echo "--- pane $1 (no /$2/ after $3 s) ---"; tm_cap "$1"; return 1
 }
 # keep <grep args>: log stdin to the cell evidence, then test it. (A `tee | grep -q`
@@ -81,7 +81,7 @@ c_pair_invite() {  # laptop invites server into its devices with a file
   x $S <<<'tunlion join inv-server.txt --name server -y && tunlion up --detach' || return 1
   sleep 4
   x $L <<<'tunlion devices --json' | keep '"server"' || return 1
-  x $S <<<'tunlion devices --json' | grep -q '"laptop"'
+  grep -q '"laptop"' <<<"$(x $S <<<'tunlion devices --json')"
 }
 c_pair_code() {    # laptop offers a spoken code at a TTY; third claims it
   tm_new mxa $L
@@ -117,7 +117,7 @@ c_send_code_concurrent() {
 (tunlion send c2.bin --code > c2.out 2>&1; echo "EXIT=$?" >> c2.out) & sleep 6'
   local k1 k2; k1=$(x $L <<<'cat c1.out' | code_in); k2=$(x $L <<<'cat c2.out' | code_in); echo "codes $k1 $k2"
   x $S <<<"mkdir -p cc1 cc2; (tunlion receive $k1 --dir cc1; echo R1=\$?) & (tunlion receive $k2 --dir cc2; echo R2=\$?) & wait" | keepcount '=0$' 2 || return 1
-  sleep 2; x $L <<<'cat c1.out c2.out' | grep -c 'EXIT=0' | grep -q 2 || { x $L <<<'cat c1.out c2.out'; return 1; }
+  sleep 2; grep -q 2 <<<"$(x $L <<<'cat c1.out c2.out' | grep -c 'EXIT=0')" || { x $L <<<'cat c1.out c2.out'; return 1; }
   [ "$(sha_of $L /home/sam/c1.bin)" = "$(sha_of $S /home/sam/cc1/c1.bin)" ] && [ "$(sha_of $L /home/sam/c2.bin)" = "$(sha_of $S /home/sam/cc2/c2.bin)" ]
 }
 c_receive_tty() {  # receive at a real TTY returns when done; Ctrl-C at the prompt is 130
@@ -173,7 +173,7 @@ c_member_reach() { # two members of laptop's devices reach each other
   if grep -q 'sibling connections are not in this release' <<<"$r"; then echo "the CLI says member-to-member links are not in this release"; return 77; fi
   x $T <<<'tunlion reach server --json' | keep -E '"ok": ?true' || return 1
   x $T <<<'echo from-third > m.txt && tunlion send m.txt --to server' || return 1
-  x $S <<<'cat Tunlion/m.txt' | grep -q from-third
+  grep -q from-third <<<"$(x $S <<<'cat Tunlion/m.txt')"
 }
 c_overlay_addr() {
   local a; a=$(x $L <<<'tunlion addr server'); echo "$a"; grep -qE 'fd[0-9a-f]{2}:' <<<"$a"
@@ -190,7 +190,7 @@ c_reach_doctor() {
 }
 c_json() {
   x $L <<<'tunlion status --json' | keep -E '"ok": ?true' || return 1
-  x $L <<<'tunlion devices --json' | grep -q '"devices"' || return 1
+  grep -q '"devices"' <<<"$(x $L <<<'tunlion devices --json')" || return 1
   # An error under --json is one envelope with ok:false and the exit code (reach is a JSON verb).
   x $L <<<'tunlion reach nosuch --json 2>/dev/null; echo EXIT=$?' | keep -E '"ok": ?false'
 }
@@ -207,7 +207,7 @@ c_exit_codes() {
 }
 c_skill() {
   x $L <<<'tunlion skill install --dir ~/sk --json' | keep -E '"ok": ?true' || return 1
-  x $L <<<'head -3 ~/sk/tunlion/SKILL.md' | grep -q 'name: tunlion'
+  grep -q 'name: tunlion' <<<"$(x $L <<<'head -3 ~/sk/tunlion/SKILL.md')"
 }
 c_relay() {
   # With MX_RELAY_SERVER set, the relay cell runs against that signaling server
@@ -216,7 +216,7 @@ c_relay() {
   # of production TURN capacity. Without it, the production pair is used.
   if [ -z "${MX_RELAY_SERVER:-}" ]; then
     x $L <<<'echo via-relay > r.txt; tunlion send r.txt --to server --relay' 2>&1 | keep -i relay || return 1
-    x $S <<<'cat Tunlion/r.txt' | grep -q via-relay || return 1
+    grep -q via-relay <<<"$(x $S <<<'cat Tunlion/r.txt')" || return 1
     out=$(x $L <<<'tunlion exec server --relay -- echo relayed-exec 2>/dev/null'); [ "$out" = relayed-exec ]
     return
   fi
@@ -271,7 +271,7 @@ c_invite_expiry() {  # a person with transfer+shell for 2 minutes: cut off on ti
   x $G <<<'tunlion join inv-guest.txt --name guest -y && tunlion up --detach' || return 1
   local until; until=$(x $L <<<'tunlion devices --json' | grep -oE '"(accessUntil|invitationEnds)":"?[0-9TZ:-]+' | head -1); echo "until: $until"
   xr $L 'mkdir -p /run/sshd'; x $L <<<'test -f hk || ssh-keygen -q -t ed25519 -f hk -N ""; /usr/sbin/sshd -p 2222 -h $PWD/hk -o PidFile=$PWD/sshd.pid 2>/dev/null'
-  x $G <<<'(tunlion forward laptop:2222 --lport 12222 > fwd.log 2>&1 &); sleep 6; exec 3<>/dev/tcp/127.0.0.1/12222 && timeout 5 head -c 8 <&3; echo' | grep -q SSH || { echo "forward before expiry failed"; return 1; }
+  grep -q SSH <<<"$(x $G <<<'(tunlion forward laptop:2222 --lport 12222 > fwd.log 2>&1 &); sleep 6; exec 3<>/dev/tcp/127.0.0.1/12222 && timeout 5 head -c 8 <&3; echo')" || { echo "forward before expiry failed"; return 1; }
   local t0=$(date +%s)
   x $G <<<'timeout 200 tunlion exec laptop -- sh -c "while true; do date +%T; sleep 5; done"'; local rc=$?
   local held=$(( $(date +%s) - t0 )); echo "live exec ended after ${held}s rc=$rc"
@@ -312,14 +312,14 @@ c_person_external() { # a person invited with add --for person is listed as some
   sleep 3
   local d; d=$(x $L <<<'tunlion devices'); echo "$d"
   # The visitor row must sit in the EXTERNAL section, never under FLEET.
-  awk '/EXTERNAL/{s="ext"} /FLEET/{s="fleet"} /visitor/{print s}' <<<"$d" | grep -qx ext
+  grep -qx ext <<<"$(awk '/EXTERNAL/{s="ext"} /FLEET/{s="fleet"} /visitor/{print s}' <<<"$d")"
 }
 c_demo_auto() { # the guided tour plays to the end by itself at a real TTY
   tm_new mxb $F
   tm_keys mxb 'clear; tunlion demo --auto --speed 0; echo DEMO-EXIT=$?' Enter
   tm_wait mxb 'DEMO-EXIT=' 180 || return 1
   tm_cap mxb | tail -15
-  tm_cap mxb | grep -q 'DEMO-EXIT=0'
+  grep -q 'DEMO-EXIT=0' <<<"$(tm_cap mxb)"
 }
 c_demo_no_tty() { # without a terminal (and without --auto) the demo refuses with exit 2 and says how
   local r; r=$(x $F <<<'tunlion demo </dev/null 2>&1; echo EXIT=$?'); echo "$r"

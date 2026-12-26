@@ -82,7 +82,7 @@ trap cleanup EXIT INT TERM
 
 # pre-flight: refuse to start if our ports are already taken (stale leftovers)
 for p in "$PORT" "$PROXY_PORT"; do
-  if ss -ltn 2>/dev/null | grep -q ":$p "; then
+  if grep -q ":$p " <<<"$(ss -ltn 2>/dev/null)"; then
     echo "ERROR: port $p already in use — a stale run is still alive. Free it first."; exit 1
   fi
 done

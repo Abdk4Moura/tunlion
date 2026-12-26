@@ -136,7 +136,7 @@ if own_device_by_code "$OWN" "$DEV" f1a; then
     if [ "$BEFORE" -ge 1 ] && [ "$AFTER" -eq 0 ] \
        && grep -q "was forgotten on" "$WORK/f1b.owner.log" && grep -q "re-admits it" "$WORK/f1b.owner.log" \
        && grep -qw d1 "$WORK/f1-caps.log" \
-       && ! grep -w d1 "$WORK/f1-caps.log" | grep -qi "revoked"; then
+       && ! grep -qi "revoked" <<<"$(grep -w d1 "$WORK/f1-caps.log")"; then
       ok "F1: re-adding a forgotten device lifts its key block (blocks $BEFORE -> $AFTER) and says it re-admits it"
     else
       bad "F1 re-add after forget (blocks $BEFORE -> $AFTER)"

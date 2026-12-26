@@ -323,12 +323,12 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   emu_wait_text() {
     local target="$1" deadline=$((SECONDS + 20))
     while [ "$SECONDS" -lt "$deadline" ]; do
-      if emu_dump_texts | grep -Fq "text=\"$target\""; then
+      if grep -Fq "text=\"$target\"" <<<"$(emu_dump_texts)"; then
         return 0
       fi
       emu_wait_event 2
     done
-    emu_dump_texts | grep -Fq "text=\"$target\""
+    grep -Fq "text=\"$target\"" <<<"$(emu_dump_texts)"
   }
 
   emu_tap_text() {
@@ -361,9 +361,9 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   }
 
   hide_kbd() {
-    if $A shell dumpsys input_method 2>/dev/null | grep -q "mInputShown=true"; then
+    if grep -q "mInputShown=true" <<<"$($A shell dumpsys input_method 2>/dev/null)"; then
       $A shell input keyevent 4
-      $A shell dumpsys input_method 2>/dev/null | grep -q "mInputShown=false" || true
+      grep -q "mInputShown=false" <<<"$($A shell dumpsys input_method 2>/dev/null)" || true
     fi
   }
 
@@ -494,7 +494,7 @@ PY
         UI_HOME_FLEET=1
       fi
       HOME_TXT="$(emu_dump_texts)"
-      if echo "$HOME_TXT" | grep -q 'text="Paired"'; then
+      if grep -q 'text="Paired"' <<<"$HOME_TXT"; then
         UI_HOME_FLEET=0
       fi
     fi
@@ -518,7 +518,7 @@ PY
     [ -n "$MS_UI_JOINED" ] && D_UI_JOINED="$((MS_UI_JOINED - T_A1_TAPPED))ms"
     [ -n "$MS_HOME_FLEET" ] && [ -n "$T_A1_DONE_TAP" ] && D_HOME="$((MS_HOME_FLEET - T_A1_DONE_TAP))ms"
     say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms claimed=$D_CLAIMED connected=$D_CONNECTED verified=$D_VERIFIED enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$D_UI_JOINED home_after_done=$D_HOME"
-    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$EMU_FLEET_OK" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$EMU_FLEET_OK" -eq 1 ] && [ "$T_INV" = "FLEET" ] && grep -q "It's one of your devices now" <<<"$UI_TXT"; then
       ok "A1: EmuOwn is FLEET on inviter, Android persisted rooted access/ + owner-host, shows owned, and Home lists owner-host as FLEET"
     else
       bad "A1: expected EmuOwn=FLEET, rooted access/, owned UI, and Home owner-host (A_RC=$A_RC ui_joined=$UI_JOINED home_fleet=$UI_HOME_FLEET emu_fleet=$EMU_FLEET_OK inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
@@ -546,7 +546,7 @@ PY
     fi
     T_INV="$(device_tier "$DA" "EmuPerson")"
     UI_TXT="$(emu_dump_texts)"
-    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$T_INV" = "EXTERNAL" ] && ! echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$T_INV" = "EXTERNAL" ] && ! grep -q "It's one of your devices now" <<<"$UI_TXT"; then
       ok "A2: EmuPerson is EXTERNAL on owner (inviter decides) and Android does not claim owned"
     else
       bad "A2: expected EmuPerson=EXTERNAL and non-owned UI (A_RC=$A_RC ui_joined=$UI_JOINED inv_EmuPerson=$T_INV dev_tier=$(device_tier "$DA" "device"))"

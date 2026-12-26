@@ -52,7 +52,7 @@ exe=$(plutil -extract CFBundleExecutable raw "$helper/Contents/Info.plist" 2>&1)
 uie=$(plutil -extract LSUIElement raw "$helper/Contents/Info.plist" 2>&1)
 [ "$uie" = true ] || bad "the helper's LSUIElement is '$uie'"
 codesign --verify --deep --strict --verbose=2 "$app" || bad "the app's signature does not verify"
-codesign -dv "$helper" 2>&1 | grep -q '^Identifier=com.autumated.tunlion.tray$' || bad "the helper is not signed as com.autumated.tunlion.tray"
+grep -q '^Identifier=com.autumated.tunlion.tray$' <<<"$(codesign -dv "$helper" 2>&1)" || bad "the helper is not signed as com.autumated.tunlion.tray"
 
 default_state="$HOME/Library/Application Support/tunlion-desktop"
 agents="$HOME/Library/LaunchAgents"

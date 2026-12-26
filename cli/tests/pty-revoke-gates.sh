@@ -46,7 +46,7 @@ shell_tick >"$WORK/pty.out" 2>"$WORK/pty.err" &
 SHELL_PID=$!; FIX_PIDS+=($SHELL_PID)
 sleep 6
 echo "## before revoke: $(tail -3 "$WORK/pty.out" | tr '\n' ' ')"
-if tail -3 "$WORK/pty.out" | grep -q "TICK-"; then
+if grep -q "TICK-" <<<"$(tail -3 "$WORK/pty.out")"; then
   ok "gateA: the live shell streams before the revoke"
 else
   bad "gateA: shell never established, the rest proves nothing"
@@ -60,7 +60,7 @@ fi
 # closes every session would score green here.
 say A2
 sleep 8
-if kill -0 "$SHELL_PID" 2>/dev/null && tail -1 "$WORK/pty.out" | grep -qE "TICK-1[2-9]|TICK-2"; then
+if kill -0 "$SHELL_PID" 2>/dev/null && grep -qE "TICK-1[2-9]|TICK-2" <<<"$(tail -1 "$WORK/pty.out")"; then
   ok "gateA2: a healthy shell survives a recheck cycle (no false close)"
 else
   bad "gateA2: the recheck closed a shell that was NOT revoked"
