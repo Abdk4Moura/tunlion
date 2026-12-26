@@ -31,6 +31,19 @@ class CutOff(unittest.TestCase):
             s = m.apply(s, name, args)
         return s
 
+    def test_a_grant_to_a_device_never_met_is_recorded_and_takes_effect_when_they_meet(self):
+        # mesh-matrix fuzz (user, 1) seed 1159, as shrunk: c, cut off before b
+        # joined, grants b a shell. c has never met b, so it addresses b by key.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("owned_join", {"d": "c"}), ("partition", {"d": "c"}),
+                           ("owned_join", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertIn(("grant", {"a": "b", "b": "c"}), m.enabled(s))
+        s = m.apply(s, "grant", {"a": "b", "b": "c"})
+        self.assertFalse(m.expect(s)["listing"]["c>b"], "c still has not met b")
+        self.assertEqual(m.expect(s)["exec"]["b>c"], "not-member", "recorded, not yet in effect: c knows no member b")
+        self.assertEqual(m.expect(m.apply(s, "heal", {}))["exec"]["b>c"], "ok", "in effect once they meet")
+
     def test_a_device_cut_off_while_another_joined_neither_lists_nor_names_it(self):
         want = m.expect(self.joined_while_c_was_cut_off())
         self.assertFalse(want["listing"]["c>b"], "b's enrolment has no live link to reach c by")

@@ -156,6 +156,13 @@ class LocalMesh:
                                       cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT, daemon=False):
+        # A step that could not name what it acts on is a divergence with its
+        # reason, never a TypeError out of subprocess (fuzz user seed 1159:
+        # "expected str, bytes or os.PathLike object, not NoneType").
+        missing = [i for i, a in enumerate(args) if a is None]
+        if missing:
+            cmd = " ".join(str(a) for a in args)
+            raise AssertionError(f"harness: argument {missing[0]} of `tunlion {cmd}` on {d.label} names nothing")
         try:
             r = subprocess.run(self.prefix(d) + [self.bin_of(d), *args], env=self.daemon_env(d) if daemon else self.env(d),
                                input=stdin, text=True, capture_output=True, timeout=timeout)
@@ -565,7 +572,7 @@ class LocalMesh:
         # The owner-key device the model removes from: the removal is its own
         # until a live link carries it.
         owner = self.devs[m.remover(st, d)]
-        self._ceremony(owner, ["remove", self._name_seen(owner, d)], r"now\? \[y/N\]", "remove")
+        self._ceremony(owner, ["remove", self._address(owner, d)], r"now\? \[y/N\]", "remove")
         # A device that was online at its removal is told, as signed state, so
         # its own status states its standing (not null: that is also a device
         # that never joined). One that was offline is told when it returns.
@@ -585,7 +592,7 @@ class LocalMesh:
 
     def do_grant(self, st, a, b):
         tgt = self.devs[b]
-        rc, out = self.run(tgt, ["grant", self._name_seen(tgt, a), "shell"])
+        rc, out = self.run(tgt, ["grant", self._address(tgt, a), "shell"])
         assert rc == 0, out
 
     def do_revoke(self, st, a, b):
@@ -711,6 +718,15 @@ class LocalMesh:
         if getattr(d, "addr", None) is None:
             d.addr = self.j(d, ["addr", "self"]).get("overlayV6")
         return d.addr
+
+    def _address(self, viewer, label):
+        """How `viewer` names `label` on a command line: the name it lists it
+        by, or, for a device it has never met (cut off while the other joined),
+        its full device key, which every device-taking command accepts for any
+        device, known here or not. A grant made so is recorded on the target
+        and takes effect once the two meet (the model: exec not-member while
+        apart, ok after heal)."""
+        return self._name_seen(viewer, label) or self._key(label)
 
     def _name_seen(self, viewer, label):
         """The name `viewer` addresses `label` by on the command line: its
