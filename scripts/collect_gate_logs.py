@@ -5,7 +5,7 @@ one compressed archive under a size cap, for upload on failure.
 A gate keeps its `mktemp -d` work directory when it fails (cli/tests/lib/
 fixture.sh removes it only after a pass), so what is left in the temp roots at
 the end of a failed job is the failing gates' evidence: their daemon logs.
-Only logs are taken (`*.log`, `*.txt`, `*.out`), never config dirs, keys or
+Only logs are taken (`*.log`, `*.txt`, `*.out`, `*.err`, `*.windows`), never config dirs, keys or
 binaries. A log longer than the per-file cap keeps its head and its tail; if
 the archive is still over the cap, the per-file cap halves until it fits.
 
@@ -27,7 +27,9 @@ from pathlib import Path
 
 # The work directories the gates make: `mktemp -d <prefix>.XXXXXX`.
 WORK_DIR = re.compile(r"^(wt-|filament-|turn-stream\.|live-wire\.|enrol-matrix\.|core-)[A-Za-z0-9_.-]*\.[A-Za-z0-9]{6}$")
-LOG_SUFFIXES = (".log", ".txt", ".out")
+# `.err`: a gate's per-call stderr (the link-latency gate's exec.N.err holds
+# each warm exec's own error and marks); `.windows`: its call windows.
+LOG_SUFFIXES = (".log", ".txt", ".out", ".err", ".windows")
 DEFAULT_MAX = 50 * 1024 * 1024
 FIRST_PER_FILE = 8 * 1024 * 1024
 HEAD = 64 * 1024
@@ -140,6 +142,8 @@ def self_test() -> None:
         nested = root / "latency" / "wt-link-latency.Qx7Lp2"
         nested.mkdir(parents=True)
         (nested / "up-m1.log").write_text("LATMARK 1 2 exec loop-woke\n")
+        (nested / "exec.3.err").write_text("Error: 'm2' closed the exec stream\n")
+        (nested / "exec.windows").write_text("1 10 20\n")
         (root / "latency" / "other.log").write_text("not a gate")
         out = root / "a.tar.gz"
         n, size = collect([root], out, 1024 * 1024)
@@ -149,6 +153,8 @@ def self_test() -> None:
         assert "wt-ldremote.Ab3dE9/up-bravo.log" in names, names
         assert "wt-ldremote.Ab3dE9/bravo/daemon.log" in names, names
         assert "wt-link-latency.Qx7Lp2/up-m1.log" in names, names
+        assert "wt-link-latency.Qx7Lp2/exec.3.err" in names, names
+        assert "wt-link-latency.Qx7Lp2/exec.windows" in names, names
         assert not any("other.log" in n for n in names), names
         assert not any("ed25519" in n or n.endswith("/tunlion") or "unrelated" in n for n in names), names
         empty = Path(t) / "empty"
