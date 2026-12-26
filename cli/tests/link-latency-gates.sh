@@ -167,6 +167,19 @@ while True:
         counts[key] = counts.get(key, 0) + 1
 print(json.dumps(counts))
 PY
+# Precondition: the disk is not still writing back what ran before the gate.
+# The job builds the daemon (gigabytes of debug artifacts) and copies its
+# binary just before this; the kernel writes those dirty pages back about
+# 30 s later (dirty_expire), which lands on the warm execs. Every fsync the
+# daemons make then waits for the journal behind that writeback, and a spike
+# was the disk, not the daemons: a 347 ms exec on a CI runner with the
+# system's IO "full" stall at 261 ms in its window and the daemons' threads
+# in jbd2_log_wait_commit and rq_qos_wait (l3-sampler.txt). The backlog is
+# written now, and how much there was is said.
+dirty_kb() { awk '/^(Dirty|Writeback):/ {s += $2} END {print s + 0}' /proc/meminfo; }
+echo "## disk backlog before the measurements: $(dirty_kb) kB dirty or under writeback"
+sync
+echo "## disk backlog after sync: $(dirty_kb) kB"
 # The reads are counted from before the last exec of the setup, so a change
 # it causes and the reads that follow it fall in the same count.
 python3 "$WORK/opens.py" "$((WINDOW_SECS + 3))" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
@@ -261,7 +274,8 @@ while True:
             if state == "D":
                 comm = read(f"/proc/{pid}/task/{tid}/comm").strip().replace(" ", "_")
                 blocked.append(f"{pid}/{tid}({comm}):{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}")
-    line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} D=[{' '.join(sorted(blocked))}]"
+    dirty = sum(int(l.split()[1]) for l in read("/proc/meminfo").splitlines() if l.startswith(("Dirty:", "Writeback:")))
+    line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} dirty_kb={dirty} D=[{' '.join(sorted(blocked))}]"
     if line != last or blocked:
         out.write(f"{time.time_ns() // 1000} {line}\n")
         last = line
@@ -287,9 +301,9 @@ import os, re, sys
 w = sys.argv[1]
 rows = []
 for line in open(os.path.join(w, "l3-sampler.txt"), errors="replace"):
-    m = re.match(r"(\d+) io=(\d+)/(\d+) cpu=(\d+)/(\d+) steal=(\d+) D=\[(.*)\]", line.strip())
+    m = re.match(r"(\d+) io=(\d+)/(\d+) cpu=(\d+)/(\d+) steal=(\d+) dirty_kb=(\d+) D=\[(.*)\]", line.strip())
     if m:
-        rows.append((int(m.group(1)), [int(m.group(k)) for k in range(2, 7)], m.group(7)))
+        rows.append((int(m.group(1)), [int(m.group(k)) for k in range(2, 8)], m.group(8)))
 def at(us):
     best = None
     for t, v, _ in rows:
@@ -301,7 +315,7 @@ for line in open(os.path.join(w, "exec.windows")):
     if not a or not b: continue
     d = [(y - x) for x, y in zip(a, b)]
     blocked = sorted({x for t, _, bl in rows if s <= t <= e for x in bl.split() if x})
-    print(f"## stalls {i} io_some={d[0] // 1000}ms io_full={d[1] // 1000}ms cpu_some={d[2] // 1000}ms steal={d[4]} blocked={' '.join(blocked)[:600]}")
+    print(f"## stalls {i} io_some={d[0] // 1000}ms io_full={d[1] // 1000}ms cpu_some={d[2] // 1000}ms steal={d[4]} dirty_kb={a[5]} blocked={' '.join(blocked)[:600]}")
 PY
 echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
 # Where each call spent its time: the marks of the client (exec.N.err), the
