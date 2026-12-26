@@ -119,6 +119,13 @@ jobs:
           set -euo pipefail
           CONFORMANCE_URL=http://127.0.0.1:8789 CONFORMANCE_TRANSPORT=websocket \
             python -m unittest backend.conformance.test_conformance.Channels backend.conformance.test_conformance.Generations
+          # A lapsed polling session's departure deletes its registry row, and
+          # the peer-left it sends waits for that write to sync: on the shared
+          # disk it came 2 s past the bound (runs 51851957149, 51639075579,
+          # PollLiveness.test_away_with_anything_but_true_is_off, "16.248 not
+          # less than or equal to 14.0").
+          CONFORMANCE_URL=http://127.0.0.1:8789 CONFORMANCE_TRANSPORT=polling CONFORMANCE_POLL_LIVENESS=1 \
+            python -m unittest backend.conformance.test_conformance.PollLiveness
 
       - name: Conformance, Cloudflare port
         # PollLiveness mirrors fix/polling-liveness, not yet on the Python
