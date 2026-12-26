@@ -421,11 +421,7 @@ fn command_fns(all: &[(String, bool, String, String)]) -> std::collections::BTre
                     return true;
                 }
                 let by = callers.get(n.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-                let outside: Vec<&&str> = by.iter().filter(|c| !exempt.contains(**c)).collect();
-                if !outside.is_empty() && std::env::var_os("TUNLION_GUARD_DEBUG").is_some() {
-                    eprintln!("not a command fn: {n}, called by {outside:?}");
-                }
-                outside.is_empty()
+                by.iter().all(|c| exempt.contains(*c))
             })
             .cloned()
             .collect();
