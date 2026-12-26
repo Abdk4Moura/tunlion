@@ -298,15 +298,18 @@ fn the_daemons_answers_never_wait_behind_a_writer_holding_the_store_lock() {
     .unwrap();
     let lock_path = dir.join("access").join("access.lock");
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // The writer holds the lock until the answers are computed.
     let writer = std::thread::spawn(move || {
         let _lock = filament_peerloop::access_store::AccessLock::acquire(&lock_path).expect("the lock");
         held_tx.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = release_rx.recv();
     });
     held_rx.recv().unwrap();
     let started = std::time::Instant::now();
     let view = crate::daemon_view::View::compute();
     let waited = started.elapsed();
+    release_tx.send(()).unwrap();
     writer.join().unwrap();
     assert!(view.is_some(), "the daemon has answers");
     assert!(waited < std::time::Duration::from_secs(1), "the daemon's answers waited {waited:?} behind a writer holding the store's lock");

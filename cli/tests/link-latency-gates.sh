@@ -249,7 +249,7 @@ exec_budget=$((2 * rtt_int + 50))
 # While the warm execs run, a sampler records every 10 ms what a spike would
 # be waiting on outside the marks: the kernel's IO and CPU pressure stall
 # totals (PSI, microseconds), the CPUs' steal time, and every thread of the
-# daemons and of a running `tunlion` command in uninterruptible sleep (D)
+# daemons and of a running `tunlion` command blocked in the kernel (state D)
 # with the kernel function it waits in (wchan), its system call and the file
 # that call names. l3-sampler.txt; a spike's
 # window then says whether its processes were blocked on the disk, starved,
@@ -303,6 +303,7 @@ while True:
     if line != last or blocked:
         out.write(f"{time.time_ns() // 1000} {line}\n")
         last = line
+    # allowance: time (the sampler's 10 ms period; nothing to wait for)
     time.sleep(0.01)
 PY
 echo "## sampler pids: owner=$O_PID m1=$M1_PID m2=$M2_PID"
