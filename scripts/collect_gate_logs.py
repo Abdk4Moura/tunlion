@@ -34,23 +34,36 @@ HEAD = 64 * 1024
 
 
 def work_dirs(roots: list[Path]) -> list[Path]:
+    """The gate work dirs in each root, and in each directory directly under
+    a root: a job that runs a gate with `TMPDIR=$RUNNER_TEMP/<name>` keeps
+    its work dir one level down (the link-latency, direct-flap and idle jobs
+    do), and only looking in the roots themselves uploaded nothing for them."""
     seen, out = set(), []
-    for root in roots:
+
+    def dirs_in(root: Path) -> list[tuple[Path, bool]]:
         try:
             entries = list(root.iterdir())
         except OSError:
-            continue
+            return []
+        found = []
         for d in entries:
             try:
                 st = d.lstat()
             except OSError:
                 continue
-            if not stat.S_ISDIR(st.st_mode) or not WORK_DIR.match(d.name):
-                continue
-            real = d.resolve()
-            if real not in seen:
-                seen.add(real)
-                out.append(d)
+            if stat.S_ISDIR(st.st_mode):
+                found.append((d, bool(WORK_DIR.match(d.name))))
+        return found
+
+    for root in roots:
+        for d, is_work in dirs_in(root):
+            for w, w_is_work in [(d, is_work)] if is_work else dirs_in(d):
+                if not w_is_work:
+                    continue
+                real = w.resolve()
+                if real not in seen:
+                    seen.add(real)
+                    out.append(w)
     return sorted(out)
 
 
@@ -123,13 +136,20 @@ def self_test() -> None:
         (kept / "tunlion").write_bytes(b"\x7fELF" + b"0" * 100)
         (root / "unrelated").mkdir()
         (root / "unrelated" / "x.log").write_text("not a gate")
+        # A job that set TMPDIR to a directory under the root.
+        nested = root / "latency" / "wt-link-latency.Qx7Lp2"
+        nested.mkdir(parents=True)
+        (nested / "up-m1.log").write_text("LATMARK 1 2 exec loop-woke\n")
+        (root / "latency" / "other.log").write_text("not a gate")
         out = root / "a.tar.gz"
         n, size = collect([root], out, 1024 * 1024)
-        assert n == 1, n
+        assert n == 2, n
         assert 0 < size <= 1024 * 1024, size
         names = tarfile.open(out).getnames()
         assert "wt-ldremote.Ab3dE9/up-bravo.log" in names, names
         assert "wt-ldremote.Ab3dE9/bravo/daemon.log" in names, names
+        assert "wt-link-latency.Qx7Lp2/up-m1.log" in names, names
+        assert not any("other.log" in n for n in names), names
         assert not any("ed25519" in n or n.endswith("/tunlion") or "unrelated" in n for n in names), names
         empty = Path(t) / "empty"
         empty.mkdir()
