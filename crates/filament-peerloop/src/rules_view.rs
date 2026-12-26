@@ -242,7 +242,7 @@ pub fn group_rows(
         return (Vec::new(), BTreeSet::new(), BTreeSet::new());
     };
     let engine = b.engine(now);
-    let labels = crate::access_store::group_labels(store, |pk| {
+    let labels = crate::access_store::group_labels(store, &|pk| {
         engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
     });
     let label = |g: &GroupId| labels.get(g).map(|(l, _)| l.clone());
@@ -491,7 +491,7 @@ pub fn group_book(
 ) -> BTreeMap<GroupId, (crate::access_store::GroupLabel, Vec<Hash>)> {
     let Some((b, now)) = bridge_with(store, me, local, clock_now, &[]) else { return BTreeMap::new() };
     let engine = b.engine(now);
-    crate::access_store::group_labels(store, |pk| {
+    crate::access_store::group_labels(store, &|pk| {
         engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
     })
 }
