@@ -106,7 +106,7 @@ print(r[0]["number"] if r else "none")' "$id")
   # stdin stays open until the run ends: closing it is a Cancel (P5).
   wait_rc P1 90
   exec 7>&-
-  if [ "$(cat "$WORK/P1.rc")" = 0 ] && result P1 | grep -q '"ok":true' && result P1 | grep -q '"token":"tlk_'; then
+  if [ "$(cat "$WORK/P1.rc")" = 0 ] && grep -q '"ok":true' <<<"$(result P1)" && grep -q '"token":"tlk_' <<<"$(result P1)"; then
     ok "gateP1: accepted on the phone over the link, the key is made"
   else bad "gateP1: rc=$(cat "$WORK/P1.rc" 2>/dev/null) $(result P1 | cut -c1-160) $(tail -2 "$WORK/P1.harness" | tr '\n' ' ')"; fi
 else bad "gateP0: no owner_ask event: $(head -c 300 "$WORK/P1.out") $(tail -3 "$WORK/P1.err" | tr '\n' ' ')"; exec 7>&-; fi
@@ -115,7 +115,7 @@ say "P2 decline"
 start_ask P2
 wait_event P2 && harness answer TL_PHONE_DIR="$WORK/phone" TL_ACTION=decline TL_WAIT=60 >"$WORK/P2.harness"
 wait_rc P2 90; exec 7>&-
-if [ "$(cat "$WORK/P2.rc" 2>/dev/null)" = 4 ] && result P2 | grep -q "Declined on"; then
+if [ "$(cat "$WORK/P2.rc" 2>/dev/null)" = 4 ] && grep -q "Declined on" <<<"$(result P2)"; then
   ok "gateP2: declined on the phone: exit 4, nothing made"
 else bad "gateP2: rc=$(cat "$WORK/P2.rc" 2>/dev/null) $(result P2 | cut -c1-160)"; fi
 
@@ -123,7 +123,7 @@ say "P3 wrong number"
 start_ask P3
 wait_event P3 && harness answer TL_PHONE_DIR="$WORK/phone" TL_ACTION=wrong TL_WAIT=60 >"$WORK/P3.harness"
 wait_rc P3 90; exec 7>&-
-if [ "$(cat "$WORK/P3.rc" 2>/dev/null)" = 4 ] && result P3 | grep -q "didn't match"; then
+if [ "$(cat "$WORK/P3.rc" 2>/dev/null)" = 4 ] && grep -q "didn't match" <<<"$(result P3)"; then
   ok "gateP3: the wrong number: exit 4, nothing made"
 else bad "gateP3: rc=$(cat "$WORK/P3.rc" 2>/dev/null) $(result P3 | cut -c1-160)"; fi
 

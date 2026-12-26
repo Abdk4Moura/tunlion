@@ -90,8 +90,8 @@ echo "## rc=$rcI1 before=[$before] after=[$after] rec2 written: $([ -e "$WORK/re
 echo "$outI1" | sed 's/^/    /'
 case "$before" in *" joined-device") joined=yes ;; *) joined=no ;; esac
 if [ "$rcI1" -ne 0 ] && [ "$joined" = yes ] && [ "$before" = "$after" ] && [ ! -e "$WORK/rec2" ] \
-   && echo "$outI1" | grep -q "already joined" && echo "$outI1" | grep -q "tunlion reset" \
-   && ! echo "$outI1" | grep -q "identity created"; then
+   && grep -q "already joined" <<<"$outI1" && grep -q "tunlion reset" <<<"$outI1" \
+   && ! grep -q "identity created" <<<"$outI1"; then
   ok "gateI1a: init -y on a joined device (daemon up, HOME unset) refused, identity unchanged ($after)"
 else
   bad "gateI1a: init -y on a joined device (rc=$rcI1, before=[$before], after=[$after])"
@@ -102,7 +102,7 @@ B down -y >/dev/null 2>&1
 outI1b=$(B setup --posture files --primary-device --name bogus --phrase-out "$WORK/rec3" -y 2>&1); rcI1b=$?
 afterb=$(B id --json 2>/dev/null | who)
 echo "## rc=$rcI1b after=[$afterb]"; echo "$outI1b" | head -2 | sed 's/^/    /'
-if [ "$rcI1b" -ne 0 ] && [ "$afterb" = "$before" ] && [ ! -e "$WORK/rec3" ] && echo "$outI1b" | grep -q "already joined"; then
+if [ "$rcI1b" -ne 0 ] && [ "$afterb" = "$before" ] && [ ! -e "$WORK/rec3" ] && grep -q "already joined" <<<"$outI1b"; then
   ok "gateI1b: init -y on a joined device with no daemon refused, identity unchanged"
 else
   bad "gateI1b: init -y on a joined device, daemon down (rc=$rcI1b, after=[$afterb])"
@@ -155,7 +155,7 @@ landed=no; [ -f "$WORK/Bdrop/two.txt" ] && landed=yes
 echo "## after the chain: devices=[$names3] send to p9b rc=$rcS2 landed=$landed"
 echo "$outS2" | tail -2 | sed 's/^/    /'
 if [ "$names2" = "p9b p9b-2" ] && [ "$rcS" -eq 6 ] && [ "$ran" -ge 2 ] && [ "$chain_ok" = yes ] \
-   && printf '%s\n' "${chain[@]}" | grep -qx "tunlion devices rename p9b-2 p9b" \
+   && grep -qx "tunlion devices rename p9b-2 p9b" <<<"$(printf '%s\n' "${chain[@]}")" \
    && [ "$names3" = "p9b" ] && [ "$rcS2" -eq 0 ] && [ "$landed" = yes ]; then
   ok "gateI2: the re-link chain ($ran commands) ran clean and p9b is the re-joined device again"
 else

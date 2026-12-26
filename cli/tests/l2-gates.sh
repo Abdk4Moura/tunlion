@@ -164,7 +164,7 @@ CFG
 /usr/sbin/sshd -f "$SSHD/sshd_config" -E "$SSHD/sshd.log" -D &
 pids+=($!)
 sleep 1
-ss -tlnp 2>/dev/null | grep -q ":$SSHD_PORT " || { echo "## sshd FAILED"; cat "$SSHD/sshd.log"; }
+grep -q ":$SSHD_PORT " <<<"$(ss -tlnp 2>/dev/null)" || { echo "## sshd FAILED"; cat "$SSHD/sshd.log"; }
 
 # `tunlion ssh boxb <ssh-args>` -> ssh -o ProxyCommand="tunlion nc boxb 22".
 # Our sshd listens on $SSHD_PORT, not 22, so we drive nc directly via
@@ -179,7 +179,7 @@ OUT=$(TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa timeout 60 ssh \
   'echo SSH-OVER-TUNLION-OK; id -un' 2>"$WORK/ssh.err")
 rc1=$?
 echo "## ssh rc=$rc1"; echo "$OUT" | sed 's/^/##   /'
-if [ "$rc1" = "0" ] && echo "$OUT" | grep -q "SSH-OVER-TUNLION-OK" && echo "$OUT" | grep -qx "$USERNAME"; then
+if [ "$rc1" = "0" ] && grep -q "SSH-OVER-TUNLION-OK" <<<"$OUT" && grep -qx "$USERNAME" <<<"$OUT"; then
   ok "gate1: real ssh remote command over the tunnel (rc=0, exact output)"
 else
   echo "-- ssh.err --"; tail -20 "$WORK/ssh.err"; echo "-- up.log tail --"; tail -15 "$WORK/up.log"

@@ -70,7 +70,7 @@ OWN_BACKEND=$BACKEND_PID
 for _ in $(seq 1 40); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; tail "$WORK/backend.log"; exit 2; }
 # whoami must exist (we added it for candidate gathering)
-curl -fsS "$SERVER/api/whoami" | grep -q '"ip"' || { echo "no /api/whoami"; exit 2; }
+grep -q '"ip"' <<<"$(curl -fsS "$SERVER/api/whoami")" || { echo "no /api/whoami"; exit 2; }
 
 [ -x "$BIN" ] || { echo "build first: cargo build --release"; exit 2; }
 
@@ -130,7 +130,7 @@ pair() {
 }
 say "setup: pairing A<->B (bounded invitation + join)"
 pair
-if TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q 'boxb' \
+if grep -q 'boxb' <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)" \
    && [ -s "$DB/devices.json" ]; then
   ok "paired (A knows boxb by name)"
 else
@@ -266,7 +266,7 @@ DC="$WORK/devC"; mkdir -p "$DC"
 env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DC.rec.txt" --yes \
   >"$WORK/g2b-init.log" 2>&1
 if plant_record "$DA" boxb "$DC" \
-   && TUNLION_CONFIG_DIR="$DC" "$BIN" devices 2>/dev/null | grep -q boxb; then
+   && grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DC" "$BIN" devices 2>/dev/null)"; then
   neg_case b "$DB" "$DC" "another owner's device with a forged record -> zero bytes, no trust"
 else
   bad "GATE 2b forgery not applied (the stranger does not list boxb)"
@@ -276,9 +276,9 @@ fi
 # certificate is valid but chains to boxc's owner key, not to boxb's.
 DO="$WORK/devOther"; DD="$WORK/devD"; mkdir -p "$DO" "$DD"
 if enrol "$DO" boxc "$DD" boxa \
-   && TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null | grep -q boxc \
+   && grep -q boxc <<<"$(TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null)" \
    && plant_record "$DA" boxb "$DD" \
-   && TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null | grep -q boxb; then
+   && grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null)"; then
   neg_case c "$DB" "$DD" "a device enrolled in another mesh, forged record -> zero bytes, no trust"
 else
   bad "GATE 2c setup (other mesh enrolment or forged record not in place)"

@@ -383,7 +383,7 @@ echo "## attrib arm: packets-to-$LIE_IP=$PA (the dial was REAL)"
 echo "## the fallback attribution:"
 if [ -n "$ATTRIB" ]; then echo "$ATTRIB" | sed 's/^/    /'; else echo "    (none)"; fi
 if [ "$PA" -gt 0 ]; then
-  if echo "$ATTRIB" | grep -q "$LIE_IP"; then
+  if grep -q "$LIE_IP" <<<"$ATTRIB"; then
     ok "gateC-attribution: a REAL dial to the server-asserted address ($PA pkts) fell back and named $LIE_IP as the cause"
   else
     bad "gateC-attribution: the candidate was dialed ($PA pkts) and the fallback happened, but it does not name the server-asserted address - silent at the moment of the symptom"

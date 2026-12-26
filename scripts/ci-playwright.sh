@@ -20,7 +20,7 @@ mapfile -t pkgs < <(printf '%s\n' "$listing" | awk '/^Missing system dependencie
 if [ "${#pkgs[@]}" -gt 0 ]; then
   echo "playwright: ${#pkgs[@]} system packages to install"
   bash "$here/ci-apt.sh" "${pkgs[@]}"
-elif printf '%s\n' "$listing" | grep -q "^Missing system dependencies"; then
+elif grep -q "^Missing system dependencies" <<<"$listing"; then
   echo "::error::playwright listed missing system packages but none could be read from its output"
   printf '%s\n' "$listing" | head -20
   exit 1

@@ -30,7 +30,7 @@ pipe_quality_tier() {
   # auto: local GPU?
   if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
     # confirm ffmpeg actually has the nvenc encoder
-    if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc; then echo high; return; fi
+    if grep -q h264_nvenc <<<"$(ffmpeg -hide_banner -encoders 2>/dev/null)"; then echo high; return; fi
   fi
   # auto + a gpu node is opt-in: the offload path decides at transcode time.
   echo min
@@ -39,7 +39,7 @@ pipe_quality_tier() {
 # Does a local NVENC encode path exist (GPU present AND encoder built in)?
 pipe_have_nvenc() {
   command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 \
-    && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_nvenc
+    && grep -q h264_nvenc <<<"$(ffmpeg -hide_banner -encoders 2>/dev/null)"
 }
 
 # pipe_transcode <in.webm> <out.mp4> <tier> [gpu_node]

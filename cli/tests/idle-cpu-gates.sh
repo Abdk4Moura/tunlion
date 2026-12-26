@@ -54,7 +54,7 @@ stop_daemons() {  # $@ config dirs
   local p d
   for p in $(pgrep -u "$(id -u)" -x tunlion 2>/dev/null) ${a_pid:-} ${b_pid:-}; do
     for d in "$@"; do
-      tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qxF "TUNLION_CONFIG_DIR=$d" && kill "$p" 2>/dev/null
+      grep -qxF "TUNLION_CONFIG_DIR=$d" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)" && kill "$p" 2>/dev/null
     done
   done
   return 0
@@ -73,7 +73,7 @@ if ! [ -r /proc/self/stat ]; then
 fi
 
 # Never kill what is on the port: it is not ours to stop.
-if ss -tln 2>/dev/null | grep -q ":$PORT "; then
+if grep -q ":$PORT " <<<"$(ss -tln 2>/dev/null)"; then
   echo "setup: port $PORT is in use by another process; refusing to start"; exit 2
 fi
 backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \

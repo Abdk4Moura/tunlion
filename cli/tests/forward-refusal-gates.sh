@@ -99,7 +99,7 @@ sleep 2
 # this, gateA "passed" in 0.0s with curl rc=7, connection refused because
 # nothing was listening, which is indistinguishable in the assertion from a
 # fast, correct refusal by the peer.
-if ! env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q bravo; then
+if ! grep -q bravo <<<"$(env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   echo "setup failed: bravo is not paired with alpha, so nothing below would prove anything"
   sed 's/^/    /' "$WORK/bravo-join.log" 2>/dev/null | tail -5
   exit 2
@@ -213,8 +213,8 @@ else
   bad "gateA: the forward neither failed fast nor listened (exited=$FORWARD_EXITED rc=${FWD_RC:-})"
 fi
 
-if printf '%s\n' "$fwd" | grep -qi 'refused the connection' \
-   && printf '%s\n' "$fwd" | grep -qi 'not shared'; then
+if grep -qi 'refused the connection' <<<"$fwd" \
+   && grep -qi 'not shared' <<<"$fwd"; then
   ok "gateB: the refusal reached the user with its reason"
 else
   bad "gateB: the peer refused and the forward never said why (#232)"
@@ -230,9 +230,9 @@ fi
 # forward now asks the peer before listening (#392), a "tunlion: ready" line on
 # a refused forward is also a false success claim.
 SUCCESS_RE='forwarded|link is live|is live|connected to|delivered|succeeded|success|tunlion: ready'
-if ! printf '%s\n' "$fwd" | grep -qiE 'refused the connection: *[^ ]'; then
+if ! grep -qiE 'refused the connection: *[^ ]' <<<"$fwd"; then
   bad "gateC: no refusal with a reason was printed, so the absence of a success claim proves nothing"
-elif printf '%s\n' "$fwd" | grep -qiE "$SUCCESS_RE"; then
+elif grep -qiE "$SUCCESS_RE" <<<"$fwd"; then
   bad "gateC: claims success on a refused forward (#232): $(printf '%s\n' "$fwd" | grep -iE "$SUCCESS_RE" | head -1)"
 else
   ok "gateC: the refusal is reported and nothing claims the peer forwarded it"
@@ -265,7 +265,7 @@ fi
 REFUSAL_RE='refus|denied|reject|not allowed|not permitted|forbidden'
 if [ "${FORWARD_UP:-0}" -ne 1 ] || [ "$CURL_RC" -ne 0 ]; then
   bad "gateD2: the working-path forward did not carry the request (rc=$CURL_RC), so there is nothing to judge"
-elif printf '%s\n' "$fwd2" | grep -qiE "$REFUSAL_RE"; then
+elif grep -qiE "$REFUSAL_RE" <<<"$fwd2"; then
   bad "gateD2: cried refusal on a forward that worked: $(printf '%s\n' "$fwd2" | grep -iE "$REFUSAL_RE" | head -1)"
 else
   ok "gateD2: the working forward carried the request and printed no refusal"
@@ -292,7 +292,7 @@ if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateE: the forward did not stay up for a merely closed remote port"
 elif [ "$nexp" -ne 1 ]; then
   bad "gateE: $nexp explanations of the refusal (want exactly one, then a count)"
-elif ! printf '%s\n' "$stopped" | grep -q '3 connections (3 refused)'; then
+elif ! grep -q '3 connections (3 refused)' <<<"$stopped"; then
   bad "gateE: the final count does not name the 3 refused connections: ${stopped:-no final line}"
 else
   ok "gateE: the refusal was explained once and all 3 connections were counted"
@@ -316,9 +316,9 @@ fwd4=$(tr -d '\r' <"$WORK/fwd-F.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd4" | grep -avE '^\s*$' | sed 's/^/   /' | tail -6
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateF: the forward did not start listening while bravo was offline"
-elif ! printf '%s\n' "$fwd4" | grep -q 'no link to bravo yet'; then
+elif ! grep -q 'no link to bravo yet' <<<"$fwd4"; then
   bad "gateF: the forward did not say that no link to bravo exists yet"
-elif printf '%s\n' "$fwd4" | grep -qiE "$SUCCESS_RE"; then
+elif grep -qiE "$SUCCESS_RE" <<<"$fwd4"; then
   bad "gateF: claims success with no link to the peer: $(printf '%s\n' "$fwd4" | grep -iE "$SUCCESS_RE" | head -1)"
 else
   ok "gateF: listening with no link, and no claim that the peer is reached"

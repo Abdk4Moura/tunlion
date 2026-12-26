@@ -119,7 +119,7 @@ bravo_link() {
 }
 on_daemon_link() { # $1 = charlie log line count before the attempt
   local pid; pid=$(bravo_link)
-  [ -n "$pid" ] && tail -n +"$(( $1 + 1 ))" "$WORK/up-charlie.log" | grep -qF "ctl rx pty-open <- $pid"
+  [ -n "$pid" ] && grep -qF "ctl rx pty-open <- $pid" <<<"$(tail -n +"$(( $1 + 1 ))" "$WORK/up-charlie.log")"
 }
 
 say "W: repeated through bravo's daemon link, x$W_REPS"

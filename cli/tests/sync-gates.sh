@@ -327,7 +327,7 @@ if cmp -s "$TREE/big" "$DROP/inbox/big"; then
 else
   "${SYNC[@]}" --json sync "$TREE" boxb:inbox >"$WORK/J.jsonl" 2>"$WORK/J.err"; rcJ=$?
   echo "## rc=$rcJ"; cat "$WORK/J.jsonl"
-  if [ "$rcJ" = 0 ] && jstates "$WORK/J.jsonl" | grep -q "$(printf 'updated\tbig\t%s' "$BIGSZ")" && same_bytes big; then
+  if [ "$rcJ" = 0 ] && grep -q "$(printf 'updated\tbig\t%s' "$BIGSZ")" <<<"$(jstates "$WORK/J.jsonl")" && same_bytes big; then
     ok "gateJ: a same-size corrupted block is re-sent ($BIGSZ bytes, state updated), never accepted as up to date"
   else
     cat "$WORK/J.err"; jstates "$WORK/J.jsonl"

@@ -71,7 +71,7 @@ PY
 [ -n "${PORT_CENTRAL:-}" ] && [ -n "${PORT_CENTRAL_FAIL:-}" ] && [ -n "${PORT_REUSE:-}" ] \
   || { echo "REFUSED: could not allocate three free fixture ports"; exit 2; }
 for p in 8133 "$PORT_CENTRAL" "$PORT_CENTRAL_FAIL" "$PORT_REUSE"; do
-  if ss -tln 2>/dev/null | grep -q ":$p "; then
+  if grep -q ":$p " <<<"$(ss -tln 2>/dev/null)"; then
     echo "REFUSED: port $p is already in use; refusing to disturb a foreign listener"
     exit 2
   fi
@@ -152,7 +152,7 @@ if wait_ready central; then
     else
       bad "central fixture: recorded PID $BACKEND_PID_C is not the gate's python child"
     fi
-    if ls -l "/proc/$BACKEND_PID_C/fd" 2>/dev/null | grep -qE "central.lock(3|9)"; then
+    if grep -qE "central.lock(3|9)" <<<"$(ls -l "/proc/$BACKEND_PID_C/fd" 2>/dev/null)"; then
       bad "central fixture: backend inherited a build-lock descriptor (fd 3 or 9)"
     else
       ok "central fixture: backend child holds neither fd 3 nor fd 9"

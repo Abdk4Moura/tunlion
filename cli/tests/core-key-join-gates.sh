@@ -130,7 +130,7 @@ fi
 
 # ---------------------------------------------- K4 a second join is refused here
 OUT4=$(timeout 30 "$CORE_BIN" --config-dir "$DJ" --key-file "$WORK/key" --timeout 5 2>&1)
-if printf '%s' "$OUT4" | grep -q 'already belongs to a mesh'; then
+if grep -q 'already belongs to a mesh' <<<"$OUT4"; then
   ok "K4: a device that holds a mesh is refused before anything is sent"
 else
   echo "## $OUT4"
@@ -242,7 +242,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 echo "## owner devices: $(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")"
-if grep -qE '^ +runner +online' <<<"$LIST15" && ! sed -n '/KEY-JOINED/,$p' <<<"$LIST15" | grep -qE '^ +[0-9a-f]{20}' && DEVS="$DEVS15" "$PYV" -c '
+if grep -qE '^ +runner +online' <<<"$LIST15" && ! grep -qE '^ +[0-9a-f]{20}' <<<"$(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")" && DEVS="$DEVS15" "$PYV" -c '
 import json, os, re, sys
 rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("tier") == "KEY" and r.get("name") == "runner"]
 sys.exit(0 if len(rows) == 1 and re.fullmatch("[0-9a-f]{20}", rows[0]["keyName"]) and rows[0]["key"].startswith(rows[0]["keyName"]) else 1)'; then

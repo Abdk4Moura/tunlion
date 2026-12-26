@@ -338,7 +338,7 @@ cli_cell() {
   if [ "$src" -eq 0 ] && [ "$gothash" = "$PAYHASH" ]; then
     ok "$cell: transfer delivered byte for byte (sha256 $PAYHASH)"
   else bad "$cell: transfer failed (send rc=$src recv rc=$rrc hash=${gothash:-none})" "$cell"; fi
-  if printf '%s' "$route" | grep -Eq "$want"; then ok "$cell: sender route matches /$want/ ($route)"
+  if grep -Eq "$want" <<<"$route"; then ok "$cell: sender route matches /$want/ ($route)"
   else bad "$cell: sender route '$route' does not match /$want/" "$cell"; fi
 }
 
@@ -362,12 +362,12 @@ browser_cell() {
   note "sender rc=$src browser rc=$brc $route"
   note "browser: ${res:-none}"
   note "counters: udpdrop=$(counter udpdrop) tcp=$(counter tcp:) tls=$(counter tls:) tcpdrop=$(counter tcpdrop)"
-  if [ "$src" -eq 0 ] && [ "$brc" -eq 0 ] && printf '%s' "$res" | grep -q "sha256=$PAYHASH"; then
+  if [ "$src" -eq 0 ] && [ "$brc" -eq 0 ] && grep -q "sha256=$PAYHASH" <<<"$res"; then
     ok "$cell: browser received byte for byte (sha256 $PAYHASH)"
   else bad "$cell: CLI->browser failed (send rc=$src browser rc=$brc)" "$cell"; tail -5 "$EVID/$cell-browser.log"; fi
-  if printf '%s' "$res" | grep -q 'relay_badge=true'; then ok "$cell: browser shows the RELAY route badge"
+  if grep -q 'relay_badge=true' <<<"$res"; then ok "$cell: browser shows the RELAY route badge"
   else bad "$cell: browser did not show the relay badge" "$cell"; fi
-  if printf '%s' "$route" | grep -Eq "$want"; then ok "$cell: sender route matches /$want/ ($route)"
+  if grep -Eq "$want" <<<"$route"; then ok "$cell: sender route matches /$want/ ($route)"
   else bad "$cell: sender route '$route' does not match /$want/" "$cell"; fi
 }
 
@@ -491,10 +491,10 @@ shell_cell() {
   route=$(route_of "$EVID/$cell-add.at-end.txt")
   note "browser rc=$brc ${res:-none}"
   note "CLI: ${route:-no route line}, link builds=$builds; prober restarts=$probed; counters: udpdrop=$(counter udpdrop) tcp=$(counter tcp:)"
-  if printf '%s' "$res" | grep -q 'shell=ok restarts=2 survived=2 same_session=true'; then
+  if grep -q 'shell=ok restarts=2 survived=2 same_session=true' <<<"$res"; then
     ok "$cell: the web shell kept answering, same session, across 2 forced ICE restarts"
   else bad "$cell: the web shell did not survive the forced restarts (${res:-no result})" "$cell"; fi
-  if printf '%s' "$res" | grep -q 'relay_badge=true' && [ "$(counter udpdrop)" -gt 0 ] && [ "$(counter tcp:)" -gt 0 ]; then
+  if grep -q 'relay_badge=true' <<<"$res" && [ "$(counter udpdrop)" -gt 0 ] && [ "$(counter tcp:)" -gt 0 ]; then
     ok "$cell: the shell rode the TURN/TCP relay (UDP dropped, TCP TURN dialled, relay badge)"
   else bad "$cell: the shell was not shown riding the TURN/TCP relay (${res:-no result})" "$cell"; fi
   if [ "$probed" -eq 0 ] && grep -q 'upgrade probe deferred' "$EVID/$cell-browser.log"; then

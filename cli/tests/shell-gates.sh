@@ -102,7 +102,7 @@ OUTA=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo SH
 rcA=$?
 echo "## (no-cap) rc=$rcA out='$OUTA'"
 if [ "$rcA" != "0" ] \
-   && ! echo "$OUTA" | grep -q "SHOULD-NOT-RUN" \
+   && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTA" \
    && grep -qi "refused\|not granted\|no shell cap" "$WORK/A.err"; then
   ok "gateA: no-cap device REFUSED a shell (nonzero + reason)"
 else
@@ -169,7 +169,7 @@ say B
 OUTB=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo HELLO' 2>"$WORK/B.err" </dev/null)
 rcB=$?
 echo "## (granted) rc=$rcB out='$OUTB'"
-if [ "$rcB" = "0" ] && echo "$OUTB" | grep -q "HELLO"; then
+if [ "$rcB" = "0" ] && grep -q "HELLO" <<<"$OUTB"; then
   ok "gateB: granted shell ran a remote command (rc=0, output)"
 else
   echo "-- B.err --"; cat "$WORK/B.err"; tail -5 "$WORK/up.log"
@@ -186,7 +186,7 @@ say A2
 OUTA2=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo DAEMON-WARM-OK' 2>"$WORK/A2.err" </dev/null)
 rcA2=$?
 echo "## (daemon warm) rc=$rcA2 out='$OUTA2'"
-if [ "$rcA2" = "0" ] && echo "$OUTA2" | grep -q "DAEMON-WARM-OK"; then
+if [ "$rcA2" = "0" ] && grep -q "DAEMON-WARM-OK" <<<"$OUTA2"; then
   ok "gateA2: daemon-mediated one-shot shell ran (rc=0, output)"
 else
   echo "-- A2.err --"; cat "$WORK/A2.err"; tail -5 "$WORK/up.log"
@@ -291,8 +291,8 @@ access_allow "$DB" "$DC" shell >"$WORK/grant2.log" 2>&1; rcG2=$?
 OUTE2=$(timeout 30 env TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc "$BIN" --server "$SERVER" shell boxb -- 'echo LIVE-GRANT-OK' 2>"$WORK/E2.err" </dev/null)
 rcE2=$?
 echo "## (granted live, no restart) rc=$rcE2 out='$OUTE2'"
-if [ "$rcE2P" != "0" ] && ! echo "$OUTE2P" | grep -q BEFORE-GRANT && [ "$rcG2" = "0" ] \
-   && [ "$rcE2" = "0" ] && echo "$OUTE2" | grep -q "LIVE-GRANT-OK"; then
+if [ "$rcE2P" != "0" ] && ! grep -q BEFORE-GRANT <<<"$OUTE2P" && [ "$rcG2" = "0" ] \
+   && [ "$rcE2" = "0" ] && grep -q "LIVE-GRANT-OK" <<<"$OUTE2"; then
   ok "gateE2: a grant on the running daemon applied without a restart (rc=0, output)"
 else
   echo "-- grant2.log --"; cat "$WORK/grant2.log"

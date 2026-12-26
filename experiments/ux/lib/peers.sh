@@ -73,7 +73,7 @@ pipe_kill_tracked() {
   for p in "${PIPE_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   # reap any tunlion peer that carries one of OUR config dirs under PIPE_TMP
   for p in $(pgrep -f "$TUNLION_BIN" 2>/dev/null); do
-    tr '\0' ' ' < "/proc/$p/environ" 2>/dev/null | grep -q "TUNLION_CONFIG_DIR=$PIPE_TMP" && kill "$p" 2>/dev/null
+    grep -q "TUNLION_CONFIG_DIR=$PIPE_TMP" <<<"$(tr '\0' ' ' < "/proc/$p/environ" 2>/dev/null)" && kill "$p" 2>/dev/null
   done
   PIPE_PIDS=()
 }
@@ -82,8 +82,8 @@ pipe_kill_tracked() {
 pipe_reap_backends() {
   local p
   for p in $(pgrep -f "app.py" 2>/dev/null); do
-    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "FIL_UX_RIG=1" \
-      && tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "FIL_PIPELINE=1" \
+    grep -qx "FIL_UX_RIG=1" <<<"$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null)" \
+      && grep -qx "FIL_PIPELINE=1" <<<"$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null)" \
       && kill "$p" 2>/dev/null
   done
 }

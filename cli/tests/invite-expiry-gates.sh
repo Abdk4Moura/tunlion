@@ -285,8 +285,8 @@ fi
 say "X2: the held forward stream was cut, and the owner names the expiry"
 if kill -0 "$HELD_NC" 2>/dev/null; then
   bad "gateX2: the forward stream opened before the end still streams $BOUND s after it"
-elif ! tail -n +"$((LOG_MARK + 1))" "$WORK/up.log" \
-     | grep -qE "l2: peer access expired, closing the live stream|l2: access ended, closing the live stream \(access ended at "; then
+elif ! grep -qE "l2: peer access expired, closing the live stream|l2: access ended, closing the live stream \(access ended at " \
+     <<<"$(tail -n +"$((LOG_MARK + 1))" "$WORK/up.log")"; then
   tail -n +"$((LOG_MARK + 1))" "$WORK/up.log" | tail -15
   bad "gateX2: the client's stream closed, but the owner never logged closing it for the expiry"
 else
@@ -298,7 +298,7 @@ say "X3: a new exec is refused, exit 4, saying it expired"
 OUTX3=$(timeout 60 "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/X3.err" </dev/null)
 rcX3=$?
 echo "## exec rc=$rcX3 out='$OUTX3'"; cat "$WORK/X3.err"
-if [ "$rcX3" = "4" ] && ! echo "$OUTX3" | grep -q "SHOULD-NOT-RUN" \
+if [ "$rcX3" = "4" ] && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTX3" \
    && grep -qiE "$ENDED_RE" "$WORK/X3.err" && ! grep -q "outside the device's invitation ceiling" "$WORK/X3.err"; then
   ok "gateX3: a new exec after the end was refused (exit 4) as expired, not as a ceiling"
 else
@@ -349,7 +349,7 @@ timeout 60 "${G_ENV[@]}" "$BIN" --server "$SERVER" send "$WORK/after-end.txt" --
   >"$WORK/X6.out" 2>&1 </dev/null
 rcX6=$?
 sleep 1
-LANDED=0; ls "$WORK/Adrop" 2>/dev/null | grep -q "after-end" && LANDED=1
+LANDED=0; grep -q "after-end" <<<"$(ls "$WORK/Adrop" 2>/dev/null)" && LANDED=1
 echo "## send rc=$rcX6 landed=$LANDED"; cat "$WORK/X6.out"
 if [ "$rcX6" = "4" ] && [ "$LANDED" = "0" ] && grep -qiE "$ENDED_RE" "$WORK/X6.out"; then
   ok "gateX6: a new send after the end was refused (exit 4) with the expiry as its reason"
@@ -409,8 +409,8 @@ AROW=$(grep -E "^\s+alpha\b" "$WORK/X10-guest.out" | head -1)
 echo "## owner row: $GROW"; echo "## guest row: $AROW"
 # The guest's end is its grants': a device list states access by what it
 # grants (X7 reads the caps by key), never a badge of what ended.
-if [ -n "$GROW" ] && ! echo "$GROW" | grep -qE "OWNER-EQUIVALENT|shell" \
-   && ! echo "$GROW" | grep -q "lapsed" \
+if [ -n "$GROW" ] && ! grep -qE "OWNER-EQUIVALENT|shell" <<<"$GROW" \
+   && ! grep -q "lapsed" <<<"$GROW" \
    && [ -n "$AROW" ] && ! grep -q "EXTERNAL" "$WORK/X10-guest.out"; then
   ok "gateX10: the owner lists the guest with no capability badge after the end; the guest lists its owner as its own, never EXTERNAL"
 else

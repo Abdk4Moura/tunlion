@@ -133,7 +133,7 @@ sleep 1
 OWN_BACKEND=$!
 for _ in $(seq 1 40); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; tail "$WORK/backend.log"; exit 2; }
-if curl -fsS "$SERVER/api/config" | grep -q '"turn:127.0.0.1'; then
+if grep -q '"turn:127.0.0.1' <<<"$(curl -fsS "$SERVER/api/config")"; then
   ok "backend hands out the local TURN relay (/api/config)"
 else
   bad "backend not serving TURN — relay route can't form"

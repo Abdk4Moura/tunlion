@@ -71,7 +71,7 @@ RUN_ID=""
 for i in $(seq 1 30); do
   sleep 2
   for id in $(gh run list -R "$(repo)" --workflow ci-dogfood.yml --limit 5 --json databaseId --jq '.[].databaseId'); do
-    if gh api "repos/$(repo)/actions/runs/$id/jobs" --jq '.jobs[].name' 2>/dev/null | grep -qx "job on $RUNNER"; then
+    if grep -qx "job on $RUNNER" <<<"$(gh api "repos/$(repo)/actions/runs/$id/jobs" --jq '.jobs[].name' 2>/dev/null)"; then
       RUN_ID=$id
       break 2
     fi

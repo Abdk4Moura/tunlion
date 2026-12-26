@@ -18,6 +18,6 @@ rpmsign --addsign \
   --define "_gpg_sign_cmd_extra_args $extra" \
   "$f" >/dev/null
 # Prove the signature is there and made by this key before it can be published.
-rpm -qp --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' "$f" 2>/dev/null | grep -qi "${PKG_GPG_KEYID: -16}" \
+grep -qi "${PKG_GPG_KEYID: -16}" <<<"$(rpm -qp --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' "$f" 2>/dev/null)" \
   || { echo "sign-rpm: $f is not signed by $PKG_GPG_KEYID" >&2; exit 1; }
 echo "sign-rpm: signed $(basename "$f")" >&2

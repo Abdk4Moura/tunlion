@@ -140,9 +140,9 @@ link_stop
 sleep "$DETACH_WAIT"
 out=$(fs_bounded 45 env TUNLION_SHELL_SESSION=shared TUNLION_CONFIG_DIR="$WORK/charlie" \
   "$BIN" --server "$SERVER" shell alpha -- 'echo CHARLIE-RAN')
-if printf '%s' "$out" | grep -q 'BRAVO-MARK'; then
+if grep -q 'BRAVO-MARK' <<<"$out"; then
   bad "X1: charlie asked for session 'shared' and got bravo's shell"
-elif printf '%s' "$out" | grep -q 'CHARLIE-RAN'; then
+elif grep -q 'CHARLIE-RAN' <<<"$out"; then
   ok "X1: the same session name on another device opened that device's own shell"
 else
   bad "X1: charlie's shell did not run (state $(fs_state)): $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"

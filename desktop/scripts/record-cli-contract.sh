@@ -40,7 +40,7 @@ for n in "$DJ:runner" "$DM:lab"; do
   FIX_PIDS+=($!)
 done
 for _ in $(seq 1 60); do
-  timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests --json 2>/dev/null | grep -qF -- "$ASK" && break
+  grep -qF -- "$ASK" <<<"$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests --json 2>/dev/null)" && break
   sleep 1
 done
 sleep 3

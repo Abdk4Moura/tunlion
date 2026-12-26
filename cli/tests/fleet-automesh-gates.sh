@@ -193,14 +193,14 @@ link_life() {
 }
 say "R: reach between siblings"
 fs_cli 45 as_node bravo reach charlie --json; rc=$(fs_rc)
-if [ "$rc" = 0 ] && fs_out | grep -qE '"ok": ?true'; then ok "gateR1: bravo reaches charlie (rc=0, ok:true)"
+if [ "$rc" = 0 ] && grep -qE '"ok": ?true' <<<"$(fs_out)"; then ok "gateR1: bravo reaches charlie (rc=0, ok:true)"
 else bad "gateR1: bravo reach charlie rc=$rc: $(fs_out | tail -5)"; link_life bravo charlie; link_life charlie bravo; fi
 fs_cli 45 as_node bravo reach charlie; rc=$(fs_rc)
-if [ "$rc" = 0 ] && ! fs_out | grep -q "not in this release"; then ok "gateR2: human reach works and no longer says 'not in this release'"
+if [ "$rc" = 0 ] && ! grep -q "not in this release" <<<"$(fs_out)"; then ok "gateR2: human reach works and no longer says 'not in this release'"
 else bad "gateR2: bravo reach charlie (human) rc=$rc: $(fs_out | tail -4)"; fi
 if [ "$MIXED" = 0 ]; then
   fs_cli 45 as_node charlie reach bravo --json; rc=$(fs_rc)
-  if [ "$rc" = 0 ] && fs_out | grep -qE '"ok": ?true'; then ok "gateR3: charlie reaches bravo (rc=0, ok:true)"
+  if [ "$rc" = 0 ] && grep -qE '"ok": ?true' <<<"$(fs_out)"; then ok "gateR3: charlie reaches bravo (rc=0, ok:true)"
   else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; link_life charlie bravo; link_life bravo charlie; fi
 fi
 
@@ -225,7 +225,7 @@ else bad "gateT2: charlie->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' '
 # The refusal names the principal the live link was admitted as (bravo's
 # verdict line): a sibling link, refused by bravo's engine for the missing
 # grant, and still a sibling link.
-if tail -n +"$LT2" "$WORK/up-bravo.log" | grep -qE "transfer-gate: from=charlie allowed=false .*principal=FleetSibling sibling=true"; then
+if grep -qE "transfer-gate: from=charlie allowed=false .*principal=FleetSibling sibling=true" <<<"$(tail -n +"$LT2" "$WORK/up-bravo.log")"; then
   ok "gateT2b: bravo's engine refused charlie's files, and the live link is still a sibling link"
 else bad "gateT2b: no engine refusal of charlie's offer at bravo on a sibling link"
   tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "transfer-gate|charlie" | tail -4; fi
@@ -238,13 +238,13 @@ import json,sys
 try: r=json.load(open(sys.argv[1]))
 except Exception: r=[]
 print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending'))" "$WORK/charlie/requests.json")
-if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
+if [ "$rc" = 4 ] && ! grep -q EXEC-MARK-PRE <<<"$(fs_out)" && grep -q -- "--request" <<<"$(fs_out)" && [ "$S1_PENDING" = 0 ]; then
   ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
 else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
 { access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell files && access_store_reached "$DA" "$WORK/charlie" 60 "$WORK/up-charlie.log"; } >"$WORK/grant-S.log" 2>&1 \
   || bad "gateS-setup: the owner's grant of shell and files to bravo on charlie did not reach charlie: $(tail -3 "$WORK/grant-S.log" | tr '\n' ' ')"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-OK; rc=$(fs_rc)
-if [ "$rc" = 0 ] && fs_out | grep -q EXEC-MARK-OK; then ok "gateS2: exec works once charlie granted shell"
+if [ "$rc" = 0 ] && grep -q EXEC-MARK-OK <<<"$(fs_out)"; then ok "gateS2: exec works once charlie granted shell"
 else bad "gateS2: granted exec rc=$rc: $(fs_out | tail -3)"; fi
 echo "t2-$$" > "$WORK/t2.txt"
 LT3b=$(( $(wc -l < "$WORK/up-bravo.log") + 1 )); LT3c=$(( $(wc -l < "$WORK/up-charlie.log") + 1 ))
@@ -264,7 +264,7 @@ else bad "gateT3: granted send rc=$rc: $(fs_out | tail -3); drops: $(ls "$WORK"/
 fi
 # charlie's shell grant to bravo says nothing about bravo's shell.
 fs_cli 60 as_node charlie exec bravo -- echo EXEC-MARK-REV; rc=$(fs_rc)
-if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-REV; then ok "gateT4: charlie->bravo exec still refused: a grant is one-directional"
+if [ "$rc" != 0 ] && ! grep -q EXEC-MARK-REV <<<"$(fs_out)"; then ok "gateT4: charlie->bravo exec still refused: a grant is one-directional"
 else bad "gateT4: charlie->bravo exec rc=$rc after charlie granted bravo"; fi
 
 say "U: a pairing that is not a member gets nothing new"
@@ -285,7 +285,7 @@ sleep 2
 if [ "$rc" = 0 ] && landed bravo u1.txt; then ok "gateU5: dave->bravo lands within its code pairing (files, the pairing's default)"
 else bad "gateU5: dave->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
 fs_cli 60 as_node dave exec bravo -- echo EXEC-MARK-DAVE; rc=$(fs_rc)
-if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-DAVE; then ok "gateU5b: dave->bravo exec refused: a code pairing gives files only"
+if [ "$rc" != 0 ] && ! grep -q EXEC-MARK-DAVE <<<"$(fs_out)"; then ok "gateU5b: dave->bravo exec refused: a code pairing gives files only"
 else bad "gateU5b: dave->bravo exec rc=$rc"; fi
 # Denied arm: a pairing that has ended gives nothing. erin pairs with bravo
 # for 20 s; after that its file is refused and lands nowhere.
@@ -395,7 +395,7 @@ if wait_since "closed the link to 'charlie'" 30 && ! post_has "closed the link t
 else bad "gateV1: bravo kept its link to charlie, or cut echo's too"; since_revoke | grep -iE "roster|charlie|echo" | tail -15; fi
 sleep 3
 fs_cli 60 as_node charlie exec bravo -- echo EXEC-MARK-REVOKED; rc=$(fs_rc)
-if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-REVOKED; then ok "gateV2: frozen charlie's exec on bravo refused despite its shell grant (rc=$rc)"
+if [ "$rc" != 0 ] && ! grep -q EXEC-MARK-REVOKED <<<"$(fs_out)"; then ok "gateV2: frozen charlie's exec on bravo refused despite its shell grant (rc=$rc)"
 else bad "gateV2: frozen charlie's exec on bravo rc=$rc: $(fs_out | tail -3)"; fi
 echo "t4-$$" > "$WORK/t4.txt"
 access_grant "$DA" "$WORK/charlie" "$WORK/bravo" files >>"$WORK/grant-V.log" 2>&1   # even WITH a grant at bravo
@@ -450,7 +450,7 @@ if [ "$FAIL" != 0 ]; then
   else
     echo "  backend: pid=${BACKEND_PID:-none} alive=no"
   fi
-  if ss -tln 2>/dev/null | grep -q ":$PORT "; then
+  if grep -q ":$PORT " <<<"$(ss -tln 2>/dev/null)"; then
     echo "  backend: listening=yes port=$PORT"
   else
     echo "  backend: listening=no port=$PORT"

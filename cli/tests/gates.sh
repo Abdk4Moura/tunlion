@@ -462,7 +462,7 @@ T1=$(date +%s)
 # With the exit-code taxonomy present, "the peer is gone" is 6 (unreachable);
 # a build without it can only promise nonzero.
 WANT_RC=nonzero
-"$BIN" --help 2>&1 | grep -q "EXIT CODES" && WANT_RC=6
+grep -q "EXIT CODES" <<<"$("$BIN" --help 2>&1)" && WANT_RC=6
 if [ "$G2BSZ" -eq 0 ]; then
   bad "dead receiver: the receiver wrote nothing before it was killed, so nothing was mid-transfer"
 elif [ $RCS -eq 124 ]; then
@@ -1030,7 +1030,7 @@ if [ "$FIRED" != "yes" ]; then
   bad "daemon-survives-peer-failure: the injected adoption failure never reached the daemon, so nothing was tested"
   tail -n 5 "$WORK/g14c-up.log"
 elif [ "$ALIVE" = "yes" ] && [ "$ALIVE2" = "yes" ] \
-   && echo "$ST14C" | grep -q "up (pid $UPC)" \
+   && grep -q "up (pid $UPC)" <<<"$ST14C" \
    && [ $RC2 -eq 0 ] && [ "$(hashof "$DD3/g14c.bin" 2>/dev/null)" = "$H_G14C" ]; then
   ok "daemon-survives-peer-failure: the daemon logged the failed adoption, stayed up, and the next transfer delivered, hash matches"
 else
@@ -1697,7 +1697,7 @@ if [ -n "${W:-}" ]; then
   wait_for_exit $R 120; RCR=$?
   T1=$(date +%s)
   WANT_RC=nonzero
-  "$BIN" --help 2>&1 | grep -q "EXIT CODES" && WANT_RC=6
+  grep -q "EXIT CODES" <<<"$("$BIN" --help 2>&1)" && WANT_RC=6
   if [ "$GT4SZ" -eq 0 ]; then
     bad "sender-killed: nothing was received before the kill, so nothing was mid-transfer"
   elif [ $RCR -eq 124 ] || [ $RCR -eq 0 ]; then

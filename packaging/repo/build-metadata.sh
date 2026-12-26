@@ -41,7 +41,7 @@ mkdir -p "$apt_root/$pool"
 dists="$apt_root/dists/$suite"
 rm -rf "$dists"
 archs="amd64"
-if find "$apt_root/$pool" -name '*_arm64.deb' | grep -q .; then archs="amd64 arm64"; fi
+if grep -q . <<<"$(find "$apt_root/$pool" -name '*_arm64.deb')"; then archs="amd64 arm64"; fi
 for arch in $archs; do
   out="$dists/main/binary-$arch"
   mkdir -p "$out"

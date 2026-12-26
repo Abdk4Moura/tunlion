@@ -112,7 +112,7 @@ for i in 1 2 3 4 5; do wait_for "$WORK/race-$i.rc"; done
 sleep 4
 ndaemons=0
 for p in $(pgrep -f "tunlion.*up" 2>/dev/null); do
-  if tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "TUNLION_CONFIG_DIR=$DR"; then
+  if grep -qx "TUNLION_CONFIG_DIR=$DR" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)"; then
     ndaemons=$((ndaemons+1)); pids+=("$p")
   fi
 done
@@ -165,7 +165,7 @@ DPID=$(head -1 "$DS/up.pid" 2>/dev/null)
 [ -n "$DPID" ] && pids+=("$DPID")
 echo "$ST" | sed 's/^/    /'
 if echo "$STJ" | "$PYV" -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("running") and d.get("responding") is True else 1)' \
-   && echo "$ST" | grep -q "up (pid" && ! grep -q "control socket unavailable" "$DS/daemon.log" 2>/dev/null; then
+   && grep -q "up (pid" <<<"$ST" && ! grep -q "control socket unavailable" "$DS/daemon.log" 2>/dev/null; then
   ok "gateS: deep config dir, daemon answers on a short control socket"
 else
   bad "gateS: deep config dir (status --json: $STJ)"
@@ -183,8 +183,8 @@ STK1=$(env -u XDG_RUNTIME_DIR TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status 
 STK2=$(env XDG_RUNTIME_DIR="$OTHERRUN" TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status 2>&1); rcK2=$?
 echo "## XDG_RUNTIME_DIR unset: rc=$rcK1; XDG_RUNTIME_DIR=$OTHERRUN: rc=$rcK2 (daemon's: ${XDG_RUNTIME_DIR:-unset})"
 echo "$STK1" | head -2 | sed 's/^/    unset: /'; echo "$STK2" | head -2 | sed 's/^/    other: /'
-if [ "$rcK1" = "0" ] && [ "$rcK2" = "0" ] && echo "$STK1" | grep -qE "up( but degraded)? \(pid $DPID\)" \
-   && echo "$STK2" | grep -qE "up( but degraded)? \(pid $DPID\)"; then
+if [ "$rcK1" = "0" ] && [ "$rcK2" = "0" ] && grep -qE "up( but degraded)? \(pid $DPID\)" <<<"$STK1" \
+   && grep -qE "up( but degraded)? \(pid $DPID\)" <<<"$STK2"; then
   ok "gateK: clients with any XDG_RUNTIME_DIR reach the daemon's short control socket"
 else
   bad "gateK: control socket not found from a different environment (rc unset=$rcK1 other=$rcK2)"
@@ -197,7 +197,7 @@ if [ -n "$DPID" ] && kill -STOP "$DPID" 2>/dev/null; then
   STPJ=$(env TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status --json 2>/dev/null); rcPJ=$?
   kill -CONT "$DPID" 2>/dev/null
   echo "## status rc=$rcP"; echo "$STP" | sed 's/^/    /'
-  if echo "$STP" | grep -q "not responding" && ! echo "$STP" | grep -q " up (pid" && [ "$rcP" = "6" ]; then
+  if grep -q "not responding" <<<"$STP" && ! grep -q " up (pid" <<<"$STP" && [ "$rcP" = "6" ]; then
     ok "gateP: SIGSTOPped daemon reported as running but not responding, exit 6"
   else
     bad "gateP: SIGSTOPped daemon still reported up, or status exited $rcP (want 6)"
@@ -222,8 +222,8 @@ STO=$(env TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status 2>&1)
 echo "## copy has up.pid=$(head -1 "$DC/up.pid" 2>/dev/null); copy status rc=$rcC; original pid $DPID alive after down in copy: $aliveC"
 echo "$STC" | head -1 | sed 's/^/    copy status: /'; echo "$DNC" | head -1 | sed 's/^/    copy down:   /'
 echo "$STO" | head -1 | sed 's/^/    original:    /'
-if [ "$rcC" = "11" ] && echo "$STC" | grep -q "not running" && ! echo "$DNC" | grep -q "stopped" \
-   && [ "$aliveC" = "yes" ] && echo "$STO" | grep -qE "(up|up but degraded|running but not responding) \(pid $DPID\)"; then
+if [ "$rcC" = "11" ] && grep -q "not running" <<<"$STC" && ! grep -q "stopped" <<<"$DNC" \
+   && [ "$aliveC" = "yes" ] && grep -qE "(up|up but degraded|running but not responding) \(pid $DPID\)" <<<"$STO"; then
   ok "gateC: a copied config dir sees no daemon, and its down leaves the original running"
 else
   bad "gateC: copied config dir acted on the original's daemon (status rc=$rcC, original alive=$aliveC)"
@@ -235,7 +235,7 @@ say "Z: status after down says not running and exits 11"
 STZ=$(env TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status 2>&1); rcZ=$?
 STZJ=$(env TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status --json 2>/dev/null); rcZJ=$?
 echo "## status rc=$rcZ, status --json rc=$rcZJ"; echo "$STZ" | head -1 | sed 's/^/    /'
-if [ "$rcZ" = "11" ] && echo "$STZ" | grep -q "not running" && [ "$rcZJ" = "11" ] \
+if [ "$rcZ" = "11" ] && grep -q "not running" <<<"$STZ" && [ "$rcZJ" = "11" ] \
    && echo "$STZJ" | "$PYV" -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("running") is False else 1)'; then
   ok "gateZ: no daemon is exit 11, as text and as --json (running:false)"
 else
@@ -272,7 +272,7 @@ say "L: a config path past PATH_MAX names the length"
 DL="$WORK/cfg-long"; for _ in $(seq 1 22); do DL="$DL/$(printf 'L%.0s' $(seq 1 200))"; done
 outL=$(env TUNLION_CONFIG_DIR="$DL" timeout 30 "$BIN" --server "$SERVER" up --detach 2>&1); rcL=$?
 echo "## config path ${#DL} bytes; up rc=$rcL"; echo "$outL" | tail -2 | cut -c1-300 | sed 's/^/    /'
-if [ "$rcL" != "0" ] && echo "$outL" | grep -q "too long" && ! echo "$outL" | grep -q "writable?"; then
+if [ "$rcL" != "0" ] && grep -q "too long" <<<"$outL" && ! grep -q "writable?" <<<"$outL"; then
   ok "gateL: the failure names the path length, not writability"
 else
   bad "gateL: over-long config path (rc=$rcL)"
@@ -322,7 +322,7 @@ env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-
 # The sends below are one-shots from A, as in transport-gates.sh: A's daemon
 # was only needed to admit the join.
 kill "$ADAEMON" 2>/dev/null; sleep 2
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
+if ! grep -q boxb <<<"$(TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)"; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"
 fi
 # boxa sends to boxb's daemon on the owner's files grant on boxb (boxb joined
@@ -340,8 +340,8 @@ head -c 3000000 /dev/urandom >"$WORK/three.bin"
 outD=$(env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" send "$WORK/three.bin" --to boxb 2>&1); rcD=$?
 echo "## send rc=$rcD"; echo "$outD" | tail -8 | sed 's/^/    /'
 leftD=$(ls -A "$FULL" 2>/dev/null | tr '\n' ' ')
-if [ "$rcD" = "4" ] && echo "$outD" | grep -q "out of disk space" && echo "$outD" | grep -q "needs" \
-   && ! echo "$outD" | grep -qi "checksum\|corrupt\|may have gotten nothing" && [ -z "$leftD" ]; then
+if [ "$rcD" = "4" ] && grep -q "out of disk space" <<<"$outD" && grep -q "needs" <<<"$outD" \
+   && ! grep -qi "checksum\|corrupt\|may have gotten nothing" <<<"$outD" && [ -z "$leftD" ]; then
   ok "gateD: refused up front, exit 4, names out of disk space with sizes, nothing left behind"
 else
   bad "gateD: full-disk send (rc=$rcD, left on disk: [$leftD])"
@@ -353,7 +353,7 @@ say "W: ENOSPC part way through is out of disk space, not corruption"
 head -c 1500000 /dev/urandom >"$WORK/w1.bin"; head -c 1500000 /dev/urandom >"$WORK/w2.bin"
 outW=$(env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" send "$WORK/w1.bin" "$WORK/w2.bin" --to boxb 2>&1); rcW=$?
 echo "## send rc=$rcW"; echo "$outW" | tail -8 | sed 's/^/    /'
-if [ "$rcW" = "4" ] && echo "$outW" | grep -q "out of disk space" \
+if [ "$rcW" = "4" ] && grep -q "out of disk space" <<<"$outW" \
    && ! grep -qi "checksum still wrong" "$WORK/B-up.log" && ! ls "$FULL"/*.part >/dev/null 2>&1; then
   ok "gateW: two files that do not fit together: out of disk space (exit 4), no corrupt verdict, no partial left"
 else
@@ -383,7 +383,7 @@ say "O: add --out onto a full disk"
 OUTDISK="$WORK/outdisk"; mount_small "$OUTDISK" 1m; fill_up "$OUTDISK"
 outO=$(env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for ghost --out "$OUTDISK/inv.txt" --yes 2>&1); rcO=$?
 echo "## add rc=$rcO"; echo "$outO" | tail -4 | sed 's/^/    /'
-if [ "$rcO" != "0" ] && [ ! -e "$OUTDISK/inv.txt" ] && echo "$outO" | grep -qi "no space\|could not write"; then
+if [ "$rcO" != "0" ] && [ ! -e "$OUTDISK/inv.txt" ] && grep -qi "no space\|could not write" <<<"$outO"; then
   ok "gateO: add --out on a full disk prints the error and leaves no partial file"
 else
   bad "gateO: add --out on a full disk (rc=$rcO, file left: $([ -e "$OUTDISK/inv.txt" ] && echo yes || echo no))"
@@ -423,7 +423,7 @@ say "H: up --detach with a HOME that does not exist names the path"
 NOHOME="/nonexistent-tunlion-home-$$"
 outH=$(env -u TUNLION_CONFIG_DIR -u XDG_CONFIG_HOME HOME="$NOHOME" timeout 30 "$BIN" --server "$SERVER" up --detach 2>&1); rcH=$?
 echo "## up rc=$rcH"; echo "$outH" | tail -3 | sed 's/^/    /'
-if [ "$rcH" != "0" ] && echo "$outH" | grep -q "$NOHOME"; then
+if [ "$rcH" != "0" ] && grep -q "$NOHOME" <<<"$outH"; then
   ok "gateH: the failure names the path it could not create"
 else
   bad "gateH: nonexistent HOME (rc=$rcH)"

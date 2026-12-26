@@ -120,7 +120,7 @@ happy() {
     [ -n "$line" ] && break
     sleep 0.5
   done
-  if printf '%s' "$line" | grep -q "lan"; then ok "reach: $line"; else bad "reach did not use lan: ${line:-no pong}"; fi
+  if grep -q "lan" <<<"$line"; then ok "reach: $line"; else bad "reach did not use lan: ${line:-no pong}"; fi
   head -c 65536 /dev/urandom > "$WORK/payload.bin"
   if asA timeout 60 "$BIN" --server "$SERVER" send "$WORK/payload.bin" --to boxb --timeout 30 >"$WORK/send.log" 2>&1 \
       && cmp -s "$WORK/Bdrop/payload.bin" "$WORK/payload.bin"; then

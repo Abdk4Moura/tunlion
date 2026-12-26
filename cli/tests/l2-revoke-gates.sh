@@ -66,7 +66,7 @@ say A
 NC_PID=$!; FIX_PIDS+=($NC_PID)
 sleep 6
 echo "## before revoke: $(tail -3 "$WORK/counter.out" | tr '\n' ' ')"
-if tail -3 "$WORK/counter.out" | grep -q "TICK-"; then
+if grep -q "TICK-" <<<"$(tail -3 "$WORK/counter.out")"; then
   ok "gateA: the live forward streams before the revoke"
 else
   bad "gateA: forward never established, the rest proves nothing"
@@ -77,7 +77,7 @@ fi
 # ==================================================================== GATE A2 ==
 say A2
 sleep 8
-if kill -0 "$NC_PID" 2>/dev/null && tail -1 "$WORK/counter.out" | grep -qE "TICK-1[2-9]|TICK-2"; then
+if kill -0 "$NC_PID" 2>/dev/null && grep -qE "TICK-1[2-9]|TICK-2" <<<"$(tail -1 "$WORK/counter.out")"; then
   ok "gateA2: a healthy forward survives a recheck cycle (no false close)"
 else
   bad "gateA2: the recheck closed a forward that was NOT revoked"
@@ -159,8 +159,8 @@ PY
 else
   wait "$FWD_PID"; FWD_RC=$?
   fwdlog=$(tr -d '\r' <"$WORK/fwd.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
-  if [ "$FWD_RC" -eq 4 ] && printf '%s\n' "$fwdlog" | grep -q 'device revoked' \
-     && printf '%s\n' "$fwdlog" | grep -q 'stopped'; then
+  if [ "$FWD_RC" -eq 4 ] && grep -q 'device revoked' <<<"$fwdlog" \
+     && grep -q 'stopped' <<<"$fwdlog"; then
     ok "gateC: the revoked forward exited 4 and said why"
   else
     bad "gateC: the forward ended rc=$FWD_RC without the denied code and reason"
@@ -208,7 +208,7 @@ sleep 6
 # expiry or a forget, so it is the line that names the engine's reason.
 WITHDRAWN="l2: access ended, closing the live stream ("
 withdrawn_before=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)
-if [ "$expose_rc" != 0 ] || ! tail -3 "$WORK/counter2.out" | grep -q "TICK-"; then
+if [ "$expose_rc" != 0 ] || ! grep -q "TICK-" <<<"$(tail -3 "$WORK/counter2.out")"; then
   bad "gateD: the shared port never streamed to charlie (expose rc $expose_rc), the rest proves nothing"
   tail -n 3 "$WORK/expose.out" "$WORK/fwd2.log"
 else

@@ -190,7 +190,7 @@ stop_prewarm() {
   [ -f "$PREWARM_PID" ] || return 0
   read -r pid pg id < "$PREWARM_PID" 2>/dev/null || true
   case "$pid$pg" in ''|*[!0-9]*) return 0 ;; esac
-  if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- ' __prewarm '; then
+  if grep -q -- ' __prewarm ' <<<"$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"; then
     kill "-$sig" -- "-$pg" 2>/dev/null && echo "$id"
   fi
   return 0

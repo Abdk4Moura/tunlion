@@ -79,7 +79,7 @@ cleanup() {
 trap cleanup EXIT
 
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --features test-hooks)"; exit 2; }
-if uname -s | grep -qiE "mingw|msys|cygwin|windows"; then
+if grep -qiE "mingw|msys|cygwin|windows" <<<"$(uname -s)"; then
   echo "SKIP: the gate reads the unix control socket"; exit 0
 fi
 
@@ -199,7 +199,7 @@ PN=$!; pids+=($PN)
 direct_up() {  # wait (bounded) for a direct link on A's samples file $1
   local i
   for i in $(seq 1 40); do
-    tail -1 "$1" 2>/dev/null | grep -q ' .*d' && return 0
+    grep -q ' .*d' <<<"$(tail -1 "$1" 2>/dev/null)" && return 0
     sleep 0.5
   done
   return 1
@@ -255,7 +255,7 @@ n_last=$(tail -1 "$N/linksA.txt" | cut -d' ' -f2)
 n_drops=$(cat "$N/upA.log" "$N/upB.log" | grep -c '\[test\] direct path drop' || true)
 n_restarts=$(grep -c 'tunlion up, [0-9][0-9]* known device' "$N/upB.log" || true)
 if [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -eq 3 ] \
-   && printf '%s' "$n_last" | grep -q d; then
+   && grep -q d <<<"$n_last"; then
   ok "N1 control: without the drop hook, B restarted twice inside the early window: no strike, no cooldown, A back on direct"
 else
   grep -E "direct-flap|DIRECT-COOLDOWN" "$N/upA.log" | head -10

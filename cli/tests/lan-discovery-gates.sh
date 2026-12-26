@@ -322,7 +322,7 @@ reach_lan() {
   local deadline=$(( $(date +%s) + ${1:-75} )) out
   while [ "$(date +%s)" -lt "$deadline" ]; do
     out=$(asA timeout 15 "$BIN" reach boxb --timeout 5 2>&1)
-    if printf '%s\n' "$out" | grep -q "pong via .*(lan"; then echo "$out" | grep "pong via"; return 0; fi
+    if grep -q "pong via .*(lan" <<<"$out"; then echo "$out" | grep "pong via"; return 0; fi
     sleep 3
   done
   echo "last reach output: $out"; return 1
@@ -445,7 +445,7 @@ run_scenario() {
   if line=$(reach_lan 90); then ok "$name/reach-lan: $line"; else bad "$name/reach-lan: no lan link with the server blocked ($line)"; fi
   # On the tunnel topology the link must ride the tunnel, nothing else.
   if [ "$name" = wg ]; then
-    if printf '%s' "$line" | grep -q "pong via 10\.99\.0\."; then ok "wg/on-tunnel: the lan link rides the $TUNNEL tunnel"
+    if grep -q "pong via 10\.99\.0\." <<<"$line"; then ok "wg/on-tunnel: the lan link rides the $TUNNEL tunnel"
     else bad "wg/on-tunnel: the link did not ride the tunnel ($line)"; fi
   fi
   # Evidence of how they met: the daemons' own lines.
@@ -494,7 +494,7 @@ run_scenario() {
   start_daemons TUNLION_TRANSPORTS=direct,relay
   sleep 25
   out=$(asA timeout 20 "$BIN" reach boxb --timeout 5 2>&1); rrc=$?
-  denied_reach=1; printf '%s\n' "$out" | grep -q "pong via" && denied_reach=0
+  denied_reach=1; grep -q "pong via" <<<"$out" && denied_reach=0
   asA env TUNLION_TRANSPORTS=direct,relay timeout 40 "$BIN" --server "http://10.88.1.254:$PORT" send "$WORK/payload-$name.bin" --to boxb --timeout 15 >/dev/null 2>&1; rc=$?
   # A denied arm is only evidence if the commands RAN: 126/127 is "could not
   # execute", which would make this pass vacuously.

@@ -136,8 +136,8 @@ say 1b
 if mountpoint -q "$MNT" 2>/dev/null; then
   listing=$(ls -A "$MNT" 2>"$WORK/ls.err")
   if [ "$?" = "0" ] \
-     && printf '%s\n' "$listing" | grep -qx "big.bin" \
-     && printf '%s\n' "$listing" | grep -qx "hello.txt"; then
+     && grep -qx "big.bin" <<<"$listing" \
+     && grep -qx "hello.txt" <<<"$listing"; then
     ok "gate1b: directory enumerates (ls lists big.bin, hello.txt)"
   else
     echo "-- listing --"; printf '%s\n' "$listing"; echo "-- ls.err --"; cat "$WORK/ls.err"
