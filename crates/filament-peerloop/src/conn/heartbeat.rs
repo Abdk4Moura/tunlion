@@ -401,6 +401,21 @@ impl Conn {
         self.link_liveness(pid).answering()
     }
 
+    /// THE decision whether a link may take a new request (placement, and
+    /// "a link reaches this device" for dedup): it answers now, or it is a
+    /// durable peer session whose transport lives and whose verdict has not
+    /// given it up. A durable session's Suspect or Unreachable is heartbeats
+    /// late behind a queue, not evidence the session is gone (owner decision
+    /// 1); the request's own wait ends on the verdict going Down. Who is
+    /// online (`devices`) stays [`Self::link_answers`].
+    pub fn link_takes_requests(&self, pid: &str) -> bool {
+        if self.link_answers(pid) {
+            return true;
+        }
+        let durable = self.links.get(pid).and_then(|l| l.transport.as_deref()).is_some_and(|t| t.durable_session());
+        durable && !self.link_ended(pid) && self.link_liveness(pid).usable_for_continuity()
+    }
+
     /// Every link's verdict now (for the planes that carry traffic over a
     /// link and have no registry of their own).
     pub fn link_verdicts(&self) -> Vec<(String, Liveness)> {

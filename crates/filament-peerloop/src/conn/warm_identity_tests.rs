@@ -9296,6 +9296,8 @@ struct FlapQuic {
     acks_on: AtomicBool,
     /// How many times the owning loop said it made a pass.
     noted: AtomicUsize,
+    /// A durable peer session (a CLI peer's direct QUIC link).
+    durable: AtomicBool,
 }
 impl FlapQuic {
     fn with(attempt: net::AttemptId) -> Arc<Self> {
@@ -9307,6 +9309,7 @@ impl FlapQuic {
             ack_stamp: std::sync::Mutex::new(None),
             acks_on: AtomicBool::new(true),
             noted: AtomicUsize::new(0),
+            durable: AtomicBool::new(false),
         })
     }
     fn healthy() -> Arc<Self> {
@@ -9315,6 +9318,9 @@ impl FlapQuic {
 }
 #[async_trait::async_trait]
 impl Transport for FlapQuic {
+    fn durable_session(&self) -> bool {
+        self.durable.load(Ordering::Relaxed)
+    }
     async fn send_control(&self, _msg: &Value) -> Result<()> {
         Ok(())
     }
@@ -10882,6 +10888,52 @@ async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
     assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
     assert!(!t.is_dead(), "the transport itself never died");
+}
+
+/// A durable peer session (a CLI peer's direct QUIC link) whose heartbeats
+/// queue behind a starved link reads Suspect, then Unreachable, while its
+/// transport lives: that is not evidence the session is gone (owner decision
+/// 1), and a request is still placed on it; its own wait ends on the verdict
+/// giving the link up. Only Down, or the transport ending, refuses it. The
+/// slow-link gate at 64 kbit/s (run 22): 300 probe execs on m2 were refused
+/// "no live link" on a Suspect or Unreachable session held the whole run.
+#[tokio::test]
+async fn a_durable_session_whose_heartbeats_are_late_still_carries_requests() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x43u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let t = FlapQuic::healthy();
+    t.durable.store(true, Ordering::Relaxed);
+    let mut link = direct_link("sid-m1", "m1", "m1", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-m1".into(), link);
+    conn.note_announced_key("sid-m1", key);
+    let tid = conn.links["sid-m1"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-m1", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-m1", tid, t.as_ref(), true, 0);
+    assert!(warm_link_for(&conn, &key_name).is_some(), "premise: an Up link is placed");
+
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-m1", tid, t.as_ref(), true, 7_000);
+    assert_eq!(conn.link_liveness("sid-m1"), crate::link_manager::liveness::Liveness::Suspect);
+    assert!(!conn.link_answers("sid-m1"), "devices still lists only an answering link");
+    assert_eq!(
+        warm_link_for(&conn, &key_name).map(|(pid, _)| pid).as_deref(),
+        Some("sid-m1"),
+        "a Suspect durable session still carries a request"
+    );
+    // A durable session is not given up on silence: Unreachable, still placed.
+    conn.heartbeat.observe("sid-m1", tid, t.as_ref(), true, 10_000);
+    assert_eq!(conn.link_liveness("sid-m1"), crate::link_manager::liveness::Liveness::Unreachable);
+    assert!(warm_link_for(&conn, &key_name).is_some(), "an Unreachable durable session still carries a request");
+    // Its transport ending is what refuses it.
+    t.alive.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-m1", tid, t.as_ref(), false, 11_000);
+    assert!(warm_link_for(&conn, &key_name).is_none(), "an ended transport carries nothing");
 }
 
 /// Whether an old link survives a signaling reconnect is the registry's

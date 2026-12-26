@@ -2073,14 +2073,14 @@ fn with_link_observations<R>(
     let links: Vec<LinkObs<'_>> = observed
         .iter()
         .map(|(pid, l, lan_device_name)| {
-            // One link_online decision for devices, reach and exec: the link
-            // is online at the registry's answering verdict (`link_answers`),
-            // the same one `devices` lists by. Suspect is silence, not online:
-            // continuity keeps a session's existing route, never a new
-            // placement. An online link's last ACK is younger than the
-            // suspect bound, inside the relay stale window, so its observed
-            // idle is 0.
-            let online = conn.link_answers(pid);
+            // One decision for reach and exec (`link_takes_requests`): a link
+            // that answers, or a durable peer session the verdict has not
+            // given up (its Suspect is late heartbeats, not a lost session).
+            // A non-durable link's Suspect is silence, not online. A link
+            // taking requests has its observed idle at 0: an answering one's
+            // last ACK is inside the relay stale window, and a durable one
+            // is direct, where idle is not read.
+            let online = conn.link_takes_requests(pid);
             LinkObs {
                 pid: *pid,
                 verified_name: l.verified_name.as_deref(),
