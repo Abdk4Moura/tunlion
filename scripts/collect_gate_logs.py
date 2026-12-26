@@ -5,7 +5,7 @@ one compressed archive under a size cap, for upload on failure.
 A gate keeps its `mktemp -d` work directory when it fails (cli/tests/lib/
 fixture.sh removes it only after a pass), so what is left in the temp roots at
 the end of a failed job is the failing gates' evidence: their daemon logs.
-Only logs are taken (`*.log`, `*.txt`, `*.out`), never config dirs, keys or
+Only logs are taken (`*.log`, `*.txt`, `*.out`, `*.err`, `*.windows`), never config dirs, keys or
 binaries. A log longer than the per-file cap keeps its head and its tail; if
 the archive is still over the cap, the per-file cap halves until it fits.
 
@@ -27,30 +27,45 @@ from pathlib import Path
 
 # The work directories the gates make: `mktemp -d <prefix>.XXXXXX`.
 WORK_DIR = re.compile(r"^(wt-|filament-|turn-stream\.|live-wire\.|enrol-matrix\.|core-)[A-Za-z0-9_.-]*\.[A-Za-z0-9]{6}$")
-LOG_SUFFIXES = (".log", ".txt", ".out")
+# `.err`: a gate's per-call stderr (the link-latency gate's exec.N.err holds
+# each warm exec's own error and marks); `.windows`: its call windows.
+LOG_SUFFIXES = (".log", ".txt", ".out", ".err", ".windows")
 DEFAULT_MAX = 50 * 1024 * 1024
 FIRST_PER_FILE = 8 * 1024 * 1024
 HEAD = 64 * 1024
 
 
 def work_dirs(roots: list[Path]) -> list[Path]:
+    """The gate work dirs in each root, and in each directory directly under
+    a root: a job that runs a gate with `TMPDIR=$RUNNER_TEMP/<name>` keeps
+    its work dir one level down (the link-latency, direct-flap and idle jobs
+    do), and only looking in the roots themselves uploaded nothing for them."""
     seen, out = set(), []
-    for root in roots:
+
+    def dirs_in(root: Path) -> list[tuple[Path, bool]]:
         try:
             entries = list(root.iterdir())
         except OSError:
-            continue
+            return []
+        found = []
         for d in entries:
             try:
                 st = d.lstat()
             except OSError:
                 continue
-            if not stat.S_ISDIR(st.st_mode) or not WORK_DIR.match(d.name):
-                continue
-            real = d.resolve()
-            if real not in seen:
-                seen.add(real)
-                out.append(d)
+            if stat.S_ISDIR(st.st_mode):
+                found.append((d, bool(WORK_DIR.match(d.name))))
+        return found
+
+    for root in roots:
+        for d, is_work in dirs_in(root):
+            for w, w_is_work in [(d, is_work)] if is_work else dirs_in(d):
+                if not w_is_work:
+                    continue
+                real = w.resolve()
+                if real not in seen:
+                    seen.add(real)
+                    out.append(w)
     return sorted(out)
 
 
@@ -123,13 +138,24 @@ def self_test() -> None:
         (kept / "tunlion").write_bytes(b"\x7fELF" + b"0" * 100)
         (root / "unrelated").mkdir()
         (root / "unrelated" / "x.log").write_text("not a gate")
+        # A job that set TMPDIR to a directory under the root.
+        nested = root / "latency" / "wt-link-latency.Qx7Lp2"
+        nested.mkdir(parents=True)
+        (nested / "up-m1.log").write_text("LATMARK 1 2 exec loop-woke\n")
+        (nested / "exec.3.err").write_text("Error: 'm2' closed the exec stream\n")
+        (nested / "exec.windows").write_text("1 10 20\n")
+        (root / "latency" / "other.log").write_text("not a gate")
         out = root / "a.tar.gz"
         n, size = collect([root], out, 1024 * 1024)
-        assert n == 1, n
+        assert n == 2, n
         assert 0 < size <= 1024 * 1024, size
         names = tarfile.open(out).getnames()
         assert "wt-ldremote.Ab3dE9/up-bravo.log" in names, names
         assert "wt-ldremote.Ab3dE9/bravo/daemon.log" in names, names
+        assert "wt-link-latency.Qx7Lp2/up-m1.log" in names, names
+        assert "wt-link-latency.Qx7Lp2/exec.3.err" in names, names
+        assert "wt-link-latency.Qx7Lp2/exec.windows" in names, names
+        assert not any("other.log" in n for n in names), names
         assert not any("ed25519" in n or n.endswith("/tunlion") or "unrelated" in n for n in names), names
         empty = Path(t) / "empty"
         empty.mkdir()

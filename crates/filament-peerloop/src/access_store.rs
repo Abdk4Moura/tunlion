@@ -477,7 +477,7 @@ fn self_end_passes(obj: &Object, signer: &PublicKey, me: &DeviceKey) -> bool {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BridgeOutput {
     pub objects: Vec<AccessObject>,
     pub world: World,
@@ -568,6 +568,25 @@ pub fn with_bridge_memo<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Marks (`TUNLION_TEST_LATMARK`) one translation of a whole store for the
+/// engine, with how long it took and on which thread (the loop's own, or
+/// another): where an exec's time went when a translation sits on its path.
+/// Test-hooks builds only.
+#[cfg(feature = "test-hooks")]
+struct BridgeMark(std::time::Instant);
+
+#[cfg(feature = "test-hooks")]
+impl Drop for BridgeMark {
+    fn drop(&mut self) {
+        crate::test_hooks::latmark(&format!(
+            "exec bridge {}ms thread={}/{:?}",
+            self.0.elapsed().as_millis(),
+            std::thread::current().name().unwrap_or("-"),
+            std::thread::current().id()
+        ));
+    }
+}
+
 fn bridge_store_uncached(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -577,7 +596,121 @@ fn bridge_store_uncached(
     overlays: Vec<AccessPrefix>,
     now: u64,
 ) -> BridgeOutput {
+    let mut out = translated(store, local_device, local_state, now);
+    out.world.listening = listening;
+    out.world.interfaces = interfaces;
+    out.world.overlays = overlays;
+    out
+}
+
+/// What a translation is a function of: the objects the store holds (their
+/// hashes, in order) and its root, this device, its local state and the
+/// time (and the departure window a test may set). The same inputs
+/// translate the same.
+type TranslationKey = (Hash, Option<DeviceKey>, Hash, u64, u64);
+
+///
+/// Complete by construction: a translation reads the store only through its
+/// objects (each named by the hash of its object and signer; a signature is
+/// never read) and its root, and reads nothing else but these arguments and
+/// the departure window. `None` (never held) when the local state does not
+/// serialize: a key that could not tell two states apart is never made.
+fn translation_key(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> Option<TranslationKey> {
+    use sha2::Digest as _;
+    let mut objects = sha2::Sha256::new();
+    objects.update(store.root());
+    for (hash, _) in store.iter() {
+        objects.update(hash);
+    }
+    let local: Hash = sha2::Sha256::digest(serde_json::to_vec(local_state).ok()?).into();
+    Some((objects.finalize().into(), local_device.copied(), local, now, crate::test_hooks::ephemeral_unheard_secs()))
+}
+
+/// Whether a held translation is checked against a fresh one on every use:
+/// always in unit tests and simulator runs, and in a test-hooks build with
+/// `TUNLION_TEST_VERIFY_TRANSLATIONS` set (the access vectors run so). A
+/// stale answer is an access decision made on a store that is not there.
+fn verify_held_translations() -> bool {
+    if cfg!(any(test, feature = "sim")) {
+        return true;
+    }
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("TUNLION_TEST_VERIFY_TRANSLATIONS").is_some() {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_HELD_TRANSLATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: run `f` with every translation made fresh, none held or reused:
+/// the reference a held answer is compared with.
+#[cfg(test)]
+pub(crate) fn without_held_translations<R>(f: impl FnOnce() -> R) -> R {
+    NO_HELD_TRANSLATIONS.with(|c| c.set(true));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_HELD_TRANSLATIONS.with(|c| c.set(false));
+        }
+    }
+    let _reset = Reset;
+    f()
+}
+
+/// The last few translations this process made, by what they were made of.
+/// A daemon asks about an unchanged store many times in a row: every gossip
+/// message classifies its peer and lists what it shows (several per warm
+/// exec, as each exec's history record goes round), every admission, every
+/// listing. Each was a whole translation (a few ms, more on a busy runner,
+/// with a fleet-sized log); now only a store, local state or second that
+/// changed translates again.
+const TRANSLATIONS_HELD: usize = 4;
+
+static TRANSLATIONS: std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>> = std::sync::Mutex::new(Vec::new());
+
+/// The store translated for the engine at `now`, with no ports, interfaces
+/// or overlays (each caller sets its own).
+fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> BridgeOutput {
+    #[cfg(test)]
+    if NO_HELD_TRANSLATIONS.with(|c| c.get()) {
+        return translate(store, local_device, local_state, now);
+    }
+    let Some(key) = translation_key(store, local_device, local_state, now) else {
+        return translate(store, local_device, local_state, now);
+    };
+    let hit = {
+        let held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().find(|(k, _)| *k == key).map(|(_, out)| out.clone())
+    };
+    if let Some(out) = hit {
+        if verify_held_translations() {
+            let fresh = translate_uncounted(store, local_device, local_state, now);
+            assert_eq!(out, fresh, "a held translation differs from a fresh one of the same inputs");
+        }
+        return out;
+    }
+    let out = translate(store, local_device, local_state, now);
+    let mut held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(k, _)| *k != key);
+    held.insert(0, (key, out.clone()));
+    held.truncate(TRANSLATIONS_HELD);
+    out
+}
+
+/// One translation of the whole store for the engine: what
+/// [`bridges_in_process`] counts.
+fn translate(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> BridgeOutput {
     BRIDGES.with(|n| n.set(n.get() + 1));
+    #[cfg(feature = "test-hooks")]
+    let _mark = BridgeMark(std::time::Instant::now());
+    translate_uncounted(store, local_device, local_state, now)
+}
+
+fn translate_uncounted(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> BridgeOutput {
     let creds = credential_keys(store);
     // An `Answer` makes a grant only while its request's state is `Accepted`
     // by it (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). The gate is built without
@@ -586,10 +719,7 @@ fn bridge_store_uncached(
     let accepted = accepted_answers(store, local_device, local_state, now);
     let (objects, device_groups, mesh_windows) = convert_store(store, local_device, &creds, &accepted);
     let local = local_map(local_device, local_state);
-    let mut world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
-    world.listening = listening;
-    world.interfaces = interfaces;
-    world.overlays = overlays;
+    let world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
     BridgeOutput { objects, world, local }
 }
 

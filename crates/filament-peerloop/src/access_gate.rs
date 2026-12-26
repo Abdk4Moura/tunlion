@@ -1028,16 +1028,71 @@ fn decide_or_busy(
     ask: &Ask,
     admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
+    decide_over(host, cache, peer, ask, admission, |v| v, |store, local, self_key, peer, now, own| {
+        decide_in_at(store, local, self_key, peer, ask, now, own)
+    })
+}
+
+/// A shell-class admission: the decision, and the accounts it covers when it
+/// allows, from one store snapshot and one translation of it for the engine
+/// ([`decide_with_cover_in_at`]). Deciding and then asking
+/// [`shell_cover_for`] translated the store twice on the daemon's loop for
+/// every open. A busy store is refused as busy, as [`decide_for`] refuses it.
+pub fn shell_decision_for(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+) -> (Verdict, tunlion_access::ShellCover) {
+    let none = || tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    decide_over(host, cache, peer, &use_ask(Verb::Shell), true, |v| (v, none()), |store, local, self_key, peer, now, _| {
+        decide_with_cover_in_at(store, local, self_key, peer, now)
+    })
+    .unwrap_or_else(|StoreBusy| (Verdict::refused(Reason::Busy), none()))
+}
+
+/// [`shell_decision_for`] over a held store. Pure.
+pub fn decide_with_cover_in_at(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> (Verdict, tunlion_access::ShellCover) {
+    access_store::with_bridge_memo(|| {
+        let verdict = decide_in_at(store, local, self_key, peer, &use_ask(Verb::Shell), clock_now, &OwnAddrs::default());
+        let cover = if verdict.allowed {
+            shell_cover_in_at(store, local, self_key, peer, clock_now)
+        } else {
+            tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false }
+        };
+        (verdict, cover)
+    })
+}
+
+/// The one way a daemon picks the store an access question is answered over
+/// (see the comments in the body), and the refusals made before any store is
+/// read; `decide` answers over the store picked, `refused` maps a refusal
+/// made before it.
+#[allow(clippy::type_complexity)]
+fn decide_over<R>(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+    admission: bool,
+    refused: impl Fn(Verdict) -> R,
+    decide: impl FnOnce(&Store, &LocalState, &DeviceKey, &DeviceKey, u64, &OwnAddrs) -> R,
+) -> std::result::Result<R, StoreBusy> {
     #[cfg(test)]
     DECISIONS.with(|n| n.set(n.get() + 1));
-    let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
+    let Some(peer) = peer else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     if locally_refused(host, &peer) {
-        return Ok(Verdict::refused(Reason::Freeze));
+        return Ok(refused(Verdict::refused(Reason::Freeze)));
     }
-    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(Verdict::refused(Reason::NoChain)) };
+    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Ok(Verdict::refused(Reason::NoChain));
+        return Ok(refused(Verdict::refused(Reason::NoChain)));
     }
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
@@ -1064,7 +1119,7 @@ fn decide_or_busy(
         return Err(StoreBusy);
     }
     if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
-        return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
+        return Ok(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
     }
     let snap = if admission && !cache.lock_free(&dir) {
         None
@@ -1072,14 +1127,19 @@ fn decide_or_busy(
         cache.decision_snapshot(&dir)
     };
     if let Some(snap) = snap {
-        return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
+        return Ok(decide(&snap.store, &snap.local, &self_key, &peer, now, &own));
     }
+    let mut decide = Some(decide);
+    let mut answer = None;
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
+        if let Some(decide) = decide.take() {
+            answer = Some(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
+        }
+        Ok(())
     }) {
-        Ok(v) => Ok(v),
+        Ok(()) => Ok(answer.unwrap_or_else(|| refused(Verdict::refused(Reason::NoChain)))),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
-        Err(_) => Ok(Verdict::refused(Reason::NoChain)),
+        Err(_) => Ok(refused(Verdict::refused(Reason::NoChain))),
     }
 }
 
@@ -1670,6 +1730,161 @@ mod tests {
 
     fn now() -> u64 {
         access_store::now_utc_secs()
+    }
+
+    /// Questions about an unchanged store, one after another and not inside
+    /// one listing (a daemon's gossip messages, admissions and listings),
+    /// translate it once; a new object, a moved local state or another
+    /// second translates it again and answers from what changed.
+    #[test]
+    fn an_unchanged_store_is_translated_once_across_questions() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let local = LocalState { last_heard: now(), ..LocalState::default() };
+        let at = now();
+        let ask = |m: &Mesh, local: &LocalState, at: u64| decide_in(&m.store, local, &m.me, &m.peer, &use_ask(Verb::Shell), at);
+        let before = access_store::bridges_in_process();
+        assert!(ask(&m, &local, at).allowed);
+        assert!(ask(&m, &local, at).allowed);
+        let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), &local, &m.peer, at);
+        assert_eq!(scope, access_store::GossipPeerScope::OwnerEnrolled);
+        assert_eq!(access_store::bridges_in_process() - before, 1, "three questions about one store translated it more than once");
+        // Something the answers are drawn from changed: translated again.
+        m.owner(Object::Freeze { device: m.peer });
+        assert!(!ask(&m, &local, at).allowed, "the freeze is seen");
+        let moved = LocalState { last_heard: at + 1, ..local.clone() };
+        let _ = ask(&m, &moved, at);
+        let _ = ask(&m, &local, at + 1);
+        assert_eq!(access_store::bridges_in_process() - before, 4, "each change translates once");
+    }
+
+    /// A held translation answers exactly as a fresh one, for every
+    /// question, before and after every kind of change: a grant revoked, a
+    /// device frozen, a never (signed, and this device's own), a group made
+    /// and a device tagged into a granted group, a departure (signed, heard
+    /// stamps, this device leaving), and the clock crossing a grant's end.
+    /// Randomized stores and change orders; each question is asked twice
+    /// over the held translations (the second reads a held one, which unit
+    /// tests also check against a fresh one on every use) and once with
+    /// none held.
+    #[test]
+    fn a_held_translation_answers_as_a_fresh_one_across_every_kind_of_change() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let sign = |m: &mut Mesh, o: Object| -> tunlion_objects::Hash {
+            let sk = m.phrase.signing_key();
+            let signed = Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec());
+            let h = signed.hash();
+            m.store.insert(&signed.encode(), &OwnerVerifier::tunlion()).unwrap();
+            h
+        };
+        let t0 = now();
+        let mut asked = 0usize;
+        for seed in 0..24u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed);
+            let mut m = Mesh::new();
+            let me = m.me;
+            let others: Vec<DeviceKey> = (0..2).map(|_| key()).collect();
+            for d in &others {
+                sign(&mut m, Object::Enrol { device: *d, until: None, name: None });
+            }
+            // Facts the translation itself judges at its time (not only the
+            // engine asked of it): a named device whose enrolment ends as the
+            // clock crosses, and a mesh whose own end may be crossed.
+            let ending = key();
+            sign(&mut m, Object::Enrol { device: ending, until: Some(t0 + 1), name: Some(format!("ending-{seed}")) });
+            if rng.below(2) == 0 {
+                sign(&mut m, Object::Mesh { window: 24 * 3600, until: Some(t0 + 1) });
+            }
+            let mut subjects = vec![m.peer, ending];
+            subjects.extend(others.iter().copied());
+            let verbs = [ObjVerb::Shell, ObjVerb::Files, ObjVerb::Folders];
+            let mut grants = Vec::new();
+            for _ in 0..(2 + rng.below(4)) {
+                let from = subjects[rng.below(subjects.len() as u64) as usize];
+                let verb = verbs[rng.below(3) as usize];
+                // Some end one or two seconds from now: the clock crosses them.
+                let until = match rng.below(3) {
+                    0 => None,
+                    1 => Some(t0 + 1),
+                    _ => Some(t0 + 2 + rng.below(3)),
+                };
+                grants.push(sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(from), verb: GrantVerb::Use(verb), target: Target::Device(me), until })));
+            }
+            let mut local = LocalState { last_heard: t0, ..LocalState::default() };
+            let mut at = t0;
+            let check = |m: &Mesh, local: &LocalState, at: u64, asked: &mut usize| {
+                for subject in &subjects {
+                    for verb in [Verb::Shell, Verb::Files, Verb::Folders] {
+                        let ask = use_ask(verb);
+                        let held = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let again = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let fresh = access_store::without_held_translations(|| decide_in(&m.store, local, &m.me, subject, &ask, at));
+                        assert_eq!(held, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        assert_eq!(again, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        *asked += 1;
+                    }
+                    let cover = shell_cover_in_at(&m.store, local, &m.me, subject, at);
+                    let fresh = access_store::without_held_translations(|| shell_cover_in_at(&m.store, local, &m.me, subject, at));
+                    assert_eq!(cover, fresh, "seed {seed}: a held cover differs from a fresh one");
+                    let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at);
+                    let fresh = access_store::without_held_translations(|| access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at));
+                    assert_eq!(scope, fresh, "seed {seed}: a held scope differs from a fresh one");
+                }
+            };
+            check(&m, &local, at, &mut asked);
+            let mut kinds: Vec<u8> = (0..8).collect();
+            for i in (1..kinds.len()).rev() {
+                kinds.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            for kind in kinds {
+                let subject = subjects[rng.below(subjects.len() as u64) as usize];
+                match kind {
+                    0 => {
+                        let g = grants[rng.below(grants.len() as u64) as usize];
+                        sign(&mut m, Object::Revoke { grant: g });
+                    }
+                    1 => {
+                        sign(&mut m, Object::Freeze { device: subject });
+                    }
+                    2 => {
+                        sign(&mut m, Object::Never { who: Grantee::Device(subject), verb: ObjVerb::Files, on: Target::Device(me) });
+                    }
+                    3 => {
+                        local.never.insert("shell".into());
+                    }
+                    4 => {
+                        let group = tunlion_objects::test_group(&format!("g{seed}"));
+                        sign(&mut m, Object::GroupMake { group, name: format!("g{seed}") });
+                        sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Group(group), verb: GrantVerb::Use(ObjVerb::Folders), target: Target::Device(me), until: None }));
+                        sign(&mut m, Object::Tag { device: subject, group, nonce: [seed as u8; 16] });
+                    }
+                    5 => {
+                        sign(&mut m, Object::Left { device: subject, at });
+                        local.seen.insert(access_store::device_id(&subject), at);
+                    }
+                    6 => {
+                        local.departed_at = Some(at);
+                    }
+                    _ => {
+                        // The clock crosses a grant's end: asked in the same
+                        // second again, then in the next.
+                        check(&m, &local, at, &mut asked);
+                        at += 1;
+                    }
+                }
+                check(&m, &local, at, &mut asked);
+            }
+        }
+        assert!(asked > 1000, "{asked} questions");
     }
 
     #[test]

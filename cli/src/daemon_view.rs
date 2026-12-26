@@ -84,7 +84,10 @@ impl View {
         }
         VIEWS_COMPUTED.with(|n| n.set(n.get() + 1));
         filament_peerloop::test_latmark("exec view-compute");
-        let (view, until) = Self::computed(me, &opened, now);
+        // One listing: every answer below is read from one snapshot of the
+        // stores and one translation of the access store for the engine,
+        // not one translation per question (nine, before).
+        let (view, until) = crate::listing_snapshot::Listing::new().run(|| Self::computed(me, &opened, now));
         filament_peerloop::test_latmark("exec view-computed");
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, until, view.clone()));
         Some(view)
