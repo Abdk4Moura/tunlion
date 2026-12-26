@@ -24,8 +24,10 @@
 //!   channels and permissions before they lapse, and releases the allocation.
 //!
 //! Loss of the allocation latches [`RelaySocket::lost`]: a refresh or rebind the
-//! server refused or never answered, or the server's port refusing our packets.
-//! The link above reads it as a dead path (4.7).
+//! server refused, one it never answered once the leg had drained
+//! ([`unanswered_is_gone`]), or the server's port refusing our packets. A
+//! request late behind a congested leg is not a loss: it is sent again, in
+//! order. The link above reads a loss as a dead path (4.7).
 //!
 //! A move of our own is not a loss: when the host no longer has the local
 //! address the socket sends from (a new address, a network change), the
@@ -45,7 +47,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -67,6 +69,35 @@ use super::turn_client::{
 
 /// Packets held for one destination while its channel is being bound.
 pub const HELD_MAX: usize = 64;
+
+/// The whole resend schedule: how long a request goes unanswered before its
+/// silence is weighed at all.
+const RTO_SUM: Duration = rto_sum();
+
+const fn rto_sum() -> Duration {
+    let mut ms = 0;
+    let mut i = 0;
+    while i < RTO.len() {
+        ms += RTO[i].as_millis() as u64;
+        i += 1;
+    }
+    Duration::from_millis(ms)
+}
+
+/// THE decision that a request the server has not answered means the
+/// allocation is gone. An error answer (a 437, a refusal) says so on its own,
+/// and never comes here. Silence says so only once the leg has drained:
+/// `silent` is how long nothing at all came from the server (no answer, no
+/// relayed data) since the request was first sent or since the last packet
+/// that did, and the window is what the leg's own answers measured, the
+/// resend schedule plus the slowest answer it has given. Until then the
+/// request is late, not lost: a refresh queued behind a bufferbloated leg,
+/// while the server's packets still arrive, is sent again, in order (the
+/// relayed slow-link gate at 64 kbit/s, run 20, declared a live allocation
+/// gone after the 5.75 s schedule and allocated anew under the session).
+fn unanswered_is_gone(silent: Duration, slowest_answer: Duration) -> bool {
+    silent >= RTO_SUM + slowest_answer
+}
 /// The last channel number this socket hands out (RFC 8656 allows up to 0x4FFF).
 const LAST_CHANNEL: u16 = 0x4FFF;
 /// A channel binding lasts 10 minutes; rebind at 5 (the turn crate's choice).
@@ -144,6 +175,12 @@ pub struct RelaySocket {
     why: Mutex<Option<String>>,
     /// Says `true` once, when the socket is latched lost.
     lost_tx: tokio::sync::watch::Sender<bool>,
+    /// What the leg showed, for [`unanswered_is_gone`]: when the socket was
+    /// made, when anything last came from the server (ms since `born`), and
+    /// the slowest answer to a request (ms from its first copy).
+    born: std::time::Instant,
+    heard_ms: AtomicU64,
+    slowest_answer_ms: AtomicU64,
     /// A TCP or TLS leg's stream bridge, kept alive as long as the socket.
     bridges: Mutex<Option<Arc<crate::turn_bridge::TurnBridges>>>,
 }
@@ -183,6 +220,9 @@ impl RelaySocket {
             lost: AtomicBool::new(false),
             why: Mutex::new(None),
             lost_tx: tokio::sync::watch::channel(false).0,
+            born: std::time::Instant::now(),
+            heard_ms: AtomicU64::new(0),
+            slowest_answer_ms: AtomicU64::new(0),
             bridges: Mutex::new(None),
         });
         tokio::spawn(control(
@@ -298,6 +338,30 @@ impl RelaySocket {
     pub(crate) async fn move_now(&self) -> Result<(), TurnError> {
         self.moving.store(true, Ordering::Relaxed);
         self.ask(|tx| Cmd::Move(Some(tx))).await
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
+    }
+
+    /// The wait before copy `copy` of a request first sent at `first_ms`, or
+    /// `None` once its silence says the allocation is gone: the [`RTO`]
+    /// schedule, then its last step for as long as [`unanswered_is_gone`]
+    /// says no.
+    fn resend_wait(&self, first_ms: u64, copy: usize) -> Option<Duration> {
+        if let Some(wait) = RTO.get(copy) {
+            return Some(*wait);
+        }
+        let since = first_ms.max(self.heard_ms.load(Ordering::Relaxed));
+        let silent = Duration::from_millis(self.now_ms().saturating_sub(since));
+        let slowest = Duration::from_millis(self.slowest_answer_ms.load(Ordering::Relaxed));
+        (!unanswered_is_gone(silent, slowest)).then_some(RTO[RTO.len() - 1])
+    }
+
+    /// A request first sent at `first_ms` was answered now.
+    fn answered(&self, first_ms: u64) {
+        self.slowest_answer_ms
+            .fetch_max(self.now_ms().saturating_sub(first_ms), Ordering::Relaxed);
     }
 
     fn mark_lost(&self, why: String) {
@@ -504,6 +568,7 @@ async fn reader(io: Arc<UdpSocket>, sock: Weak<RelaySocket>, mut stop: oneshot::
             },
         };
         let Some(s) = sock.upgrade() else { return };
+        s.heard_ms.store(s.now_ms(), Ordering::Relaxed);
         if let Some((number, data)) = decode_channel_data(&buf[..n]) {
             let peer = s
                 .channels
@@ -673,7 +738,10 @@ async fn transact(
         let (tx, mut rx) = oneshot::channel();
         sock.waiters.lock().expect("waiters").insert(id, tx);
         let mut answer = None;
-        for wait in RTO {
+        let first = sock.now_ms();
+        let mut copy = 0;
+        while let Some(wait) = sock.resend_wait(first, copy) {
+            copy += 1;
             if let Err(e) = sock.io().send(&msg.raw).await {
                 sock.waiters.lock().expect("waiters").remove(&id);
                 if crate::direct::path_socket::source_refused(&e) {
@@ -683,6 +751,7 @@ async fn transact(
             }
             match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(m)) => {
+                    sock.answered(first);
                     answer = Some(m);
                     break;
                 }
@@ -851,7 +920,8 @@ async fn move_allocation(
 }
 
 /// Requests sent together and answered in one round (several transactions
-/// in flight at once, RFC 8656), each resent on [`RTO`] until answered; one
+/// in flight at once, RFC 8656), each resent on [`RelaySocket::resend_wait`]
+/// until answered or the allocation is gone; one
 /// the server asks to send again (a 401 or 438 with a fresh nonce) goes in
 /// the next round. Results in the requests' order.
 async fn transact_all(
@@ -878,7 +948,10 @@ async fn transact_all(
         if inflight.is_empty() {
             break;
         }
-        for wait in RTO {
+        let first = sock.now_ms();
+        let mut copy = 0;
+        while let Some(wait) = sock.resend_wait(first, copy) {
+            copy += 1;
             for (_, _, raw, _, answer) in inflight.iter() {
                 if answer.is_some() {
                     continue;
@@ -900,6 +973,7 @@ async fn transact_all(
             for (_, _, _, rx, answer) in inflight.iter_mut() {
                 if answer.is_none() {
                     if let Ok(Ok(m)) = tokio::time::timeout_at(deadline, &mut *rx).await {
+                        sock.answered(first);
                         *answer = Some(m);
                     }
                 }

@@ -1044,6 +1044,25 @@
         }
       ]
     },
+    "relay_allocation_gone": {
+      "says": "When a relay allocation of ours is gone by a request the TURN server has not answered (a refresh, a channel or permission rebind, a check, a request of a move's pipelined round): only once the leg has drained, nothing at all heard from the server (no answer, no relayed data) since the request was first sent or since the last packet that was, for the window the leg's own answers measured, the resend schedule plus the slowest answer it gave (unanswered_is_gone, asked by resend_wait once the schedule is spent). An error answer (a 437, a refusal) is gone on its own. Until then the request is late, not lost, and is sent again in order. Coordinator rule 2026-12-26: an unanswered refresh behind a bufferbloated queue is not evidence the allocation is gone.",
+      "model": null,
+      "model_gap": "no relay allocation in the rule-book model yet (design step 7); held by crates/filament-transport/src/relay/socket_tests.rs::a_refresh_queued_behind_a_congested_uplink_is_not_a_lost_allocation and a_silent_server_is_a_lost_allocation",
+      "code": [
+        "crates/filament-transport/src/relay/socket.rs::unanswered_is_gone"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/relay_loss_guard.rs",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "unanswered_is_gone\\(|for wait in RTO",
+          "allow": [
+            "crates/filament-transport/src/relay/socket.rs"
+          ],
+          "why": "silence read as a lost allocation on a timer of its own, a request late behind a congested leg latched lost"
+        }
+      ]
+    },
     "path_announce_signaling": {
       "says": "When a session's path announce (our relayed address, our direct addresses) also goes through signaling to the peer's current sid: only when no path of the session can carry it, none trusted or suspect (announce_through_signaling, each probe round). It is the session's own probe, MACed under the session key, so the server and other members can neither forge nor read it; the peer takes it as an in-band announce (announced, learn_direct: a candidate, validated before bulk). Owner decision 2026-12-26: a TURN server restart remakes both ends' allocations and no path is left to tell either end the other's new relayed address.",
       "model": null,

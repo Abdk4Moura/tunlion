@@ -4,7 +4,7 @@
 //! and the allocation-lost latch. Every await is bounded: a hang must fail.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -882,5 +882,118 @@ async fn a_relay_born_session_rides_its_allocation_lost_and_reallocated() {
     assert_eq!((ea.open_connections(), eb.open_connections()), (1, 1), "a new link was built beside the session");
     assert!(!fresh.lost() && !b.lost());
     drop(a);
+    srv.close().await.expect("close");
+}
+
+/// A proxy between the client and the TURN server whose client-to-server leg
+/// can be held: what the client sends meanwhile queues, in order, and goes on
+/// when it is let go (a bufferbloated uplink), or is dropped while `silent`
+/// (a server that is gone). The server-to-client leg always carries, unless
+/// silent.
+struct QueueProxy {
+    addr: SocketAddr,
+    held: tokio::sync::watch::Sender<bool>,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn queue_proxy(server: SocketAddr) -> QueueProxy {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("front"));
+    let addr = front.local_addr().expect("front addr");
+    let up = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("upstream"));
+    up.connect(server).await.expect("connect upstream");
+    let (held, mut held_rx) = tokio::sync::watch::channel(false);
+    let silent = Arc::new(AtomicBool::new(false));
+    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    let (qtx, mut qrx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (f, c, s) = (front.clone(), client.clone(), silent.clone());
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        while let Ok((n, from)) = f.recv_from(&mut buf).await {
+            *c.lock().expect("client") = Some(from);
+            if !s.load(Ordering::SeqCst) {
+                let _ = qtx.send(buf[..n].to_vec());
+            }
+        }
+    });
+    let u = up.clone();
+    tokio::spawn(async move {
+        while let Some(p) = qrx.recv().await {
+            let _ = held_rx.wait_for(|h| !*h).await;
+            let _ = u.send(&p).await;
+        }
+    });
+    let s = silent.clone();
+    tokio::spawn(async move {
+        let mut b = vec![0u8; 65_536];
+        while let Ok(n) = up.recv(&mut b).await {
+            let to = *client.lock().expect("client");
+            if let (Some(to), false) = (to, s.load(Ordering::SeqCst)) {
+                let _ = front.send_to(&b[..n], to).await;
+            }
+        }
+    });
+    QueueProxy { addr, held, silent }
+}
+
+
+/// A refresh queued behind a bufferbloated uplink is late, not lost: the
+/// server's packets keep arriving on the leg (here a peer's data relayed to
+/// us), so the allocation is there and the refresh is sent again in order
+/// until its answer comes. The relayed slow-link gate at 64 kbit/s (run 20)
+/// declared a live allocation gone ("Refresh: no answer") after the 5.75 s
+/// resend schedule and allocated anew under the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_queued_behind_a_congested_uplink_is_not_a_lost_allocation() {
+    let (srv, addr) = server().await;
+    let proxy = queue_proxy(addr).await;
+    let a = bounded("allocate", RelaySocket::allocate(proxy.addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let _ea = endpoint_on(a.clone());
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("peer");
+    bounded("permit", a.permit(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])).await.expect("permit");
+    bounded("check while clear", a.check()).await.expect("a live allocation refreshes");
+    let to = a.relayed();
+    let sender = tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            every.tick().await;
+            let _ = peer.send_to(b"from the peer", to).await;
+        }
+    });
+    // The uplink holds for longer than the whole resend schedule (5.75 s).
+    proxy.held.send_replace(true);
+    let mut check = tokio::spawn({
+        let a = a.clone();
+        async move { a.check().await }
+    });
+    // Still waiting, not given up, past the schedule: the check has not ended.
+    let early = tokio::time::timeout(Duration::from_secs(9), &mut check).await;
+    assert!(early.is_err(), "the refresh ended while the uplink was held: {early:?}");
+    assert!(!a.lost(), "a refresh behind a held uplink latched the allocation lost: {:?}", a.lost_reason());
+    proxy.held.send_replace(false);
+    let r = bounded("check after the uplink drains", check).await.expect("check task");
+    assert!(r.is_ok(), "{r:?}");
+    assert!(!a.lost(), "{:?}", a.lost_reason());
+    sender.abort();
+    srv.close().await.expect("close");
+}
+
+/// The other side of the same decision: a server that has gone silent (no
+/// answer, nothing else on the leg) is gone once the leg has been silent for
+/// the window its measured answers allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_server_is_a_lost_allocation() {
+    let (srv, addr) = server().await;
+    let proxy = queue_proxy(addr).await;
+    let a = bounded("allocate", RelaySocket::allocate(proxy.addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    bounded("check while clear", a.check()).await.expect("a live allocation refreshes");
+    proxy.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = bounded("check of a silent server", a.check()).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(a.lost() && a.lost_reason().is_some_and(|w| w.contains("refresh")), "{:?}", a.lost_reason());
     srv.close().await.expect("close");
 }
