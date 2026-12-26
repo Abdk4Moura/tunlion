@@ -108,6 +108,11 @@ pub(super) struct FleetLinks {
     pub(super) fleet_verified: HashSet<String>,
     #[cfg(feature = "fleet")]
     pub(super) fleet_indexing: HashSet<[u8; 32]>,
+    /// Verified siblings whose named record is owed: the hello came while
+    /// the access-store snapshot was stale (`handlers::control_fleet::
+    /// SiblingRecord::WhenNamed`). Written by `retry_owed_sibling_records`.
+    #[cfg(feature = "fleet")]
+    pub(super) fleet_record_owed: HashMap<[u8; 32], handlers::control_fleet::OwedRecord>,
     pub(super) cert_renewing: HashSet<[u8; 32]>,
     pub(super) exposing: HashSet<String>,
     /// Links whose proof wrote a provisional identity record (`peer-<sid>`):
@@ -564,6 +569,8 @@ impl RecvLoop<'_> {
         let (ev, ready_view) = self.admit_event(ev, from_ready, ready_view);
         self.facts_refresh();
         self.store_lane().await?;
+        #[cfg(feature = "fleet")]
+        self.retry_owed_sibling_records();
         self.l3_routes().await;
         self.ctl_ready().await;
         self.parked_opens().await;

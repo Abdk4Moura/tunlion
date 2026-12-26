@@ -31,6 +31,20 @@ class CutOff(unittest.TestCase):
             s = m.apply(s, name, args)
         return s
 
+    def test_a_device_refuses_a_grant_to_one_it_has_never_heard_of(self):
+        # mesh-matrix fuzz (user, 1) seed 1159, as shrunk: c, cut off before b
+        # joined, is asked to grant b a shell. c's store holds no enrolment of
+        # b, so c refuses: "neither a member of your mesh nor paired with this
+        # device". Once they have met it may.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("owned_join", {"d": "c"}), ("partition", {"d": "c"}),
+                           ("owned_join", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertNotIn(("grant", {"a": "b", "b": "c"}), m.enabled(s))
+        with self.assertRaises(m.Refused):
+            m.apply(s, "grant", {"a": "b", "b": "c"})
+        self.assertIn(("grant", {"a": "b", "b": "c"}), m.enabled(m.apply(s, "heal", {})))
+
     def test_a_device_cut_off_while_another_joined_neither_lists_nor_names_it(self):
         want = m.expect(self.joined_while_c_was_cut_off())
         self.assertFalse(want["listing"]["c>b"], "b's enrolment has no live link to reach c by")

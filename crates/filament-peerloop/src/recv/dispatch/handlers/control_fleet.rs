@@ -14,6 +14,55 @@ fn nonce_from_b64(s: &str) -> Result<Vec<u8>> {
 }
 
 impl RecvLoop<'_> {
+    /// The siblings whose named record is owed, looked at again: each is
+    /// written through the one decision once the owner's signed name is
+    /// readable, and dropped when its link no longer holds the verified hello.
+    #[cfg(feature = "fleet")]
+    pub(in crate::recv::dispatch) fn retry_owed_sibling_records(&mut self) {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref ports,
+            ref conn,
+            fleet: FleetLinks { ref fleet_verified, ref mut fleet_indexing, ref mut fleet_record_owed, .. },
+            reads: StoreReads { ref store_lane, ref access_cache, .. },
+            ..
+        } = *self;
+        if fleet_record_owed.is_empty() {
+            return;
+        }
+        fleet_record_owed.retain(|_, o| fleet_verified.contains(&o.pid) && conn.links.contains_key(&o.pid));
+        let Some(snap) = access_cache.decision_snapshot(&host.config_dir()) else { return };
+        let given = crate::access_store::owner_given_names(
+            &snap.store,
+            host.device_pubkey_bytes().as_ref(),
+            &snap.local,
+            host.now_secs(),
+        );
+        let owed: Vec<([u8; 32], OwedRecord)> = fleet_record_owed.drain().collect();
+        for (key, o) in owed {
+            let record_name = ports.identity.device_name_for_pub(&key);
+            let unrecorded = record_name.is_none();
+            let (proven_name, may_claim) = sibling_name(Some(&given), &key, record_name);
+            let outcome = match sibling_record_decision(true, proven_name, may_claim, unrecorded, &o.claimed) {
+                SiblingRecord::Write(shown) => write_sibling_record(
+                    &ports.store,
+                    store_lane,
+                    fleet_indexing,
+                    conn,
+                    log.as_ref(),
+                    &o.pid,
+                    key,
+                    &shown,
+                    o.cert,
+                ),
+                SiblingRecord::WhenNamed => unreachable!("decided on a fresh snapshot"),
+                SiblingRecord::Recorded => "outcome=recorded why=owed-record-already-held".to_string(),
+            };
+            log.debug(&format!("fhello-index-owed pid={} {outcome} dev={}", o.pid, hex::encode(key)));
+        }
+    }
+
     /// `Some("l3-nonce")`: the challenge a fleet hello is bound to on a link
     /// without an exporter. Fleet admission needs it with or without the L3
     /// overlay; only the announce below is the overlay's.
@@ -197,6 +246,8 @@ impl RecvLoop<'_> {
                 ref mut fleet_verified,
                 #[cfg(feature = "fleet")]
                 ref mut fleet_indexing,
+                #[cfg(feature = "fleet")]
+                ref mut fleet_record_owed,
                 ref mut fleet_deferred_offers,
                 ref mut fleet_unlisted_hellos,
                 ref mut fleet_awaiting_enrol,
@@ -686,92 +737,39 @@ impl RecvLoop<'_> {
                             // No record for this key yet: index it, under the
                             // name the owner signed when there is one, else (a
                             // key the snapshot shows not enrolled) the claimed one.
-                            if unrecorded && (proven_name.is_some() || may_claim) {
-                                // Transplant refusal: compare the SANITIZED
-                                // name -- the store keys on the sanitized
-                                // form, so "laptop " or control-char variants
-                                // must match "laptop" here, not slip past to
-                                // land on it in the write below. Bounded to
-                                // the same length the other network-supplied
-                                // strings get: the name is peer-controlled, and
-                                // an unbounded one would be a log/record flood.
-                                let taken = claimed_name_taken(ports.store.as_ref(), &shown, Some(&ok.device_pub));
-                                let name_taken = taken.is_some();
-                                let shown: String = taken.unwrap_or_else(|| bounded_claim(ports.store.as_ref(), &shown));
-                                fhello_outcome = format!(
-                                    "outcome=admitted why=unindexed-no-cert name={:?}",
-                                    shown
-                                );
-                                if name_taken {
-                                    // The link stays verified; only the
-                                    // name is not adopted. Never logged as
-                                    // `refused`, which means not admitted.
-                                    fhello_outcome = format!(
-                                        "outcome=admitted why=name-refused-existing-record name={:?}",
-                                        shown
-                                    );
-                                    // A REFUSAL, not chatter: a peer tried to
-                                    // take over another device's identity. Emitted
-                                    // at Critical so `-q` cannot hide it, with a
-                                    // STABLE TOKEN first so gates and log
-                                    // pipelines match on structure rather than on
-                                    // prose that a later edit may reword.
-                                    log.critical(&name_taken_line(&shown));
-                                } else if let Some(cert) =
-                                    identity::DeviceCert::from_json(&v["cert"])
-                                {
-                                    // Strict: a peer-asserted name may never
-                                    // take over a pinned identity (F1).
-                                    //
-                                    // Off the loop (StoreLane): this is a
-                                    // locked read-modify-write of
-                                    // devices.json with an fsync, and run
-                                    // here it held the loop for as long as
-                                    // the disk took, on every first hello
-                                    // from a sibling with no record. The
-                                    // link is bound to the stored name
-                                    // when the write reports back (the
-                                    // store-lane stretch at the top of the
-                                    // loop), and only if it is still this
-                                    // link, proven by this device key.
-                                    // The name is still the PROVEN one: it
-                                    // comes from the certificate verified
-                                    // here.
-                                    fhello_outcome = format!(
-                                        "outcome=admitted why=indexing name={:?}",
-                                        shown
-                                    );
-                                    if fleet_indexing.insert(ok.device_pub) {
-                                        let store = ports.store.clone();
-                                        let generation = conn
-                                            .link(&pid)
-                                            .map(|l| l.generation)
-                                            .unwrap_or_default();
-                                        let (pid, device_pub, shown) =
-                                            (pid.clone(), ok.device_pub, shown.clone());
-                                        store_lane.write("fleet index", move || {
-                                            let result = store
-                                                .devices_upsert_atomic(
-                                                    &shown,
-                                                    None,
-                                                    Some(&cert),
-                                                    Some(&[]),
-                                                    Some(identity::IntroScope::Device.to_byte()),
-                                                    None,
-                                                    None,
-                                                    false,
-                                                )
-                                                .map_err(|e| e.to_string());
-                                            StoreDone::FleetIndexed {
-                                                pid,
-                                                generation,
-                                                device_pub,
-                                                shown,
-                                                result,
-                                            }
-                                        });
+                            // The sibling's named record: one decision, the same
+                            // whichever of the hello and the owner's signed name
+                            // (the access-store snapshot) comes first
+                            // (`sibling_record_decision`, `write_sibling_record`).
+                            match sibling_record_decision(given.is_some(), proven_name.clone(), may_claim, unrecorded, &ok.claimed_name) {
+                                SiblingRecord::Write(shown) => {
+                                    if let Some(cert) = identity::DeviceCert::from_json(&v["cert"]) {
+                                        fhello_outcome = write_sibling_record(
+                                            &ports.store,
+                                            store_lane,
+                                            fleet_indexing,
+                                            &conn,
+                                            log.as_ref(),
+                                            &pid,
+                                            ok.device_pub,
+                                            &shown,
+                                            cert,
+                                        );
                                     }
                                 }
+                                SiblingRecord::WhenNamed => {
+                                    if let Some(cert) = identity::DeviceCert::from_json(&v["cert"]) {
+                                        fleet_record_owed.insert(
+                                            ok.device_pub,
+                                            OwedRecord { pid: pid.clone(), claimed: ok.claimed_name.clone(), cert },
+                                        );
+                                    }
+                                    fhello_outcome = format!(
+                                        "outcome=admitted why=record-owed-stale-snapshot name={:?}",
+                                        shown
+                                    );
+                                }
+                                SiblingRecord::Recorded => {}
                             }
                             // The overlay route was installed at announce
                             // time under the device's key name. A PROVED
@@ -1636,6 +1634,158 @@ mod nonce_tests {
 /// owner signed for it, never a name the peer claims; a key the snapshot shows
 /// not enrolled keeps its record name, or its claimed one; with no current
 /// snapshot nothing is claimed this hello (the next hello names it). Pure.
+/// What becomes of a verified sibling's named record. One decision for the
+/// hello and for every later look (`retry_owed_sibling_records`): the record
+/// is written when the device has none and the owner's signed name for it is
+/// readable (or the store shows the key is no member it named: then the
+/// claimed name); while the published snapshot is stale the record is owed,
+/// never skipped. The hello path used to decide only once: a hello handled in
+/// the instant an access-store write made the snapshot stale wrote nothing,
+/// and nothing looked again (fleet-automesh gateM3 on b7dc224b7: "bravo not
+/// indexed in charlie/devices.json", the hello admitted while "2 object(s)
+/// applied" was being written). Pure.
+#[cfg(feature = "fleet")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SiblingRecord {
+    /// Write it under this name.
+    Write(String),
+    /// The snapshot is stale: owed until it is readable.
+    WhenNamed,
+    /// A record holds the key, or the store gives no name to write.
+    Recorded,
+}
+
+#[cfg(feature = "fleet")]
+pub(crate) fn sibling_record_decision(
+    snapshot_fresh: bool,
+    proven_name: Option<String>,
+    may_claim: bool,
+    unrecorded: bool,
+    claimed: &str,
+) -> SiblingRecord {
+    if !unrecorded {
+        return SiblingRecord::Recorded;
+    }
+    if !snapshot_fresh {
+        return SiblingRecord::WhenNamed;
+    }
+    match proven_name {
+        Some(name) => SiblingRecord::Write(name),
+        None if may_claim => SiblingRecord::Write(claimed.to_string()),
+        None => SiblingRecord::Recorded,
+    }
+}
+
+/// A sibling admitted whose record is owed (`SiblingRecord::WhenNamed`).
+#[cfg(feature = "fleet")]
+#[derive(Clone)]
+pub(crate) struct OwedRecord {
+    pub(crate) pid: String,
+    pub(crate) claimed: String,
+    pub(crate) cert: identity::DeviceCert,
+}
+
+/// The one writer of a sibling's named record (its index entry: no pair
+/// secret, an empty ceiling). Refuses a name another device's record holds;
+/// the write runs off the loop and binds the link when it lands
+/// (`StoreDone::FleetIndexed`). Returns the hello outcome to log.
+#[cfg(feature = "fleet")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_sibling_record(
+    store: &Arc<dyn crate::recv::ports::RecvStore>,
+    store_lane: &StoreLane,
+    fleet_indexing: &mut HashSet<[u8; 32]>,
+    conn: &Conn,
+    log: &dyn LogSink,
+    pid: &str,
+    device_pub: [u8; 32],
+    shown: &str,
+    cert: identity::DeviceCert,
+) -> String {
+    let fhello_outcome;
+
+    // Transplant refusal: compare the SANITIZED
+    // name -- the store keys on the sanitized
+    // form, so "laptop " or control-char variants
+    // must match "laptop" here, not slip past to
+    // land on it in the write below. Bounded to
+    // the same length the other network-supplied
+    // strings get: the name is peer-controlled, and
+    // an unbounded one would be a log/record flood.
+    let taken = claimed_name_taken(store.as_ref(), shown, Some(&device_pub));
+    let name_taken = taken.is_some();
+    let shown: String = taken.unwrap_or_else(|| bounded_claim(store.as_ref(), shown));
+    if name_taken {
+        // The link stays verified; only the
+        // name is not adopted. Never logged as
+        // `refused`, which means not admitted.
+        fhello_outcome = format!(
+            "outcome=admitted why=name-refused-existing-record name={:?}",
+            shown
+        );
+        // A REFUSAL, not chatter: a peer tried to
+        // take over another device's identity. Emitted
+        // at Critical so `-q` cannot hide it, with a
+        // STABLE TOKEN first so gates and log
+        // pipelines match on structure rather than on
+        // prose that a later edit may reword.
+        log.critical(&name_taken_line(&shown));
+    } else {
+        // Strict: a peer-asserted name may never
+        // take over a pinned identity (F1).
+        //
+        // Off the loop (StoreLane): this is a
+        // locked read-modify-write of
+        // devices.json with an fsync, and run
+        // here it held the loop for as long as
+        // the disk took, on every first hello
+        // from a sibling with no record. The
+        // link is bound to the stored name
+        // when the write reports back (the
+        // store-lane stretch at the top of the
+        // loop), and only if it is still this
+        // link, proven by this device key.
+        // The name is still the PROVEN one: it
+        // comes from the certificate verified
+        // here.
+        fhello_outcome = format!(
+            "outcome=admitted why=indexing name={:?}",
+            shown
+        );
+        if fleet_indexing.insert(device_pub) {
+            let store = store.clone();
+            let generation = conn
+                .link(pid)
+                .map(|l| l.generation)
+                .unwrap_or_default();
+            let (pid, device_pub, shown) =
+                (pid.to_string(), device_pub, shown.clone());
+            store_lane.write("fleet index", move || {
+                let result = store
+                    .devices_upsert_atomic(
+                        &shown,
+                        None,
+                        Some(&cert),
+                        Some(&[]),
+                        Some(identity::IntroScope::Device.to_byte()),
+                        None,
+                        None,
+                        false,
+                    )
+                    .map_err(|e| e.to_string());
+                StoreDone::FleetIndexed {
+                    pid,
+                    generation,
+                    device_pub,
+                    shown,
+                    result,
+                }
+            });
+        }
+    }
+    fhello_outcome
+}
+
 pub(crate) fn sibling_name(
     given: Option<&std::collections::BTreeMap<[u8; 32], String>>,
     key: &[u8; 32],
@@ -1647,6 +1797,48 @@ pub(crate) fn sibling_name(
             None => (record, true),
         },
         None => (record, false),
+    }
+}
+
+#[cfg(all(test, feature = "fleet"))]
+mod sibling_record_tests {
+    use super::{sibling_record_decision, SiblingRecord};
+
+    /// The hello came while the owner's signed names were unreadable (an
+    /// access-store write in flight): the record is owed, not skipped, and
+    /// the same decision writes it once the snapshot is readable. Before,
+    /// the hello decided once and wrote nothing (gateM3 on b7dc224b7).
+    #[test]
+    fn a_stale_snapshot_owes_the_record_instead_of_skipping_it() {
+        assert_eq!(sibling_record_decision(false, None, false, true, "bravo"), SiblingRecord::WhenNamed);
+        assert_eq!(sibling_record_decision(true, Some("bravo".into()), false, true, "x"), SiblingRecord::Write("bravo".into()));
+    }
+
+    /// Whichever comes first, the outcome is the same: a signed name is
+    /// written under that name, a key the store names no member of under its
+    /// claim, a held record is left as it is.
+    #[test]
+    fn the_record_depends_on_the_facts_not_their_order() {
+        assert_eq!(sibling_record_decision(true, None, true, true, "laptop"), SiblingRecord::Write("laptop".into()));
+        assert_eq!(sibling_record_decision(true, None, false, true, "laptop"), SiblingRecord::Recorded);
+        assert_eq!(sibling_record_decision(true, Some("bravo".into()), false, false, "x"), SiblingRecord::Recorded);
+        assert_eq!(sibling_record_decision(false, None, false, false, "x"), SiblingRecord::Recorded, "held: nothing owed");
+    }
+
+    /// One writer: the fleet-index write is in `write_sibling_record` only,
+    /// and the record is decided only by `sibling_record_decision`, from the
+    /// hello and from the owed-record pass.
+    #[test]
+    fn the_sibling_record_has_one_writer_and_one_decision() {
+        let src = tunlion_source_scan::source!("control_fleet.rs");
+        let prod = &src[..src.find("mod sibling_record_tests").expect("the tests")];
+        assert_eq!(prod.matches("store_lane.write(\"fleet index\"").count(), 1, "one index write");
+        let writer = prod.find("pub(crate) fn write_sibling_record(").expect("the writer");
+        let write_at = prod.find("store_lane.write(\"fleet index\"").unwrap();
+        let next_fn = prod[writer + 10..].find("\npub(crate) fn ").map(|n| writer + 10 + n).unwrap_or(prod.len());
+        assert!(write_at > writer && write_at < next_fn, "the index write is outside write_sibling_record");
+        assert_eq!(prod.matches("sibling_record_decision(").count(), 3, "decided at the hello and the owed pass only (plus its definition)");
+        assert_eq!(prod.matches("write_sibling_record(").count(), 3, "written from the hello and the owed pass only (plus its definition)");
     }
 }
 
