@@ -1036,14 +1036,10 @@ pub(crate) enum Cmd {
     /// screen's defaults are taken: the devices it enrolled and named are kept.
     Remove {
         device: String,
-        /// Keep (re-sign) an item it added that is not kept by default, by the
-        /// first characters of its name.
+        /// Keep (re-sign) an item it added, by the first characters of its
+        /// name. Without a prompt, only the defaults and these are kept.
         #[arg(long, value_name = "NAME")]
         keep: Vec<String>,
-        /// Do not keep an item it added (one a thief added, say), by the first
-        /// characters of its name. Wins over a default and over --keep.
-        #[arg(long, value_name = "NAME")]
-        drop: Vec<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },

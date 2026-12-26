@@ -1786,7 +1786,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // removal still waits on owner proof.
                     let mut removal_queued = None;
                     if removed {
-                        if let Err(e) = crate::freeze_cmd::remove_cmd(name.clone(), Vec::new(), Vec::new(), Default::default(), false, true).await {
+                        if let Err(e) = crate::freeze_cmd::remove_cmd(name.clone(), Vec::new(), Default::default(), false, true).await {
                             let queued = e
                                 .downcast_ref::<crate::exit_codes::Reported>()
                                 .is_some_and(|r| r.0 == crate::exit_codes::ExitKind::Queued);
@@ -2206,8 +2206,8 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Remove { device, keep, drop, auth } => {
-            crate::freeze_cmd::remove_cmd(device, keep, drop, auth, ui_caps.json || cli.json, cli.yes).await
+        Cmd::Remove { device, keep, auth } => {
+            crate::freeze_cmd::remove_cmd(device, keep, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::History { device } => crate::history_cmd::history_cmd(device, ui_caps.json || cli.json),
         Cmd::Mount {

@@ -64,13 +64,12 @@ pub fn undone(store: &Store, it: &AddedItem) -> bool {
 
 /// The keep decision for each item: [`default_keep`], whether or not a
 /// person is at a prompt (`--yes` accepts the defaults; a person at the
-/// prompt then answers for each item), overridden by what `keep` and `drop`
-/// name by a prefix of the item's name (`drop` wins). One rule for every
-/// path into a removal. Pure.
+/// prompt then answers for each item), plus what `keep` names by a prefix
+/// of the item's name. One rule for every path into a removal: a device
+/// kept by default that should go is removed on its own. Pure.
 pub fn plan_keep(
     items: &[AddedItem],
     keep: &[String],
-    drop: &[String],
     removed: &DeviceKey,
     protected: &BTreeSet<DeviceKey>,
 ) -> Vec<bool> {
@@ -81,7 +80,7 @@ pub fn plan_keep(
     items
         .iter()
         .map(|it| {
-            keepable(&it.object) && !named(drop, it) && (named(keep, it) || default_keep(&it.object, removed, protected))
+            keepable(&it.object) && (named(keep, it) || default_keep(&it.object, removed, protected))
         })
         .collect()
 }
@@ -141,19 +140,18 @@ pub struct PlanItem {
 }
 
 /// The items `device` added that a removal still has to decide, each with its
-/// default ([`plan_keep`]). `keep` and `drop` name items by a hash prefix and
-/// override the default. Pure over the store.
+/// default ([`plan_keep`]). `keep` names more items to keep by a hash prefix.
+/// Pure over the store.
 pub fn removal_items(
     ps: &PersistentAccessStore,
     me: &DeviceKey,
     device: &DeviceKey,
     keep: &[String],
-    drop: &[String],
 ) -> Vec<PlanItem> {
     let items: Vec<AddedItem> =
         added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it)).collect();
     let protected = protected_devices(ps, me);
-    let keeps = plan_keep(&items, keep, drop, device, &protected);
+    let keeps = plan_keep(&items, keep, device, &protected);
     items
         .into_iter()
         .zip(keeps)
@@ -450,18 +448,12 @@ mod tests {
         // device's enrolment and name, and the freeze of another device, are
         // pre-ticked; the removed device's own enrolment is not
         let defaults = vec![true, true, false, false, false, false, false, true, false];
-        assert_eq!(plan_keep(&items, &[], &[], &gone, &protected), defaults);
+        assert_eq!(plan_keep(&items, &[], &gone, &protected), defaults);
         // --keep adds: the rule is kept; a credential or a join key never
         let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
         assert_eq!(
-            plan_keep(&items, &keep, &[], &gone, &protected),
+            plan_keep(&items, &keep, &gone, &protected),
             vec![true, true, true, false, false, false, false, true, false]
-        );
-        // --drop overrides a default and a --keep alike
-        let drop = vec![hex::encode([1u8; 4]), hex::encode([3u8; 4])];
-        assert_eq!(
-            plan_keep(&items, &keep, &drop, &gone, &protected),
-            vec![false, true, false, false, false, false, false, true, false]
         );
     }
 

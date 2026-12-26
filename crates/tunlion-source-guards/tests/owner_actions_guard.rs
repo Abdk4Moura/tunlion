@@ -73,8 +73,8 @@ fn the_removal_keep_rule_has_one_owner() {
     );
     assert!(bad.is_empty(), "a removal plan comes from owner_plan::removal_items only: {bad:#?}");
     // ...and it has no attended mode: `--yes` and a run with no terminal take
-    // `default_keep` exactly as the screen pre-ticks it; `--keep` and `--drop`
-    // are the only overrides. A bool parameter is a second rule.
+    // `default_keep` exactly as the screen pre-ticks it, plus what `--keep`
+    // names. A bool parameter is a second rule.
     let (_, plan) = sources().into_iter().find(|(f, _)| f.ends_with("crates/filament-peerloop/src/owner_plan.rs")).expect("owner_plan.rs");
     for (start, end) in [("pub fn plan_keep(", ") -> Vec<bool>"), ("pub fn removal_items(", ") -> Vec<PlanItem>")] {
         let from = plan.find(start).unwrap_or_else(|| panic!("owner_plan has no {start}"));

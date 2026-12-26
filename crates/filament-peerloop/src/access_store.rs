@@ -10476,7 +10476,7 @@ mod tests {
         let standing = |ps: &PersistentAccessStore, d: &DeviceKey| standing_of(ps.store(), Some(&a_dev), ps.local_state(), d, 100);
         assert_eq!(standing(&ps, &b_dev), Standing::InMesh);
         // remove c on a, taking every default (at the prompt or with --yes)
-        let plan = crate::owner_plan::removal_items(&ps, &a_dev, &c_dev, &[], &[]);
+        let plan = crate::owner_plan::removal_items(&ps, &a_dev, &c_dev, &[]);
         let keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();
         let objects = crate::owner_plan::removal_objects(c_dev, &plan, &keeps);
         let items = objects.into_iter().map(|object| BatchItem { queued_by: a_dev, object }).collect();
