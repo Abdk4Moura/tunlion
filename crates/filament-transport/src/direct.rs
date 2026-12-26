@@ -583,7 +583,7 @@ pub struct DirectTransport {
     send: Arc<Mutex<SendStream>>,
     /// The data lane (`crate::lane::frame_lane`), on a link with `lanes`
     /// only: one QUIC stream per L2 stream (`data_stream`).
-    data: Mutex<DataStreams>,
+    data: std::sync::Mutex<DataStreams>,
     /// The link carries a data lane, decided once by
     /// `crate::lane::has_data_lane` when the transport is made.
     lanes: bool,
@@ -660,6 +660,10 @@ const KIND_DATA: u8 = 1;
 /// concurrent unidirectional streams, so opening one never waits for credit.
 const DATA_STREAMS_MAX: usize = 64;
 
+/// A data stream, opened once: its first writer opens it, and everyone else
+/// for that L2 stream waits on that open alone.
+type DataStream = Arc<tokio::sync::OnceCell<Arc<Mutex<SendStream>>>>;
+
 /// A primary link's data lane: a QUIC stream of its own for each L2 stream
 /// (its `sid`), all at the data priority. quinn shares the link round robin
 /// among streams of one priority, so one stream's queued bulk never delays
@@ -667,10 +671,15 @@ const DATA_STREAMS_MAX: usize = 64;
 /// stream carried every sid's data before, and quinn takes megabytes into a
 /// stream's send buffer at once: a keystroke's echo queued behind all of it.
 /// Order holds within a sid, which is all the L2 protocol relies on.
+///
+/// The table is a plain lock, never held across an await: the decision of
+/// which stream a frame rides is made under it, and opening a stream (which
+/// waits for the peer's stream credit) happens outside it, on that stream's
+/// own cell. A control message never waits for a data stream's open.
 #[derive(Default)]
 struct DataStreams {
-    /// Open streams, least recently written first: (sid, stream, ended).
-    open: Vec<(u32, Arc<Mutex<SendStream>>, bool)>,
+    /// Streams by sid, least recently written first: (sid, stream, ended).
+    open: Vec<(u32, DataStream, bool)>,
     /// The PTY sessions this end opened on the link, oldest first, with the
     /// stream their input rides: a `pty-close` names its session, not a sid.
     sessions: VecDeque<(String, u32)>,
@@ -681,27 +690,35 @@ const SESSIONS_MAX: usize = 256;
 
 impl DataStreams {
     /// THE decision of which stream a data-lane write for `sid` rides: the
-    /// sid's open stream, or `None` (open one). The stream moves to the back,
-    /// most recently written.
-    fn stream_for(&mut self, sid: u32) -> Option<Arc<Mutex<SendStream>>> {
-        let i = self.open.iter().position(|(s, _, _)| *s == sid)?;
-        let entry = self.open.remove(i);
-        let stream = entry.1.clone();
-        self.open.push(entry);
-        Some(stream)
-    }
-
-    /// Hold `stream` for `sid`, and the streams to finish to stay within
+    /// sid's stream, made now if it has none (opened by its first writer,
+    /// outside this table), and the streams to finish to stay within
     /// [`DATA_STREAMS_MAX`]: ended ones first (a sid that sent its end has
-    /// nothing more to send), then the least recently written.
-    fn insert(&mut self, sid: u32, stream: Arc<Mutex<SendStream>>) -> Vec<Arc<Mutex<SendStream>>> {
-        self.open.push((sid, stream, false));
+    /// nothing more to send), then the least recently written. A stream
+    /// still opening is never one of them. The stream moves to the back,
+    /// most recently written.
+    fn stream_for(&mut self, sid: u32) -> (DataStream, Vec<DataStream>) {
+        if let Some(i) = self.open.iter().position(|(s, _, _)| *s == sid) {
+            let entry = self.open.remove(i);
+            let stream = entry.1.clone();
+            self.open.push(entry);
+            return (stream, Vec::new());
+        }
+        let stream = DataStream::default();
+        self.open.push((sid, stream.clone(), false));
         let mut out = Vec::new();
         while self.open.len() > DATA_STREAMS_MAX {
-            let i = self.open.iter().position(|(_, _, ended)| *ended).unwrap_or(0);
+            let opened = |e: &(u32, DataStream, bool)| e.1.initialized();
+            let Some(i) = self
+                .open
+                .iter()
+                .position(|e| e.2 && opened(e))
+                .or_else(|| self.open.iter().position(opened))
+            else {
+                break;
+            };
             out.push(self.open.remove(i).1);
         }
-        out
+        (stream, out)
     }
 
     /// THE decision of which data stream a control message must follow: a
@@ -742,10 +759,31 @@ impl DataStreams {
         self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
     }
 
-    /// `sid` sent its end (an empty data frame, or a message that ends it).
+    /// `sid` sent its end of data (an empty data frame): its stream is the
+    /// first to go when the table is full.
     fn ended(&mut self, sid: u32) {
         if let Some(e) = self.open.iter_mut().find(|(s, _, _)| *s == sid) {
             e.2 = true;
+        }
+    }
+
+    /// `sid` is closed from this end (its close followed its data): the
+    /// stream leaves the table, to be finished now, which hands the peer's
+    /// stream credit back as soon as the peer has read it.
+    fn closed(&mut self, sid: u32) -> Option<DataStream> {
+        let i = self.open.iter().position(|(s, _, _)| *s == sid)?;
+        Some(self.open.remove(i).1)
+    }
+}
+
+/// Finish each stream once its writers are done; the peer reads it to its
+/// end. A stream never opened has nothing to finish.
+fn finish_streams(streams: Vec<DataStream>) {
+    for old in streams {
+        if let Some(s) = old.get().cloned() {
+            tokio::spawn(async move {
+                let _ = s.lock().await.finish();
+            });
         }
     }
 }
@@ -889,22 +927,26 @@ impl DirectTransport {
     }
 
     /// The data stream of L2 stream `sid` (`DataStreams`), opened on its
-    /// first write. Opening holds the table, so one sid never gets two.
+    /// first write. The table decides the stream and is let go before the
+    /// open, which waits for the peer's credit on that stream's cell alone:
+    /// one sid never gets two, and nothing else waits for it.
     async fn data_stream(&self, sid: u32) -> Result<Arc<Mutex<SendStream>>> {
-        let mut data = self.data.lock().await;
-        if let Some(s) = data.stream_for(sid) {
-            return Ok(s);
-        }
-        let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct data lane: {e}"))?;
-        s.set_priority(BULK_PRIORITY).map_err(|e| anyhow!("direct data lane priority: {e}"))?;
-        let s = Arc::new(Mutex::new(s));
-        for old in data.insert(sid, s.clone()) {
-            // Finished once its writer is done; the peer reads it to its end.
-            tokio::spawn(async move {
-                let _ = old.lock().await.finish();
-            });
-        }
-        Ok(s)
+        let (cell, evicted) = self.data_streams().stream_for(sid);
+        finish_streams(evicted);
+        let s = cell
+            .get_or_try_init(|| async {
+                let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct data lane: {e}"))?;
+                s.set_priority(BULK_PRIORITY).map_err(|e| anyhow!("direct data lane priority: {e}"))?;
+                Ok::<_, anyhow::Error>(Arc::new(Mutex::new(s)))
+            })
+            .await?;
+        Ok(s.clone())
+    }
+
+    /// The table of data streams, for one decision: never held across an
+    /// await (a std lock, so it cannot be).
+    fn data_streams(&self) -> std::sync::MutexGuard<'_, DataStreams> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Write one control message on stream `sid`'s data lane (a close that
@@ -921,8 +963,13 @@ impl DirectTransport {
         let mut s = self.lock_stream(stream, send_lock_budget(KIND_CONTROL)).await?;
         self.write_progressing(&mut s, &hdr, budget, "hdr").await?;
         self.write_progressing(&mut s, payload, budget, "body").await?;
+        // The close is the stream's last frame: finish it now, so the peer's
+        // credit for it comes back once the peer has read it, instead of when
+        // the table next fills.
+        let _ = s.finish();
         drop(s);
-        self.data.lock().await.ended(sid);
+        let closed = self.data_streams().closed(sid);
+        drop(closed);
         Ok(())
     }
 
@@ -1000,7 +1047,7 @@ impl DirectTransport {
         let body_us = t_body_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         drop(s);
         if data_frame_ends(payload) {
-            self.data.lock().await.ended(sid);
+            self.data_streams().ended(sid);
         }
         let total_us = t_total_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace {
@@ -1019,7 +1066,7 @@ impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
         // A close follows its stream's data, on that stream (`follows`).
-        let follows = if self.lanes { self.data.lock().await.follows(msg) } else { None };
+        let follows = if self.lanes { self.data_streams().follows(msg) } else { None };
         match follows {
             Some(sid) => self.write_data_lane_control(sid, text.as_bytes()).await,
             None => self.write_control(text.as_bytes()).await,
@@ -1190,7 +1237,7 @@ impl Transport for DirectTransport {
         // The data lane drains first: its bytes were written before the
         // control stream's end, and the peer reads both until each ends.
         let lanes: Vec<Arc<Mutex<SendStream>>> =
-            self.data.lock().await.open.drain(..).map(|(_, s, _)| s).collect();
+            self.data_streams().open.drain(..).filter_map(|(_, s, _)| s.get().cloned()).collect();
         for lane in lanes {
             let stopped = {
                 let mut s = tokio::time::timeout(send_lock_budget(KIND_DATA), lane.lock())
@@ -1942,7 +1989,7 @@ pub fn make_transport_unread(
         dg: Arc::default(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
-        data: Mutex::default(),
+        data: std::sync::Mutex::default(),
         lanes,
         source,
         attempt,

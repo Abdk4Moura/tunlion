@@ -2806,3 +2806,61 @@ fn a_close_of_a_stream_this_end_never_wrote_rides_the_control_stream() {
         "a pty-close with no input written opened a data stream"
     );
 }
+
+/// A control message never waits behind a data stream's open. Each L2
+/// stream's data opens a QUIC stream of its own, and an open waits for the
+/// peer's stream credit, which a slow link gives back slowly. The open held
+/// the table of data streams, which every control message takes to decide
+/// its stream, so every control message on the link waited for that credit:
+/// at 64 kbit/s under a 2 MB exec an exec-open took 2.3 s and more to leave,
+/// with the bottleneck queue empty, and warm execs piled up to the link's
+/// stream limit (slow-link gate direct S1, 36 of 606 probes refused). Here
+/// the peer grants one stream: L2 stream 1 holds it, L2 stream 2's data waits
+/// for credit, and a control message still goes out at once.
+#[tokio::test]
+async fn a_control_message_never_waits_for_a_data_streams_credit() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut sc = server_config().expect("server config");
+        let mut tc = quinn::TransportConfig::default();
+        tc.max_concurrent_uni_streams(1u32.into());
+        sc.transport_config(std::sync::Arc::new(tc));
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) =
+            connected_pair_with(sc, client_config().expect("client config")).await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        ours.send_frame(0x8000_0001, 0, &[1u8; 100]).await.expect("stream 1 takes the one credit");
+        let waiting = {
+            let ours = ours.clone();
+            tokio::spawn(async move { ours.send_frame(0x8000_0002, 0, &[2u8; 100]).await })
+        };
+        // allowance: time (stream 2's open must be waiting for credit first)
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "premise: stream 2's data waits for the peer's credit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ours.send_control(&serde_json::json!({ "type": "exec-open", "sid": 0x8000_0003u32 })),
+        )
+        .await
+        .expect("a control message waited behind a data stream's open")
+        .expect("control message");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await {
+                    if let crate::net::Ev::Control(_, v) = *inner {
+                        if v["type"] == "exec-open" {
+                            return v;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the control message did not reach the peer");
+        assert_eq!(got["sid"], 0x8000_0003u32);
+        waiting.abort();
+    })
+    .await
+    .expect("bounded");
+}
