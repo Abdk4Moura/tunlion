@@ -139,8 +139,10 @@ fn a_cut_link_is_told_with_the_one_cut_frame() {
 /// its hello, adoption, enrolment, the owner's cut): each function that tells
 /// a cut (`cert_revoked_frame`) records it, and the transplant refusal of a
 /// refused key is said only where that record is said (`say_key_refusals`).
-/// The other transplant refusal is the admitted hello's (`on_fleet_hello`),
-/// whose link stays up and whose name is not adopted.
+/// The other transplant refusal is the admitted sibling's, whose link stays
+/// up and whose name is not adopted: said by the one writer of a sibling's
+/// named record (`write_sibling_record`), which the hello and the owed-record
+/// pass both call, so the record and its refusal are decided in one place.
 #[test]
 fn every_cut_or_revoked_refusal_is_recorded_by_the_one_decision() {
     let mut unrecorded = Vec::new();
@@ -167,5 +169,5 @@ fn every_cut_or_revoked_refusal_is_recorded_by_the_one_decision() {
     }
     assert!(unrecorded.is_empty(), "a cut told without recording its refusal (Conn::refuse_key):\n{}", unrecorded.join("\n"));
     said.sort();
-    assert_eq!(said, ["on_fleet_hello", "say_key_refusals"], "the transplant refusal of a refused key is said only by say_key_refusals");
+    assert_eq!(said, ["say_key_refusals", "write_sibling_record"], "the transplant refusal of a refused key is said only by say_key_refusals");
 }

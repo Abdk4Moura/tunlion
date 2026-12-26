@@ -240,7 +240,7 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         ),
         (
             "dispatch/handlers/control_fleet.rs",
-            "on_fleet_hello",
+            "write_sibling_record",
             "devices_upsert_atomic(",
         ),
         ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),

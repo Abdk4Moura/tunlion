@@ -1269,6 +1269,8 @@ async fn recv_run(
     // hello from the same device does not queue a second one.
     #[cfg(feature = "fleet")]
     let fleet_indexing: HashSet<[u8; 32]> = HashSet::new();
+    #[cfg(feature = "fleet")]
+    let fleet_record_owed: HashMap<[u8; 32], handlers::control_fleet::OwedRecord> = HashMap::new();
     // Device keys whose certificate renewal is queued or running (owner side).
     let cert_renewing: HashSet<[u8; 32]> = HashSet::new();
     // Links whose verified identity-expose is being recorded (StoreLane).
@@ -1660,6 +1662,8 @@ async fn recv_run(
             fleet_verified,
             #[cfg(feature = "fleet")]
             fleet_indexing,
+            #[cfg(feature = "fleet")]
+            fleet_record_owed,
             cert_renewing,
             exposing,
             provisional_held,
