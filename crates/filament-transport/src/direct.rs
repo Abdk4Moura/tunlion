@@ -710,8 +710,12 @@ impl DataStreams {
     /// byte written before it. The stream is the one it names (`sid`), or for
     /// a `pty-close` the input stream of the session it names, from that
     /// session's `pty-open` on this link. `None`: the control stream (not a
-    /// close, or a session this end opened no stream for on this link, so no
-    /// input of it is here to overtake).
+    /// close, or a stream this end holds no data stream for: it wrote nothing
+    /// there for the close to overtake, as a refusal of the peer's open has
+    /// not). Opening a data stream only to carry such a close waited for the
+    /// peer's stream credit, which a slow link gives back slowly, on the
+    /// writer's task: the daemon's loop, for a refusal (slow-link gate
+    /// failover at 64 kbit/s: the loop stalled 120 s and the daemon exited).
     fn follows(&mut self, msg: &Value) -> Option<u32> {
         let kind = msg["type"].as_str().unwrap_or("");
         if kind == "pty-open" {
@@ -727,12 +731,15 @@ impl DataStreams {
         if !ends_a_stream(kind) {
             return None;
         }
-        if let Some(sid) = sid_of(msg) {
-            return Some(sid);
-        }
-        let session = msg["session"].as_str()?;
-        let i = self.sessions.iter().position(|(s, _)| s == session)?;
-        self.sessions.remove(i).map(|(_, sid)| sid)
+        let sid = match sid_of(msg) {
+            Some(sid) => sid,
+            None => {
+                let session = msg["session"].as_str()?;
+                let i = self.sessions.iter().position(|(s, _)| s == session)?;
+                self.sessions.remove(i)?.1
+            }
+        };
+        self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
     }
 
     /// `sid` sent its end (an empty data frame, or a message that ends it).
