@@ -42,14 +42,28 @@ pub fn frame_lane(data: bool, data_lane: bool) -> Lane {
 /// The lane of a control message: one that ends a stream (its close, an
 /// exec's exit, a file's end) follows that stream's data on the bulk lane,
 /// because the peer drops a closed stream's pipe and data arriving after its
-/// close is lost; every other control message rides the control lane.
+/// close is lost; so does a message the peer must handle before that end
+/// (`ordered_with_a_stream_end`). Every other control message rides the
+/// control lane.
 pub fn control_lane(msg_type: &str, data_lane: bool) -> Lane {
-    frame_lane(ends_a_stream(msg_type), data_lane)
+    frame_lane(ends_a_stream(msg_type) || ordered_with_a_stream_end(msg_type), data_lane)
 }
 
 /// Does a control message of `msg_type` end a stream whose data it follows?
 fn ends_a_stream(msg_type: &str) -> bool {
     matches!(msg_type, "l2-close" | "exec-close" | "pty-close" | "file-end")
+}
+
+/// Does a control message of `msg_type` have to reach the peer before the end
+/// of its stream that is sent after it? The two lanes are two streams, read by
+/// two tasks, so nothing orders a frame on one against a frame on the other.
+/// A forwarded signal is followed at once by the session's close (Ctrl-C:
+/// `exec-signal`, then `l2-close`), and the acceptor ends a tree whose close
+/// came with no signal queued by SIGHUP: when the close overtook the signal, a
+/// remote `trap ... INT` never ran (exec-gates gateO, "Ctrl-C not forwarded
+/// (rc=130 gone=0 trap=no)", about one run in three).
+fn ordered_with_a_stream_end(msg_type: &str) -> bool {
+    matches!(msg_type, "exec-signal")
 }
 
 /// The share of a WebRTC association's send queue bulk data may hold: half of
@@ -84,6 +98,23 @@ fn only_a_primary_links_data_is_bulk_and_bulk_never_fills_the_shared_queue() {
     assert_eq!(control_lane("exec-close", true), Lane::Bulk);
     assert_eq!(control_lane("exec-open", true), Lane::Control);
     assert_eq!(control_lane("l2-close", false), Lane::Control);
+}
+
+/// A forwarded signal and the close sent right after it ride one lane, so the
+/// close can never reach the peer first. On two lanes the acceptor sometimes
+/// handled the close with no signal queued and ended the tree with SIGHUP: the
+/// remote INT trap never ran (exec-gates gateO, Gate Suite core-a, about one
+/// run in three).
+#[cfg(test)]
+#[test]
+fn a_forwarded_signal_rides_the_lane_of_the_close_that_follows_it() {
+    assert_eq!(
+        control_lane("exec-signal", true),
+        control_lane("l2-close", true),
+        "a signal and its session's close must not ride two independently read streams"
+    );
+    assert_eq!(control_lane("exec-signal", false), Lane::Control, "one stream: one lane");
+    assert_eq!(control_lane("exec-alive", true), Lane::Control, "a heartbeat is not ordered with an end");
 }
 
 #[cfg(test)]
