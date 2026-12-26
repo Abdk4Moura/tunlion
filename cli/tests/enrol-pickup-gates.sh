@@ -90,7 +90,26 @@ access_store_reached "$DA" "$WORK/bravo" 60 "$WORK/up-bravo.log" || fixture_die 
 # store as equal: the owner's access-sync reply lists the members that
 # confirmed. A daemon still starting holds its store lane for seconds, and a
 # window opened then measures its start, not the fanout.
+# Fault injection for the ordering below (HOLD_BRAVO_AT_LINK=SECS): bravo's
+# daemon is stopped the moment the owner opens its link, so the link cannot
+# reach Up until it resumes. With the sync sent on admission, as before, this
+# answered {"confirmed":[]} 3 of 3 times on build-1: the CI failure, on demand.
+if [ -n "${HOLD_BRAVO_AT_LINK:-}" ]; then
+  follow_until "$WORK/up-alpha.log" 1 'link opened .*name="bravo"' 60 || fixture_die "setup: the owner never opened bravo's link"
+  bravo_pid=$(cat "$WORK/bravo/up.pid" 2>/dev/null)
+  [ -n "$bravo_pid" ] && kill -STOP "$bravo_pid" || fixture_die "setup: HOLD_BRAVO_AT_LINK set but bravo's daemon pid is unknown"
+  ( sleep "$HOLD_BRAVO_AT_LINK"; kill -CONT "$bravo_pid" ) &
+fi
 follow_until "$WORK/up-alpha.log" 1 "fleet device 'bravo' joined the mesh" 60 || fixture_die "setup: the owner never admitted bravo's link"
+# Admission ("joined the mesh") is logged on the fleet hello, which can come
+# before the owner has applied bravo's identity proof: on CI (2ca529010) the
+# link was still Dialing with no key for 106 ms after it. access-sync asks only the links that are Up with a
+# key, so a sync sent in that window asks nobody and answers at once with an
+# empty confirmation. The owner's verdict that makes bravo's link Up, keyed by
+# bravo's device key, is the event access-sync's selection reads.
+bravo_key=$(access_key "$WORK/bravo")
+follow_until "$WORK/up-alpha.log" 1 "link verdict [A-Za-z]+ -> Up .*name=\"bravo\" .*key=${bravo_key:0:20}" 60 \
+  || fixture_die "setup: the owner never held bravo's link Up with bravo's key"
 synced=$(python3 - "$DA/control.sock" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(60)
