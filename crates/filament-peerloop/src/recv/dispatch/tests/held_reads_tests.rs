@@ -961,3 +961,15 @@ fn a_deferred_offer_is_decided_on_the_identity_proof() {
     let body = &text[at..at + end];
     assert!(body.contains("crate::recv::fleet::take_deferred_for(fleet_deferred_offers, &pid)"), "{body}");
 }
+
+/// An access-sync asked while a link is still proving tells the Up links at
+/// once and waits, for its reply only, on the proving ones: they are not left
+/// out of both confirmed and lost.
+#[test]
+fn an_access_sync_reply_waits_for_a_proving_link() {
+    let text = super::source::production();
+    let at = text.find("let waiter = AccessSyncWaiter {").expect("the waiter is built");
+    let before = &text[at.saturating_sub(800)..at];
+    assert!(before.contains("crate::conn::access_sync_proving_until(conn, pid, now)"), "{before}");
+    assert!(text.contains("w.note_proofs("), "the proving links are never resolved");
+}

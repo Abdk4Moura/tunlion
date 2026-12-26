@@ -139,6 +139,16 @@ pub(super) struct AccessSyncWaiter {
     pub(super) lost: Vec<[u8; 32]>,
     /// Links the sync closed (members it cut).
     pub(super) closed: usize,
+    /// Links still proving who they are when the sync was asked
+    /// ([`crate::conn::access_sync_proving_until`]): pid -> the end of its
+    /// proof window. Not told by the sync itself (it asks only links Up with
+    /// a key): each is told by the fingerprint exchange its link runs once
+    /// Up, and the reply waits for it. Left out, such a member was in neither
+    /// `confirmed` nor `lost`, and the CLI said it gets the change "when it
+    /// reconnects" 100 ms before it held it.
+    pub(super) proving: std::collections::BTreeMap<String, Instant>,
+    /// Proving links whose fingerprint already matched ours.
+    pub(super) covered_early: std::collections::BTreeSet<String>,
 }
 
 impl AccessSyncWaiter {
@@ -146,6 +156,34 @@ impl AccessSyncWaiter {
     pub(super) fn note_covered(&mut self, pid: &str) {
         if let Some(key) = self.pending.remove(pid) {
             self.confirmed.push(key);
+        } else if self.proving.contains_key(pid) {
+            self.covered_early.insert(pid.to_string());
+        }
+    }
+
+    /// Where the proving links stand. `proven(pid)` is the device key of a
+    /// link Up with a key, `still(pid)` whether it is still proving within
+    /// its window. A proven one is confirmed if its fingerprint already
+    /// matched, else waited on as any told link; one that stopped proving
+    /// without a key never named its device and is dropped; one past its
+    /// window with a key is lost. Pure over the two readings.
+    pub(super) fn note_proofs(&mut self, now: Instant, proven: impl Fn(&str) -> Option<[u8; 32]>, still: impl Fn(&str) -> bool) {
+        let pids: Vec<String> = self.proving.keys().cloned().collect();
+        for pid in pids {
+            let until = self.proving[&pid];
+            if let Some(key) = proven(&pid) {
+                self.proving.remove(&pid);
+                if self.covered_early.remove(&pid) {
+                    self.confirmed.push(key);
+                } else if now >= until {
+                    self.lost.push(key);
+                } else {
+                    self.pending.insert(pid, key);
+                }
+            } else if !still(&pid) || now >= until {
+                self.proving.remove(&pid);
+                self.covered_early.remove(&pid);
+            }
         }
     }
 
@@ -166,12 +204,70 @@ impl AccessSyncWaiter {
     }
 
     pub(super) fn done(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.proving.is_empty()
     }
 
     pub(super) fn reply_json(&self) -> Value {
         let hexes = |keys: &[[u8; 32]]| keys.iter().map(hex::encode).collect::<Vec<_>>();
         json!({ "ok": true, "closed": self.closed, "confirmed": hexes(&self.confirmed), "lost": hexes(&self.lost) })
+    }
+}
+
+#[cfg(test)]
+mod access_sync_proving_tests {
+    use super::*;
+    use filament_proto::link_liveness::Liveness;
+
+    /// The CI case (2ca529010): the owner's link to bravo was open, Dialing,
+    /// keyless, 106 ms before its proof. access-sync waits for it, and for a
+    /// daemon link Up before its key; not for a proven one, a dead one, a
+    /// browser's keyless link, or one past its proof window.
+    #[test]
+    fn an_open_unproven_link_is_waited_for_within_its_proof_window() {
+        let at = Instant::now();
+        let now = at + Duration::from_millis(100);
+        let end = at + crate::conn::PROOF_IN_FLIGHT;
+        assert_eq!(crate::conn::proving_until(true, Liveness::Dialing, true, false, Some(at), now), Some(end), "open, Dialing, no key");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Proving, false, false, Some(at), now), Some(end), "Proving");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Up { rtt_ms: 3 }, true, false, Some(at), now), Some(end), "a daemon Up before its key");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Up { rtt_ms: 3 }, true, true, Some(at), now), None, "proven: asked at once");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Up { rtt_ms: 3 }, false, false, Some(at), now), None, "a browser proves no key");
+        assert_eq!(crate::conn::proving_until(false, Liveness::Dialing, true, false, Some(at), now), None, "no live transport: redialled");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Down, true, false, Some(at), now), None, "Down");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Dialing, true, false, Some(at), end), None, "past its proof window");
+        assert_eq!(crate::conn::proving_until(true, Liveness::Dialing, true, false, None, now), None, "never established");
+    }
+
+    /// A link proving when the sync is asked is waited for: confirmed when its
+    /// proof lands and its fingerprint matches (before or after), lost when it
+    /// proves only past its window, dropped when it ends without a key.
+    #[tokio::test]
+    async fn a_proving_link_is_pending_until_its_proof() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let req = Req { kind: crate::control::ReqKind::AccessSync, sock };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(20);
+        let mut w = AccessSyncWaiter {
+            req,
+            pending: Default::default(),
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+            proving: [("pb".to_string(), later), ("pc".to_string(), later), ("pd".to_string(), later), ("pe".to_string(), now + Duration::from_millis(10))].into(),
+            covered_early: Default::default(),
+        };
+        w.note_proofs(now, |_| None, |_| true);
+        assert!(!w.done(), "still proving: the reply waits");
+        // pc's fingerprint matched before its key landed.
+        w.note_covered("pc");
+        w.note_proofs(now + Duration::from_millis(20), |p| match p { "pb" => Some([2; 32]), "pc" => Some([3; 32]), "pe" => Some([5; 32]), _ => None }, |p| p != "pd");
+        assert_eq!(w.confirmed, vec![[3; 32]], "proven, its fingerprint already matched");
+        assert_eq!(w.lost, vec![[5; 32]], "proven only past its window");
+        assert_eq!(w.pending.get("pb"), Some(&[2; 32]), "proven: waited on as any told link");
+        assert!(w.proving.is_empty(), "pd ended without a key: dropped");
+        w.note_covered("pb");
+        assert_eq!(w.confirmed, vec![[3; 32], [2; 32]]);
+        assert!(w.done());
     }
 }
 
@@ -565,7 +661,18 @@ pub(super) fn answer_finished_access_syncs(
     waiters: &mut Vec<AccessSyncWaiter>,
     conn: &crate::conn::Conn,
 ) {
+    let now = Instant::now();
     for w in waiters.iter_mut() {
+        w.note_proofs(
+            now,
+            |pid| {
+                conn.link_liveness(pid)
+                    .answering()
+                    .then(|| conn.links.get(pid).and_then(crate::access_gate::peer_device_key))
+                    .flatten()
+            },
+            |pid| crate::conn::access_sync_proving_until(conn, pid, now).is_some(),
+        );
         w.note_verdicts(|pid| conn.link_liveness(pid));
     }
     let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(AccessSyncWaiter::done);
@@ -593,6 +700,8 @@ mod access_sync_waiter_tests {
         let a = [1u8; 32];
         let pending = [("pa".to_string(), a)].into_iter().collect();
         let mut w = AccessSyncWaiter {
+            proving: Default::default(),
+            covered_early: Default::default(),
             req: Req { kind: crate::control::ReqKind::AccessSync, sock },
             pending,
             confirmed: Vec::new(),
@@ -610,6 +719,8 @@ mod access_sync_waiter_tests {
         let (a, b) = ([1u8; 32], [2u8; 32]);
         let pending = [("pa".to_string(), a), ("pb".to_string(), b)].into_iter().collect();
         let mut w = AccessSyncWaiter {
+            proving: Default::default(),
+            covered_early: Default::default(),
             req: Req { kind: crate::control::ReqKind::AccessSync, sock },
             pending,
             confirmed: Vec::new(),
@@ -637,6 +748,8 @@ mod access_sync_waiter_tests {
         let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let pending = [("pa".to_string(), a), ("pb".to_string(), b), ("pc".to_string(), c)].into_iter().collect();
         let mut w = AccessSyncWaiter {
+            proving: Default::default(),
+            covered_early: Default::default(),
             req: Req { kind: crate::control::ReqKind::AccessSync, sock },
             pending,
             confirmed: Vec::new(),
