@@ -569,8 +569,9 @@ pub fn with_bridge_memo<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Marks (`TUNLION_TEST_LATMARK`) one translation of a whole store for the
-/// engine, with how long it took and on which thread: where an exec's time
-/// went when a translation sits on its path. Test-hooks builds only.
+/// engine, with how long it took and on which thread (the loop's own, or
+/// another): where an exec's time went when a translation sits on its path.
+/// Test-hooks builds only.
 #[cfg(feature = "test-hooks")]
 struct BridgeMark(std::time::Instant);
 
@@ -578,9 +579,10 @@ struct BridgeMark(std::time::Instant);
 impl Drop for BridgeMark {
     fn drop(&mut self) {
         crate::test_hooks::latmark(&format!(
-            "exec bridge {}ms thread={}",
+            "exec bridge {}ms thread={}/{:?}",
             self.0.elapsed().as_millis(),
-            std::thread::current().name().unwrap_or("-")
+            std::thread::current().name().unwrap_or("-"),
+            std::thread::current().id()
         ));
     }
 }
