@@ -344,6 +344,46 @@ async fn a_gossip_burst_holds_at_most_the_background_cap_per_round_trip() {
     TEST_PATH.with(|c| c.set(None));
 }
 
+/// A removal sent during a burst of audit records on a slow path (a
+/// 14 720-byte window over 100 ms) reaches the peer within the round trip
+/// plus its own size over the link's rate: it rides the control lane,
+/// uncapped (`lane::DECIDING_GOSSIP_TYPE`), never behind the paced burst.
+#[tokio::test]
+async fn a_removal_during_a_history_burst_is_not_paced() {
+    let rtt = std::time::Duration::from_millis(100);
+    let cwnd = 14_720u64;
+    TEST_PATH.with(|c| c.set(Some((cwnd, rtt))));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let history = "h".repeat(1_000);
+        for n in 0..10 {
+            ours.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objects": [history]})).await.expect("history");
+        }
+        let removal = serde_json::json!({"type": crate::lane::DECIDING_GOSSIP_TYPE, "objects": ["r".repeat(300)]});
+        let size = removal.to_string().len() as f64;
+        let sent = crate::clock::Instant::now();
+        ours.send_control(&removal).await.expect("removal");
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            if let crate::net::Ev::Control(_, v) = *inner {
+                if v["type"] == crate::lane::DECIDING_GOSSIP_TYPE {
+                    break;
+                }
+            }
+        }
+        let took = sent.elapsed();
+        let bound = rtt + std::time::Duration::from_secs_f64(size / (cwnd as f64 / rtt.as_secs_f64()));
+        assert!(took <= bound, "the removal took {took:?}, bound {bound:?} (RTT + its size over the rate)");
+    })
+    .await
+    .expect("the removal never arrived");
+    TEST_PATH.with(|c| c.set(None));
+}
+
 /// A stream's end follows its data on the lane the data went on: a file's
 /// end on the bulk lane after its 8 MB, a session's on the interactive lane.
 #[tokio::test]

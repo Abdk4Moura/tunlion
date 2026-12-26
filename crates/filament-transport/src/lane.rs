@@ -126,10 +126,18 @@ pub fn follows_its_stream(msg_type: &str) -> bool {
     ends_a_stream(msg_type) || ordered_with_a_stream_end(msg_type)
 }
 
-/// Is a control message of `msg_type` access gossip (the `obj-gossip-*`
-/// messages the access store exchanges)?
+/// The access gossip message that carries objects which change a decision
+/// (a removal, a freeze, a revocation, a cut, a grant: every kind the access
+/// store's `changes_decisions` holds true for). It rides the control lane,
+/// uncapped: such an object takes effect on the peer as fast as the link
+/// allows, never queued behind audit records on the paced background lane.
+pub const DECIDING_GOSSIP_TYPE: &str = "obj-gossip-deciding";
+
+/// Is a control message of `msg_type` background access gossip: the
+/// anti-entropy listings and the objects that change no decision (the
+/// `obj-gossip-*` messages but `DECIDING_GOSSIP_TYPE`)?
 fn is_gossip(msg_type: &str) -> bool {
-    msg_type.starts_with("obj-gossip-")
+    msg_type.starts_with("obj-gossip-") && msg_type != DECIDING_GOSSIP_TYPE
 }
 
 /// Does a control message of `msg_type` have to reach the peer before the end
@@ -235,6 +243,7 @@ fn each_class_rides_its_own_lane_in_priority_order() {
     assert_eq!(lane_of(ctl("exec-open"), true), Lane::Control);
     assert_eq!(lane_of(ctl("obj-gossip-objs"), true), Lane::Background);
     assert_eq!(lane_of(ctl("obj-gossip-fp"), true), Lane::Background);
+    assert_eq!(lane_of(ctl(DECIDING_GOSSIP_TYPE), true), Lane::Control, "an object that changes a decision is never paced");
     let order = [Lane::Control, Lane::Interactive, Lane::Background, Lane::Bulk];
     for w in order.windows(2) {
         assert!(w[0].priority() > w[1].priority(), "{:?} must be sent before {:?}", w[0], w[1]);
